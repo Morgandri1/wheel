@@ -277,6 +277,7 @@ async fn control_plane_restart_clear_and_log_pagination_preserve_agent_identity(
     }
     let result = agent_routes::log(
         State(s.clone()),
+        axum::http::HeaderMap::new(),
         Path(id),
         Query(serde_json::from_value(json!({"since":1,"limit":1,"stream":"stdout"})).unwrap()),
     )
@@ -287,6 +288,7 @@ async fn control_plane_restart_clear_and_log_pagination_preserve_agent_identity(
     assert_eq!(result["lines"].as_array().unwrap().len(), 1);
     assert!(agent_routes::log(
         State(s.clone()),
+        axum::http::HeaderMap::new(),
         Path(id),
         Query(serde_json::from_value(json!({"stream":"unknown"})).unwrap())
     )
