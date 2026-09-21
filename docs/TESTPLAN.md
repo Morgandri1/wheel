@@ -89,7 +89,7 @@ IDs are `WM-<from>-<to>-<type>`, e.g. `WM-agent-ctx-read` (allow),
 | `WM-create-allow` | Each of the 26 allowed cells: `POST /v1/wires` → 201, wire appears in `GET /v1/board` on the FROM node's outgoing list. |
 | `WM-create-deny` | Each of the 217 denied cells: `POST /v1/wires` → 4xx with a machine-readable reason; no wire row is created. |
 | `WM-engine-deny` | Same 217, posted directly to the **engine** control plane, bypassing the API → rejected. Independent defence. |
-| `WM-extension-create-refused` | With no extension kind registered, `POST /v1/nodes` for an `extension` node is refused (not 200/201) and no node is created. This stands in for the 57 extension cells until a kind exists to build a live extension node with. |
+| `WM-extension-create-refused` | With no extension kind registered, `POST /v1/nodes` for an `extension` node is refused (not 200/201) and no node is created. This stands in for the 57 extension cells until a kind exists to build a live extension node with; `WM-export-conformance` still pins the extension → agent (send) cell statically. |
 | `WM-enforce-runtime` | For each allowed cell, the corresponding `wheel` CLI call succeeds; for each denied cell, it fails with **exit 3** and touches nothing. |
 | `WM-write-implies-read` | A `write` wire to table/chest grants read too (`wheel table query` works with only `write` wired). |
 | `WM-read-not-write` | A `read` wire does NOT grant write: INSERT via a read-only table wire → exit 3; `wheel chest put` → exit 3; `wheel write <ctx>` → exit 3. |
@@ -961,6 +961,30 @@ wheel-on-wheel build leg has one. Web identified this gap and asked for the cove
 | `E2E-zip-edit` | Rotating, dragging and untying a tie each change what is stored, not just what is drawn; untying the last tie removes the project's key. | S3 |
 | `E2E-zip-hostile-storage` | Stored ties that are not JSON, another version, carry markup in ids or fields, a non-finite position, wires that do not exist, or thousands of duplicates leave the board usable: only well-formed ties on live wires show, nothing stored runs as markup (no dialog), and the page throws nothing. | S2 |
 | `E2E-zip-prune` | Deleting a wire in a tie drops it from that tie; a tie left with fewer than two wires is removed from storage, not just hidden. | S3 |
+| `E2E-proxy-A` | Packaged server with `WHEEL_PUBLIC_ORIGIN` + `WHEEL_TRUST_PROXY` (the production shape), driven with raw HTTP so the test controls `Host`. Group of the rows below. | S1 |
+| `E2E-proxy-A-exact` | A signed-out `/app`, `/app/<id>` and `/app/invite/<token>` answer **307** with an ABSOLUTE `Location` equal to the configured origin (+`/sign-in[?next=…]`), never the bind address. Regression for the P0 where the redirect was built from `req.url` and sent browsers to `https://localhost:3000`. Also pins a CSP prefix, no `Set-Cookie`, and `Cache-Control` absent or `no-store` on the redirect. | **S1** |
+| `E2E-proxy-A-query-not-carried` | The original query string is NOT carried into `next=` (current behaviour, pinned so a change is deliberate). | S3 |
+| `E2E-proxy-A-unsteerable` | With `WHEEL_PUBLIC_ORIGIN` set, no `Host` / `X-Forwarded-Host` / `X-Forwarded-Proto` / `Forwarded` value moves the redirect off the configured origin (hostile-host list). | **S1** |
+| `E2E-proxy-A-rsc` | An RSC/prefetch request is redirected exactly like a document request and is not answered 500. | S2 |
+| `E2E-proxy-A-cookie-liveness` | A live-shaped session cookie is not redirected, and the cookie name is `__Host-` iff the public origin is https. | S2 |
+| `E2E-proxy-A-no-invalid-url` | The server log never contains `ERR_INVALID_URL` (a relative `Location` answers HTTP 500 on a real server and no unit test on `middleware()` can see it). | **S1** |
+| `E2E-proxy-B` | Packaged server with `WHEEL_TRUST_PROXY` only. Group of the rows below. | S2 |
+| `E2E-proxy-B-forwarded` | The redirect is built from the forwarded proto and host. | S2 |
+| `E2E-proxy-B-last-value` | With a comma list in the forwarding headers the LAST hop wins (the one the trusted proxy appended). | S2 |
+| `E2E-proxy-B-host-fallback` | With no `X-Forwarded-Host` the `Host` header is used. | S3 |
+| `E2E-proxy-B-no-invalid-url` | No `ERR_INVALID_URL` in the server log in this configuration. | S2 |
+| `E2E-proxy-C` | Packaged server with neither setting (localhost mode). Group of the rows below. | S2 |
+| `E2E-proxy-C-host` | The redirect points back at the `Host` the client used. | S2 |
+| `E2E-proxy-C-forwarded-ignored` | Forwarding headers are ignored when the proxy is not trusted. | S1 |
+| `E2E-proxy-C-nonloopback-host-reflected` | A non-loopback `Host` is reflected (CURRENT behaviour, pinned — not a guarantee). | S3 |
+| `E2E-proxy-C-cookie-name` | Over http the plain cookie is the session and `__Host-` is not used. | S2 |
+| `E2E-proxy-C-no-invalid-url` | No `ERR_INVALID_URL` in the server log in this configuration. | S2 |
+| `E2E-proxy-browser` | A real browser behind a Caddy-shaped reverse proxy (http, then https with a self-signed cert). Group of the rows below. | S1 |
+| `E2E-proxy-signed-out-stays-on-origin` | A protected URL lands on `/sign-in` on the address the browser used, and no navigation leaves that origin. | **S1** |
+| `E2E-proxy-signup-live-session` | A fresh sign-up sets a live session cookie and the next navigation sends it. | **S1** |
+| `E2E-proxy-signin-next` | Signing in through the real form returns to the `next=` deep link on the public origin. | S2 |
+| `E2E-proxy-rsc-redirect-followed` | A client-side RSC prefetch of `/app` is handed a 307 to the public origin (the followed hop is only asserted over https: the CSP's `upgrade-insecure-requests` rewrites it on an http page). | S2 |
+| `E2E-proxy-browser-no-invalid-url` | No `ERR_INVALID_URL` in the server log after the browser flows. | S2 |
 | `E2E-signin` | Sign-in through whatever `NEXT_PUBLIC_AUTH_MODE` is built with; unauthenticated `/app` redirects. |
 | `E2E-local-signup` | (`AUTH_MODE=local`) Sign-up page creates an account and lands on `/app` already authenticated — no second login step. |
 | `E2E-local-login` | Sign-in page authenticates an existing account; the session survives a full page reload. |
