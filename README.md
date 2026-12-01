@@ -2,16 +2,7 @@
 
 They always say "don't reinvent the wheel" — sometimes you have to.
 
-Wheel is a per-project, per-user container that runs Claude Code / Codex agents as child processes, wired to each
-other and to tables, endpoints, scripts, MCP servers, vaults and chests on a visual board.
-
-- `docs/ARCHITECTURE.md` — the shared contract every team builds against. Read it first.
-- `docs/PROTOCOL.md` — engine control plane + `wheel` CLI (SDK/Engine team)
-- `docs/API.md` — api.wheel.dev (API team)
-- `docs/TESTPLAN.md` — acceptance criteria (QA)
-- `redteam/` — threat model and findings (ADVERSARY)
-
-Workflow: one worktree per team under `/Users/metatron/wheel-wt/<role>`, merge to `main` after `make check`.
+Wheel is a host-agnostic, containerized harness that treats agent child processes as primitive, along with their sibling primitives, `sockets`, `packets`, `programs`, and `secrets`. With these primitives, I believe you can create anything. Wheel supplies you these primitives, templates, and a few niceties on top, with the goal of creating *anything* in mind.
 
 ## Running Wheel
 
@@ -59,7 +50,14 @@ the agent to it) or the agent's Authenticate panel (in-browser login, `claude se
 # Development
 Wheel develops itself; there is a cloud board (template available for free) that handles each moving piece separately so that the agents can figure out what they need and build it themselves. If you want to contribute to wheel, you can clone it and get started in the `crates/`, `web/`, or `docker/` directory.  
 
+For agents:
+- `docs/ARCHITECTURE.md` — the shared contract every team builds against. Read it first.
+- `docs/PROTOCOL.md` — engine control plane + `wheel` CLI (SDK/Engine team)
+- `docs/API.md` — api.wheel.dev (API team)
+- `docs/TESTPLAN.md` — acceptance criteria (QA)
+- `redteam/` — threat model and findings (ADVERSARY)
+
 # Legal disclaimer, asshole
 Wheel is independent, original work. It shares no code, assets, copy, designs, or other protected material with any other product, and it wasn't built using anyone's confidential or proprietary information.
 
-Ideas aren't ownable; expression is. Wheel is my own expression of ideas that are common to this category of tooling. If you think otherwise, the contact address is in the LICENSE — put it in writing.
+Ideas aren't property; expression is. Wheel is my own expression of ideas that are common to this category of tooling. If you think otherwise, the contact address is in the LICENSE — put it in writing.
