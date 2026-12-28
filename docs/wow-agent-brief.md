@@ -518,6 +518,14 @@ gate as any other implementation-sized change — not a judgment call PM should 
 succeeding cleanly alone. Every task above that targets a specific branch (10, 11, 13) should re-point at
 `dev` once this lands.
 
+**Status (2026-12-28): `sdk/dev-reconciled` at `6a7010e`**, 5 commits beyond the `731bb41` baseline —
+`client_ip.rs` fix (QA's mutation-test gap, placed per sdk-core's architecture review), the vault
+`classify_token` port (`b2448bc`), sdk-runtime's `ephemeral_context` PATCH-restart fix, and sdk-harness's ACP
+prompt-resume fix (closes task 17's core gap). Full workspace build+clippy+fmt+test passed clean before the
+last cherry-pick; final rerun with everything included is in progress, SDK to confirm. Once that's back,
+this branch (not pieces of it) goes to adversary + QA as one reconciliation review — the gate stated above,
+not yet waived for any individual commit in it.
+
 **Infra note (2026-12-28):** GITHUB_TOKEN was genuinely dead this whole session; fixed by PM authenticating
 `gh` via its own device-flow OAuth (bypasses the dead env var for PM's session specifically). Operator then
 clarified only PM should ever push — matches the existing "PM is the only merger" rule. Better still: every
@@ -649,8 +657,18 @@ fix done. Confirmed explicitly unrelated to the `patch_node`/`ephemeral_context`
 shape — that's a separate gap in whether PATCH triggers a restart at all; this fix lives entirely in the ACP
 wire protocol.
 
-**Still pending:** pin down the "went silent" symptom separately once sdk-harness's repro lands (not yet
-explained by the resume-forwarding gap alone).
+**Fix verified and landed on `sdk/dev-reconciled` (2026-12-28):** sdk-harness's diff adds a test
+(`a_resumed_session_carries_the_system_prompt_and_model`) that fails without the fix and passes with it,
+verified against the real pinned Claude/codex adapters, not just a mock. SDK independently re-verified in an
+isolated worktree (clean build, `clippy -D warnings`, fmt, 240/240 tests) before cherry-picking it onto
+`sdk/dev-reconciled`, now at `6a7010e` (5 commits beyond the `731bb41` baseline: the `client_ip.rs` fix, the
+vault `classify_token` port — now actually committed as `b2448bc`, closing a loose end where it had only
+existed as an uncommitted working-tree edit — sdk-runtime's `ephemeral_context` fix, and this ACP
+prompt-resume fix). Core fix for task 17 is done pending the final full-workspace rerun (in progress) and
+adversary/QA review of the whole `dev-reconciled` branch (task 14's gate, not a separate one for this piece).
+
+**Still pending:** the "went silent" symptom itself — not yet explained by the resume-forwarding fix alone,
+sdk-harness's live repro result not yet reported.
 
 **Likely owner:** SDK — specifically sdk-harness per the new delegation contract (`crates/wheel-std-extensions/src/harness/**`
 is their owned path). Route through SDK per "routine traffic through SDK," not directly to sdk-harness.
@@ -681,7 +699,16 @@ guarantee adapter use. Folded into sdk-harness's task-17 apparatus (same mock-mo
 separate check. If neither real adapter populates it, the "Wheel keeps its own known-models list" fallback is
 the right call — that'd be an adapter data gap, not a protocol limitation.
 
-**Likely owners:** sdk-harness (whatever ACP/adapter capability actually exists), API (expose it as a route),
-Web (the dropdown). Queued behind task 17's investigation — that answer shapes this task's actual scope.
+**Adapter verification done (sdk-harness, 2026-12-28):** confirmed against the real pinned adapters — both
+populate `config_options` with a "model" select list (Claude: default/opus/fable/sonnet/haiku; codex: gpt-*
+ids). Both also send `available_commands_update`, but the two lists differ and are each incomplete in
+different ways (neither lists `/clear`; codex has no `/model` or `/context`). sdk-harness's conclusion: any
+UI surfacing this needs an explicit allowlist, not a blind passthrough of whatever an adapter advertises —
+that's the shape of the follow-up implementation task once scoped (capture `config_options` instead of
+discarding it, define the allowlist, expose via API, build the Web dropdown).
+
+**Likely owners:** sdk-harness (capture + allowlist), API (expose it as a route), Web (the dropdown). Ready
+to scope as a concrete implementation task now that both the protocol question and the adapter-verification
+question are answered — no longer blocked on investigation, just needs PM to size and assign it.
 
 <!-- Further tasks appended as the operator provides them. -->
