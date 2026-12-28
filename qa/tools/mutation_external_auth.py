@@ -162,7 +162,10 @@ MUTANTS = [
   dict(
     id="proxy-trusted-wildcard",
     why="an all-addresses WHEEL_TRUSTED_PROXIES is refused under proxy_header (ADVERSARY 065)",
-    file="crates/wheel-api/src/http/client_ip.rs",
+    # Moved here from crates/wheel-api/src/http/client_ip.rs during the client_ip collapse --
+    # that file now only re-exports TrustedProxies/ENV_TRUSTED_PROXIES from wheel-board, so the
+    # string edit below would silently match nothing at the old path.
+    file="crates/wheel-board/src/client_ip.rs",
     edits=[("        self.0.iter().any(|c| c.bits == 0)", "        false")],
     test="external_config external_auth_refuses_every_configuration_that_would_be_unsafe",
   ),
