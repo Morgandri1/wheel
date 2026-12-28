@@ -488,10 +488,7 @@ fn limit_of(error: &agent_client_protocol::v1::schema::Error) -> Option<Limit> {
 /// The dispatch is matched by its METHOD, never by its content: an agent that
 /// puts something shaped like a completion event inside a text chunk must not
 /// have it read as one (F008). The chunk's text is content, and stays content.
-async fn read_update(
-    dispatch: agent_client_protocol::v1::Dispatch,
-    expected: &str,
-) -> Option<Ev> {
+async fn read_update(dispatch: agent_client_protocol::v1::Dispatch, expected: &str) -> Option<Ev> {
     use agent_client_protocol::util::MatchDispatch;
     let mut event = None;
     let _ = MatchDispatch::new(dispatch.into_raw())
