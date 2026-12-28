@@ -1415,7 +1415,10 @@ pub(crate) mod await_tests {
 
     async fn stop_all(s: &AppState, ids: &[uuid::Uuid]) {
         for id in ids {
-            s.supervisor.stop(*id).await.ok();
+            s.supervisor
+                .stop(*id, wheel_std_extensions::supervisor::StopReason::User)
+                .await
+                .ok();
         }
     }
 

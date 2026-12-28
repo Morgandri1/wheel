@@ -211,6 +211,7 @@ pub const INTERRUPTED_BY_SHUTDOWN: &str = "interrupted by engine shutdown";
 pub const INTERRUPTED_BY_USER: &str = "interrupted at the caller's request";
 /// The other ways a turn in flight loses its process. Consumed, never requeued, for the same reason.
 pub const INTERRUPTED_BY_STOP: &str = "interrupted: the agent was stopped";
+pub const INTERRUPTED_BY_RESTART: &str = "interrupted: the agent was restarted";
 pub const INTERRUPTED_BY_CLEAR: &str = "interrupted: the agent's context was cleared";
 pub const INTERRUPTED_BY_POLICY: &str =
     "interrupted: the agent was stopped by the api-key-only policy";
@@ -332,6 +333,14 @@ fn write_mcp_config(
 /// because the Workflow Builder reports the same gap and the Builder does not
 /// require the supervisor.
 pub use wheel_kernel::vault::{BAD_VAULT_KEY, NO_VAULT_KEY};
+
+/// Who is stopping an agent. A turn in flight is consumed either way; the reason says why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    User,
+    Restart,
+    Budget,
+}
 
 pub struct Supervisor {
     cfg: Arc<Config>,
@@ -1120,6 +1129,8 @@ impl Supervisor {
 
         self.clone().watch_for_a_wedged_start(agent, run_id);
 
+        self.arm_policy_recheck(agent, run_id);
+
         Ok(AgentStatus::Starting)
     }
 
@@ -1419,61 +1430,45 @@ impl Supervisor {
                 _ => return,
             }
         };
-        let recheck_auth =
-            self.cfg.harness_auth == wheel_kernel::config::HarnessAuthPolicy::ApiKeyOnly;
-        if secs == 0 && !recheck_auth {
+        if secs == 0 {
             return;
         }
         let me = Arc::clone(self);
         tokio::spawn(async move {
-            // The compliance re-check's own cadence, capped independently of
-            // the configured idle timeout -- otherwise `idle_timeout_secs: 0`
-            // ("never park") or a long one would leave the mid-flow window
-            // open for as long as the process happens to stay busy, which is
-            // the exact gap the ruling closes.
-            let cap = if recheck_auth {
-                HARNESS_AUTH_RECHECK_SECS
-            } else {
-                u64::MAX
-            };
-            let mut wait = if secs == 0 {
-                cap
-            } else {
-                (secs as u64).min(cap)
-            };
+            let mut wait = secs as u64;
             // Loops rather than recurses, and re-waits whatever `park` reports
             // is left — so a stale timer from an earlier turn corrects itself
             // instead of parking an agent that was active moments ago.
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(wait.max(1))).await;
-
-                if recheck_auth && me.kill_if_oauth_shaped(agent).await {
-                    // Policy violation: killed. The next start re-runs the
-                    // identical check at spawn and refuses the credential, so
-                    // there is nothing further for this timer to do.
-                    break;
-                }
-
                 match me.park(agent).await {
                     Some(left) => wait = left.max(1),
-                    None if recheck_auth => {
-                        // `park` declined -- busy, messages queued, or it
-                        // already parked. Only the first two mean there is
-                        // still a process to keep re-checking; once parked
-                        // (or stopped) there is nothing left to watch.
-                        let still_running = {
-                            let conn = me.db.lock().unwrap();
-                            matches!(
-                                board::agent_state(&conn, agent).unwrap_or_default().status,
-                                AgentStatus::Running | AgentStatus::Idle | AgentStatus::Starting
-                            )
-                        };
-                        if !still_running {
-                            break;
-                        }
-                        wait = cap;
-                    }
                     None => break,
+                }
+            }
+        });
+    }
+
+    /// The `api-key-only` re-check for one child, from its spawn until it is gone. Its own loop,
+    /// capped independently of the idle timeout: a turn can run for any length, and an agent
+    /// that never parks must still be re-checked.
+    fn arm_policy_recheck(self: &Arc<Self>, agent: Uuid, run_id: Uuid) {
+        if self.cfg.harness_auth != wheel_kernel::config::HarnessAuthPolicy::ApiKeyOnly {
+            return;
+        }
+        let idle = Self::idle_timeout_for(&self.db.lock().unwrap(), agent);
+        let wait = match idle {
+            0 => HARNESS_AUTH_RECHECK_SECS,
+            secs => secs.min(HARNESS_AUTH_RECHECK_SECS),
+        };
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(wait.max(1))).await;
+                let slot = me.slot(agent).await;
+                let current = slot.lock().await.as_ref().map(|r| r.run_id);
+                if current != Some(run_id) || me.kill_if_oauth_shaped(agent).await {
+                    break;
                 }
             }
         });
@@ -1579,14 +1574,20 @@ impl Supervisor {
         }
     }
 
-    pub async fn stop(&self, agent: Uuid) -> Result<AgentStatus> {
+    pub async fn stop(&self, agent: Uuid, reason: StopReason) -> Result<AgentStatus> {
         // Before the slot, so a start that is mid-renewal sees this even
         // though it holds nothing right now.
         self.note_stop(agent);
         let slot = self.slot(agent).await;
         let mut guard = slot.lock().await;
         if let Some(mut r) = guard.take() {
-            self.abandon_turn(&r, INTERRUPTED_BY_STOP);
+            self.abandon_turn(
+                &r,
+                match reason {
+                    StopReason::Restart => INTERRUPTED_BY_RESTART,
+                    StopReason::User | StopReason::Budget => INTERRUPTED_BY_STOP,
+                },
+            );
             // Same reasoning as `park`: kill_on_drop reaps it either way, but a
             // failure that nobody hears is a process the board thinks is gone.
             if let Err(e) = r.kill().await {
@@ -2033,7 +2034,7 @@ impl Supervisor {
                         // `budget_exhausted` counts as already diagnosed.
                         if let Some(reason) = over_budget {
                             tracing::warn!(agent = %agent, %reason, "agent stopped: budget reached");
-                            let _ = self.stop(agent).await;
+                            let _ = self.stop(agent, StopReason::Budget).await;
                             self.set_status(agent, AgentStatus::BudgetExhausted, Some(reason));
                             continue;
                         }
@@ -2176,7 +2177,7 @@ impl Supervisor {
     /// because a slot left occupied makes every later `start` a silent no-op
     /// and lets `pump_queue` write into a stdin nothing is reading.
     async fn reap(
-        &self,
+        self: &Arc<Self>,
         agent: Uuid,
         slot: Arc<AsyncMutex<Option<Running>>>,
         run_id: Uuid,
@@ -2210,6 +2211,8 @@ impl Supervisor {
         );
 
         let initialised = startup_failure.is_none();
+        let logged_out = matches!(startup_failure, Some(StartupFailure::NeedsAuth));
+        let mut to_notify = Vec::new();
         let (status, detail) = match startup_failure {
             None => (AgentStatus::Stopped, None),
             Some(StartupFailure::NeedsAuth) => (
@@ -2246,14 +2249,27 @@ impl Supervisor {
                     publish_message(&self.events, &conn, mid);
                 }
             } else {
-                let n = messages::requeue_all_undelivered(
-                    &conn,
-                    agent,
-                    "the harness exited before this message could be processed",
-                )
-                .unwrap_or(0);
-                if n > 0 {
-                    tracing::info!(agent = %agent, requeued = n, in_flight = ?in_flight, "returned in-flight messages to the queue");
+                let reason = "the harness exited before this message could be processed";
+                // Only missing credentials are exempt: they are the operator's to fix, and the
+                // message waits. `Misconfigured` covers every other exit before a session
+                // starts, crashes included, so it counts.
+                if logged_out {
+                    if let Err(e) = messages::requeue_all_undelivered(&conn, agent, reason) {
+                        tracing::warn!(agent = %agent, error = %e, "could not requeue");
+                    }
+                } else {
+                    match messages::requeue_after_crash(&conn, agent, reason) {
+                        Ok(outcome) => {
+                            if outcome.requeued > 0 {
+                                tracing::info!(agent = %agent, requeued = outcome.requeued, in_flight = ?in_flight, "returned in-flight messages to the queue");
+                            }
+                            for mid in outcome.exhausted {
+                                publish_message(&self.events, &conn, mid);
+                                to_notify.extend(notify_sender(&conn, &self.events, mid));
+                            }
+                        }
+                        Err(e) => tracing::warn!(agent = %agent, error = %e, "could not requeue"),
+                    }
                 }
             }
             // A token outliving its process is a credential with no owner.
@@ -2287,6 +2303,9 @@ impl Supervisor {
                 set_status_db(&conn, agent, status, detail);
             }
             publish_state(&self.events, &conn, agent);
+        }
+        for sender in to_notify {
+            self.deliver_soon(sender);
         }
     }
 
@@ -3509,7 +3528,7 @@ mod tests {
         // the whole time -- `stop` below queues on it rather than racing it.
         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
 
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         let started = starting.await.unwrap().unwrap();
 
         assert_eq!(
@@ -4196,7 +4215,7 @@ done
              have spent processes and turns against a window the harness said was shut"
         );
         assert_eq!(limit_requeues(&sup, mid), 1);
-        sup.stop(id).await.ok();
+        sup.stop(id, StopReason::User).await.ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4222,7 +4241,7 @@ done
             Some(reopens)
         );
         assert!(state.quota.is_none(), "no event, so no window was reported");
-        sup.stop(id).await.ok();
+        sup.stop(id, StopReason::User).await.ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4258,7 +4277,7 @@ done
         assert!(engine_log(&sup, id)
             .iter()
             .any(|l| l.contains("mismatched session_id")));
-        sup.stop(id).await.ok();
+        sup.stop(id, StopReason::User).await.ok();
     }
 
     /// The fallback half (ADVERSARY-gated): the primary account's window
@@ -4322,7 +4341,7 @@ done
             None,
             "a fallback spawn carries the fallback account and nothing else"
         );
-        sup.stop(id).await.ok();
+        sup.stop(id, StopReason::User).await.ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4366,7 +4385,7 @@ done
             settled(&sup, message_to(&sup, id)).state,
             MessageState::Queued
         );
-        sup.stop(id).await.ok();
+        sup.stop(id, StopReason::User).await.ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4425,7 +4444,7 @@ done
             "the planted token reached the fallback spawn: {:?}",
             runs[1]["credential_vars_set"]
         );
-        sup.stop(id).await.ok();
+        sup.stop(id, StopReason::User).await.ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4462,7 +4481,7 @@ done
         assert!(engine_log(&sup, id)
             .iter()
             .any(|l| l.contains("no longer has a read wire")));
-        sup.stop(id).await.ok();
+        sup.stop(id, StopReason::User).await.ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4498,7 +4517,7 @@ done
             status_of(&sup, id) == AgentStatus::RateLimited
         })
         .await;
-        sup.stop(id).await.ok();
+        sup.stop(id, StopReason::User).await.ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4544,7 +4563,7 @@ done
             AgentStatus::RateLimited,
             "boot must not park an agent whose window is still closed"
         );
-        sup.stop(id).await.ok();
+        sup.stop(id, StopReason::User).await.ok();
         std::fs::remove_dir_all(&dir).ok();
         std::fs::remove_dir_all(&later_dir).ok();
     }
@@ -4561,7 +4580,7 @@ done
         }
         enqueue(&sup, id, "must wait for an operator start");
         sup.arm_resume_timer(id, soon);
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
         assert_eq!(status_of(&sup, id), AgentStatus::Stopped);
         assert!(!has_process(&sup, id).await, "nothing was spawned");
@@ -4616,7 +4635,7 @@ done
         })
         .await;
         assert_eq!(status_of(&sup, id), AgentStatus::Idle);
-        sup.stop(id).await.ok();
+        sup.stop(id, StopReason::User).await.ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4651,7 +4670,7 @@ done
             1,
             "no synthetic continue must appear beside real, already-queued work: {queued:?}"
         );
-        sup.stop(id).await.ok();
+        sup.stop(id, StopReason::User).await.ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4725,7 +4744,7 @@ done
         // Give any wrongly-spawned sibling time to show up before concluding.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert_eq!(runs(&dir), 1, "ten starts must share one process");
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4958,7 +4977,7 @@ done
 
         assert_ne!(sup.start(id).await.unwrap(), AgentStatus::NeedsAuth);
         until("the child to start", || runs(&dir) == 1).await;
-        sup.stop(id).await.ok();
+        sup.stop(id, StopReason::User).await.ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -5414,7 +5433,7 @@ done
             "the child lost its capability token"
         );
 
-        sup.stop(id).await.ok();
+        sup.stop(id, StopReason::User).await.ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -5548,7 +5567,7 @@ done
         })
         .await;
 
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -5597,7 +5616,7 @@ done
         })
         .await;
 
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -5652,7 +5671,7 @@ done
             "cost must leave 0.0 once a turn completes, got {usd}"
         );
 
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -5748,7 +5767,7 @@ done
              agent that never reached one kept a live harness 24/7 (§3c#14)"
         );
 
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -5778,7 +5797,7 @@ done
         )
         .await;
 
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -5836,7 +5855,7 @@ done
              periodic, which is worse than the bug."
         );
 
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -5859,7 +5878,7 @@ done
              decline to judge rather than invent a failure"
         );
 
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -5945,7 +5964,7 @@ done
             "one unencodable message must not take the agent down with it"
         );
 
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -5977,7 +5996,7 @@ done
         })
         .await;
 
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -6010,7 +6029,7 @@ done
         })
         .await;
 
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -6054,7 +6073,7 @@ done
             resumes.lines().all(|l| l == "no"),
             "an ephemeral agent must not --resume the context it just discarded, got: {resumes:?}"
         );
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -6080,7 +6099,7 @@ done
             1,
             "a non-ephemeral agent must keep one process across turns"
         );
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -6126,7 +6145,7 @@ done
         turn_settled(&sup, 2).await;
 
         assert_eq!(status_of(&sup, id), AgentStatus::Parked);
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -6143,7 +6162,7 @@ done
         turn_settled(&sup, 1).await;
 
         assert_eq!(status_of(&sup, id), AgentStatus::Idle);
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -6182,7 +6201,7 @@ done
             count(&dir.join("runs")) == 1
         })
         .await;
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -6200,7 +6219,7 @@ done
             count(&dir.join("runs")) == 1
         })
         .await;
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -6302,7 +6321,7 @@ done
             queued,
             "an auth failure must requeue the message, not consume it as poison"
         );
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -6336,7 +6355,7 @@ done
             !queued,
             "a genuine task error must be consumed, or it loops forever"
         );
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -6408,7 +6427,7 @@ done
             if clear {
                 sup.clear_context(id).await.unwrap();
             } else {
-                sup.stop(id).await.unwrap();
+                sup.stop(id, StopReason::User).await.unwrap();
             }
 
             assert_eq!(
@@ -6417,6 +6436,52 @@ done
             );
             std::fs::remove_dir_all(&dir).ok();
         }
+    }
+
+    /// The re-check has to be running during a child's FIRST turn, which can be any length.
+    #[tokio::test]
+    async fn a_login_made_during_the_first_turn_is_caught_before_it_ends() {
+        let (sup, id, dir) = shim_supervisor_inner(
+            "policy-first-turn",
+            SLOW_TURN_HARNESS,
+            |cfg| cfg.idle_timeout_secs = Some(1),
+            wheel_kernel::config::DEFAULT_STARTUP_DEADLINE_SECS,
+            None,
+            wheel_kernel::config::HarnessAuthPolicy::ApiKeyOnly,
+        );
+        std::fs::write(dir.join("turn_secs"), "3600").unwrap();
+        deliver_one(&sup, id, "logs itself in").await;
+        std::fs::write(
+            dir.join("creds")
+                .join(id.to_string())
+                .join(".credentials.json"),
+            r#"{"accessToken":"sk-ant-oat01-selfprovisioned"}"#,
+        )
+        .unwrap();
+
+        until("the re-check to stop the agent", || {
+            matches!(status_of(&sup, id), AgentStatus::Error)
+        })
+        .await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_restart_says_so_on_the_turn_it_kills() {
+        let (sup, id, dir) = shim_supervisor("restart-mid-turn", SLOW_TURN_HARNESS);
+        std::fs::write(dir.join("turn_secs"), "3600").unwrap();
+        let mid = deliver_one(&sup, id, "never finishes").await;
+
+        sup.stop(id, StopReason::Restart).await.unwrap();
+
+        assert_eq!(
+            state_and_error(&sup, mid),
+            (
+                MessageState::Consumed,
+                Some(INTERRUPTED_BY_RESTART.to_string())
+            )
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
@@ -6480,6 +6545,102 @@ done
             )
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn count_where(sup: &Supervisor, sql: &str, id: Uuid) -> i64 {
+        let conn = sup.db.lock().unwrap();
+        conn.query_row(sql, rusqlite::params![id.to_string()], |r| r.get(0))
+            .unwrap()
+    }
+
+    async fn run_until_it_dies(sup: &Arc<Supervisor>, id: Uuid, dir: &std::path::Path, run: usize) {
+        sup.start(id).await.unwrap();
+        sup.deliver(id).await.unwrap();
+        until("the child to die and be reaped", || {
+            runs(dir) == run
+                && !matches!(status_of(sup, id), AgentStatus::Starting)
+                && count_where(
+                    sup,
+                    "SELECT count(*) FROM messages WHERE to_id = ?1 AND state = 'delivered'",
+                    id,
+                ) == 0
+        })
+        .await;
+    }
+
+    /// A turn that kills its harness would otherwise run again at every start, for ever.
+    #[tokio::test]
+    async fn a_message_that_keeps_crashing_its_harness_is_given_up_and_its_sender_told() {
+        let (sup, id, dir) = shim_supervisor(
+            "crash-loop",
+            r#"#!/bin/sh
+echo run >> "$(dirname "$0")/runs"
+echo '{"type":"system","subtype":"init","session_id":"s1"}'
+IFS= read -r line
+exit 1
+"#,
+        );
+        enqueue_from_agent(&sup, "asker", id, "boom");
+        let mid: Uuid = {
+            let conn = sup.db.lock().unwrap();
+            let mid: String = conn
+                .query_row("SELECT id FROM messages", [], |r| r.get(0))
+                .unwrap();
+            let mid = mid.parse().unwrap();
+            messages::request_notification(&conn, mid).unwrap();
+            mid
+        };
+
+        for run in 1..=3 {
+            run_until_it_dies(&sup, id, &dir, run).await;
+        }
+
+        assert_eq!(state_and_error(&sup, mid).0, MessageState::Consumed);
+        assert_eq!(
+            count_where(&sup, "SELECT count(*) FROM messages WHERE to_id <> ?1", id),
+            1,
+            "the sender asked to be told"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Only missing credentials are exempt. Any other exit before a session starts may well be
+    /// the message crashing the harness, so it counts.
+    #[tokio::test]
+    async fn only_a_logged_out_start_does_not_count_against_the_message() {
+        for (name, complaint, runs_wanted, state, crashes) in [
+            (
+                "crash-auth",
+                "Not logged in · Please run /login",
+                4,
+                MessageState::Queued,
+                0,
+            ),
+            ("crash-early", "unknown model", 3, MessageState::Consumed, 3),
+        ] {
+            let script = format!(
+                "#!/bin/sh\necho run >> \"$(dirname \"$0\")/runs\"\nIFS= read -r line\n\
+                 echo '{complaint}' >&2\nexit 1\n"
+            );
+            let (sup, id, dir) = shim_supervisor(name, &script);
+            let mid = send_user(&sup, id, "wait for me");
+
+            for run in 1..=runs_wanted {
+                run_until_it_dies(&sup, id, &dir, run).await;
+            }
+
+            assert_eq!(state_and_error(&sup, mid).0, state, "{name}");
+            assert_eq!(
+                count_where(
+                    &sup,
+                    "SELECT crash_requeues FROM messages WHERE to_id = ?1",
+                    id
+                ),
+                crashes,
+                "{name}"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     #[tokio::test]

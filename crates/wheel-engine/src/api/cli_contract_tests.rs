@@ -172,7 +172,10 @@ async fn cli_discovery_and_context_writes_obey_the_current_wires() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{result}");
     let (status, _) = call(&s, &headers, "GET", "read?addr=absent", Value::Null).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    s.supervisor.stop(owner).await.unwrap();
+    s.supervisor
+        .stop(owner, wheel_std_extensions::supervisor::StopReason::User)
+        .await
+        .unwrap();
     drop(s);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -294,7 +297,10 @@ async fn control_plane_restart_clear_and_log_pagination_preserve_agent_identity(
     )
     .await
     .is_err());
-    s.supervisor.stop(id).await.unwrap();
+    s.supervisor
+        .stop(id, wheel_std_extensions::supervisor::StopReason::User)
+        .await
+        .unwrap();
     drop(s);
     std::fs::remove_dir_all(dir).unwrap();
 }

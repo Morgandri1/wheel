@@ -102,7 +102,7 @@ pub async fn stop(
     require_agent(&s, id)?;
     let status = s
         .supervisor
-        .stop(id)
+        .stop(id, wheel_std_extensions::supervisor::StopReason::User)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(Json(status_body(&s, id, status)))
@@ -133,7 +133,7 @@ pub async fn restart(
 ) -> ApiResult<Json<serde_json::Value>> {
     require_agent(&s, id)?;
     s.supervisor
-        .stop(id)
+        .stop(id, wheel_std_extensions::supervisor::StopReason::Restart)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
     let status = s
@@ -1372,7 +1372,10 @@ mod tests {
         assert_eq!(status, StatusCode::ACCEPTED);
         assert!(v.get("outcome").is_none(), "{v}");
         assert!(v["sha256"].is_string() && v["id"].is_string(), "{v}");
-        s.supervisor.stop(b).await.ok();
+        s.supervisor
+            .stop(b, wheel_std_extensions::supervisor::StopReason::User)
+            .await
+            .ok();
     }
 
     fn actor_headers(tier: &str, actor_id: &str) -> axum::http::HeaderMap {
