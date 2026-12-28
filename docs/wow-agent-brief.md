@@ -648,6 +648,25 @@ by the process-exhaustion crisis, now resolved) needs to target the *current* ti
 original review's findings don't cover everything that's since landed. PM should get an updated adversary
 pass on the delta too before merge, not just QA's build confirmation on the old commit.
 
+**Adversary's delta review (2026-12-28): `6a7010e..777f030` (15 commits, tasks 19-21), no blocking issues,
+ready to merge from adversary's side.** Reviewed as a whole since the commits are logically entangled (the
+cost work gets reverted and redone mid-range). Task 21 (crash-requeue cap) closes a real infinite-loop
+availability bug — a reliably-crashing message previously requeued forever, now capped at 3 crashes before
+consuming with an error, correct exhaustion math verified by hand. Task 20's settle-on-kill fix (the most
+important correctness fix in this batch, per adversary) closes a real replay-with-side-effects bug: `stop()`/
+`clear_context()`/the api-key-only policy kill all left an in-flight message `delivered` instead of settling
+it, so a later crash would requeue and replay a turn that may have already sent/written something for real —
+fixed by marking the turn consumed with a specific interrupted-reason *before* each kill (ordering matters,
+the request can originate from the child being killed), plus a boot-time sweep for anything a killed engine
+left stranded; all four call sites have real async tests. Task 19's redo: reads the CLI's own saved-cost
+record from the transcript as a baseline, pinned to a specific verified adapter version (deliberately not
+tied to the deploy pin, so an adapter bump fails a test until the record format is re-checked), session_id
+validated as filename-safe. Failure direction is consistently safe (absent/unreadable record falls back to
+zero baseline, overcounts rather than undercounts) — and there's a live cross-check adversary calls the
+strongest part: if the adapter's actual reported total comes in lower than the claimed baseline, the code
+distrusts the baseline entirely and floors at zero, so a wrong/inflated baseline can't silently suppress real
+spend below what's honestly reported. Still waiting on QA's fresh build at the current tip before merge.
+
 **Infra note (2026-12-28):** GITHUB_TOKEN was genuinely dead this whole session; fixed by PM authenticating
 `gh` via its own device-flow OAuth (bypasses the dead env var for PM's session specifically). Operator then
 clarified only PM should ever push — matches the existing "PM is the only merger" rule. Better still: every
