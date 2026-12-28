@@ -393,6 +393,15 @@ until both halves are ready together.
 **Likely owner:** API (owns membership/tiers per the ownership table) for the proxy half, SDK for the
 engine-side port, adversary for final review and the finding file itself.
 
+**Adversary's final review (2026-12-28): clear to land on main.** Reviewed `api/finding-062-hotfix-main @
+21b153d` in full. Core fix confirmed in `actor.rs` (`may_read_bodies`/`mask_message_for_tier`),
+`agent_routes.rs` (403 on transcript stream for guests, SQL-level exclusion otherwise, correct cursor
+handling so a guest's cursor never skips past a hidden row), `events_route.rs` (`frame_for` drops transcript
+Log events and masks Message events per-tier on the websocket). Test coverage for own-message visibility,
+metadata survival, prompter/admin full access, and websocket per-tier framing all checked against real code.
+PM re-confirming QA's sign-off is still current against this exact commit (not just an earlier pass) before
+pulling and pushing — both gates required, same as task 14.
+
 ## 11. Rebase `sdk/external-auth` onto the post-ACP crate graph, close issue #132
 
 **Source:** same audit. `sdk/external-auth` is a real, substantially-complete, mutation-tested branch (27
