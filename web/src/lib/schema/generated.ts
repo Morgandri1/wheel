@@ -209,6 +209,40 @@ export type EndpointAuth =
     };
 
 /**
+ * Which extension provides a kind, e.g. `wheel.std`.
+ */
+
+export type ExtensionId = string;
+
+/**
+ * A node kind within an extension, e.g. `loop`.
+ */
+
+export type KindId = string;
+
+/**
+ * The eight node types.
+ */
+
+export type NodeType =
+  | "agent"
+  | "ctx"
+  | "table"
+  | "endpoint"
+  | "script"
+  | "mcp"
+  | "vault"
+  | "chest"
+  | "tool"
+  | "extension";
+
+/**
+ * What a wire permits. Wires are directional and stored on the *source* node.
+ */
+
+export type WireType = "read" | "write" | "send";
+
+/**
  * The capabilities of a running engine, as deployed.
  *
  * Node configs reject unknown fields, so a client checks `features` before sending an optional one. Clients ignore fields they do not know.
@@ -232,6 +266,10 @@ export interface EngineInfo {
    */
   harnesses: string[];
   /**
+   * Extension node kinds this engine can run. An `extension` node of any other kind is inert.
+   */
+  node_kinds?: NodeKindSpec[];
+  /**
    * Spawn profiles this build supports.
    */
   profiles: string[];
@@ -239,6 +277,37 @@ export interface EngineInfo {
    * The engine crate version, compiled in.
    */
   version: string;
+}
+
+/**
+ * What an engine advertises about a registered kind.
+ */
+
+export interface NodeKindSpec {
+  actions?: string[];
+  display_name: string;
+  extension: ExtensionId;
+  kind: KindId;
+  /**
+   * JSON Schema for `settings`, for building a form. The engine's own validation is the authority.
+   */
+  settings_schema: {
+    [k: string]: unknown;
+  };
+  version: number;
+  /**
+   * A subset of the cells the wire matrix allows from an `extension` node.
+   */
+  wires?: KindWire[];
+}
+
+/**
+ * A wire cell a kind uses, from its own node to a node of type `to`.
+ */
+
+export interface KindWire {
+  to: NodeType;
+  type: WireType;
 }
 
 /**
@@ -373,9 +442,6 @@ export type NodeName = string;
  * The eight node types.
  */
 
-export type NodeType =
-  "agent" | "ctx" | "table" | "endpoint" | "script" | "mcp" | "vault" | "chest" | "tool";
-
 /**
  * Delivery state (§3c#4). Strictly forward-moving.
  */
@@ -391,8 +457,6 @@ export type LogStream = ("stdout" | "stderr") | "engine" | "transcript";
 /**
  * What a wire permits. Wires are directional and stored on the *source* node.
  */
-
-export type WireType = "read" | "write" | "send";
 
 /**
  * docs/wow-agent-brief.md #6: the same budget-proximity numbers `GET /v1/cli/usage` gives an agent about itself, surfaced on `GET /v1/board` for the UI -- one computation, two callers, so the CLI and the board can never disagree about what "80% of budget" means.
@@ -431,8 +495,14 @@ export interface Message {
    * Set only on the engine control plane, from the `x-wheel-actor-id` header the API adds after stripping anything the client sent under that namespace. It is `None` on the node-token plane and on public ingress, deliberately: an agent cannot assert an actor, and an anonymous webhook has none.
    *
    * **Known limit (ADVERSARY 037).** An agent that lifts `WHEEL_ENGINE_SECRET` from the engine's environ can call the control plane as the host and set this to anything. That is forged attribution and it closes with per-node uids, not here. An agent that merely steals a *sibling's node token* reaches the CLI plane, where the header is ignored — so that failure is missing attribution rather than forged, which is the better of the two.
+   *
+   * **Masked for a guest, on two of its three surfaces.** Under `jwks` this field IS the asking principal, which for an email-shaped `sub` is a real email — the same risk shape the roster masks a member's display email for (`wheel_core::mask_identifier`). `GET /v1/agents/:id/inbox[/:id]` and `Event::Message` over `GET /v1/events` both mask it for a guest viewing anyone's message but their own (`wheel-engine`'s `api::actor::mask_message_for_tier`). The third surface, `LogStream::Transcript` (`event.rs`), does NOT mask it: `on_behalf_of` only reaches that stream already baked into an `<AgentPrompt on_behalf_of="...">` attribute of rendered free text, and that stream's whole reason to exist is being the exact bytes the engine wrote — regexing an attribute out of it would break the guarantee the transcript view exists to keep. A deliberate exception, not an oversight.
    */
   on_behalf_of?: string | null;
+  /**
+   * `true` when the caller's tier may not read this message's `body` and it has been replaced (finding 062). Everything else — `id`, `from`, `to`, `state`, `bytes`, `sha256`, the timestamps — is the real value. Absent when `false`, so an unredacted message is byte-identical to what it was before this field existed.
+   */
+  redacted?: boolean;
   /**
    * Threading (§3c#9): the message this one replies to.
    */
@@ -476,7 +546,33 @@ export interface WireDenial {
 }
 
 /**
+ * Which extension provides a kind, e.g. `wheel.std`.
+ */
+
+/**
+ * A node kind within an extension, e.g. `loop`.
+ */
+
+/**
+ * Config of an `extension` node. `extension`, `kind` and `version` are fixed at creation.
+ */
+
+export interface ExtensionConfig {
+  extension: ExtensionId;
+  kind: KindId;
+  settings?: {
+    [k: string]: unknown;
+  };
+  /**
+   * Version of this kind's settings, from 1.
+   */
+  version: number;
+}
+
+/**
  * Which sandbox implementation the host is running.
+ *
+ * This is the HOST's contract, and the host owns it: the backend it runs is named here so a client can branch on it, and the enum is what makes that branch type-checked rather than a string comparison that accepts anything.
  */
 
 export type SandboxBackend = "docker" | "process";
@@ -567,6 +663,10 @@ export type NodeConfig =
   | {
       config: ToolConfig;
       type: "tool";
+    }
+  | {
+      config: ExtensionConfig;
+      type: "extension";
     };
 
 /**
@@ -658,6 +758,14 @@ export type ToolFormat = ("openapi" | "swagger2" | "postman" | "insomnia") | "ma
 
 /**
  * RFC3339 UTC timestamp, e.g. 2026-09-05T00:21:00Z
+ */
+
+/**
+ * Which extension provides a kind, e.g. `wheel.std`.
+ */
+
+/**
+ * A node kind within an extension, e.g. `loop`.
  */
 
 export interface AgentConfig {
@@ -859,6 +967,34 @@ export interface ToolSource {
 }
 
 /**
+ * Config of an `extension` node. `extension`, `kind` and `version` are fixed at creation.
+ */
+
+/**
+ * Which extension provides a kind, e.g. `wheel.std`.
+ */
+
+/**
+ * A node kind within an extension, e.g. `loop`.
+ */
+
+/**
+ * The eight node types.
+ */
+
+/**
+ * What a wire permits. Wires are directional and stored on the *source* node.
+ */
+
+/**
+ * What an engine advertises about a registered kind.
+ */
+
+/**
+ * A wire cell a kind uses, from its own node to a node of type `to`.
+ */
+
+/**
  * `state` as reported next to a node on `GET /v1/board`. Only agent nodes currently carry state; the enum leaves room for others (e.g. table row counts) without a breaking change.
  */
 
@@ -938,6 +1074,10 @@ export type NodeWithState = {
       config: ToolConfig;
       type: "tool";
     }
+  | {
+      config: ExtensionConfig;
+      type: "extension";
+    }
 );
 
 /**
@@ -1006,6 +1146,14 @@ export type NodeWithState = {
 
 /**
  * The document format a tool node was imported from.
+ */
+
+/**
+ * Which extension provides a kind, e.g. `wheel.std`.
+ */
+
+/**
+ * A node kind within an extension, e.g. `loop`.
  */
 
 /**
@@ -1080,6 +1228,10 @@ export interface Wire {
  */
 
 /**
+ * Config of an `extension` node. `extension`, `kind` and `version` are fixed at creation.
+ */
+
+/**
  * A board node.
  *
  * `type` and `config` come from the flattened [`NodeConfig`]; [`Node::node_type`] reads the tag back.
@@ -1129,6 +1281,10 @@ export type Node = {
   | {
       config: ToolConfig;
       type: "tool";
+    }
+  | {
+      config: ExtensionConfig;
+      type: "extension";
     }
 );
 
@@ -1193,6 +1349,14 @@ export type Node = {
  */
 
 /**
+ * Which extension provides a kind, e.g. `wheel.std`.
+ */
+
+/**
+ * A node kind within an extension, e.g. `loop`.
+ */
+
+/**
  * Board coordinates: a cell, not a measurement (ARCHITECTURE.md "Position is an integer cell", operator ruling 2026-09-06).
  *
  * Accepts any JSON number on the way in -- an existing client mid-drag still sends floats -- but rounds to the nearest cell and clamps to `i16::MIN..= i16::MAX` before it is ever stored, compared, or serialised back out. That clamp-on-write is why the fields are `i16` rather than `f64`: it makes "already a valid cell" a property of the type instead of something every reader has to re-check.
@@ -1236,6 +1400,10 @@ export type Node = {
  * Where a tool node's operations came from.
  *
  * `raw` is retained deliberately: §3d rule 5 requires re-import to diff operations by `method+path` and keep existing fills, and you cannot diff against a previous spec that was never stored.
+ */
+
+/**
+ * Config of an `extension` node. `extension`, `kind` and `version` are fixed at creation.
  */
 
 /**

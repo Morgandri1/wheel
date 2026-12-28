@@ -339,8 +339,6 @@ export function engineApi(projectId: string) {
       }) => request<AuthStatus>(engine("agents", nodeId, "auth", "complete"), { ...p, method: "POST", body }),
     }),
 
-    messages: () => request<{ messages: Message[] }>(engine("messages"), p),
-
     table: (nodeId: string) => ({
       rows: (limit = 50, offset = 0) =>
         request<{ rows: Record<string, unknown>[]; total: number }>(

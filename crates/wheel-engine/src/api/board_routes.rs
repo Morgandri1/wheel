@@ -111,11 +111,23 @@ fn reject_unsupported_harness(
     Ok(())
 }
 
+/// No extension node kind is registered yet, so none can be created or reconfigured. Existing ones
+/// still load, rename, move and delete.
+fn reject_unregistered_kind(config: &wheel_board::NodeConfig) -> Result<(), ApiError> {
+    if let wheel_board::NodeConfig::Extension(c) = config {
+        return Err(
+            board::BoardError::UnregisteredKind(format!("{}/{}", c.extension, c.kind)).into(),
+        );
+    }
+    Ok(())
+}
+
 pub async fn create_node(
     State(s): State<AppState>,
     Json(body): Json<CreateNode>,
 ) -> ApiResult<(StatusCode, Json<Node>)> {
     reject_unsupported_harness(&s.supervisor, &body.config)?;
+    reject_unregistered_kind(&body.config)?;
     let node = Node {
         id: Uuid::new_v4(),
         name: body.name,
@@ -243,6 +255,7 @@ pub async fn patch_node(
         node.position = pos;
     }
     if let Some(patch) = body.config {
+        reject_unregistered_kind(&node.config)?;
         // MERGE, never replace (P0). This used to overwrite `config` wholesale,
         // so a client that PATCHed only the fields it had controls for erased
         // every field it did not: workspaces, budget and idle_timeout_secs to
@@ -1219,5 +1232,66 @@ mod redaction_tests {
             "a guest must not see the mcp env map, key names included: {node}"
         );
         assert_eq!(node["redacted"], true);
+    }
+}
+
+#[cfg(test)]
+mod extension_route_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn config() -> wheel_board::NodeConfig {
+        serde_json::from_value(json!({
+            "type": "extension",
+            "config": {"extension": "wheel.std", "kind": "loop", "version": 1}
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_unregistered_kind_cannot_be_created() {
+        let state = crate::api::test_state();
+        let body = CreateNode {
+            name: "looper".parse().unwrap(),
+            config: config(),
+            position: Default::default(),
+        };
+
+        let refused = create_node(State(state.clone()), Json(body))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.0, StatusCode::BAD_REQUEST);
+        let conn = state.db.lock().unwrap();
+        assert!(board::list(&conn).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_existing_one_can_be_renamed_but_not_reconfigured() {
+        let state = crate::api::test_state();
+        let node = Node::new(
+            Uuid::new_v4(),
+            "looper".parse().unwrap(),
+            Default::default(),
+            config(),
+        );
+        board::create(&state.db.lock().unwrap(), &node).unwrap();
+
+        let reconfigure = PatchNode {
+            name: None,
+            position: None,
+            config: Some(json!({"settings": {"prompt": "new"}})),
+        };
+        let refused = patch_node(State(state.clone()), Path(node.id), Json(reconfigure))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.0, StatusCode::BAD_REQUEST);
+
+        let rename = PatchNode {
+            name: Some("renamed".parse().unwrap()),
+            position: None,
+            config: None,
+        };
+        let renamed = patch_node(State(state.clone()), Path(node.id), Json(rename)).await;
+        assert_eq!(renamed.unwrap().0.name.to_string(), "renamed");
     }
 }

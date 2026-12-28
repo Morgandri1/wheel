@@ -578,3 +578,19 @@ mod allowlist_at_create {
         assert_eq!(url_host_port("http://"), None);
     }
 }
+
+#[test]
+fn extension_settings_are_checked_for_version_and_size_only() {
+    let config = |version: u32, len: usize| -> wheel_board::NodeConfig {
+        serde_json::from_value(serde_json::json!({
+            "type": "extension",
+            "config": {"extension": "nobody.knows", "kind": "this", "version": version,
+                       "settings": {"anything": "x".repeat(len)}}
+        }))
+        .unwrap()
+    };
+    assert!(wheel_board::validate_config(&config(1, 8)).is_ok());
+    assert!(wheel_board::validate_config(&config(0, 8)).is_err());
+    let too_big = config(1, wheel_board::MAX_EXTENSION_SETTINGS_BYTES);
+    assert!(wheel_board::validate_config(&too_big).is_err());
+}

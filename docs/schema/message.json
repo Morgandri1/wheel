@@ -208,7 +208,8 @@
         "mcp",
         "vault",
         "chest",
-        "tool"
+        "tool",
+        "extension"
       ]
     },
     "Timestamp": {

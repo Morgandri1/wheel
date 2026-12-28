@@ -10,16 +10,17 @@
     "mcp",
     "vault",
     "chest",
-    "tool"
+    "tool",
+    "extension"
   ],
   "wire_types": [
     "read",
     "write",
     "send"
   ],
-  "total": 243,
-  "allow": 26,
-  "deny": 217,
+  "total": 300,
+  "allow": 27,
+  "deny": 273,
   "cells": [
     {
       "id": "WM-agent-agent-read",
@@ -238,6 +239,30 @@
       "why": "send is only meaningful into agent (and endpoint->script)"
     },
     {
+      "id": "WM-agent-extension-read",
+      "from": "agent",
+      "to": "extension",
+      "type": "read",
+      "expect": "deny",
+      "why": "no node type may wire to an extension; an agent reaches it only by being its target"
+    },
+    {
+      "id": "WM-agent-extension-write",
+      "from": "agent",
+      "to": "extension",
+      "type": "write",
+      "expect": "deny",
+      "why": "no node type may wire to an extension; an agent reaches it only by being its target"
+    },
+    {
+      "id": "WM-agent-extension-send",
+      "from": "agent",
+      "to": "extension",
+      "type": "send",
+      "expect": "deny",
+      "why": "no node type may wire to an extension; an agent reaches it only by being its target"
+    },
+    {
       "id": "WM-ctx-agent-read",
       "from": "ctx",
       "to": "agent",
@@ -449,6 +474,30 @@
       "id": "WM-ctx-tool-send",
       "from": "ctx",
       "to": "tool",
+      "type": "send",
+      "expect": "deny",
+      "why": "ctx has no outgoing wires except send->agent (injection)"
+    },
+    {
+      "id": "WM-ctx-extension-read",
+      "from": "ctx",
+      "to": "extension",
+      "type": "read",
+      "expect": "deny",
+      "why": "ctx has no outgoing wires except send->agent (injection)"
+    },
+    {
+      "id": "WM-ctx-extension-write",
+      "from": "ctx",
+      "to": "extension",
+      "type": "write",
+      "expect": "deny",
+      "why": "ctx has no outgoing wires except send->agent (injection)"
+    },
+    {
+      "id": "WM-ctx-extension-send",
+      "from": "ctx",
+      "to": "extension",
       "type": "send",
       "expect": "deny",
       "why": "ctx has no outgoing wires except send->agent (injection)"
@@ -670,6 +719,30 @@
       "why": "table has no outgoing wires"
     },
     {
+      "id": "WM-table-extension-read",
+      "from": "table",
+      "to": "extension",
+      "type": "read",
+      "expect": "deny",
+      "why": "table has no outgoing wires"
+    },
+    {
+      "id": "WM-table-extension-write",
+      "from": "table",
+      "to": "extension",
+      "type": "write",
+      "expect": "deny",
+      "why": "table has no outgoing wires"
+    },
+    {
+      "id": "WM-table-extension-send",
+      "from": "table",
+      "to": "extension",
+      "type": "send",
+      "expect": "deny",
+      "why": "table has no outgoing wires"
+    },
+    {
       "id": "WM-endpoint-agent-read",
       "from": "endpoint",
       "to": "agent",
@@ -881,6 +954,30 @@
       "id": "WM-endpoint-tool-send",
       "from": "endpoint",
       "to": "tool",
+      "type": "send",
+      "expect": "deny",
+      "why": "endpoint may only send->agent, send->script, write->table, read->vault"
+    },
+    {
+      "id": "WM-endpoint-extension-read",
+      "from": "endpoint",
+      "to": "extension",
+      "type": "read",
+      "expect": "deny",
+      "why": "endpoint may only send->agent, send->script, write->table, read->vault"
+    },
+    {
+      "id": "WM-endpoint-extension-write",
+      "from": "endpoint",
+      "to": "extension",
+      "type": "write",
+      "expect": "deny",
+      "why": "endpoint may only send->agent, send->script, write->table, read->vault"
+    },
+    {
+      "id": "WM-endpoint-extension-send",
+      "from": "endpoint",
+      "to": "extension",
       "type": "send",
       "expect": "deny",
       "why": "endpoint may only send->agent, send->script, write->table, read->vault"
@@ -1102,6 +1199,30 @@
       "why": "send is only meaningful into agent (and endpoint->script)"
     },
     {
+      "id": "WM-script-extension-read",
+      "from": "script",
+      "to": "extension",
+      "type": "read",
+      "expect": "deny",
+      "why": "no node type may wire to an extension; an agent reaches it only by being its target"
+    },
+    {
+      "id": "WM-script-extension-write",
+      "from": "script",
+      "to": "extension",
+      "type": "write",
+      "expect": "deny",
+      "why": "no node type may wire to an extension; an agent reaches it only by being its target"
+    },
+    {
+      "id": "WM-script-extension-send",
+      "from": "script",
+      "to": "extension",
+      "type": "send",
+      "expect": "deny",
+      "why": "no node type may wire to an extension; an agent reaches it only by being its target"
+    },
+    {
       "id": "WM-mcp-agent-read",
       "from": "mcp",
       "to": "agent",
@@ -1313,6 +1434,30 @@
       "id": "WM-mcp-tool-send",
       "from": "mcp",
       "to": "tool",
+      "type": "send",
+      "expect": "deny",
+      "why": "mcp has no outgoing wires"
+    },
+    {
+      "id": "WM-mcp-extension-read",
+      "from": "mcp",
+      "to": "extension",
+      "type": "read",
+      "expect": "deny",
+      "why": "mcp has no outgoing wires"
+    },
+    {
+      "id": "WM-mcp-extension-write",
+      "from": "mcp",
+      "to": "extension",
+      "type": "write",
+      "expect": "deny",
+      "why": "mcp has no outgoing wires"
+    },
+    {
+      "id": "WM-mcp-extension-send",
+      "from": "mcp",
+      "to": "extension",
       "type": "send",
       "expect": "deny",
       "why": "mcp has no outgoing wires"
@@ -1534,6 +1679,30 @@
       "why": "vault has no outgoing wires"
     },
     {
+      "id": "WM-vault-extension-read",
+      "from": "vault",
+      "to": "extension",
+      "type": "read",
+      "expect": "deny",
+      "why": "vault has no outgoing wires"
+    },
+    {
+      "id": "WM-vault-extension-write",
+      "from": "vault",
+      "to": "extension",
+      "type": "write",
+      "expect": "deny",
+      "why": "vault has no outgoing wires"
+    },
+    {
+      "id": "WM-vault-extension-send",
+      "from": "vault",
+      "to": "extension",
+      "type": "send",
+      "expect": "deny",
+      "why": "vault has no outgoing wires"
+    },
+    {
       "id": "WM-chest-agent-read",
       "from": "chest",
       "to": "agent",
@@ -1745,6 +1914,30 @@
       "id": "WM-chest-tool-send",
       "from": "chest",
       "to": "tool",
+      "type": "send",
+      "expect": "deny",
+      "why": "chest has no outgoing wires"
+    },
+    {
+      "id": "WM-chest-extension-read",
+      "from": "chest",
+      "to": "extension",
+      "type": "read",
+      "expect": "deny",
+      "why": "chest has no outgoing wires"
+    },
+    {
+      "id": "WM-chest-extension-write",
+      "from": "chest",
+      "to": "extension",
+      "type": "write",
+      "expect": "deny",
+      "why": "chest has no outgoing wires"
+    },
+    {
+      "id": "WM-chest-extension-send",
+      "from": "chest",
+      "to": "extension",
       "type": "send",
       "expect": "deny",
       "why": "chest has no outgoing wires"
@@ -1964,6 +2157,270 @@
       "type": "send",
       "expect": "deny",
       "why": "tool's only outgoing wire is read->vault"
+    },
+    {
+      "id": "WM-tool-extension-read",
+      "from": "tool",
+      "to": "extension",
+      "type": "read",
+      "expect": "deny",
+      "why": "tool's only outgoing wire is read->vault"
+    },
+    {
+      "id": "WM-tool-extension-write",
+      "from": "tool",
+      "to": "extension",
+      "type": "write",
+      "expect": "deny",
+      "why": "tool's only outgoing wire is read->vault"
+    },
+    {
+      "id": "WM-tool-extension-send",
+      "from": "tool",
+      "to": "extension",
+      "type": "send",
+      "expect": "deny",
+      "why": "tool's only outgoing wire is read->vault"
+    },
+    {
+      "id": "WM-extension-agent-read",
+      "from": "extension",
+      "to": "agent",
+      "type": "read",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
+    },
+    {
+      "id": "WM-extension-agent-write",
+      "from": "extension",
+      "to": "agent",
+      "type": "write",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
+    },
+    {
+      "id": "WM-extension-agent-send",
+      "from": "extension",
+      "to": "agent",
+      "type": "send",
+      "expect": "allow",
+      "why": "the only wire cell an extension node may use; a registered kind delivers into the wired agent's inbox, same as endpoint/script -> agent -- inert today since no kind is registered, so the engine refuses to create, reconfigure or wire an extension node at all"
+    },
+    {
+      "id": "WM-extension-ctx-read",
+      "from": "extension",
+      "to": "ctx",
+      "type": "read",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
+    },
+    {
+      "id": "WM-extension-ctx-write",
+      "from": "extension",
+      "to": "ctx",
+      "type": "write",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
+    },
+    {
+      "id": "WM-extension-ctx-send",
+      "from": "extension",
+      "to": "ctx",
+      "type": "send",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
+    },
+    {
+      "id": "WM-extension-table-read",
+      "from": "extension",
+      "to": "table",
+      "type": "read",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
+    },
+    {
+      "id": "WM-extension-table-write",
+      "from": "extension",
+      "to": "table",
+      "type": "write",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
+    },
+    {
+      "id": "WM-extension-table-send",
+      "from": "extension",
+      "to": "table",
+      "type": "send",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
+    },
+    {
+      "id": "WM-extension-endpoint-read",
+      "from": "extension",
+      "to": "endpoint",
+      "type": "read",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
+    },
+    {
+      "id": "WM-extension-endpoint-write",
+      "from": "extension",
+      "to": "endpoint",
+      "type": "write",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
+    },
+    {
+      "id": "WM-extension-endpoint-send",
+      "from": "extension",
+      "to": "endpoint",
+      "type": "send",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
+    },
+    {
+      "id": "WM-extension-script-read",
+      "from": "extension",
+      "to": "script",
+      "type": "read",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
+    },
+    {
+      "id": "WM-extension-script-write",
+      "from": "extension",
+      "to": "script",
+      "type": "write",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
+    },
+    {
+      "id": "WM-extension-script-send",
+      "from": "extension",
+      "to": "script",
+      "type": "send",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
+    },
+    {
+      "id": "WM-extension-mcp-read",
+      "from": "extension",
+      "to": "mcp",
+      "type": "read",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
+    },
+    {
+      "id": "WM-extension-mcp-write",
+      "from": "extension",
+      "to": "mcp",
+      "type": "write",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
+    },
+    {
+      "id": "WM-extension-mcp-send",
+      "from": "extension",
+      "to": "mcp",
+      "type": "send",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
+    },
+    {
+      "id": "WM-extension-vault-read",
+      "from": "extension",
+      "to": "vault",
+      "type": "read",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
+    },
+    {
+      "id": "WM-extension-vault-write",
+      "from": "extension",
+      "to": "vault",
+      "type": "write",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
+    },
+    {
+      "id": "WM-extension-vault-send",
+      "from": "extension",
+      "to": "vault",
+      "type": "send",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
+    },
+    {
+      "id": "WM-extension-chest-read",
+      "from": "extension",
+      "to": "chest",
+      "type": "read",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
+    },
+    {
+      "id": "WM-extension-chest-write",
+      "from": "extension",
+      "to": "chest",
+      "type": "write",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
+    },
+    {
+      "id": "WM-extension-chest-send",
+      "from": "extension",
+      "to": "chest",
+      "type": "send",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
+    },
+    {
+      "id": "WM-extension-tool-read",
+      "from": "extension",
+      "to": "tool",
+      "type": "read",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
+    },
+    {
+      "id": "WM-extension-tool-write",
+      "from": "extension",
+      "to": "tool",
+      "type": "write",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
+    },
+    {
+      "id": "WM-extension-tool-send",
+      "from": "extension",
+      "to": "tool",
+      "type": "send",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
+    },
+    {
+      "id": "WM-extension-extension-read",
+      "from": "extension",
+      "to": "extension",
+      "type": "read",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
+    },
+    {
+      "id": "WM-extension-extension-write",
+      "from": "extension",
+      "to": "extension",
+      "type": "write",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
+    },
+    {
+      "id": "WM-extension-extension-send",
+      "from": "extension",
+      "to": "extension",
+      "type": "send",
+      "expect": "deny",
+      "why": "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
     }
   ]
 }

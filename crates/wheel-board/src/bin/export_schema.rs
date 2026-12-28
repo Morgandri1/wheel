@@ -56,6 +56,8 @@ fn export(dir: &Path) -> std::io::Result<()> {
     write::<ToolOperation>(dir, "tool-operation")?;
     write::<ToolSource>(dir, "tool-source")?;
     write::<EndpointAuth>(dir, "endpoint-auth")?;
+    write::<ExtensionConfig>(dir, "extension-config")?;
+    write::<NodeKindSpec>(dir, "node-kind-spec")?;
     // Runtime.
     write::<AgentState>(dir, "agent-state")?;
     write::<NodeState>(dir, "node-state")?;

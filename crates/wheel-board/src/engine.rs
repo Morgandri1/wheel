@@ -7,6 +7,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::extension::NodeKindSpec;
+
 /// The capabilities of a running engine, as deployed.
 ///
 /// Node configs reject unknown fields, so a client checks `features` before
@@ -27,4 +29,7 @@ pub struct EngineInfo {
     pub profiles: Vec<String>,
     /// Stable ids of the capabilities this deployment honours. Clients ignore ids they do not know.
     pub features: Vec<String>,
+    /// Extension node kinds this engine can run. An `extension` node of any other kind is inert.
+    #[serde(default)]
+    pub node_kinds: Vec<NodeKindSpec>,
 }

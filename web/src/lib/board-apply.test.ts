@@ -5,11 +5,13 @@
 import { describe, expect, it } from "vitest";
 import {
   boardSizeWarning,
+  deletionCost,
   planSummary,
   readOutcome,
   resultingNodeCount,
   type ApplyPlan,
 } from "./board-apply";
+import { NODE_TYPES } from "@/lib/schema";
 
 /** A plan with everything empty, so each test names only the part it is about. */
 const plan = (over: Partial<ApplyPlan> = {}): ApplyPlan => ({
@@ -122,5 +124,21 @@ describe("the plan shows the TOTAL, because the API's cap is per-request", () =>
     expect(boardSizeWarning(0, forty)).toBeNull();
     expect(boardSizeWarning(180, forty)).toMatch(/220 nodes/);
     expect(boardSizeWarning(180, forty)).toMatch(/nothing on the server stops it/i);
+  });
+});
+
+describe("deletionCost", () => {
+  it("has a sentence for every node type, not just the ones with their own case", () => {
+    for (const type of NODE_TYPES) {
+      expect(deletionCost(type).length, type).toBeGreaterThan(10);
+    }
+  });
+
+  it("names the extension node's own wire rather than falling into the generic default", () => {
+    // An extension node's only wire is a send into an agent (wire.rs); the sentence should say
+    // so specifically, the same way every other type with a real case does, not the catch-all
+    // "the agents wired to it lose that capability" meant for ordinary data nodes.
+    expect(deletionCost("extension")).toMatch(/agent it messages/);
+    expect(deletionCost("extension")).not.toBe(deletionCost("mcp"));
   });
 });

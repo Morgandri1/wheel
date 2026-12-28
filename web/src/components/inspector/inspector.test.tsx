@@ -41,6 +41,7 @@ const CONFIGS: Record<NodeType, unknown> = {
   vault: { keys: ["ANTHROPIC_API_KEY"] },
   chest: {},
   tool: { kind: "http", base_url: "https://example.test", operations: [], source: { format: "manual", raw: "", imported_at: "2026-09-06T04:21:24Z" } },
+  extension: { extension: "wheel.std", kind: "loop", version: 1, settings: {} },
 };
 
 const NODE_TYPES = Object.keys(CONFIGS) as NodeType[];
@@ -106,6 +107,16 @@ describe("every inspector renders the engine's real shapes", () => {
     // The header proves the panel mounted rather than the boundary catching a throw.
     expect(screen.getByText(`a-${type}`)).toBeDefined();
     expect(screen.queryByTestId("inspector-panel-error")).toBeNull();
+  });
+});
+
+describe("the extension panel, specifically", () => {
+  // wow-agent-brief.md #9, step 1: nothing is editable here, so this just has to show which kind
+  // placed the node and not fall into the chest panel's "Blob store" catch-all.
+  it("shows the extension and kind that placed it, not the chest fallback", () => {
+    renderInspector(node("extension"));
+    expect(screen.getByTestId("extension-id").textContent).toBe("wheel.std");
+    expect(screen.getByTestId("extension-kind").textContent).toBe("loop (v1)");
   });
 });
 

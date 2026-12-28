@@ -231,6 +231,10 @@ function NodePlateInner({ data, selected }: NodeProps) {
             {(node.config.operations ?? []).length} operation
             {(node.config.operations ?? []).length === 1 ? "" : "s"} enabled
           </p>
+        ) : node.type === "extension" ? (
+          <p className="ident truncate text-micro text-ink-dim">
+            {node.config.extension}/{node.config.kind}
+          </p>
         ) : (
           <p className="text-micro text-ink-dim">Blob store</p>
         )}
@@ -292,6 +296,8 @@ function summary(node: WheelNode): string {
       const ops = node.config.operations ?? [];
       return `${ops.filter((o) => o.enabled !== false).length}/${ops.length}`;
     }
+    case "extension":
+      return `${node.config.extension}/${node.config.kind}`;
     default:
       return "";
   }

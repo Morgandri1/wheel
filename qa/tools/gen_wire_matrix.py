@@ -4,7 +4,7 @@
 # Licensed under the PolyForm Noncommercial License 1.0.0.
 # See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
-"""Expand the wire-matrix contract into all 9x9x3 = 243 cells.
+"""Expand the wire-matrix contract into all 10x10x3 = 300 cells.
 
 SINGLE SOURCE OF TRUTH for wire authorisation expectations. docs/TESTPLAN.md and the
 integration suite both consume qa/fixtures/wire_matrix.json, so the doc and the tests
@@ -16,7 +16,7 @@ API and the engine.
 """
 import json, os, sys
 
-NODE_TYPES = ["agent", "ctx", "table", "endpoint", "script", "mcp", "vault", "chest", "tool"]
+NODE_TYPES = ["agent", "ctx", "table", "endpoint", "script", "mcp", "vault", "chest", "tool", "extension"]
 WIRE_TYPES = ["read", "write", "send"]
 
 # (from, to, type) -> why it is allowed. Everything else is denied.
@@ -47,6 +47,10 @@ ALLOWED = {
     ("script", "chest", "write"): "same as agent",
     ("script", "tool", "read"):   "same as agent",
     ("tool", "vault", "read"):    "tool resolves {mode:vault} fills from that vault at call time",
+    ("extension", "agent", "send"): "the only wire cell an extension node may use; a registered "
+        "kind delivers into the wired agent's inbox, same as endpoint/script -> agent -- inert "
+        "today since no kind is registered, so the engine refuses to create, reconfigure or wire "
+        "an extension node at all",
 }
 
 # Why a whole row is empty - used to give denied cells a readable rationale.
@@ -59,14 +63,19 @@ NO_OUTGOING = {
 }
 
 TOOL_ONLY = "tool's only outgoing wire is read->vault"  # same rule as endpoint
+EXTENSION_ONLY = "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
 
 def deny_reason(f, t, w):
     if f == "tool":
         return TOOL_ONLY
+    if f == "extension":
+        return EXTENSION_ONLY
     if f in NO_OUTGOING:
         return NO_OUTGOING[f]
     if f == "endpoint":
         return "endpoint may only send->agent, send->script, write->table, read->vault"
+    if t == "extension":
+        return "no node type may wire to an extension; an agent reaches it only by being its target"
     if w == "send" and t not in ("agent", "script"):
         return "send is only meaningful into agent (and endpoint->script)"
     if f == t == "agent" and w in ("read", "write"):
@@ -90,8 +99,8 @@ def build():
 def main():
     cells = build()
     n_allow = sum(1 for c in cells if c["expect"] == "allow")
-    assert len(cells) == 243, len(cells)
-    assert len(set(c["id"] for c in cells)) == 243, "duplicate ids"
+    assert len(cells) == 300, len(cells)
+    assert len(set(c["id"] for c in cells)) == 300, "duplicate ids"
     assert n_allow == len(ALLOWED), (n_allow, len(ALLOWED))
 
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
