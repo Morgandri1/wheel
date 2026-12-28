@@ -385,4 +385,14 @@ Flagged to the operator directly; whoever ends up reconciling needs the full com
 **Likely owner:** operator decision first, then whoever's confirmed to carry it out — don't start until
 that's settled, since the wrong base branch would misdirect every other task above.
 
+**Operator's decision (2026-12-28):** reconcile — bring `dev` up to speed with `main` (the ACP pivot is real
+and is the current target; it was done directly by the operator without this board's context, not something
+to undo), then the team works from `dev` going forward instead of `main`. Assigned to SDK — they already
+have the clearest map of what `ae05791` actually changed (crate renames/splits) from their own audit, which
+is exactly the context needed to resolve conflicts correctly rather than mechanically. Given the size (a
+191-file pivot commit) this needs adversary + QA eyes on the merge result before it lands anywhere, same
+gate as any other implementation-sized change — not a judgment call PM should wave through on git-merge
+succeeding cleanly alone. Every task above that targets a specific branch (10, 11, 13) should re-point at
+`dev` once this lands.
+
 <!-- Further tasks appended as the operator provides them. -->
