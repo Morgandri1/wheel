@@ -519,4 +519,86 @@ for line in sys.stdin:
         let (_, params) = setup_request(None, false).await;
         assert!(params.get("systemPrompt").is_none());
     }
+
+    // The two shapes observed from claude-agent-acp 0.120.1: a cumulative cost
+    // on `usage_update`, and a -32003 error for a rate-limited turn.
+    const USAGE_AGENT: &str = r#"
+import json, sys
+def send(v):
+    print(json.dumps(dict(v, jsonrpc='2.0')), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req.get('method')
+    if method == 'initialize':
+        send({'id':req['id'],'result':{'protocolVersion':1,'agentCapabilities':{},'authMethods':[]}})
+    elif method == 'session/new':
+        send({'id':req['id'],'result':{'sessionId':'wheel-session'}})
+    elif 'limit' in req['params']['prompt'][0]['text']:
+        send({'id':req['id'],'error':{'code':-32003,'message':'Internal error: API Error: Request rejected (429)','data':{'errorKind':'rate_limit'}}})
+    else:
+        send({'method':'session/update','params':{'sessionId':'wheel-session','update':{'sessionUpdate':'usage_update','used':105000,'size':200000,'cost':{'amount':0.5,'currency':'USD'}}}})
+        send({'id':req['id'],'result':{'stopReason':'end_turn'}})
+"#;
+
+    /// Runs one turn and returns every event up to and including its end.
+    async fn turn_events(prompt: &str) -> Vec<DriverEvent> {
+        let dir = std::env::temp_dir().join(format!("wheel-acp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = SpawnSpec {
+            node_id: uuid::Uuid::new_v4(),
+            node_name: "test".into(),
+            model: None,
+            prompt_file: dir.join("prompt"),
+            mcp_config: None,
+            resume: None,
+            config_dir: dir.clone(),
+            cwd: dir.clone(),
+        };
+        let driver = AcpDriver::with_program(
+            AcpAdapter::Claude,
+            "python3",
+            vec!["-u".into(), "-c".into(), USAGE_AGENT.into()],
+        );
+        let cmd = wheel_kernel::spawn::child_command(driver.program());
+        let mut session = driver.launch(cmd, &spec).await.unwrap();
+        let events = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut events = Vec::new();
+            loop {
+                match session.next_event().await {
+                    DriverEvent::SessionStarted { .. } => session.send_turn(prompt).await.unwrap(),
+                    end @ DriverEvent::TurnComplete { .. } => {
+                        events.push(end);
+                        return events;
+                    }
+                    DriverEvent::Exited { .. } => panic!("the adapter exited"),
+                    other => events.push(other),
+                }
+            }
+        })
+        .await
+        .expect("the turn must end");
+        session.interrupt().await;
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
+        events
+    }
+
+    #[tokio::test]
+    #[ignore = "known bug: usage_update is dropped, so max_usd budgets never trip"]
+    async fn a_turn_reports_the_cost_the_adapter_sent() {
+        let events = turn_events("hello").await;
+        assert!(matches!(
+            events.last(),
+            Some(DriverEvent::TurnComplete { cost_usd: Some(cost), .. }) if *cost == 0.5
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "known bug: a structured rate_limit error is reported as a task error"]
+    async fn a_rate_limited_turn_is_reported_as_rate_limited() {
+        let events = turn_events("limit").await;
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, DriverEvent::RateLimited { .. })));
+    }
 }
