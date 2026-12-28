@@ -510,6 +510,24 @@ can `git fetch` directly from any agent's local worktree with no GitHub credenti
 from PM's session alone. No other agent needs push/gh access — confirmed this also works for adversary's
 read-only review needs, not just PM's merges.
 
+**Harness-auth branch resolved, 2026-12-28:** `sdk/harness-auth-rebased` (now `81b6afd`) turned out to be
+reconciling two independently-written implementations of the same feature from the dormancy gap, not just a
+stale rebase — `main` already shipped harness-auth enforcement (`HarnessAuthPolicy::ApiKeyOnly`, documented
+"auth/begin answers 403 policy_denied" convention, enforcement points 1-3 in `agent_routes.rs`/
+`vault_routes.rs`) while the branch being rebased (`714310c`) implemented the identical feature with a
+different, non-canonical error code and per-branch-point checks instead of one top-level check. SDK's first
+mechanical merge produced broken code (dead duplicate branches, wrong error code winning in reachable paths,
+caught only because `cargo test` failed — not visible from "no conflict markers" alone). Fixed properly: kept
+main's documented `policy_denied` convention everywhere, kept `714310c`'s two genuine improvements (field-
+based auth classification, `classify_token` replacing a cruder substring match in vault PUT), deleted the
+dead duplicate branches. `cargo test -p wheel-engine --lib`: 372/372. Full workspace clippy/fmt clean, no
+regressions beyond pre-existing environment-only failures (no docker daemon, sandbox process-reaping, one
+isolated `wheel-sqlite` flake unrelated to this branch).
+
+**PM's call:** since both real deltas from `sdk/harness-auth-api-enforcement` are already folded into
+`sdk/harness-auth-rebased`, that branch is superseded — file it as redundant/already-shipped, no separate PR.
+Nothing from it goes through review on its own; it rides along inside task 14's reconciliation review.
+
 ## 15. Agent-agnostic ACP server integration — any adapter ACP has, not just Claude/Codex
 
 **Operator's ask (2026-12-28), verbatim priority #1 of two new asks, ahead of task 16.**
