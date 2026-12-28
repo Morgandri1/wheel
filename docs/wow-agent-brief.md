@@ -621,6 +621,20 @@ adapter) rather than assuming the protocol just hands this over. Note: task 17's
 `session/load`, or forcing a fresh session on model change) will shape how this dropdown actually applies a
 selection to an already-running agent — worth sequencing after, not just informed by, task 17's fix landing.
 
+**Protocol-level answer, confirmed against `agent-client-protocol-schema` v1.26.1 source (2026-12-28):** ACP
+does support this. `NewSessionResponse`/`LoadSessionResponse` both carry optional `config_options:
+Vec<SessionConfigOption>`; a `SessionConfigKind::Select` variant holds `current_value` plus the full list of
+`SessionConfigSelectOption { id, name }` — exactly dropdown data, and the schema's own tests use "model" as
+the literal worked example. There's also `session/set_config_option` for applying a change and getting the
+updated option set back. The catch: Wheel's own code never reads it — `acp/session.rs`'s session-start call
+keeps only `.start_session().await?.session`, discarding `config_options` entirely, so even an adapter that
+populates this today gets ignored. Two things needed, not a protocol judgment call: (1) small code change to
+capture and surface `config_options` instead of discarding it, (2) confirm the real pinned adapters
+(`claude-agent-acp` 0.120.1, `codex-acp` 2.18.0) actually populate the field — schema support doesn't
+guarantee adapter use. Folded into sdk-harness's task-17 apparatus (same mock-model-API setup) rather than a
+separate check. If neither real adapter populates it, the "Wheel keeps its own known-models list" fallback is
+the right call — that'd be an adapter data gap, not a protocol limitation.
+
 **Likely owners:** sdk-harness (whatever ACP/adapter capability actually exists), API (expose it as a route),
 Web (the dropdown). Queued behind task 17's investigation — that answer shapes this task's actual scope.
 
