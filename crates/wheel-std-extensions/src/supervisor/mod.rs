@@ -212,7 +212,8 @@ pub const INTERRUPTED_BY_USER: &str = "interrupted at the caller's request";
 /// The other ways a turn in flight loses its process. Consumed, never requeued, for the same reason.
 pub const INTERRUPTED_BY_STOP: &str = "interrupted: the agent was stopped";
 pub const INTERRUPTED_BY_CLEAR: &str = "interrupted: the agent's context was cleared";
-pub const INTERRUPTED_BY_POLICY: &str = "interrupted: the agent was stopped by the api-key-only policy";
+pub const INTERRUPTED_BY_POLICY: &str =
+    "interrupted: the agent was stopped by the api-key-only policy";
 pub const INTERRUPTED_BY_CRASH: &str = "interrupted: the engine exited during this turn";
 
 impl Running {
@@ -6428,10 +6429,21 @@ done
             None,
             wheel_kernel::config::HarnessAuthPolicy::ApiKeyOnly,
         );
+        // The re-check is armed by a finished turn, so it takes one to have it running
+        // while the next is in flight.
+        std::fs::write(dir.join("turn_secs"), "0").unwrap();
+        let first = deliver_one(&sup, id, "warm up").await;
+        until("the first turn to finish", || {
+            state_and_error(&sup, first).0 == MessageState::Consumed
+        })
+        .await;
         std::fs::write(dir.join("turn_secs"), "3600").unwrap();
-        let mid = deliver_one(&sup, id, "logs itself in").await;
+        let mid = send_user(&sup, id, "logs itself in");
+        sup.deliver(id).await.unwrap();
         std::fs::write(
-            dir.join("creds").join(id.to_string()).join(".credentials.json"),
+            dir.join("creds")
+                .join(id.to_string())
+                .join(".credentials.json"),
             r#"{"accessToken":"sk-ant-oat01-selfprovisioned"}"#,
         )
         .unwrap();
@@ -6443,7 +6455,10 @@ done
 
         assert_eq!(
             state_and_error(&sup, mid),
-            (MessageState::Consumed, Some(INTERRUPTED_BY_POLICY.to_string()))
+            (
+                MessageState::Consumed,
+                Some(INTERRUPTED_BY_POLICY.to_string())
+            )
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -6459,7 +6474,10 @@ done
 
         assert_eq!(
             state_and_error(&sup, mid),
-            (MessageState::Consumed, Some(INTERRUPTED_BY_CRASH.to_string()))
+            (
+                MessageState::Consumed,
+                Some(INTERRUPTED_BY_CRASH.to_string())
+            )
         );
         std::fs::remove_dir_all(&dir).ok();
     }
