@@ -871,7 +871,9 @@ Unwanted Action" — deploying this restarts the whole board). Escalated to the 
 approval given the live urgency; operator responded they'd do a restart but that "you'll need to build a
 reaper to destroy new zombies" — PM clarified the tini fix already *is* that reaper (prevents recurrence,
 not just a one-time cleanup) and asked the operator to deploy it rather than (or alongside) a bare restart.
-Resolution pending as of this writing.
+**Resolved (2026-12-28): operator approved, pushed to main as `9c649c5`.** Deploy/restart is on the
+operator's infra from here — still needs post-deploy confirmation that `/proc/1/comm` reads `tini` and that
+zombie accumulation actually stops, not just a one-time count drop from the restart itself.
 
 ## 20. Harness switch (claude↔codex) on an existing agent doesn't restart the child — third instance of a bug class
 
