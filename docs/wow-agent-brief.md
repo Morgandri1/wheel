@@ -239,4 +239,43 @@ Web (loop node UI: interval + prompt/op config, start/stop). Short proposal firs
 touching the wire matrix and the schema (§3) — lighter-weight than portals/helper-agent since it doesn't cross
 any auth boundary, but the interval floor and budget/rate-limit interaction need to be nailed down before code.
 
+## 9. Workflow "components" — package a sub-workflow as a copy/pasteable unit
+
+**Operator's ask (2026-12-28), verbatim:** "the ability to create 'components' out of a workflow or a portion
+of a workflow. essentially, i should be able to set an ingress/egress point for a component that can talk to
+an agent within the component, the agent has access to any tools the component may need so it can be easily
+copy/pasted."
+
+**Goal:** select a node or a connected subgraph on a board and save it as a reusable, self-contained unit with
+one clear entry/exit surface — an agent inside the component holds whatever tool access it needs, and the whole
+thing can be duplicated (within a board, or exported/imported across boards) without the person pasting it
+having to re-wire its internals. Think "a workflow as a black box with one plug," not a flat copy of N nodes
+that still needs manual re-wiring every time.
+
+**Context for whoever picks this up:** this brief was last actively maintained in 2026-09; this repo has moved
+a long way since (ACP/multi-harness support, the four-primitive core, tiers/members/invites — see current
+`README.md` and `docs/ARCHITECTURE.md` for what's actually true now, not the wire-matrix vocabulary the earlier
+items in this doc were written against). Map "ingress/egress point," "agent within," and "tools the component
+needs" onto whatever the CURRENT node/primitive model actually is — don't assume the old `endpoint`/`tool`/wire
+language still applies verbatim. This is a goal, not a design; the open questions below are a starting point,
+not an exhaustive spec.
+
+**Open design questions for a proposal:**
+- Is a component a new first-class saved artifact (its own file/record, like task 3's templates), or a
+  property on a selection of existing nodes that can be toggled into "packaged" mode? Templates (task 3) are
+  the closest existing precedent — read what shipped there before inventing a second mechanism.
+  Also check `docs/AGENTGRID-CLOUD-CANVAS.md` for whether this already overlaps planned canvas work.
+- What exactly is the single ingress/egress surface — one node both ends talk through, or a distinct in/out
+  pair (mirroring how task 1's portals ended up thinking about direction)?
+- Does pasting a component create independent copies of its internal nodes/agent (so two pasted instances don't
+  share state), or references to one shared definition (so editing the definition updates every paste)? This is
+  the central design fork and should be answered explicitly, not left implicit.
+- Do a component's internal tool credentials/vault references travel with it (as placeholders a user fills, per
+  task 3's "no live secrets, only vault key names" precedent) or does every paste need its own setup?
+
+**Likely owners:** whoever currently owns board/canvas editing and the node/primitive schema — check
+`docs/ARCHITECTURE.md`'s current ownership table rather than assuming the original SDK/API/Web split still
+holds, since crate boundaries have moved (`wheel-board`, `wheel-kernel`, `wheel-std-extensions` didn't exist
+when this doc's other items were written).
+
 <!-- Further tasks appended as the operator provides them. -->
