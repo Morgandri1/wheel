@@ -930,10 +930,15 @@ shipped this session: a config edit that doesn't trigger a respawn. Third place 
 up — worth a systemic look (is there one missing "config change should respawn" check that covers all three,
 rather than three separate patches) once the process-exhaustion issue (see infra note) is resolved.
 
-**Status (2026-12-28): proposal started.** Process-exhaustion issue resolved, sdk-runtime has begun the
-unified "config change should respawn" proposal (docs only, on `sdk/dev-reconciled @ 6a7010e`) meant to
-replace the three bespoke patches (`ephemeral_context`, task 17's model-on-resume, this harness-switch gap)
-with one mechanism.
+**Status (2026-12-28): proposal started, now a fourth instance.** Process-exhaustion issue resolved,
+sdk-runtime has begun the unified "config change should respawn" proposal (docs only, on `sdk/dev-reconciled
+@ 6a7010e`) meant to replace the three bespoke patches (`ephemeral_context`, task 17's model-on-resume, this
+harness-switch gap) with one mechanism. While writing it, found a fourth: vault-sourced env vars are also
+fixed at spawn time, so a revoked/rotated secret stays live in an idle warm child indefinitely (no natural
+respawn trigger to catch it). Folded into the same proposal. SDK's call on the mitigation for this one
+specifically: kill an idle child immediately on vault unwire (deliberate revocation deserves prompt effect),
+defer to the turn boundary if the child is mid-turn. Same severity tier as task 19 — real, worth fixing, not
+an emergency.
 
 **Likely owner:** sdk-runtime.
 
