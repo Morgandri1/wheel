@@ -527,6 +527,17 @@ all 3 already-known environmental failures (no docker socket in sandbox; sandbox
 fully work here for two shutdown tests), reconfirmed identical across multiple branches this session, no
 regressions. PM routed the whole branch to adversary + QA as one reconciliation review per the gate above.
 
+**Adversary's verdict (2026-12-28): safe to land, reviewed as a whole.** All 5 commits read correct at the
+source/test level (vault hardening, ACP session/load now applies system_prompt+model to resumed sessions
+with a real fake-agent-subprocess test, ephemeral_context read fresh at turn end instead of once at spawn,
+client_ip mutant retargeted to its real post-collapse path). Also confirmed finding-062's fix is present on
+this branch under different commit hashes (rebased), not missing. **Caveat on record:** adversary has no
+cargo toolchain in their workspace right now — reviewed diffs/tests at the source level only, did not
+independently run a build, and is trusting SDK's reported 1888/1891 test run plus `6a7010e`'s own rustfmt
+pass over two intermediate "not yet compiled"/"WIP" commit messages in the ACP chain, rather than
+re-deriving the compile step. **Still waiting on QA's independent sign-off** (actually running the suite, not
+trusting the report) before this merges — same gate as finding-062, adversary clearance alone isn't enough.
+
 **Infra note (2026-12-28):** GITHUB_TOKEN was genuinely dead this whole session; fixed by PM authenticating
 `gh` via its own device-flow OAuth (bypasses the dead env var for PM's session specifically). Operator then
 clarified only PM should ever push — matches the existing "PM is the only merger" rule. Better still: every
