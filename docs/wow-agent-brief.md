@@ -574,17 +574,37 @@ for agent nodes here.
 afterward. Confirmed qa/adversary (not ACP-routed) report Sonnet 5 correctly when asked; sdk/api/web didn't
 answer the same "what model are you" ping at all, twice.
 
-**PM's lead, not a confirmed root cause — verify before acting on it:** `SpawnSpec.model: Option<String>`
-exists and `wheel-std-extensions/src/harness/claude.rs:45-46` forwards it as `--model <value>` on the CLI for
-the plain (non-ACP) Claude driver. `harness/acp.rs`'s `launch()` (the path Codex and any ACP-routed harness
-uses) has no reference to `spec.model` anywhere outside test fixtures (which always set it `None`) — grepped
-the whole file. If that's accurate, a model selection never reaches the ACP `session/new`/`session/load`
-call, so switching an ACP-routed agent's model is silently a no-op rather than an error, which doesn't by
-itself explain "went silent" — that symptom needs its own explanation, not just the missing-forward theory.
+**PM's original lead was wrong on where to look, right on the shape — superseded by SDK's finding
+(2026-12-28):** model forwarding on the ACP path isn't missing from `harness/acp.rs` itself — it lives in the
+nested `harness/acp/session.rs:210-216` via `model_option()`/`config_options(...)` on the `session/new`
+request. PM's grep of `acp.rs` missed its own submodule.
 
-**Goal:** make model selection actually work for agents routed through ACP, and figure out why switching it
-apparently caused silence rather than (at worst) being ignored — those might be the same bug or two different
-ones.
+**Confirmed root cause:** `session.rs`'s model forwarding only runs on the fresh-session branch
+(`session/new`). The resume branch (`session/load`, same file, lines 218-233) never references model at all
+— sdk-harness independently hit this same gap from a different angle (ACP preamble-on-resume work). The
+connector that makes this live rather than theoretical: `supervisor::start()`
+(`wheel-std-extensions/src/supervisor/mod.rs:707-717`) always resumes instead of starting fresh whenever the
+agent already has a persisted `session_id`, and `restart()` is `stop()` then `start()` — so restarting any
+agent that has ever run before takes the resume branch and silently drops the model. The plain `ClaudeDriver`
+doesn't have this problem because it rebuilds its full argv (`--model` included) on every spawn, fresh or
+resumed; ACP is the only driver with a separate resume RPC that can lose information this way.
+
+Separately confirmed: `board_routes::patch_node` (`PATCH /v1/agents/:id`) never calls
+`supervisor.start/restart/resume` at all — a model edit with no restart is a pure no-op until something else
+triggers a respawn. sdk-runtime is independently chasing the same "PATCH doesn't restart the child" shape for
+`ephemeral_context` — possibly one systemic bug in two costumes, flagged for reconciliation once
+sdk-runtime's result lands.
+
+**Still open — not yet explained by the above:** the "went silent" symptom specifically. The code above
+predicts "kept running under the stale model," not silence. Needs a live repro: does the adapter accept an
+unrecognized model id silently, or is there an upstream auth/plan mismatch for `claude-opus-5-5` that ACP's
+error path doesn't surface? sdk-harness is testing `model="claude-opus-5-5"` through both the fresh and
+resume paths against their mocked model API to see which actually goes quiet vs. errors vs. ignores the
+field.
+
+**Goal:** make model selection survive resume (the real fix — likely either make `session/load` forward
+model like `session/new` does, or make `restart()` able to force a fresh session when the model changed), and
+pin down the silence separately once sdk-harness's repro lands.
 
 **Likely owner:** SDK — specifically sdk-harness per the new delegation contract (`crates/wheel-std-extensions/src/harness/**`
 is their owned path). Route through SDK per "routine traffic through SDK," not directly to sdk-harness.
@@ -597,7 +617,9 @@ ACP what models are available for a given adapter, returns the list to web for t
 **Depends on task 17** — don't start the "ask ACP what's available" piece until SDK/sdk-harness has actually
 confirmed whether ACP (or the specific adapters, codex-acp/claude-agent-acp) expose a models-list capability
 at all. If they don't, this needs its own design (e.g. Wheel maintaining its own known-models list per
-adapter) rather than assuming the protocol just hands this over.
+adapter) rather than assuming the protocol just hands this over. Note: task 17's fix (making model survive
+`session/load`, or forcing a fresh session on model change) will shape how this dropdown actually applies a
+selection to an already-running agent — worth sequencing after, not just informed by, task 17's fix landing.
 
 **Likely owners:** sdk-harness (whatever ACP/adapter capability actually exists), API (expose it as a route),
 Web (the dropdown). Queued behind task 17's investigation — that answer shapes this task's actual scope.
