@@ -800,4 +800,19 @@ rather than silently accepting a cap it can't enforce.
 **Likely owner:** sdk-runtime (supervisor-side fix + the short-term guardrail), sdk-harness (ACP driver
 signal path, items 2/3's real-adapter data), reporting through SDK.
 
+## 20. Harness switch (claude↔codex) on an existing agent doesn't restart the child — third instance of a bug class
+
+**Source:** sdk-runtime, found during task 15's lifecycle review (2026-12-28). Switching an existing agent's
+harness between claude and codex doesn't actually restart the running child — a warm agent can keep running
+under the old program/credentials after the config change, and its `session-started` event can even write
+the stale value back. Same bug class as the `ephemeral_context` fix and task 17's model-on-resume fix already
+shipped this session: a config edit that doesn't trigger a respawn. Third place this exact shape has turned
+up — worth a systemic look (is there one missing "config change should respawn" check that covers all three,
+rather than three separate patches) once the process-exhaustion issue (see infra note) is resolved.
+
+**Status:** logged for tracking, no action needed from PM right now — sdk-runtime picks it up after the
+process issue, task 15 proceeds independently on the design fixes already relayed.
+
+**Likely owner:** sdk-runtime.
+
 <!-- Further tasks appended as the operator provides them. -->
