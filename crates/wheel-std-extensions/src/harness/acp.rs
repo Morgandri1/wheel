@@ -503,7 +503,6 @@ for line in sys.stdin:
     // Both, never the model alone: codex-acp 2.18.0 drops the stored preamble
     // when a load switches model without repeating the system prompt.
     #[tokio::test]
-    #[ignore = "known bug: session/load sends neither, so a model change never applies"]
     async fn a_resumed_session_carries_the_system_prompt_and_model() {
         let (method, params) = setup_request(Some("wheel-session"), true).await;
         assert_eq!(method, "session/load");

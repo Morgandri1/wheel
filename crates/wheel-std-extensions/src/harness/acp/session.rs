@@ -27,7 +27,7 @@
 //! module registers no notification handler for session updates at all.
 
 use agent_client_protocol::v1::schema::{
-    ContentBlock, InitializeRequest, NewSessionRequest, PermissionOptionKind,
+    ContentBlock, InitializeRequest, LoadSessionRequest, NewSessionRequest, PermissionOptionKind,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     SelectedPermissionOutcome, SessionNotification, SessionUpdate, TextContent,
 };
@@ -197,41 +197,50 @@ impl AcpSession {
                     //    is resuming a parked agent. Which one is a driver
                     //    decision; the supervisor only said "here is a session
                     //    id, or none".
-                    let mut request =
-                        NewSessionRequest::new(cwd.clone()).mcp_servers(mcp_servers.clone());
+                    //
                     // The system prompt goes in the request, never argv: argv
-                    // is world-readable across uids (F007). Only sent when the
-                    // agent advertises the capability — ACP requires that.
-                    if caps.session_capabilities.system_prompt.is_some() {
-                        if let Some(prompt) = read_prompt(&prompt_file) {
-                            request = request.system_prompt(system_prompt_of(prompt));
-                        }
-                    }
-                    // The model is a session option, and only an agent that
-                    // advertises `sessionCapabilities.options` accepts one.
-                    if caps.session_capabilities.options.is_some() {
-                        if let Some(model) = &model {
-                            request = request.config_options(vec![model_option(model)]);
-                        }
-                    }
+                    // is world-readable across uids (F007). Each of the two
+                    // is only sent when the agent advertises the capability.
+                    let system_prompt = caps
+                        .session_capabilities
+                        .system_prompt
+                        .is_some()
+                        .then(|| read_prompt(&prompt_file))
+                        .flatten()
+                        .map(system_prompt_of);
+                    let config_options: Vec<_> = model
+                        .iter()
+                        .filter(|_| caps.session_capabilities.options.is_some())
+                        .map(|m| model_option(m))
+                        .collect();
 
                     let session = if let Some(id) = resume.as_deref() {
+                        // Both go on a load too: codex-acp 2.18.0 drops the
+                        // stored system prompt when a load switches the model
+                        // without repeating it.
+                        let mut request =
+                            LoadSessionRequest::new(id.to_string(), cwd.clone())
+                                .mcp_servers(mcp_servers.clone())
+                                .config_options(config_options);
+                        if let Some(prompt) = system_prompt {
+                            request = request.system_prompt(prompt);
+                        }
                         // `session/load` replays the conversation into a NEW
                         // session, so the id the agent assigns afterwards is
                         // the one to keep.
                         let loaded = cx
-                            .load_session_from(
-                                agent_client_protocol::v1::schema::LoadSessionRequest::new(
-                                    id.to_string(),
-                                    cwd.clone(),
-                                )
-                                .mcp_servers(mcp_servers.clone()),
-                            )
+                            .load_session_from(request)
                             .block_task()
                             .start_session()
                             .await?;
                         loaded.session
                     } else {
+                        let mut request = NewSessionRequest::new(cwd.clone())
+                            .mcp_servers(mcp_servers.clone())
+                            .config_options(config_options);
+                        if let Some(prompt) = system_prompt {
+                            request = request.system_prompt(prompt);
+                        }
                         cx.build_session_from(request)
                             .block_task()
                             .start_session()
