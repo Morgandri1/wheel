@@ -273,7 +273,8 @@ impl HarnessDriver for AcpDriver {
             let stdout = child.stdout.take().expect("stdout was piped");
             let stderr = child.stderr.take().expect("stderr was piped");
             let pgid = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok());
-            session::AcpSession::spawn(child, stdin, stdout, stderr, pgid, spec).await
+            let adapter = self.adapter.clone();
+            session::AcpSession::spawn(child, stdin, stdout, stderr, pgid, adapter, spec).await
         })
     }
 }
@@ -581,6 +582,108 @@ for line in sys.stdin:
         drop(session);
         std::fs::remove_dir_all(dir).unwrap();
         events
+    }
+
+    /// A Claude adapter resuming a session that had saved $1.20: it reports
+    /// that plus this turn's $0.60.
+    const RESUMED_AGENT: &str = r#"
+import json, sys
+def send(v):
+    v['jsonrpc'] = '2.0'
+    print(json.dumps(v), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req.get('method')
+    if method == 'initialize':
+        send({'id':req['id'],'result':{'protocolVersion':1,'agentCapabilities':{'loadSession':True},'agentInfo':{'name':'claude-agent-acp','version':sys.argv[1]},'authMethods':[]}})
+    elif method == 'session/load':
+        send({'id':req['id'],'result':{}})
+    elif method == 'session/prompt':
+        send({'method':'session/update','params':{'sessionId':'s1','update':{'sessionUpdate':'usage_update','used':1,'size':2,'cost':{'amount':1.8,'currency':'USD'}}}})
+        send({'id':req['id'],'result':{'stopReason':'end_turn'}})
+"#;
+
+    /// The cost and warnings of one turn of a resumed session.
+    async fn resumed_turn(version: &str, transcript: Option<&str>) -> (f64, Vec<String>) {
+        let dir = std::env::temp_dir().join(format!("wheel-acp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("projects/-work")).unwrap();
+        if let Some(text) = transcript {
+            std::fs::write(dir.join("projects/-work/s1.jsonl"), text).unwrap();
+        }
+        let spec = SpawnSpec {
+            node_id: uuid::Uuid::new_v4(),
+            node_name: "test".into(),
+            model: None,
+            prompt_file: dir.join("prompt"),
+            mcp_config: None,
+            resume: Some("s1".into()),
+            config_dir: dir.clone(),
+            cwd: dir.clone(),
+        };
+        let driver = AcpDriver::with_program(
+            AcpAdapter::Claude,
+            "python3",
+            vec![
+                "-u".into(),
+                "-c".into(),
+                RESUMED_AGENT.into(),
+                version.into(),
+            ],
+        );
+        let cmd = wheel_kernel::spawn::child_command(driver.program());
+        let mut session = driver.launch(cmd, &spec).await.unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut warnings = Vec::new();
+            loop {
+                match session.next_event().await {
+                    DriverEvent::SessionStarted { .. } => session.send_turn("hi").await.unwrap(),
+                    DriverEvent::TurnComplete { cost_usd, .. } => {
+                        return (cost_usd.expect("a cost"), warnings)
+                    }
+                    DriverEvent::StderrLine(line) => warnings.push(line),
+                    DriverEvent::Exited { .. } => panic!("the adapter exited"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the turn must end");
+        session.interrupt().await;
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
+        outcome
+    }
+
+    fn saved(total: f64) -> String {
+        format!("{{\"type\":\"cost-state\",\"totalCostUSD\":{total}}}\n")
+    }
+
+    #[tokio::test]
+    async fn a_resumed_session_does_not_report_the_saved_cost_again() {
+        let (cost, warnings) = resumed_turn("0.120.1", Some(&saved(1.2))).await;
+        assert!((cost - 0.6).abs() < 1e-9, "{cost}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[tokio::test]
+    async fn an_untrusted_or_absent_record_resumes_from_zero_and_says_so() {
+        for (version, transcript) in [
+            ("0.120.1", None),
+            (
+                "0.120.1",
+                Some("{\"type\":\"cost-state\",\"tot".to_string()),
+            ),
+            ("9.9.9", Some(saved(1.2))),
+            // More than the adapter reports: it restored nothing.
+            ("0.120.1", Some(saved(5.0))),
+        ] {
+            let (cost, warnings) = resumed_turn(version, transcript.as_deref()).await;
+            assert!((cost - 1.8).abs() < 1e-9, "{cost}");
+            assert!(
+                warnings.iter().any(|w| w.starts_with("wheel: warning:")),
+                "{warnings:?}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -39,6 +39,16 @@ use tokio::process::{Child, ChildStdin};
 
 use super::super::driver::{BoxFuture, DriverEvent, DriverSession};
 use super::super::{SpawnSpec, StartupFailure};
+use super::AcpAdapter;
+
+#[path = "cost.rs"]
+mod cost;
+
+/// Put a warning where the operator will see it: the engine log and the agent's.
+fn warn(events: &tokio::sync::mpsc::UnboundedSender<Ev>, why: String) {
+    tracing::warn!("{why}");
+    let _ = events.send(Ev::Stderr(format!("wheel: warning: {why}")));
+}
 
 /// What the caller asks the session to do.
 enum Cmd {
@@ -113,6 +123,7 @@ impl AcpSession {
         stdout: tokio::process::ChildStdout,
         stderr: tokio::process::ChildStderr,
         pgid: Option<libc::pid_t>,
+        adapter: AcpAdapter,
         spec: &SpawnSpec,
     ) -> std::io::Result<Box<dyn DriverSession>> {
         let (commands, command_rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
@@ -156,6 +167,7 @@ impl AcpSession {
         let prompt_file = spec.prompt_file.clone();
         let model = spec.model.clone();
         let resume = spec.resume.clone();
+        let config_dir = spec.config_dir.clone();
         let node_name = spec.node_name.clone();
         let mut command_rx = command_rx;
 
@@ -205,6 +217,17 @@ impl AcpSession {
                         .block_task()
                         .await?;
                     let caps = init.agent_capabilities.clone();
+
+                    // Read BEFORE the load, so it is what the adapter is about
+                    // to restore. Only Claude reports a cost.
+                    let mut cost_baseline = 0.0;
+                    if let Some(id) = resume.as_deref().filter(|_| adapter == AcpAdapter::Claude) {
+                        let version = init.agent_info.as_ref().map(|i| i.version.as_str());
+                        match cost::baseline(&config_dir, id, version) {
+                            Ok(total) => cost_baseline = total,
+                            Err(why) => warn(&event_tx, why),
+                        }
+                    }
 
                     // 2. `session/new`, or `session/load` when the supervisor
                     //    is resuming a parked agent. Which one is a driver
@@ -305,9 +328,22 @@ impl AcpSession {
                                     let _ = event_tx.send(Ev::Done { error });
                                 }
                                 SessionMessage::Message(dispatch) => {
-                                    if let Some(event) =
+                                    if let Some(mut event) =
                                         read_update(dispatch, session.session_id().0.as_ref()).await
                                     {
+                                        if let Ev::Cost(total) = &mut event {
+                                            // Less than what was saved means it
+                                            // was not restored after all.
+                                            if *total + 1e-9 < cost_baseline {
+                                                warn(
+                                                    &event_tx,
+                                                    "the adapter did not restore the saved cost"
+                                                        .into(),
+                                                );
+                                                cost_baseline = 0.0;
+                                            }
+                                            *total = (*total - cost_baseline).max(0.0);
+                                        }
                                         let _ = event_tx.send(event);
                                     }
                                 }
