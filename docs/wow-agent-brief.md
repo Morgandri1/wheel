@@ -589,4 +589,17 @@ ones.
 **Likely owner:** SDK — specifically sdk-harness per the new delegation contract (`crates/wheel-std-extensions/src/harness/**`
 is their owned path). Route through SDK per "routine traffic through SDK," not directly to sdk-harness.
 
+## 18. Model picker — web dropdown sourced from ACP's available models
+
+**Operator's ask (2026-12-28), verbatim-ish:** change the model-change input on web to a dropdown; API asks
+ACP what models are available for a given adapter, returns the list to web for the user to pick from.
+
+**Depends on task 17** — don't start the "ask ACP what's available" piece until SDK/sdk-harness has actually
+confirmed whether ACP (or the specific adapters, codex-acp/claude-agent-acp) expose a models-list capability
+at all. If they don't, this needs its own design (e.g. Wheel maintaining its own known-models list per
+adapter) rather than assuming the protocol just hands this over.
+
+**Likely owners:** sdk-harness (whatever ACP/adapter capability actually exists), API (expose it as a route),
+Web (the dropdown). Queued behind task 17's investigation — that answer shapes this task's actual scope.
+
 <!-- Further tasks appended as the operator provides them. -->
