@@ -209,6 +209,11 @@ pub const INTERRUPTED_BY_SHUTDOWN: &str = "interrupted by engine shutdown";
 /// What a turn is consumed with when [`Supervisor::interrupt`] cancels it. Never requeued, for the
 /// same reason as [`INTERRUPTED_BY_SHUTDOWN`].
 pub const INTERRUPTED_BY_USER: &str = "interrupted at the caller's request";
+/// The other ways a turn in flight loses its process. Consumed, never requeued, for the same reason.
+pub const INTERRUPTED_BY_STOP: &str = "interrupted: the agent was stopped";
+pub const INTERRUPTED_BY_CLEAR: &str = "interrupted: the agent's context was cleared";
+pub const INTERRUPTED_BY_POLICY: &str = "interrupted: the agent was stopped by the api-key-only policy";
+pub const INTERRUPTED_BY_CRASH: &str = "interrupted: the engine exited during this turn";
 
 impl Running {
     /// SIGKILL the agent's whole process group, then reap the leader.
@@ -6355,6 +6360,78 @@ done
     /// Review round 1, finding 5: shutdown took the slot out from under a turn, so the result never
     /// landed and the message sat `delivered` for ever. A turn that can finish inside the drain must
     /// be consumed as any other.
+    /// A turn whose process is taken away must be settled then. Left `delivered`, a later child
+    /// crash requeues it with everything else delivered, and the turn runs twice.
+    #[tokio::test]
+    async fn stop_and_clear_consume_the_turn_they_kill() {
+        for (name, clear, reason) in [
+            ("stop-mid-turn", false, INTERRUPTED_BY_STOP),
+            ("clear-mid-turn", true, INTERRUPTED_BY_CLEAR),
+        ] {
+            let (sup, id, dir) = shim_supervisor(name, SLOW_TURN_HARNESS);
+            std::fs::write(dir.join("turn_secs"), "3600").unwrap();
+            let mid = deliver_one(&sup, id, "never finishes").await;
+
+            if clear {
+                sup.clear_context(id).await.unwrap();
+            } else {
+                sup.stop(id).await.unwrap();
+            }
+
+            assert_eq!(
+                state_and_error(&sup, mid),
+                (MessageState::Consumed, Some(reason.to_string()))
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[tokio::test]
+    async fn the_policy_kill_consumes_the_turn_it_kills() {
+        let (sup, id, dir) = shim_supervisor_inner(
+            "policy-mid-turn",
+            SLOW_TURN_HARNESS,
+            |cfg| cfg.idle_timeout_secs = Some(1),
+            wheel_kernel::config::DEFAULT_STARTUP_DEADLINE_SECS,
+            None,
+            wheel_kernel::config::HarnessAuthPolicy::ApiKeyOnly,
+        );
+        std::fs::write(dir.join("turn_secs"), "3600").unwrap();
+        let mid = deliver_one(&sup, id, "logs itself in").await;
+        std::fs::write(
+            dir.join("creds").join(id.to_string()).join(".credentials.json"),
+            r#"{"accessToken":"sk-ant-oat01-selfprovisioned"}"#,
+        )
+        .unwrap();
+
+        until("the re-check to stop the agent", || {
+            matches!(status_of(&sup, id), AgentStatus::Error)
+        })
+        .await;
+
+        assert_eq!(
+            state_and_error(&sup, mid),
+            (MessageState::Consumed, Some(INTERRUPTED_BY_POLICY.to_string()))
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A killed engine leaves its turns `delivered`. The next boot settles them.
+    #[tokio::test]
+    async fn boot_consumes_a_turn_the_last_engine_never_finished() {
+        let (sup, id, dir) = shim_supervisor("boot-stranded", ECHO_HARNESS);
+        let mid = send_user(&sup, id, "half done");
+        messages::advance(&sup.db.lock().unwrap(), mid, MessageState::Delivered).unwrap();
+
+        sup.start_configured_agents().await;
+
+        assert_eq!(
+            state_and_error(&sup, mid),
+            (MessageState::Consumed, Some(INTERRUPTED_BY_CRASH.to_string()))
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[tokio::test]
     async fn shutdown_lets_a_turn_in_flight_finish() {
         let (sup, id, dir) = shim_supervisor("drain-finishes", SLOW_TURN_HARNESS);
