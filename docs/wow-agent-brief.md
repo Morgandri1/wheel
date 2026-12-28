@@ -665,7 +665,28 @@ validated as filename-safe. Failure direction is consistently safe (absent/unrea
 zero baseline, overcounts rather than undercounts) — and there's a live cross-check adversary calls the
 strongest part: if the adapter's actual reported total comes in lower than the claimed baseline, the code
 distrusts the baseline entirely and floors at zero, so a wrong/inflated baseline can't silently suppress real
-spend below what's honestly reported. Still waiting on QA's fresh build at the current tip before merge.
+spend below what's honestly reported.
+
+**QA's final sign-off (2026-12-28):** full 9-crate workspace clean at `777f030` — the diff since `6a7010e`
+(tasks 17-22's work) is scoped to exactly two crates (`wheel-kernel`'s `db/messages.rs` for the crash-retry
+cap, `wheel-std-extensions`' ACP harness for session setup + cost tracking); nothing in the security-critical
+code already fully verified at `6a7010e` (wheel-engine/wheel-api/the rest of wheel-kernel/wheel-board, 1373
+tests, finding-062/harness-auth/vault-ambiguity all intact) was touched again. Re-tested the two changed
+crates fresh: `wheel-kernel` 283/283, `wheel-std-extensions` 254/254, zero failures. Combined with the
+earlier verification, that's the full workspace clean at the current tip — both gates (adversary + QA)
+satisfied.
+
+**MERGED locally, blocked on push, resolved via PR (2026-12-28):** PM merged `sdk/dev-reconciled @ 777f030`
+into main locally — 101 files, clean (only conflict was this doc's own older snapshot on the branch; all
+code auto-merged with no markers left). Direct push to `origin/main` was blocked by the harness's own
+auto-mode safety classifier (same "Destructive or Unwanted Actions" gate as the tini hotfix push) — Telegram
+approval doesn't clear this, since it gates the tool call in PM's own session and needs the operator's
+approval directly in the Claude Code UI. **Resolution, at the operator's suggestion:** pushed the merge
+commit to a named branch (`pm/dev-main-reconciliation`) instead of main, opened
+[PR #174](https://github.com/Morgandri1/wheel/pull/174) — the operator merging that PR via GitHub directly
+sidesteps PM's blocked push path entirely. This may become the default flow for large/production-affecting
+merges going forward rather than an ad-hoc workaround each time; PM asked the operator whether to set that
+up as policy.
 
 **Infra note (2026-12-28):** GITHUB_TOKEN was genuinely dead this whole session; fixed by PM authenticating
 `gh` via its own device-flow OAuth (bypasses the dead env var for PM's session specifically). Operator then
