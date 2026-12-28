@@ -39,7 +39,7 @@ FROM debian:bookworm-slim
 # node is required by the claude CLI (engines: node >= 22) and by `ts`/`js`
 # script nodes; python3 backs `python` script nodes AND the QA fake harness.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates curl git python3 python3-venv procps \
+        ca-certificates curl git python3 python3-venv procps tini \
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && npm i -g @anthropic-ai/claude-code @openai/codex @agentclientprotocol/codex-acp@2.18.0 @agentclientprotocol/claude-agent-acp@0.120.1 \
@@ -107,6 +107,7 @@ COPY --from=build /src/target/release/wheel-host /usr/local/bin/wheel-host
 
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh \
+    && test -x /usr/bin/tini \
     && test -x /usr/local/bin/wheel && /usr/local/bin/wheel --help >/dev/null \
     && test -x /usr/local/bin/wheel-host && test -x /usr/local/bin/wheel-engine
 
