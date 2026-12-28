@@ -243,6 +243,11 @@ export function deletionCost(type: NodeType): string {
       return "its source is lost";
     case "endpoint":
       return "its public URL stops answering";
+    case "extension":
+      // Its only wire is a send into an agent (wire.rs), so losing it is losing that trigger —
+      // named explicitly rather than falling into the generic default below, since "capability"
+      // undersells what a registered kind (e.g. a loop) was actually driving.
+      return "the agent it messages stops being triggered by it";
     default:
       return "the agents wired to it lose that capability";
   }
