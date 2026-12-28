@@ -305,6 +305,14 @@ fix (and reconciling task 14 generally) is higher priority than it looked. Do no
 again until that's answered. Separately: `origin/sdk/finding-062-guest-bodies` has two unmerged follow-ups
 (f97f921/9aab5a6) on top of 0ccfaff — API checking with SDK whether still needed.
 
+**Operator confirmed (2026-12-28): `main` is what's live in production.** This is now a LIVE, currently
+exploitable exposure for any guest-tier user, not a backlog item — upgraded to hotfix priority, ahead of
+task 14's full reconciliation. API is checking whether their dev-targeted fix (`cc1a621`, branch
+`api/finding-062-policy-doc-and-test-dev`) can be adapted directly onto current `main` as a standalone
+hotfix PR rather than waiting for the full dev→main merge (plausible — SDK found wheel-api was "almost
+untouched" by the crate restructure when scoping task 11). Ship whichever lands first: the hotfix or the
+reconciliation.
+
 **Likely owner:** API (owns membership/tiers per the ownership table), adversary for the finding file itself.
 
 ## 11. Rebase `sdk/external-auth` onto the post-ACP crate graph, close issue #132
