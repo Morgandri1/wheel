@@ -468,8 +468,8 @@ impl DriverSession for AcpSession {
 
 /// The limit behind a failed turn, if one caused it: ACP's quota code
 /// (`codex-acp`, `claude-agent-acp`) or the latter's `errorKind`.
-fn limit_of(error: &agent_client_protocol::v1::schema::Error) -> Option<Limit> {
-    use agent_client_protocol::v1::schema::ErrorCode;
+fn limit_of(error: &agent_client_protocol::Error) -> Option<Limit> {
+    use agent_client_protocol::ErrorCode;
     const QUOTA_EXCEEDED: i32 = -32003;
     let data = error.data.as_ref();
     let kind = data.and_then(|d| d.get("errorKind")?.as_str());
@@ -544,30 +544,6 @@ fn model_option(model: &str) -> agent_client_protocol::v1::schema::InitialSessio
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use agent_client_protocol::v1::schema::Error;
-
-    #[test]
-    fn only_quota_and_rate_limit_errors_are_limits() {
-        // codex-acp: the quota code alone, with no reset time.
-        let codex = Error::new(-32003, "You've hit your usage limit.");
-        let limit = limit_of(&codex).expect("the quota code is a limit");
-        assert_eq!(limit.resets_at, None);
-
-        let claude = Error::new(-32603, "Internal error").data(serde_json::json!({
-            "errorKind": "rate_limit",
-            "rateLimit": {"rateLimitType": "five_hour", "resetsAt": 4_102_444_800_i64},
-        }));
-        let limit = limit_of(&claude).expect("errorKind rate_limit is a limit");
-        assert_eq!(limit.window.as_deref(), Some("five_hour"));
-        assert_eq!(limit.resets_at, Some(4_102_444_800));
-
-        assert!(limit_of(&Error::new(-32603, "Internal error")).is_none());
-    }
-}
-
 /// An error in the shape `launch` reports.
 fn io_error(message: String) -> std::io::Error {
     std::io::Error::other(message)
@@ -622,4 +598,28 @@ fn read_mcp_servers(
             )
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_client_protocol::Error;
+
+    #[test]
+    fn only_quota_and_rate_limit_errors_are_limits() {
+        // codex-acp: the quota code alone, with no reset time.
+        let codex = Error::new(-32003, "You've hit your usage limit.");
+        let limit = limit_of(&codex).expect("the quota code is a limit");
+        assert_eq!(limit.resets_at, None);
+
+        let claude = Error::new(-32603, "Internal error").data(serde_json::json!({
+            "errorKind": "rate_limit",
+            "rateLimit": {"rateLimitType": "five_hour", "resetsAt": 4_102_444_800_i64},
+        }));
+        let limit = limit_of(&claude).expect("errorKind rate_limit is a limit");
+        assert_eq!(limit.window.as_deref(), Some("five_hour"));
+        assert_eq!(limit.resets_at, Some(4_102_444_800));
+
+        assert!(limit_of(&Error::new(-32603, "Internal error")).is_none());
+    }
 }
