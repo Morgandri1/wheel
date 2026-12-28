@@ -568,4 +568,25 @@ routes today vs. what's actually exposed in `web/src/components/board/`, rather 
 task 15 is at least scoped, since its outcome (how adapters get configured) affects what "everything" means
 for agent nodes here.
 
+## 17. Model selection isn't reaching agents routed through ACP — **TOP PRIORITY (2026-12-28)**
+
+**Operator's report, verbatim-ish:** switched the primary agents to `claude-opus-5-5`; they went silent
+afterward. Confirmed qa/adversary (not ACP-routed) report Sonnet 5 correctly when asked; sdk/api/web didn't
+answer the same "what model are you" ping at all, twice.
+
+**PM's lead, not a confirmed root cause — verify before acting on it:** `SpawnSpec.model: Option<String>`
+exists and `wheel-std-extensions/src/harness/claude.rs:45-46` forwards it as `--model <value>` on the CLI for
+the plain (non-ACP) Claude driver. `harness/acp.rs`'s `launch()` (the path Codex and any ACP-routed harness
+uses) has no reference to `spec.model` anywhere outside test fixtures (which always set it `None`) — grepped
+the whole file. If that's accurate, a model selection never reaches the ACP `session/new`/`session/load`
+call, so switching an ACP-routed agent's model is silently a no-op rather than an error, which doesn't by
+itself explain "went silent" — that symptom needs its own explanation, not just the missing-forward theory.
+
+**Goal:** make model selection actually work for agents routed through ACP, and figure out why switching it
+apparently caused silence rather than (at worst) being ignored — those might be the same bug or two different
+ones.
+
+**Likely owner:** SDK — specifically sdk-harness per the new delegation contract (`crates/wheel-std-extensions/src/harness/**`
+is their owned path). Route through SDK per "routine traffic through SDK," not directly to sdk-harness.
+
 <!-- Further tasks appended as the operator provides them. -->
