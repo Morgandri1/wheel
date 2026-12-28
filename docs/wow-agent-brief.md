@@ -942,4 +942,21 @@ an emergency.
 
 **Likely owner:** sdk-runtime.
 
+## 21. `requeue_all_undelivered` (crash-requeue path) has no cap — pre-existing systemic gap
+
+**Source:** sdk-core, found while confirming the extension-nodes proposal's `max_iterations` actually bounds
+worst-case behavior for loop (it didn't, for crash reruns specifically). Only limit-requeues are capped
+(`MAX_LIMIT_REQUEUES`, 12) — the crash-requeue path has no cap at all, so a repeatedly-crashing message
+(extension-sourced or ordinary) gets rerun across every later restart/boot indefinitely, uncounted. Not
+specific to loop/extension-nodes; a pre-existing gap the new work happened to surface.
+
+**Status (2026-12-28):** sdk-core fixing it for extension messages in their proposal (3 non-limit delivery
+failures → consumed as failed). PM ruled the fix should generalize to all messages, not just extension ones.
+sdk-core and sdk-runtime (mid-fix on the related no-replay/stale-delivered-row bug, same code path)
+coordinating to avoid duplicating the schema work.
+
+**Severity:** same tier as tasks 19/20 — real, worth fixing, not a live incident, no rush.
+
+**Likely owner:** sdk-core + sdk-runtime, coordinating.
+
 <!-- Further tasks appended as the operator provides them. -->
