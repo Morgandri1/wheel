@@ -5,6 +5,7 @@
 //! Validation shared by the engine and the API so the two cannot disagree
 //! about what a legal node config is.
 
+use crate::extension::{ExtensionConfig, MAX_EXTENSION_SETTINGS_BYTES};
 use crate::{
     node::{EndpointConfig, NodeConfig, ScriptConfig, TableConfig},
     tool::{Fill, FillMode, ToolConfig},
@@ -38,6 +39,10 @@ pub enum ConfigError {
     McpMissingUrl,
     #[error("mcp url must be http:// or https://")]
     McpBadUrl,
+    #[error("extension settings are too large (max {max} bytes)")]
+    ExtensionSettingsTooLarge { max: usize },
+    #[error("extension settings version starts at 1")]
+    ExtensionVersionZero,
     #[error("duplicate vault key {0:?}")]
     DuplicateVaultKey(String),
     #[error("vault key {0:?} is not a valid environment variable name")]
@@ -153,6 +158,19 @@ fn validate_vault_key(key: &str) -> Result<(), ConfigError> {
     }
 }
 
+fn validate_extension(c: &ExtensionConfig) -> Result<(), ConfigError> {
+    if c.version == 0 {
+        return Err(ConfigError::ExtensionVersionZero);
+    }
+    let bytes = serde_json::to_vec(&c.settings).map_or(usize::MAX, |v| v.len());
+    if bytes > MAX_EXTENSION_SETTINGS_BYTES {
+        return Err(ConfigError::ExtensionSettingsTooLarge {
+            max: MAX_EXTENSION_SETTINGS_BYTES,
+        });
+    }
+    Ok(())
+}
+
 /// Validate a node's config. Called by the engine on create and patch, and by
 /// the API before it forwards.
 pub fn validate_config(cfg: &NodeConfig) -> Result<(), ConfigError> {
@@ -196,6 +214,8 @@ pub fn validate_config_with(cfg: &NodeConfig, allow_hosts: &[String]) -> Result<
             Ok(())
         }
         NodeConfig::Table(t) => validate_table(t),
+        // Shape only. What the settings mean is for the engine's registered kind to judge.
+        NodeConfig::Extension(c) => validate_extension(c),
         NodeConfig::Endpoint(e) => validate_endpoint(e),
         NodeConfig::Script(s) => validate_script(s),
         NodeConfig::Mcp(m) => {

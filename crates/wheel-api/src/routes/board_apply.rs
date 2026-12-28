@@ -240,6 +240,7 @@ fn destroys(node_type: wheel_board::NodeType) -> &'static str {
         T::Script => "its source is lost",
         T::Endpoint => "its public URL stops answering",
         T::Mcp | T::Tool => "the agents wired to it lose that capability",
+        T::Extension => "its settings and run state are lost",
     }
 }
 

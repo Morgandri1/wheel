@@ -20,6 +20,7 @@
 //! drift apart: it is impossible to construct a `Node` whose `type` says
 //! `agent` but whose `config` is a ctx config.
 
+use crate::extension::ExtensionConfig;
 use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
@@ -47,10 +48,11 @@ pub enum NodeType {
     Vault,
     Chest,
     Tool,
+    Extension,
 }
 
 impl NodeType {
-    pub const ALL: [NodeType; 9] = [
+    pub const ALL: [NodeType; 10] = [
         NodeType::Agent,
         NodeType::Ctx,
         NodeType::Table,
@@ -60,6 +62,7 @@ impl NodeType {
         NodeType::Vault,
         NodeType::Chest,
         NodeType::Tool,
+        NodeType::Extension,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -73,6 +76,7 @@ impl NodeType {
             NodeType::Vault => "vault",
             NodeType::Chest => "chest",
             NodeType::Tool => "tool",
+            NodeType::Extension => "extension",
         }
     }
 }
@@ -483,6 +487,7 @@ pub enum NodeConfig {
     Vault(VaultConfig),
     Chest(ChestConfig),
     Tool(ToolConfig),
+    Extension(ExtensionConfig),
 }
 
 impl NodeConfig {
@@ -497,6 +502,7 @@ impl NodeConfig {
             NodeConfig::Vault(_) => NodeType::Vault,
             NodeConfig::Chest(_) => NodeType::Chest,
             NodeConfig::Tool(_) => NodeType::Tool,
+            NodeConfig::Extension(_) => NodeType::Extension,
         }
     }
 
@@ -645,6 +651,12 @@ impl RedactCredentials for NodeConfig {
                 NodeConfig::Agent(c)
             }
 
+            // The core cannot tell which of a kind's settings are sensitive, so all go.
+            NodeConfig::Extension(c) => NodeConfig::Extension(ExtensionConfig {
+                settings: Default::default(),
+                ..c.clone()
+            }),
+
             // Nothing credential-bearing. Listed rather than folded into a wildcard so that adding
             // a field to any of them is a compile-time decision rather than a silent leak.
             NodeConfig::Ctx(c) => NodeConfig::Ctx(c.clone()),
@@ -674,6 +686,7 @@ impl RedactCredentials for NodeConfig {
                 .workspaces
                 .iter()
                 .any(|w| w.git.as_ref().is_some_and(|g| g.vault_ref.is_some())),
+            NodeConfig::Extension(c) => !c.settings.is_empty(),
             NodeConfig::Ctx(_)
             | NodeConfig::Table(_)
             | NodeConfig::Script(_)

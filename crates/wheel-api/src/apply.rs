@@ -164,6 +164,8 @@ pub enum Refusal {
     },
     /// A node wired to itself.
     SelfWire { node: String },
+    /// Extension nodes cannot be applied until an engine can validate them beforehand.
+    ExtensionNodeNotSupported { name: String },
     /// An emitted node reuses the name of an existing node of a DIFFERENT type.
     NodeTypeMismatch {
         name: String,
@@ -250,6 +252,9 @@ impl Refusal {
             Refusal::UnknownNode { wire_from, wire_to, missing } => format!(
                 "the wire {wire_from:?} -> {wire_to:?} names {missing:?}, which is not on the board \
                  and is not being created"
+            ),
+            Refusal::ExtensionNodeNotSupported { name } => format!(
+                "{name:?} is an extension node, which a board cannot create or wire yet"
             ),
             Refusal::SelfWire { node } => format!("{node:?} is wired to itself"),
             Refusal::NodeTypeMismatch { name, existing_type, emitted_type } => format!(
@@ -533,6 +538,11 @@ pub fn validate_with_harnesses(
                 reason: e.to_string(),
             });
         }
+        if node.config.node_type() == NodeType::Extension {
+            refusals.push(Refusal::ExtensionNodeNotSupported {
+                name: node.name.clone(),
+            });
+        }
         // The engine refuses a codex node outright (`reject_unsupported_harness`), so a board
         // carrying one is refused here rather than allowed to fail halfway through applying.
         if let NodeConfig::Agent(agent) = &node.config {
@@ -623,6 +633,13 @@ pub fn validate_with_harnesses(
                     continue;
                 }
             };
+        // Covers a wire from an extension node already on the board; an emitted one is refused
+        // above.
+        if from_type == NodeType::Extension && !board.nodes.iter().any(|n| n.name == wire.from) {
+            refusals.push(Refusal::ExtensionNodeNotSupported {
+                name: wire.from.clone(),
+            });
+        }
         if !wire_allowed(from_type, to_type, wire.wire_type) {
             refusals.push(Refusal::WireNotAllowed {
                 from: wire.from.clone(),
@@ -1132,6 +1149,23 @@ mod tests {
     /// tests exercise the deserialization too rather than hand-constructing types the LLM cannot.
     fn board(v: serde_json::Value) -> EmittedBoard {
         serde_json::from_value(v).expect("board parses")
+    }
+
+    #[test]
+    fn an_extension_node_is_refused_by_name() {
+        let b = board(serde_json::json!({
+            "nodes": [{"name": "looper", "type": "extension",
+                       "config": {"extension": "wheel.std", "kind": "loop", "version": 1}}]
+        }));
+
+        let refusals = validate(&b, &ExistingBoard::default(), ApplyPolicy::default()).unwrap_err();
+
+        assert_eq!(
+            refusals,
+            vec![Refusal::ExtensionNodeNotSupported {
+                name: "looper".into()
+            }]
+        );
     }
 
     fn agent(name: &str) -> serde_json::Value {
@@ -1753,7 +1787,7 @@ mod tests {
     /// ADVERSARY's ask: a divergence between this layer's pre-validation and the matrix the ENGINE
     /// enforces should be a red build, not a runtime surprise.
     ///
-    /// Exhaustive over every (from-type, to-type, wire-type) triple — 9 x 9 x 3 = 243 — asserting
+    /// Exhaustive over every (from-type, to-type, wire-type) triple — 10 x 10 x 3 = 300 — asserting
     /// that this module's verdict is exactly `check_wire`'s. Both read wheel-core today, so they
     /// cannot disagree; this test is what makes that a FACT rather than a habit. The day someone
     /// special-cases a pair here, or stops calling wheel-core, this goes red naming the triple.
@@ -1785,6 +1819,9 @@ mod tests {
                     "source": {"format": "manual", "raw": "{}", "imported_at": "2026-01-01T00:00:00Z"},
                     "base_url": "https://example.test", "operations": []
                 }),
+                NodeType::Extension => serde_json::json!({
+                    "extension": "wheel.std", "kind": "loop", "version": 1, "settings": {}
+                }),
             }
         }
 
@@ -1810,7 +1847,10 @@ mod tests {
                         to,
                         wire_type,
                     )
-                    .is_ok();
+                    .is_ok()
+                        // No kind is registered yet, so the engine refuses these beyond the matrix.
+                        && from != NodeType::Extension
+                        && to != NodeType::Extension;
 
                     assert_eq!(
                         mine,
@@ -1826,7 +1866,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(checked, 9 * 9 * 3, "the matrix stopped being exhaustive");
+        assert_eq!(checked, 10 * 10 * 3, "the matrix stopped being exhaustive");
     }
 
     #[test]
