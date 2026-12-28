@@ -326,6 +326,15 @@ in the abstract. Whoever picks this up should read tasks 1/5/8 in full (left in 
 deleted) before writing the task-9 proposal — their non-negotiable constraints and open design questions are
 still live requirements, just relocated.
 
+**Operator's instruction (2026-12-28): implement the component extensions in `wheel-std-extensions`,** not
+as new `wheel-board` node types or bespoke engine primitives elsewhere. Consistent with that crate's own
+framing ("extensions Wheel ships with" — already home to the harnesses, the supervisor, and the Workflow
+Builder per task 13's ownership audit) and with how `HarnessDriver`/ACP already live there rather than in
+`wheel-board` or `wheel-engine`. This changes the likely-owner note below: SDK, specifically for the
+`wheel-std-extensions` crate, not a cross-crate SDK/Web split by default — Web's involvement is whatever UI
+surface a `wheel-std-extensions`-hosted component needs (placement, config editors, revoke/badge UI per
+task 5's containment requirement), decided in the proposal, not assumed up front.
+
 ## 10. Close redteam finding 062 — guest tier can read full agent transcripts
 
 **Source:** SDK's 2026-12-28 audit of current main against this doc's stale §6 milestones. Finding 062
