@@ -353,6 +353,20 @@ repoint; (2) it's framed as correcting the CURRENT turn, not necessarily interru
 sdk-extensions should re-check their design against this exact wording before finishing, since it may not
 match what they proposed.
 
+**Repoint reworked against the operator's wording (2026-12-28), now correct:** repoint = the already-
+approved Phase 1 "steer" mechanism (write into the running turn) — not an interrupt, not a queued message.
+Issuer is the operator or an agent holding an oversight (`manage`) wire on the target, never inferred from
+message text. Refused outright if there's no turn in flight or the harness can't steer — no fallback.
+
+**Action item for PM, not yet done:** `docs/ARCHITECTURE.md` §3c #12 currently says context is "never
+injected mid-turn," which directly contradicts repoint's design (which explicitly injects into the running
+turn). Needs an amendment once repoint is settled — correctly flagged by sdk-extensions as PM's doc to carry,
+not theirs.
+
+**Open, unverified:** whether the real Claude/ACP adapters even support mid-turn steering at all —
+`DriverSession` has no `steer` method today. sdk-harness checking once the process situation clears. If the
+answer is no, repoint needs a redesign before it can ship. Not blocking anything right now.
+
 **Operator's loop-NodeType decision (2026-12-28):** "Option A is better for the loop node" — confirms the
 new `NodeType::Loop` + wire-kind approach over reusing `Ctx` with a loop flag (see sdk-core's tradeoff
 analysis above). Implementation can proceed on that basis. Operator also asked a real follow-up question,
