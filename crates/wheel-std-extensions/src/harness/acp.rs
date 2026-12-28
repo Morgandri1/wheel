@@ -413,4 +413,108 @@ for line in sys.stdin:
             }
         }).await.expect("failed handshake must terminate");
     }
+
+    // Records each session setup request. `argv[1]` is the log file; `argv[2]`
+    // says whether the agent advertises `sessionCapabilities.systemPrompt`.
+    const RECORDING_AGENT: &str = r#"
+import json, sys
+log, advertise = sys.argv[1], sys.argv[2] == 'advertise'
+caps = {'systemPrompt': {}, 'options': {}} if advertise else {'options': {}}
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req.get('method')
+    if method == 'initialize':
+        result = {'protocolVersion':1,'agentCapabilities':{'loadSession':True,'sessionCapabilities':caps},'authMethods':[]}
+    else:
+        with open(log, 'a') as f:
+            f.write(line)
+        result = {'sessionId':'wheel-session'}
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+"#;
+
+    /// Starts a session and returns the `(method, params)` that set it up.
+    async fn setup_request(resume: Option<&str>, advertise: bool) -> (String, serde_json::Value) {
+        let dir = std::env::temp_dir().join(format!("wheel-acp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("requests");
+        let prompt_file = dir.join("prompt");
+        std::fs::write(&prompt_file, "board preamble").unwrap();
+        let spec = SpawnSpec {
+            node_id: uuid::Uuid::new_v4(),
+            node_name: "test".into(),
+            model: Some("chosen-model".into()),
+            prompt_file,
+            mcp_config: None,
+            resume: resume.map(str::to_string),
+            config_dir: dir.clone(),
+            cwd: dir.clone(),
+        };
+        let capability = if advertise { "advertise" } else { "omit" };
+        let driver = AcpDriver::with_program(
+            AcpAdapter::Claude,
+            "python3",
+            vec![
+                "-u".into(),
+                "-c".into(),
+                RECORDING_AGENT.into(),
+                log.clone().into(),
+                capability.into(),
+            ],
+        );
+        let cmd = wheel_kernel::spawn::child_command(driver.program());
+        let mut session = driver.launch(cmd, &spec).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match session.next_event().await {
+                    DriverEvent::SessionStarted { .. } => break,
+                    DriverEvent::StderrLine(_) => {}
+                    other => panic!("unexpected startup event: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("the session must start");
+        let recorded = std::fs::read_to_string(&log).unwrap();
+        let request: serde_json::Value =
+            serde_json::from_str(recorded.lines().next().unwrap()).unwrap();
+        session.interrupt().await;
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
+        (
+            request["method"].as_str().unwrap().to_string(),
+            request["params"].clone(),
+        )
+    }
+
+    fn assert_carries_prompt_and_model(params: &serde_json::Value) {
+        assert_eq!(params["systemPrompt"]["mode"], "append");
+        assert_eq!(params["systemPrompt"]["content"][0]["text"], "board preamble");
+        assert_eq!(params["configOptions"][0]["configId"], "model");
+        assert_eq!(params["configOptions"][0]["value"], "chosen-model");
+    }
+
+    #[tokio::test]
+    async fn a_new_session_carries_the_system_prompt_and_model() {
+        let (method, params) = setup_request(None, true).await;
+        assert_eq!(method, "session/new");
+        assert_carries_prompt_and_model(&params);
+    }
+
+    // Both, never the model alone: codex-acp 2.18.0 drops the stored preamble
+    // when a load switches model without repeating the system prompt.
+    #[tokio::test]
+    #[ignore = "known bug: session/load sends neither, so a model change never applies"]
+    async fn a_resumed_session_carries_the_system_prompt_and_model() {
+        let (method, params) = setup_request(Some("wheel-session"), true).await;
+        assert_eq!(method, "session/load");
+        assert_carries_prompt_and_model(&params);
+    }
+
+    // Current behaviour, unreachable with the two pinned adapters (both
+    // advertise the capability). A configurable adapter must fail visibly.
+    #[tokio::test]
+    async fn an_adapter_without_the_capability_is_started_without_a_system_prompt() {
+        let (_, params) = setup_request(None, false).await;
+        assert!(params.get("systemPrompt").is_none());
+    }
 }
