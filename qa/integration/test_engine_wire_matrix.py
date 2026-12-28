@@ -4,12 +4,17 @@
 # Licensed under the PolyForm Noncommercial License 1.0.0.
 # See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
-"""Every one of the 243 wire-matrix cells, against the real engine — TESTPLAN WM-*.
+"""Every one of the 300 wire-matrix cells, against the real engine — TESTPLAN WM-*.
 
 The wire matrix IS the capability model: a node's wire set is its permission set. So this
 is the security test that matters most, and it is asserted exhaustively rather than by
-sampling — 9 node types x 9 x 3 wire types, each expected allow or deny exactly as
+sampling — 10 node types x 10 x 3 wire types, each expected allow or deny exactly as
 ARCHITECTURE.md §3 states.
+
+`extension` is one of the ten but is excluded from the live create-a-node-and-try-the-wire
+loop below: §3's own row says the engine refuses to create, reconfigure or wire an extension
+node at all while no kind is registered, so there is no live node of that type to test a wire
+against yet. `WM-extension-create-refused` checks that refusal directly instead.
 
 Expectations come from qa/fixtures/wire_matrix.json, which QA generates from the §3 PROSE
 (qa/tools/gen_wire_matrix.py) and never from wheel-core's export. Deriving them from the
@@ -126,11 +131,28 @@ def main():
                 ids[(t, n)] = body["id"]
         R.check("WM-setup/nodes", len(ids) == 18, "created %d of 18" % len(ids))
 
+        # No kind is registered, so §3 says the engine refuses to create an extension node at
+        # all -- checked directly, since there is no way to build a live pair of extension
+        # nodes for the cell loop below the way every other type gets one.
+        st, resp, _ = api("POST", "/v1/nodes",
+                          {"name": "extension-refused", "type": "extension",
+                           "position": {"x": 0.0, "y": 0.0},
+                           "config": {"extension": "wheel.std", "kind": "loop", "version": 1,
+                                      "settings": {}}})
+        R.check("WM-extension-create-refused", st not in (200, 201),
+                "an extension node was created with no kind registered -> %s %r" % (st, resp))
+
         allowed_ok = denied_ok = 0
         bad_allow, bad_deny = [], []
+        skipped_extension = 0
 
         for c in cells:
             frm, to, wt, expect = c["from"], c["to"], c["type"], c["expect"]
+            if frm == "extension" or to == "extension":
+                # Covered by WM-extension-create-refused above, not here: there is no live
+                # extension node to address either side of this wire with.
+                skipped_extension += 1
+                continue
             body = {"from": ids[(frm, 1)], "to": ids[(to, 2)], "type": wt}
             st, resp, _ = api("POST", "/v1/wires", body)
             created = st in (200, 201, 204)
@@ -151,9 +173,12 @@ def main():
                 "%d contract-allowed wire(s) refused: %s" % (len(bad_allow), "; ".join(bad_allow[:5])))
         R.check("WM-create-deny", not bad_deny,
                 "%d contract-denied wire(s) CREATED (S1): %s" % (len(bad_deny), "; ".join(bad_deny[:5])))
-        print("  ...   %d/%d allowed cells accepted, %d/%d denied cells refused"
-              % (allowed_ok, sum(1 for c in cells if c["expect"] == "allow"),
-                 denied_ok, sum(1 for c in cells if c["expect"] == "deny")))
+        tested = [c for c in cells if c["from"] != "extension" and c["to"] != "extension"]
+        print("  ...   %d/%d allowed cells accepted, %d/%d denied cells refused "
+              "(%d extension cell(s) skipped, covered by WM-extension-create-refused)"
+              % (allowed_ok, sum(1 for c in tested if c["expect"] == "allow"),
+                 denied_ok, sum(1 for c in tested if c["expect"] == "deny"),
+                 skipped_extension))
 
         # A node wired to ITSELF is denied for every type, including the pairs the matrix
         # allows between two distinct nodes.
