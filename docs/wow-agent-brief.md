@@ -362,6 +362,26 @@ new node types, rather than all node types living in `wheel-board`? If extension
 Option A might not even need framing as an exception to "implement in extensions." Needs sdk-core's answer
 before implementation starts, since it could change where `NodeType::Loop` actually lives.
 
+**sdk-core's answer (2026-12-28): not today, for real structural reasons** — `NodeType`/`NodeConfig` are
+closed enums in `wheel-board` with a static wire-allowed table and static schema export; `wheel-api`/
+`wheel-cli` depend on `wheel-board`, not `wheel-std-extensions`, and validate boards, so a type defined only
+in an extension would be invisible to them; unknown DB rows get silently skipped from the board today.
+**It's buildable, though:** one new generic core node type in `wheel-board` — `{extension id, kind, config
+JSON}` — where the engine registers each kind's schema/validator/allowed-wires and advertises them to
+API/Web; unknown kinds load inert for forward-compat; extension wires restricted to a safe set (no new
+vault/data access); compiled-in extensions only, not dynamic/arbitrary code. Loop still needs an engine
+turn-completion hook + persisted state regardless of which path wins.
+
+**This is bigger than loop alone** — a reusable mechanism future extensions could use, not a one-off.
+sdk-core's recommendation (SDK agrees): since the operator's own question implies wanting this capability
+generally, write it as its own short proposal with loop as the first user, before any loop-specific code
+lands — avoids migrating stored "loop" rows later if the generic mechanism arrives after a bespoke
+`NodeType::Loop` already shipped. Fallback if loop needs to ship sooner: `NodeType::Loop` now, with that
+future migration accepted as known debt. **Operator's call, relayed and awaiting answer:** generic
+extension-node mechanism first (cleaner, slower, benefits future extensions) vs. `NodeType::Loop` now with
+accepted migration debt later. sdk-extensions is holding the node-type-specific implementation piece until
+this is answered, proceeding on the repoint rework and everything else in parallel.
+
 **Operator's instruction (2026-12-28): implement the component extensions in `wheel-std-extensions`,** not
 as new `wheel-board` node types or bespoke engine primitives elsewhere. Consistent with that crate's own
 framing ("extensions Wheel ships with" — already home to the harnesses, the supervisor, and the Workflow
