@@ -807,8 +807,31 @@ rather than silently accepting a cap it can't enforce.
    limit" gets wrongly requeued as `Limited`. Which of these actually bites depends on how the real adapter
    reports a closed window — needs a captured real response, not a fake adapter, to call confirmed either way.
 
+**Confirmed against real adapters, with live failing tests (2026-12-28) — bigger shape than first thought:**
+
+- **Cost:** confirmed broken for both adapters, but asymmetrically fixable. `claude-agent-acp` DOES send
+  cumulative cost (`usage_update.cost`, measured 0.5 then 1.5 USD in a real test) — Wheel's driver just drops
+  it (`cost_usd=None` every turn), so Claude's `max_usd` is fixable by reading data that already exists.
+  **`codex-acp` sends token counts, no cost at all** — `max_usd` structurally cannot work for codex agents
+  even after the harness fix, because the adapter never reports cost. Not a bug to patch; a lasting adapter
+  capability gap. Real options for codex: refuse `max_usd` at config time, or estimate from tokens (lossy,
+  its own design question) — operator should know this is permanent, not something closed once sdk-harness's
+  fix lands.
+- **Rate limit:** partially broken, not fully silent (sdk-harness corrected their own earlier overstatement
+  after testing). `RateLimited` is never emitted, but the supervisor's text-matching fallback does catch some
+  cases. Claude's real 429 (through the real driver) is classified `TaskError`, not `Limited` — confirmed
+  missed today. Codex's `-32003` limit error does match the fallback (tested via probe) but carries no
+  parseable reset time, so even when caught it falls to the generic 15m-doubling-to-5h backoff instead of the
+  adapter's real window. Claude's subscription-limit wording untested. 2 new ignored tests fail when run
+  against the real driver, confirming the gap directly — not reading-only this time.
+- **Fix greenlit (2026-12-28):** sdk-harness proceeding now (severity justifies starting before full
+  confirmation of every sub-case) — read `usage_update.cost` for Claude, emit `RateLimited` from codex's
+  `-32003`/`errorKind`. PM asked them to prioritize fake-agent-test-driven implementation over further live-
+  adapter spawning until the tini hotfix (see infra note) deploys, since process count is still near the
+  limit.
+
 **Likely owner:** sdk-runtime (supervisor-side fix + the short-term guardrail), sdk-harness (ACP driver
-signal path, items 2/3's real-adapter data), reporting through SDK.
+signal path, the cost/rate-limit fix itself), reporting through SDK.
 
 ## 20. Harness switch (claude↔codex) on an existing agent doesn't restart the child — third instance of a bug class
 
