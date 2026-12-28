@@ -2176,7 +2176,7 @@ impl Supervisor {
     /// because a slot left occupied makes every later `start` a silent no-op
     /// and lets `pump_queue` write into a stdin nothing is reading.
     async fn reap(
-        &self,
+        self: &Arc<Self>,
         agent: Uuid,
         slot: Arc<AsyncMutex<Option<Running>>>,
         run_id: Uuid,
@@ -2210,6 +2210,13 @@ impl Supervisor {
         );
 
         let initialised = startup_failure.is_none();
+        // The drivers give every exit before initialisation one of these two diagnoses.
+        let never_started = match &startup_failure {
+            Some(StartupFailure::NeedsAuth) => true,
+            Some(StartupFailure::Misconfigured(why)) => !why.trim().is_empty(),
+            None => false,
+        };
+        let mut to_notify = Vec::new();
         let (status, detail) = match startup_failure {
             None => (AgentStatus::Stopped, None),
             Some(StartupFailure::NeedsAuth) => (
@@ -2246,14 +2253,26 @@ impl Supervisor {
                     publish_message(&self.events, &conn, mid);
                 }
             } else {
-                let n = messages::requeue_all_undelivered(
-                    &conn,
-                    agent,
-                    "the harness exited before this message could be processed",
-                )
-                .unwrap_or(0);
-                if n > 0 {
-                    tracing::info!(agent = %agent, requeued = n, in_flight = ?in_flight, "returned in-flight messages to the queue");
+                let reason = "the harness exited before this message could be processed";
+                // Only a crash counts against a message. A harness that could not start is the
+                // operator's to fix, and the message waits however many starts that takes.
+                if never_started {
+                    if let Err(e) = messages::requeue_all_undelivered(&conn, agent, reason) {
+                        tracing::warn!(agent = %agent, error = %e, "could not requeue");
+                    }
+                } else {
+                    match messages::requeue_after_crash(&conn, agent, reason) {
+                        Ok(outcome) => {
+                            if outcome.requeued > 0 {
+                                tracing::info!(agent = %agent, requeued = outcome.requeued, in_flight = ?in_flight, "returned in-flight messages to the queue");
+                            }
+                            for mid in outcome.exhausted {
+                                publish_message(&self.events, &conn, mid);
+                                to_notify.extend(notify_sender(&conn, &self.events, mid));
+                            }
+                        }
+                        Err(e) => tracing::warn!(agent = %agent, error = %e, "could not requeue"),
+                    }
                 }
             }
             // A token outliving its process is a credential with no owner.
@@ -2287,6 +2306,9 @@ impl Supervisor {
                 set_status_db(&conn, agent, status, detail);
             }
             publish_state(&self.events, &conn, agent);
+        }
+        for sender in to_notify {
+            self.deliver_soon(sender);
         }
     }
 
@@ -6480,6 +6502,96 @@ done
             )
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn count_where(sup: &Supervisor, sql: &str, id: Uuid) -> i64 {
+        let conn = sup.db.lock().unwrap();
+        conn.query_row(sql, rusqlite::params![id.to_string()], |r| r.get(0))
+            .unwrap()
+    }
+
+    async fn run_until_it_dies(sup: &Arc<Supervisor>, id: Uuid, dir: &std::path::Path, run: usize) {
+        sup.start(id).await.unwrap();
+        sup.deliver(id).await.unwrap();
+        until("the child to die and be reaped", || {
+            runs(dir) == run
+                && !matches!(status_of(sup, id), AgentStatus::Starting)
+                && count_where(
+                    sup,
+                    "SELECT count(*) FROM messages WHERE to_id = ?1 AND state = 'delivered'",
+                    id,
+                ) == 0
+        })
+        .await;
+    }
+
+    /// A turn that kills its harness would otherwise run again at every start, for ever.
+    #[tokio::test]
+    async fn a_message_that_keeps_crashing_its_harness_is_given_up_and_its_sender_told() {
+        let (sup, id, dir) = shim_supervisor(
+            "crash-loop",
+            r#"#!/bin/sh
+echo run >> "$(dirname "$0")/runs"
+echo '{"type":"system","subtype":"init","session_id":"s1"}'
+IFS= read -r line
+exit 1
+"#,
+        );
+        enqueue_from_agent(&sup, "asker", id, "boom");
+        let mid: Uuid = {
+            let conn = sup.db.lock().unwrap();
+            let mid: String = conn
+                .query_row("SELECT id FROM messages", [], |r| r.get(0))
+                .unwrap();
+            let mid = mid.parse().unwrap();
+            messages::request_notification(&conn, mid).unwrap();
+            mid
+        };
+
+        for run in 1..=3 {
+            run_until_it_dies(&sup, id, &dir, run).await;
+        }
+
+        assert_eq!(state_and_error(&sup, mid).0, MessageState::Consumed);
+        assert_eq!(
+            count_where(&sup, "SELECT count(*) FROM messages WHERE to_id <> ?1", id),
+            1,
+            "the sender asked to be told"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A harness that cannot start for want of credentials or a working config says nothing
+    /// about the message, however often it is tried.
+    #[tokio::test]
+    async fn a_harness_that_cannot_start_does_not_count_against_the_message() {
+        for (name, complaint) in [
+            ("crash-auth", "Not logged in · Please run /login"),
+            ("crash-config", "unknown model"),
+        ] {
+            let script = format!(
+                "#!/bin/sh\necho run >> \"$(dirname \"$0\")/runs\"\nIFS= read -r line\n\
+                 echo '{complaint}' >&2\nexit 1\n"
+            );
+            let (sup, id, dir) = shim_supervisor(name, &script);
+            let mid = send_user(&sup, id, "wait for me");
+
+            for run in 1..=3 {
+                run_until_it_dies(&sup, id, &dir, run).await;
+            }
+
+            assert_eq!(state_and_error(&sup, mid).0, MessageState::Queued, "{name}");
+            assert_eq!(
+                count_where(
+                    &sup,
+                    "SELECT crash_requeues FROM messages WHERE to_id = ?1",
+                    id
+                ),
+                0,
+                "{name}"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     #[tokio::test]
