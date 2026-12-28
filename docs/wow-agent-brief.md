@@ -441,6 +441,13 @@ MCP/CLI node-creation path). Four notes to fold in during/before phase 1, none b
 
 Proposal cleared to proceed; these four fold into implementation, not a revision cycle.
 
+**Extension-nodes step 1 landed (2026-12-28):** the generic mechanism's first piece — `NodeType::Extension`
+plus fail-closed arms across engine/kernel/api, and the `extension → agent` (send) wire cell — is
+independently verified and on `sdk/dev-reconciled`, tip `c2affb1`. `ARCHITECTURE.md` §3 has the new wire-table
+row (PM, `6411702`). Remaining before extension-nodes is fully through: web's schema/type-gen pull (in
+progress) and QA's `wire_matrix_conformance` fixture regen (requested). Once those land, loop (this task's
+underpinning) is ready to build on top of the generic mechanism.
+
 ## 10. Close redteam finding 062 — guest tier can read full agent transcripts — **CLOSED, merged to main**
 
 **Source:** SDK's 2026-12-28 audit of current main against this doc's stale §6 milestones. Finding 062
