@@ -25,7 +25,13 @@ import { Palette } from "@/components/board/palette";
 import { WirePopover } from "@/components/board/wire-popover";
 import { CommandPalette } from "@/components/board/command-palette";
 import { NODE_META } from "@/lib/node-meta";
-import { canConnect, explainDenial, isInjection } from "@/lib/wire-matrix";
+import {
+  canConnect,
+  connectionRefusal,
+  isInjection,
+  wireTypesFrom,
+  type RegisteredKinds,
+} from "@/lib/wire-matrix";
 import { clampPosition, suggestName } from "@/lib/validate";
 import { dropOverride, settleOverrides, storedPosition } from "@/lib/drag-overrides";
 import { newNodeInput } from "@/lib/node-defaults";
@@ -41,9 +47,13 @@ interface CanvasProps {
   nodes: WheelNode[];
   api: EngineApi;
   onChanged: () => void;
+  /** `EngineInfo.node_kinds`. Empty until engine info loads, so extension wiring fails closed. */
+  nodeKinds?: RegisteredKinds;
 }
 
-function CanvasInner({ nodes, api, onChanged }: CanvasProps) {
+const NO_KINDS: RegisteredKinds = [];
+
+function CanvasInner({ nodes, api, onChanged, nodeKinds = NO_KINDS }: CanvasProps) {
   const { screenToFlowPosition, getViewport, setCenter } = useReactFlow();
   const wrapper = useRef<HTMLDivElement>(null);
   const select = useBoardStore((s) => s.select);
@@ -176,9 +186,9 @@ function CanvasInner({ nodes, api, onChanged }: CanvasProps) {
       const from = byId.get(c.source as string);
       const to = byId.get(c.target as string);
       if (!from || !to || from.id === to.id) return false;
-      return canConnect(from.type, to.type);
+      return canConnect(from, to.type, nodeKinds);
     },
-    [byId],
+    [byId, nodeKinds],
   );
 
   const onConnect = useCallback(
@@ -190,8 +200,9 @@ function CanvasInner({ nodes, api, onChanged }: CanvasProps) {
         toast("A node can't wire to itself.", "error");
         return;
       }
-      if (!canConnect(from.type, to.type)) {
-        toast(explainDenial(from.name, from.type, to.name, to.type), "error");
+      const refusal = connectionRefusal(from, to, nodeKinds);
+      if (refusal) {
+        toast(refusal, "error");
         return;
       }
       const rect = wrapper.current?.getBoundingClientRect();
@@ -204,7 +215,7 @@ function CanvasInner({ nodes, api, onChanged }: CanvasProps) {
         at: { x: (rect?.left ?? 0) + 260, y: (rect?.top ?? 0) + 120 },
       });
     },
-    [byId, setPendingWire],
+    [byId, nodeKinds, setPendingWire],
   );
 
   const commitWire = useCallback(
@@ -380,6 +391,11 @@ function CanvasInner({ nodes, api, onChanged }: CanvasProps) {
         {pendingWire ? (
           <WirePopover
             pending={pendingWire}
+            options={wireTypesFrom(
+              byId.get(pendingWire.from) ?? pendingWire.fromType,
+              pendingWire.toType,
+              nodeKinds,
+            )}
             error={wireError}
             onPick={commitWire}
             onCancel={() => {

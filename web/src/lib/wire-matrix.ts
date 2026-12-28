@@ -13,7 +13,7 @@
  *
  * Source of truth: docs/ARCHITECTURE.md §3. Keep in lockstep.
  */
-import type { NodeType, WireType } from "@/lib/schema";
+import type { NodeKindSpec, NodeType, WireType } from "@/lib/schema";
 
 export interface WireRule {
   from: NodeType;
@@ -295,17 +295,17 @@ export const WIRE_MATRIX: readonly WireRule[] = [
   },
 
   // ── extension ─────────────────────────────────────────────────────────────
-  // The only cell in or out of an extension node (wheel-board's wire.rs). Not user-wireable —
-  // extension nodes are never placed through the palette, only emitted by a registered kind — but
-  // the matrix still needs the cell so the conformance test against docs/schema/wire-matrix.json
-  // has something to agree with, and so this node type never silently reads as "cannot wire
-  // anything at all" if a future UI ever needs to describe it.
+  // The only cell in or out of an extension node (wheel-board's wire.rs). Only a USER creates,
+  // configures or wires an extension node, and only once its kind is registered; no node token
+  // can (docs/proposals/extension-nodes.md §4). In step 1 no kind is registered, so the engine
+  // refuses every such wire — `canConnect` below refuses it at the drag for the same reason, by
+  // checking the source node's kind against `EngineInfo.node_kinds`.
   {
     from: "extension",
     to: "agent",
     type: "send",
     label: "Send messages",
-    outgoing: "its registered kind can prompt this agent",
+    outgoing: "you can prompt it",
     incoming: "an extension node can prompt you",
     commands: ["(delivered the same way any send wire is — no CLI surface of its own)"],
   },
@@ -350,14 +350,104 @@ export function wireRule(
   return RULES_BY_KEY.get(key(from, to, type));
 }
 
-/** True if any wire at all may leave `from` for `to` — used to grey dead handles. */
-export function canConnect(from: NodeType, to: NodeType): boolean {
-  return allowedWireTypes(from, to).length > 0;
+/** The kinds a running engine says it can run (`EngineInfo.node_kinds`), as far as wiring cares. */
+export type RegisteredKinds = readonly Pick<NodeKindSpec, "extension" | "kind" | "wires">[];
+
+/**
+ * The source end of a wire. A bare type is enough for every node type but one: whether an
+ * extension node may wire depends on its kind, which lives in its config.
+ */
+export type WireSource = NodeType | { type: NodeType; config?: unknown };
+
+const sourceType = (s: WireSource): NodeType => (typeof s === "string" ? s : s.type);
+
+function extensionKind(s: WireSource): { extension: string; kind: string } | null {
+  if (typeof s === "string") return null;
+  const c = s.config as { extension?: unknown; kind?: unknown } | undefined;
+  return typeof c?.extension === "string" && typeof c.kind === "string"
+    ? { extension: c.extension, kind: c.kind }
+    : null;
 }
 
-/** True if this type may originate any wire — ctx/table/vault/chest/mcp mostly cannot. */
-export function hasOutgoingWires(from: NodeType): boolean {
-  return WIRE_MATRIX.some((r) => r.from === from);
+/**
+ * The kernel refuses any wire from an extension node whose kind the engine has not registered
+ * (`UnregisteredKind`) — in step 1, every one of them. Mirroring that here keeps the board from
+ * offering a wire that can only come back as a 400. Fails closed: a bare `"extension"` type, a
+ * config with no kind, or engine info that hasn't loaded all read as unregistered.
+ */
+export function sourceMayWire(source: WireSource, kinds: RegisteredKinds = []): boolean {
+  if (sourceType(source) !== "extension") return true;
+  return registeredKind(source, kinds) !== null;
+}
+
+function registeredKind(source: WireSource, kinds: RegisteredKinds) {
+  const k = extensionKind(source);
+  if (!k) return null;
+  return kinds.find((r) => r.extension === k.extension && r.kind === k.kind) ?? null;
+}
+
+/**
+ * The wire types legal from this source to `to`. For every node type that is the matrix's
+ * answer. An extension node is narrower: its kind must be registered, and the engine refuses any
+ * cell the kind doesn't declare in `NodeKindSpec.wires` (docs/proposals/extension-nodes.md §4),
+ * so only matrix cells the kind lists survive.
+ */
+export function wireTypesFrom(
+  from: WireSource,
+  to: NodeType,
+  kinds: RegisteredKinds = [],
+): WireType[] {
+  const types = allowedWireTypes(sourceType(from), to);
+  if (sourceType(from) !== "extension") return types;
+  const declared = registeredKind(from, kinds)?.wires ?? [];
+  return types.filter((t) => declared.some((w) => w.to === to && w.type === t));
+}
+
+/** True if any wire at all may leave `from` for `to` — used to refuse a drag before it lands. */
+export function canConnect(from: WireSource, to: NodeType, kinds: RegisteredKinds = []): boolean {
+  return wireTypesFrom(from, to, kinds).length > 0;
+}
+
+/** True if this source may originate any wire — ctx/table/vault/chest/mcp mostly cannot. */
+export function hasOutgoingWires(from: WireSource, kinds: RegisteredKinds = []): boolean {
+  return WIRE_MATRIX.some(
+    (r) => r.from === sourceType(from) && wireTypesFrom(from, r.to, kinds).includes(r.type),
+  );
+}
+
+/**
+ * Why a source node may not wire at all, or null if it may. Separate from `explainDenial`, which
+ * is about the pair: this refusal holds whatever the drag lands on.
+ */
+export function explainSourceRefusal(
+  source: { name: string; type: NodeType; config?: unknown },
+  kinds: RegisteredKinds = [],
+): string | null {
+  if (sourceMayWire(source, kinds)) return null;
+  const k = extensionKind(source);
+  const which = k ? ` (${k.extension}/${k.kind})` : "";
+  return `${source.name} is an extension node whose kind${which} this engine has not registered, so it can't be wired yet.`;
+}
+
+/**
+ * Why a drag from `from` to `to` is refused, or null if it may proceed to the wire-type choice.
+ * The canvas opens that choice — and so offers any wire type at all — only when this is null.
+ */
+export function connectionRefusal(
+  from: { name: string; type: NodeType; config?: unknown },
+  to: { name: string; type: NodeType },
+  kinds: RegisteredKinds = [],
+): string | null {
+  const sourceRefusal = explainSourceRefusal(from, kinds);
+  if (sourceRefusal) return sourceRefusal;
+  if (canConnect(from, to.type, kinds)) return null;
+  // The matrix allows the pair but the kind doesn't declare it: say that, rather than
+  // explainDenial's "supports send", which would read as if the drag should have worked.
+  const k = extensionKind(from);
+  if (k && allowedWireTypes(from.type, to.type).length > 0) {
+    return `${from.name}'s kind (${k.extension}/${k.kind}) doesn't declare a wire to a ${to.type}, so it can't wire ${to.name}.`;
+  }
+  return explainDenial(from.name, from.type, to.name, to.type);
 }
 
 export function hasIncomingWires(to: NodeType): boolean {
