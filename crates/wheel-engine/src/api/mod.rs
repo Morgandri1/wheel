@@ -1057,3 +1057,6 @@ mod tests {
         assert!(crate::supervisor::BAD_VAULT_KEY.contains("base64"));
     }
 }
+
+#[cfg(test)]
+mod cli_contract_tests;

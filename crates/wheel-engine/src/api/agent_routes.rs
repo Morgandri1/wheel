@@ -1733,6 +1733,155 @@ mod tests {
         std::fs::remove_dir_all(state.cfg.creds_dir().join(agent.to_string())).unwrap();
     }
 
+    #[tokio::test]
+    async fn durable_setup_tokens_and_api_keys_can_be_saved_to_a_wired_vault() {
+        for (field, token, kind, exported) in [
+            (
+                "setup_token",
+                "sk-ant-oat01-durable-test",
+                "oauth_token",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+            ),
+            (
+                "api_key",
+                "sk-ant-api03-provider-test",
+                "api_key",
+                "ANTHROPIC_API_KEY",
+            ),
+        ] {
+            let rig = Signin::new(
+                "durable-vault",
+                crate::config::HarnessAuthPolicy::OauthToken,
+            );
+            let mut body = serde_json::json!({"save_to_vault":"anthropic", "vault_key":exported});
+            body[field] = serde_json::json!(token);
+            let response = rig.complete(body).await.unwrap();
+            assert_eq!(response["authenticated"], true);
+            assert_eq!(response["mode"], kind);
+            assert_eq!(response["vault"]["stored"], true);
+            assert_eq!(response["vault"]["key"], exported);
+            assert!(!response.to_string().contains(token));
+            let conn = rig.state.db.lock().unwrap();
+            assert_eq!(
+                crate::vault::get(
+                    &conn,
+                    rig.state.supervisor.vault_key().unwrap(),
+                    rig.vault,
+                    exported
+                )
+                .unwrap()
+                .as_deref(),
+                Some(token)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_import_rejects_wrong_vaults_and_wrong_credential_fields() {
+        let rig = Signin::new(
+            "credential-refusals",
+            crate::config::HarnessAuthPolicy::OauthToken,
+        );
+        for body in [
+            serde_json::json!({"setup_token":"sk-ant-api03-wrong-kind"}),
+            serde_json::json!({"setup_token":"sk-ant-oat01-test", "save_to_vault":"missing"}),
+            serde_json::json!({"api_key":"provider-key", "save_to_vault":"worker"}),
+            serde_json::json!({"api_key":"provider-key", "save_to_vault":"anthropic", "vault_key":"UNRELATED_KEY"}),
+        ] {
+            assert!(rig.complete(body).await.is_err());
+        }
+        board::remove_wire(
+            &rig.state.db.lock().unwrap(),
+            rig.agent,
+            rig.vault,
+            WireType::Read,
+        )
+        .unwrap();
+        let error = rig
+            .complete(serde_json::json!({"api_key":"provider-key", "save_to_vault":"anthropic"}))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:?}").contains("wire_denied"));
+        let conn = rig.state.db.lock().unwrap();
+        assert!(crate::vault::list_keys(&conn, rig.vault)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn sharing_an_expiring_bare_token_requires_an_explicit_override() {
+        let rig = Signin::new(
+            "shared-expiry",
+            crate::config::HarnessAuthPolicy::OauthToken,
+        );
+        {
+            let conn = rig.state.db.lock().unwrap();
+            let peer = mk(&conn, "peer", NodeConfig::Agent(AgentConfig::default()));
+            board::add_wire(&conn, peer, rig.vault, WireType::Read, None).unwrap();
+        }
+        let found = crate::auth::StoredOauth {
+            token: "sk-ant-oat01-short-session".into(),
+            expires_at: Some(4_102_444_800_000),
+            durable: false,
+        };
+        let rejected = save_credential_to_vault(
+            &rig.state,
+            rig.agent,
+            wheel_board::Harness::Claude,
+            "anthropic",
+            &found,
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(format!("{rejected:?}").contains("shared_expiry"));
+        assert!(
+            crate::vault::list_keys(&rig.state.db.lock().unwrap(), rig.vault)
+                .unwrap()
+                .is_empty()
+        );
+        let accepted = save_credential_to_vault(
+            &rig.state,
+            rig.agent,
+            wheel_board::Harness::Claude,
+            "anthropic",
+            &found,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(accepted["shared_with"], serde_json::json!(["peer"]));
+        assert!(accepted["warning"]
+            .as_str()
+            .unwrap()
+            .contains("session credential"));
+        assert!(accepted["expires_at"].is_string());
+    }
+
+    #[tokio::test]
+    async fn codex_refuses_claude_setup_tokens_and_the_claude_browser_flow() {
+        let rig = Signin::new(
+            "codex-wrong-flow",
+            crate::config::HarnessAuthPolicy::OauthToken,
+        );
+        {
+            let conn = rig.state.db.lock().unwrap();
+            let mut node = board::get(&conn, rig.agent).unwrap().unwrap();
+            node.config = NodeConfig::Agent(AgentConfig {
+                harness: wheel_board::Harness::Codex,
+                ..AgentConfig::default()
+            });
+            board::update(&conn, &node).unwrap();
+        }
+        let error = rig.begin().await.unwrap_err();
+        assert!(format!("{error:?}").contains("auth.json"));
+        let error = rig
+            .complete(serde_json::json!({"setup_token":"sk-ant-oat01-test"}))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:?}").contains("claude credential"));
+    }
+
     // --- the headless sign-in, end to end (docs/proposals/harness-oauth-refresh.md) -----
 
     const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../qa/harness/fake-claude");

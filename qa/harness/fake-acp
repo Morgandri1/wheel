@@ -37,6 +37,7 @@ for line in sys.stdin:
             "loadSession": True, "sessionCapabilities": {"systemPrompt": {}, "options": {}}
         }, "authMethods": []})
     elif method in ("session/new", "session/load"):
+        fake.env_dump({"resume": params.get("sessionId")})
         if fake.auth_state() == "needs_auth":
             send({"jsonrpc": "2.0", "id": request["id"], "error": {
                 "code": -32000, "message": "authentication required"}})
@@ -46,7 +47,7 @@ for line in sys.stdin:
     elif method == "session/prompt":
         turn += 1
         text = "\n".join(block.get("text", "") for block in params["prompt"])
-        fake._record(text)
+        fake._record(line)
 
         def emit(event):
             if event.get("session_id", session) != session:

@@ -239,6 +239,38 @@ fn fixture(mode: Mode) -> Fixture {
     }
 }
 
+#[test]
+fn an_operator_request_replaces_an_agent_request_and_resets_the_breaker() {
+    let f = fixture(Mode::Prompt);
+    f.updater
+        .store
+        .update(|s| {
+            s.request = Some(Request {
+                by: agent(),
+                at: 10,
+            });
+            s.breaker_reset = None;
+        })
+        .unwrap();
+    state::write_operator_request(&f.dir.join("update")).unwrap();
+    f.updater.take_operator_request();
+    let (request, reset) = f
+        .updater
+        .store
+        .read(|s| (s.request.clone().unwrap(), s.breaker_reset));
+    assert!(matches!(request.by, Requester::Operator));
+    assert_eq!(reset, Some(request.at));
+    f.updater.take_operator_request();
+    assert_eq!(
+        f.updater.store.read(|s| s.request.as_ref().unwrap().at),
+        request.at
+    );
+    assert!(
+        f.driver.did().is_empty(),
+        "recording intent must not deploy"
+    );
+}
+
 fn agent() -> Requester {
     Requester::Agent {
         project: Uuid::nil(),
