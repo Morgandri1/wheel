@@ -1168,6 +1168,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_wire_from_an_extension_node_already_on_the_board_is_refused() {
+        let (_, mut existing) = existing_agent(serde_json::json!({}));
+        existing.nodes.insert(
+            "looper".into(),
+            ExistingNode::new(Uuid::new_v4(), NodeType::Extension),
+        );
+        let b = board(serde_json::json!({
+            "wires": [{"from": "looper", "to": "researcher", "type": "send"}]
+        }));
+
+        let refusals = validate(&b, &existing, ApplyPolicy::default()).unwrap_err();
+
+        assert_eq!(
+            refusals,
+            vec![Refusal::ExtensionNodeNotSupported {
+                name: "looper".into()
+            }]
+        );
+    }
+
     fn agent(name: &str) -> serde_json::Value {
         serde_json::json!({"name": name, "type": "agent",
             "config": {"harness": "claude", "system_prompt": "hi"}})

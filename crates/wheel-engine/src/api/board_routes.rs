@@ -1257,7 +1257,10 @@ mod extension_route_tests {
             position: Default::default(),
         };
 
-        assert!(create_node(State(state.clone()), Json(body)).await.is_err());
+        let refused = create_node(State(state.clone()), Json(body))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.0, StatusCode::BAD_REQUEST);
         let conn = state.db.lock().unwrap();
         assert!(board::list(&conn).unwrap().is_empty());
     }
@@ -1278,8 +1281,10 @@ mod extension_route_tests {
             position: None,
             config: Some(json!({"settings": {"prompt": "new"}})),
         };
-        let refused = patch_node(State(state.clone()), Path(node.id), Json(reconfigure)).await;
-        assert!(refused.is_err());
+        let refused = patch_node(State(state.clone()), Path(node.id), Json(reconfigure))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.0, StatusCode::BAD_REQUEST);
 
         let rename = PatchNode {
             name: Some("renamed".parse().unwrap()),
