@@ -421,8 +421,13 @@ since). Then diffed `sdk/external-auth-rebased` (onto main) against `dev`'s curr
 files — also byte-identical, modulo the `wheel_core`→`wheel_board` rename `dev` never received. So the
 rebase and dev's already-reviewed content converge on the same code by two independent paths; task 11 isn't
 moot, it's doubly confirmed. Useful side effect for task 14: this rebased branch effectively doubles as the
-dev→main promotion for this one feature specifically, which may simplify things if Morgan wants to
-reconcile branch-by-branch rather than all at once.
+dev→main promotion for this one feature specifically.
+
+**Merged into task 14's review (2026-12-28):** `212ec18` is literally one of the 11 dev-only commits SDK's
+reconciling into `sdk/dev-reconciled` for task 14, confirmed byte-identical to `sdk/external-auth-rebased`.
+So this is no longer a separate adversary review from task 14's — reviewing the reconciliation covers this
+automatically. SDK is running a fresh mutation-test pass (`qa/tools/mutation_external_auth.py`, 9 mutants,
+in a separate worktree so it doesn't disturb the reconciliation work) regardless, numbers to follow.
 
 ## 12. Adversarial review of the ACP/Codex harness (hardening pass)
 
