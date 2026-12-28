@@ -1046,9 +1046,10 @@ coverage on `ApiKeyOnly` deployments** — a genuine detection-delay hole in a s
 
 **Likely owner:** sdk-runtime.
 
-**Follow-up PR pending (2026-12-28):** `777f030..91e2186` (5 commits: task 21's reap-side wiring, `StopReason`,
-this task) is adversary-cleared, waiting on QA's build confirmation before PM opens a second PR (PR #174
-stays frozen at `777f030` for the operator to merge independently — this range wasn't folded in since it
-hadn't been reviewed yet when #174 opened).
+**Follow-up PR opened (2026-12-28): [PR #175](https://github.com/Morgandri1/wheel/pull/175).** QA's fresh
+build confirmed (`wheel-engine` 365/365, `wheel-std-extensions` 258/258, zero failures, all 4 new tests
+individually confirmed, full diff read for unmigrated `stop()` call sites) — both gates satisfied. Stacked on
+top of #174's branch (same source, `sdk/dev-reconciled`, further along) rather than based on `main` directly,
+since #174 hasn't merged yet; merge #174 first, or retarget #175's base to `main` once it has.
 
 <!-- Further tasks appended as the operator provides them. -->
