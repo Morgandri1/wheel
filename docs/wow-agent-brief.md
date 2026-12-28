@@ -326,6 +326,17 @@ other resources not cleaned up on stop/park/crash) and supply-chain scrutiny of 
 adapter (`@agentclientprotocol/codex-acp@2.18.0`) since it's spawned through the existing
 `supervisor::child_command` chokepoint but is still new, third-party, executable code.
 
+**Status (2026-12-28): DONE, clean.** Adversary traced `interrupt()`'s three call paths (explicit stop,
+commands-channel close on park, `next_event()`'s own protocol-`Failed` handling) plus `AcpSession::Drop`'s
+unconditional process-group kill as a last-resort net, and found the 13bbe8a fix generalizes rather than
+being a one-off patch — no second leak found (scope caveat: read the lifecycle-relevant sections of a
+6700-line supervisor file and an 800-line session file in full, not every line, so reporting "didn't find a
+second instance" rather than "confirmed none exists"). Supply chain: the adapter is exactly version-pinned
+and isolated correctly (own `CODEX_HOME` via the standard env-allowlist path). Two non-blocking observations
+for whoever revisits the npm-install pattern generally (not specific to this PR): no `--ignore-scripts` on
+any of the toolchain installs, and pinning the top-level package doesn't pin its transitive deps absent a
+lockfile. Nothing to block on.
+
 **Likely owner:** ADVERSARY.
 
 ## 13. Reconcile `docs/ARCHITECTURE.md` §0 and §6 against current main
