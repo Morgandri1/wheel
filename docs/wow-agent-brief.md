@@ -290,6 +290,15 @@ incomplete, not just undocumented.
 **Goal:** close the finding — scope guest transcript reads the same way `on_behalf_of` masking already works
 for guests elsewhere in the tiers system (PR #70 and its 09-18 follow-up are the reference implementation).
 
+**Status (2026-12-28): DONE, pending formal finding close-out.** API investigated and found the premise
+above was slightly off — the engine-side fix was already shipped in Sept (docs/PROTOCOL.md's finding-062
+section: 403 on `?stream=transcript` for guests, transcript rows omitted, other principals' bodies
+placeholder'd). What was actually missing: `policy.rs` had no reference to the finding, and there was no
+wheel-api test proving the actor-header + query-string mechanism survives the real authenticated proxy for
+this route. API closed both gaps (commit 22d6798, branch `api/finding-062-policy-doc-and-test`, held locally
+pending the token, gate green). Formal close-out of the finding file itself routed to adversary, since API
+doesn't own `redteam/`.
+
 **Likely owner:** API (owns membership/tiers per the ownership table).
 
 ## 11. Rebase `sdk/external-auth` onto the post-ACP crate graph, close issue #132
