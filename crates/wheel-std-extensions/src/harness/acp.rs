@@ -384,6 +384,10 @@ for line in sys.stdin:
                 }
                 assert!(stderr);
                 session.interrupt().await;
+                let exit = tokio::time::timeout(Duration::from_secs(1), session.next_event())
+                    .await
+                    .expect("an interrupted ACP session must report its exit");
+                assert!(matches!(exit, DriverEvent::Exited { .. }));
                 drop(session);
                 std::fs::remove_dir_all(dir).unwrap();
             }

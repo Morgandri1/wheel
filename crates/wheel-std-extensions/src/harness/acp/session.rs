@@ -346,6 +346,13 @@ impl DriverSession for AcpSession {
             if !matches!(self.child.try_wait(), Ok(Some(_))) {
                 let _ = self.child.kill().await;
             }
+            // The SDK connection can remain waiting for session updates after
+            // its transport closes. Stop its producers and close our receiver
+            // so next_event reports Exited and the supervisor can finish stop.
+            for task in &self.tasks {
+                task.abort();
+            }
+            self.events.close();
         })
     }
 
