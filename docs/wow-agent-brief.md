@@ -1030,16 +1030,25 @@ coordinating to avoid duplicating the schema work.
 
 **Likely owner:** sdk-core + sdk-runtime, coordinating.
 
-## 22. `api_key_only` policy re-check only arms at turn-end — self-login undetected during first turn
+## 22. `api_key_only` policy re-check only arms at turn-end — self-login undetected during first turn — **FIXED**
 
 **Source:** sdk-runtime, found while testing the no-replay fix (stale "delivered" rows replaying after a
 crash, including the api-key-only mid-turn kill variant — that fix independently verified and landed on
 `sdk/dev-reconciled`). The `api_key_only` re-check only arms at turn-end, so during a child's first turn
 (however long it runs) a self-login goes undetected until that turn finishes.
 
-**Status (2026-12-28):** small fix (arm the check at spawn too, not just turn-end), assigned to sdk-runtime.
-Same non-live-incident severity tier as tasks 19-21, not urgent.
+**Status (2026-12-28): fixed and landed, severity upgraded on review.** Fix (arm the check at spawn too, not
+just turn-end) landed on `sdk/dev-reconciled`. Adversary's delta review (`777f030..91e2186`, covering task
+21's reap-side wiring + `StopReason` + this fix) found no blocking issues, but flagged this one as more than
+a timing nit: it closed a real gap where an agent's **entire first turn ran with zero policy re-check
+coverage on `ApiKeyOnly` deployments** — a genuine detection-delay hole in a security control, not just
+"same severity tier as 19-21" as originally filed.
 
 **Likely owner:** sdk-runtime.
+
+**Follow-up PR pending (2026-12-28):** `777f030..91e2186` (5 commits: task 21's reap-side wiring, `StopReason`,
+this task) is adversary-cleared, waiting on QA's build confirmation before PM opens a second PR (PR #174
+stays frozen at `777f030` for the operator to merge independently — this range wasn't folded in since it
+hadn't been reviewed yet when #174 opened).
 
 <!-- Further tasks appended as the operator provides them. -->
