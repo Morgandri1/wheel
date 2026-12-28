@@ -211,6 +211,7 @@ pub const INTERRUPTED_BY_SHUTDOWN: &str = "interrupted by engine shutdown";
 pub const INTERRUPTED_BY_USER: &str = "interrupted at the caller's request";
 /// The other ways a turn in flight loses its process. Consumed, never requeued, for the same reason.
 pub const INTERRUPTED_BY_STOP: &str = "interrupted: the agent was stopped";
+pub const INTERRUPTED_BY_RESTART: &str = "interrupted: the agent was restarted";
 pub const INTERRUPTED_BY_CLEAR: &str = "interrupted: the agent's context was cleared";
 pub const INTERRUPTED_BY_POLICY: &str =
     "interrupted: the agent was stopped by the api-key-only policy";
@@ -332,6 +333,14 @@ fn write_mcp_config(
 /// because the Workflow Builder reports the same gap and the Builder does not
 /// require the supervisor.
 pub use wheel_kernel::vault::{BAD_VAULT_KEY, NO_VAULT_KEY};
+
+/// Who is stopping an agent. A turn in flight is consumed either way; the reason says why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    User,
+    Restart,
+    Budget,
+}
 
 pub struct Supervisor {
     cfg: Arc<Config>,
@@ -1579,14 +1588,20 @@ impl Supervisor {
         }
     }
 
-    pub async fn stop(&self, agent: Uuid) -> Result<AgentStatus> {
+    pub async fn stop(&self, agent: Uuid, reason: StopReason) -> Result<AgentStatus> {
         // Before the slot, so a start that is mid-renewal sees this even
         // though it holds nothing right now.
         self.note_stop(agent);
         let slot = self.slot(agent).await;
         let mut guard = slot.lock().await;
         if let Some(mut r) = guard.take() {
-            self.abandon_turn(&r, INTERRUPTED_BY_STOP);
+            self.abandon_turn(
+                &r,
+                match reason {
+                    StopReason::Restart => INTERRUPTED_BY_RESTART,
+                    StopReason::User | StopReason::Budget => INTERRUPTED_BY_STOP,
+                },
+            );
             // Same reasoning as `park`: kill_on_drop reaps it either way, but a
             // failure that nobody hears is a process the board thinks is gone.
             if let Err(e) = r.kill().await {
@@ -2033,7 +2048,7 @@ impl Supervisor {
                         // `budget_exhausted` counts as already diagnosed.
                         if let Some(reason) = over_budget {
                             tracing::warn!(agent = %agent, %reason, "agent stopped: budget reached");
-                            let _ = self.stop(agent).await;
+                            let _ = self.stop(agent, StopReason::Budget).await;
                             self.set_status(agent, AgentStatus::BudgetExhausted, Some(reason));
                             continue;
                         }
@@ -3527,7 +3542,7 @@ mod tests {
         // the whole time -- `stop` below queues on it rather than racing it.
         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
 
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         let started = starting.await.unwrap().unwrap();
 
         assert_eq!(
@@ -4214,7 +4229,7 @@ done
              have spent processes and turns against a window the harness said was shut"
         );
         assert_eq!(limit_requeues(&sup, mid), 1);
-        sup.stop(id).await.ok();
+        sup.stop(id, StopReason::User).await.ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4240,7 +4255,7 @@ done
             Some(reopens)
         );
         assert!(state.quota.is_none(), "no event, so no window was reported");
-        sup.stop(id).await.ok();
+        sup.stop(id, StopReason::User).await.ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4276,7 +4291,7 @@ done
         assert!(engine_log(&sup, id)
             .iter()
             .any(|l| l.contains("mismatched session_id")));
-        sup.stop(id).await.ok();
+        sup.stop(id, StopReason::User).await.ok();
     }
 
     /// The fallback half (ADVERSARY-gated): the primary account's window
@@ -4340,7 +4355,7 @@ done
             None,
             "a fallback spawn carries the fallback account and nothing else"
         );
-        sup.stop(id).await.ok();
+        sup.stop(id, StopReason::User).await.ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4384,7 +4399,7 @@ done
             settled(&sup, message_to(&sup, id)).state,
             MessageState::Queued
         );
-        sup.stop(id).await.ok();
+        sup.stop(id, StopReason::User).await.ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4443,7 +4458,7 @@ done
             "the planted token reached the fallback spawn: {:?}",
             runs[1]["credential_vars_set"]
         );
-        sup.stop(id).await.ok();
+        sup.stop(id, StopReason::User).await.ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4480,7 +4495,7 @@ done
         assert!(engine_log(&sup, id)
             .iter()
             .any(|l| l.contains("no longer has a read wire")));
-        sup.stop(id).await.ok();
+        sup.stop(id, StopReason::User).await.ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4516,7 +4531,7 @@ done
             status_of(&sup, id) == AgentStatus::RateLimited
         })
         .await;
-        sup.stop(id).await.ok();
+        sup.stop(id, StopReason::User).await.ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4562,7 +4577,7 @@ done
             AgentStatus::RateLimited,
             "boot must not park an agent whose window is still closed"
         );
-        sup.stop(id).await.ok();
+        sup.stop(id, StopReason::User).await.ok();
         std::fs::remove_dir_all(&dir).ok();
         std::fs::remove_dir_all(&later_dir).ok();
     }
@@ -4579,7 +4594,7 @@ done
         }
         enqueue(&sup, id, "must wait for an operator start");
         sup.arm_resume_timer(id, soon);
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
         assert_eq!(status_of(&sup, id), AgentStatus::Stopped);
         assert!(!has_process(&sup, id).await, "nothing was spawned");
@@ -4634,7 +4649,7 @@ done
         })
         .await;
         assert_eq!(status_of(&sup, id), AgentStatus::Idle);
-        sup.stop(id).await.ok();
+        sup.stop(id, StopReason::User).await.ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4669,7 +4684,7 @@ done
             1,
             "no synthetic continue must appear beside real, already-queued work: {queued:?}"
         );
-        sup.stop(id).await.ok();
+        sup.stop(id, StopReason::User).await.ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4743,7 +4758,7 @@ done
         // Give any wrongly-spawned sibling time to show up before concluding.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert_eq!(runs(&dir), 1, "ten starts must share one process");
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4976,7 +4991,7 @@ done
 
         assert_ne!(sup.start(id).await.unwrap(), AgentStatus::NeedsAuth);
         until("the child to start", || runs(&dir) == 1).await;
-        sup.stop(id).await.ok();
+        sup.stop(id, StopReason::User).await.ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -5432,7 +5447,7 @@ done
             "the child lost its capability token"
         );
 
-        sup.stop(id).await.ok();
+        sup.stop(id, StopReason::User).await.ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -5566,7 +5581,7 @@ done
         })
         .await;
 
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -5615,7 +5630,7 @@ done
         })
         .await;
 
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -5670,7 +5685,7 @@ done
             "cost must leave 0.0 once a turn completes, got {usd}"
         );
 
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -5766,7 +5781,7 @@ done
              agent that never reached one kept a live harness 24/7 (§3c#14)"
         );
 
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -5796,7 +5811,7 @@ done
         )
         .await;
 
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -5854,7 +5869,7 @@ done
              periodic, which is worse than the bug."
         );
 
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -5877,7 +5892,7 @@ done
              decline to judge rather than invent a failure"
         );
 
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -5963,7 +5978,7 @@ done
             "one unencodable message must not take the agent down with it"
         );
 
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -5995,7 +6010,7 @@ done
         })
         .await;
 
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -6028,7 +6043,7 @@ done
         })
         .await;
 
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -6072,7 +6087,7 @@ done
             resumes.lines().all(|l| l == "no"),
             "an ephemeral agent must not --resume the context it just discarded, got: {resumes:?}"
         );
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -6098,7 +6113,7 @@ done
             1,
             "a non-ephemeral agent must keep one process across turns"
         );
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -6144,7 +6159,7 @@ done
         turn_settled(&sup, 2).await;
 
         assert_eq!(status_of(&sup, id), AgentStatus::Parked);
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -6161,7 +6176,7 @@ done
         turn_settled(&sup, 1).await;
 
         assert_eq!(status_of(&sup, id), AgentStatus::Idle);
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -6200,7 +6215,7 @@ done
             count(&dir.join("runs")) == 1
         })
         .await;
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -6218,7 +6233,7 @@ done
             count(&dir.join("runs")) == 1
         })
         .await;
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -6320,7 +6335,7 @@ done
             queued,
             "an auth failure must requeue the message, not consume it as poison"
         );
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -6354,7 +6369,7 @@ done
             !queued,
             "a genuine task error must be consumed, or it loops forever"
         );
-        sup.stop(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -6426,7 +6441,7 @@ done
             if clear {
                 sup.clear_context(id).await.unwrap();
             } else {
-                sup.stop(id).await.unwrap();
+                sup.stop(id, StopReason::User).await.unwrap();
             }
 
             assert_eq!(
@@ -6435,6 +6450,24 @@ done
             );
             std::fs::remove_dir_all(&dir).ok();
         }
+    }
+
+    #[tokio::test]
+    async fn a_restart_says_so_on_the_turn_it_kills() {
+        let (sup, id, dir) = shim_supervisor("restart-mid-turn", SLOW_TURN_HARNESS);
+        std::fs::write(dir.join("turn_secs"), "3600").unwrap();
+        let mid = deliver_one(&sup, id, "never finishes").await;
+
+        sup.stop(id, StopReason::Restart).await.unwrap();
+
+        assert_eq!(
+            state_and_error(&sup, mid),
+            (
+                MessageState::Consumed,
+                Some(INTERRUPTED_BY_RESTART.to_string())
+            )
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
