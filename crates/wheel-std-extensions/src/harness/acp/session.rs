@@ -55,12 +55,23 @@ enum Ev {
     /// A chunk of the agent's output.
     Text(String),
     Stderr(String),
+    /// The session's running cost in US dollars, as the adapter reports it.
+    Cost(f64),
+    /// The turn about to end was refused by a usage limit.
+    Limited(Limit),
     /// The turn ended.
     Done {
         error: Option<String>,
     },
     /// The session failed, and will not recover.
     Failed(String),
+}
+
+/// What a refused turn said about the limit that refused it.
+struct Limit {
+    window: Option<String>,
+    /// Unix seconds.
+    resets_at: Option<i64>,
 }
 
 /// One live ACP conversation with an adapter process.
@@ -85,6 +96,8 @@ pub struct AcpSession {
     initialised: bool,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     turns: u64,
+    /// Cumulative, like `turns`; kept across turns that report nothing.
+    cost_usd: Option<f64>,
     failure: Option<StartupFailure>,
 }
 
@@ -284,16 +297,18 @@ impl AcpSession {
                             }
                             Either::Right(Ok(message)) => match message {
                                 SessionMessage::PromptResponse(result) => {
-                                    let error = result.err().map(|e| e.to_string());
+                                    let error = result.err();
+                                    if let Some(limit) = error.as_ref().and_then(limit_of) {
+                                        let _ = event_tx.send(Ev::Limited(limit));
+                                    }
+                                    let error = error.map(|e| e.to_string());
                                     let _ = event_tx.send(Ev::Done { error });
                                 }
                                 SessionMessage::Message(dispatch) => {
-                                    if let Some(text) =
-                                        chunk_text(dispatch, session.session_id().0.as_ref()).await
+                                    if let Some(event) =
+                                        read_update(dispatch, session.session_id().0.as_ref()).await
                                     {
-                                        if !text.is_empty() {
-                                            let _ = event_tx.send(Ev::Text(text));
-                                        }
+                                        let _ = event_tx.send(event);
                                     }
                                 }
                                 _ => {}
@@ -318,6 +333,7 @@ impl AcpSession {
             initialised: false,
             tasks: vec![task, stderr_task],
             turns: 0,
+            cost_usd: None,
             failure: None,
         };
 
@@ -409,6 +425,16 @@ impl DriverSession for AcpSession {
                             text,
                         };
                     }
+                    Ev::Cost(usd) => self.cost_usd = Some(usd),
+                    Ev::Limited(limit) => {
+                        return DriverEvent::RateLimited {
+                            session_id: self.session_id.clone(),
+                            status: "rejected".into(),
+                            window: limit.window,
+                            utilization: None,
+                            resets_at: limit.resets_at,
+                        };
+                    }
                     Ev::Done { error } => {
                         self.turns += 1;
                         let text = std::mem::take(&mut self.turn_text);
@@ -424,7 +450,7 @@ impl DriverSession for AcpSession {
                                 None => text,
                             }),
                             turns: Some(self.turns),
-                            cost_usd: None,
+                            cost_usd: self.cost_usd,
                         };
                     }
                     Ev::Failed(why) => {
@@ -440,39 +466,58 @@ impl DriverSession for AcpSession {
     }
 }
 
-/// The text of an `AgentMessageChunk`, if the dispatch is one.
+/// The limit behind a failed turn, if one caused it: ACP's quota code
+/// (`codex-acp`, `claude-agent-acp`) or the latter's `errorKind`.
+fn limit_of(error: &agent_client_protocol::v1::schema::Error) -> Option<Limit> {
+    use agent_client_protocol::v1::schema::ErrorCode;
+    const QUOTA_EXCEEDED: i32 = -32003;
+    let data = error.data.as_ref();
+    let kind = data.and_then(|d| d.get("errorKind")?.as_str());
+    if error.code != ErrorCode::from(QUOTA_EXCEEDED) && kind != Some("rate_limit") {
+        return None;
+    }
+    let info = data.and_then(|d| d.get("rateLimit"));
+    Some(Limit {
+        window: info.and_then(|i| Some(i.get("rateLimitType")?.as_str()?.to_string())),
+        resets_at: info.and_then(|i| i.get("resetsAt")?.as_i64()),
+    })
+}
+
+/// A `session/update` the engine acts on: a chunk of the reply, or the cost.
 ///
 /// The dispatch is matched by its METHOD, never by its content: an agent that
 /// puts something shaped like a completion event inside a text chunk must not
 /// have it read as one (F008). The chunk's text is content, and stays content.
-async fn chunk_text(
+async fn read_update(
     dispatch: agent_client_protocol::v1::Dispatch,
     expected: &str,
-) -> Option<String> {
+) -> Option<Ev> {
     use agent_client_protocol::util::MatchDispatch;
-    let mut text = String::new();
+    let mut event = None;
     let _ = MatchDispatch::new(dispatch.into_raw())
         .if_notification(async |n: SessionNotification| {
             if n.session_id.0.as_ref() != expected {
                 return Ok(());
             }
-            if let SessionUpdate::AgentMessageChunk(
-                agent_client_protocol::v1::schema::ContentChunk {
-                    content: ContentBlock::Text(t),
-                    ..
-                },
-            ) = n.update
-            {
-                text.push_str(&t.text);
+            match n.update {
+                SessionUpdate::AgentMessageChunk(
+                    agent_client_protocol::v1::schema::ContentChunk {
+                        content: ContentBlock::Text(t),
+                        ..
+                    },
+                ) if !t.text.is_empty() => event = Some(Ev::Text(t.text)),
+                SessionUpdate::UsageUpdate(usage) => {
+                    event = usage
+                        .cost
+                        .filter(|c| c.currency == "USD" && c.amount.is_finite())
+                        .map(|c| Ev::Cost(c.amount));
+                }
+                _ => {}
             }
             Ok(())
         })
         .await;
-    if text.is_empty() {
-        None
-    } else {
-        Some(text)
-    }
+    event
 }
 
 /// The prompt file's contents, if it is there.
@@ -500,6 +545,30 @@ fn model_option(model: &str) -> agent_client_protocol::v1::schema::InitialSessio
             value: SessionConfigValueId::new(model),
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_client_protocol::v1::schema::Error;
+
+    #[test]
+    fn only_quota_and_rate_limit_errors_are_limits() {
+        // codex-acp: the quota code alone, with no reset time.
+        let codex = Error::new(-32003, "You've hit your usage limit.");
+        let limit = limit_of(&codex).expect("the quota code is a limit");
+        assert_eq!(limit.resets_at, None);
+
+        let claude = Error::new(-32603, "Internal error").data(serde_json::json!({
+            "errorKind": "rate_limit",
+            "rateLimit": {"rateLimitType": "five_hour", "resetsAt": 4_102_444_800_i64},
+        }));
+        let limit = limit_of(&claude).expect("errorKind rate_limit is a limit");
+        assert_eq!(limit.window.as_deref(), Some("five_hour"));
+        assert_eq!(limit.resets_at, Some(4_102_444_800));
+
+        assert!(limit_of(&Error::new(-32603, "Internal error")).is_none());
+    }
 }
 
 /// An error in the shape `launch` reports.
