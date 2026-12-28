@@ -602,9 +602,21 @@ error path doesn't surface? sdk-harness is testing `model="claude-opus-5-5"` thr
 resume paths against their mocked model API to see which actually goes quiet vs. errors vs. ignores the
 field.
 
-**Goal:** make model selection survive resume (the real fix — likely either make `session/load` forward
-model like `session/new` does, or make `restart()` able to force a fresh session when the model changed), and
-pin down the silence separately once sdk-harness's repro lands.
+**Fix decided (SDK, 2026-12-28):** make `session/load` forward model, not force a fresh session on model
+change — resume-if-`session_id`-exists is the right default (preserves conversation continuity) and
+`restart()` already passes the current config's model into `SpawnSpec` on every call; the only gap is that
+`session/load`'s wire request doesn't carry it. This folds into sdk-harness's existing
+`sdk-harness/acp-prompt-resume` fix branch: they'd independently found (from the preamble-loss angle) that
+`session/load` needs to send model AND systemPrompt together, since codex drops the preamble if model is sent
+alone without systemPrompt. SDK gave sdk-harness the go-ahead, with one addition: a test asserting model
+survives `session/load` the same way systemPrompt does, so "fixed the preamble bug" and "fixed task 17" are
+verified as one landing. SDK will review the diff and confirm that assertion is present before calling this
+fix done. Confirmed explicitly unrelated to the `patch_node`/`ephemeral_context` "PATCH doesn't restart"
+shape — that's a separate gap in whether PATCH triggers a restart at all; this fix lives entirely in the ACP
+wire protocol.
+
+**Still pending:** pin down the "went silent" symptom separately once sdk-harness's repro lands (not yet
+explained by the resume-forwarding gap alone).
 
 **Likely owner:** SDK — specifically sdk-harness per the new delegation contract (`crates/wheel-std-extensions/src/harness/**`
 is their owned path). Route through SDK per "routine traffic through SDK," not directly to sdk-harness.
