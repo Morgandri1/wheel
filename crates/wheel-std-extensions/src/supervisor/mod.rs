@@ -744,6 +744,12 @@ impl Supervisor {
                 "{} is not an agent node",
                 node.name
             );
+            // An ephemeral agent resumes nothing, however its last turn ended: a stop, an
+            // interrupt or a shutdown would otherwise hand that turn's context to the next
+            // message, which may be someone else's.
+            if node.config.as_agent().is_some_and(|a| a.ephemeral_context) {
+                clear_session(&conn, agent);
+            }
             // Idle parking keeps the session id so a resume is transparent.
             let state = board::agent_state(&conn, agent).unwrap_or_default();
             (node, state.session_id, state.fallback_until)
@@ -3156,8 +3162,11 @@ mod tests {
         fn program(&self) -> &str {
             &self.program
         }
-        fn argv(&self, _spec: &SpawnSpec) -> Vec<std::ffi::OsString> {
-            Vec::new()
+        fn argv(&self, spec: &SpawnSpec) -> Vec<std::ffi::OsString> {
+            spec.resume
+                .iter()
+                .flat_map(|session| ["--resume".into(), session.into()])
+                .collect()
         }
         fn env(&self, _spec: &SpawnSpec) -> Vec<(String, String)> {
             Vec::new()
@@ -6428,6 +6437,7 @@ done
     const SLOW_TURN_HARNESS: &str = r#"#!/bin/sh
 dir=$(dirname "$0")
 echo run >> "$dir/runs"
+echo "args:$*" >> "$dir/args"
 echo $$ > "$dir/pid"
 echo '{"type":"system","subtype":"init","session_id":"s1"}'
 while IFS= read -r line; do
@@ -6606,6 +6616,41 @@ done
         };
         assert_eq!(state.session_id, None);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn an_ephemeral_turn_cut_short_is_never_resumed() {
+        for cut in ["stop", "restart", "interrupt"] {
+            let (sup, id, dir) = shim_supervisor_cfg(cut, SLOW_TURN_HARNESS, |c| {
+                c.ephemeral_context = true;
+            });
+            std::fs::write(dir.join("turn_secs"), "3600").unwrap();
+            deliver_one(&sup, id, "somebody's turn").await;
+            until("the session to be recorded", || {
+                let conn = sup.db.lock().unwrap();
+                board::agent_state(&conn, id)
+                    .unwrap_or_default()
+                    .session_id
+                    .is_some()
+            })
+            .await;
+
+            match cut {
+                "stop" => sup.stop(id, StopReason::User).await.unwrap(),
+                "restart" => sup.stop(id, StopReason::Restart).await.unwrap(),
+                _ => sup.interrupt(id).await.unwrap(),
+            };
+            sup.start(id).await.unwrap();
+            until("the next child to start", || count(&dir.join("args")) == 2).await;
+
+            assert_eq!(
+                std::fs::read_to_string(dir.join("args")).unwrap(),
+                "args:\nargs:\n",
+                "{cut}"
+            );
+            sup.stop(id, StopReason::User).await.unwrap();
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     #[tokio::test]
