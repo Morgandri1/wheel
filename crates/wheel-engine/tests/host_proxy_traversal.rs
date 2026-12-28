@@ -70,6 +70,7 @@ const AMBIGUOUS: &[(&str, &str)] = &[
 struct Hit {
     target: String,
     bearer: String,
+    headers: axum::http::HeaderMap,
 }
 
 /// Every request any engine received, as its request target and bearer.
@@ -95,7 +96,12 @@ async fn record(State(log): State<EngineLog>, req: Request<Body>) -> Response {
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_string();
-    log.0.lock().unwrap().push(Hit { target, bearer });
+    let headers = req.headers().clone();
+    log.0.lock().unwrap().push(Hit {
+        target,
+        bearer,
+        headers,
+    });
 
     let (mut parts, _) = req.into_parts();
     match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
@@ -520,6 +526,42 @@ async fn websockets_still_bridge_over_both_transports() {
         let hits = h.log.take();
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert_eq!(hits[0].target, target);
+        assert_eq!(hits[0].bearer, format!("Bearer {SECRET_A}"));
+    }
+}
+
+/// The engine decides what a live stream may show from these, so a handshake that drops them
+/// masks every message for every caller.
+#[tokio::test]
+async fn a_websocket_carries_the_actor_headers_to_the_engine_over_both_transports() {
+    let actor = [
+        ("x-wheel-actor-id", "owner@example.com"),
+        ("x-wheel-actor-tier", "admin"),
+        ("x-wheel-actor-credential", "session"),
+    ];
+    for h in [over_tcp().await, over_socket().await] {
+        let base = serve(h.app.clone()).await;
+        let url = format!("{base}/host/v1/projects/{}/engine/v1/events", h.a);
+        let mut request = ws_request(&url);
+        for (name, value) in actor.into_iter().chain([("cookie", "session=private")]) {
+            request.headers_mut().insert(name, value.parse().unwrap());
+        }
+        tokio_tungstenite::connect_async(request)
+            .await
+            .expect("the bridge should open");
+
+        let hits = h.log.take();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        for (name, value) in actor {
+            assert_eq!(
+                hits[0].headers.get(name).and_then(|v| v.to_str().ok()),
+                Some(value),
+                "{name}"
+            );
+        }
+        assert!(hits[0].headers.get("cookie").is_none());
+        // The caller's Authorization is the host's secret; the engine sees only its own.
+        assert_eq!(hits[0].headers.get_all("authorization").iter().count(), 1);
         assert_eq!(hits[0].bearer, format!("Bearer {SECRET_A}"));
     }
 }
