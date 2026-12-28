@@ -7,7 +7,12 @@ here is started until the board is broadened; this is a staged backlog, PM-curat
 Working rules still apply (`docs/WHEEL-ON-WHEEL.md`): work in `$WHEEL_WORKSPACE`, one branch per task, PR with CI
 green, PM merges, every implementation passes adversarial review + QA at ≥90% coverage.
 
-## 1. Portals — inter-workflow communication
+## 1. Portals — inter-workflow communication — **RETIRED, folded into task 9 (2026-12-28)**
+
+**Operator's 2026-12-28 instruction:** fold this pre-gap feature proposal into task 9 as a component
+extension rather than a standalone primitive — see task 9's "Component extensions carried over from
+tasks 1/5/8" section for the consolidated version. Left in place below for its design history/constraints,
+which are still valid material for whoever writes the task-9 proposal; don't implement this as written here.
 
 **Operator clarification (2026-09-10):** "Portals are really just internal networking endpoints and tools being
 combined. That's all it's supposed to be anyway." Read this as de-scoping guidance: don't build a new cross-project
@@ -120,7 +125,13 @@ task 2's mechanism.
 API-key path except the operator), Web (self-hosting onboarding on the site). Proposal-first — this is a
 positioning decision with a security edge (the operator-exception must be a real allowlist, not a client flag).
 
-## 5. Board-scoped helper agent (global read/write + workflow-building tools)
+## 5. Board-scoped helper agent (global read/write + workflow-building tools) — **RETIRED, folded into task 9 (2026-12-28)**
+
+**Operator's 2026-12-28 instruction:** fold this pre-gap feature proposal into task 9 as a component
+extension rather than a standalone primitive — see task 9's "Component extensions carried over from
+tasks 1/5/8" section for the consolidated version. Left in place below for its design history/constraints
+(the operator directive on precise system-prompt scoping is still binding), which are still valid material
+for whoever writes the task-9 proposal; don't implement this as written here.
 
 **Goal:** a special-purpose agent a user can drop on any board that already has blanket read/write across the
 whole project and a toolset aimed at helping the user build and edit their workflow — no manual wiring per node.
@@ -203,7 +214,13 @@ be code work.
 **Likely owner:** API (wheeld is API's crate territory per the ownership table), SDK if the engine-embedding side
 needs anything. QA signs off the E2E once it lands.
 
-## 8. Loop node — timed re-trigger of an agent or a tool
+## 8. Loop node — timed re-trigger of an agent or a tool — **RETIRED, folded into task 9 (2026-12-28)**
+
+**Operator's 2026-12-28 instruction:** fold this pre-gap feature proposal into task 9 as a component
+extension rather than a standalone primitive — see task 9's "Component extensions carried over from
+tasks 1/5/8" section for the consolidated version. Left in place below for its design history/constraints
+(the interval-floor safety valve is still non-negotiable), which are still valid material for whoever writes
+the task-9 proposal; don't implement this as written here.
 
 **Operator's ask (2026-09-10), verbatim:** "Can we also add a loop node? Here's the behaviors I want it to have:
 Connected to agent: send prompt every variable ms. Connected to tool: execute specific tool every variable ms."
@@ -277,6 +294,37 @@ not an exhaustive spec.
 `docs/ARCHITECTURE.md`'s current ownership table rather than assuming the original SDK/API/Web split still
 holds, since crate boundaries have moved (`wheel-board`, `wheel-kernel`, `wheel-std-extensions` didn't exist
 when this doc's other items were written).
+
+**Component extensions carried over from tasks 1/5/8 (operator's instruction, 2026-12-28):** the operator
+asked that those three pre-gap feature proposals be reconceived as component extensions under this task
+rather than standalone primitives. Each maps onto the ingress/egress-plus-internal-agent shape above
+unusually well — worth noting the operator's task-9 language ("an agent within the component, the agent has
+access to any tools the component may need") is almost verbatim task 1 and task 5's own framing, written
+independently three months apart. Concretely:
+- **Portal-as-component (was task 1):** a component whose ingress/egress crosses a *project* boundary, not
+  just a board boundary — the same `endpoint`-as-in / `tool`-as-out composition task 1 settled on, the same
+  non-negotiable constraints (no bypassing the project-ownership auth boundary; cross-project access is an
+  explicit, revocable grant, never ambient; poison-in-content escaping still applies at the boundary), just
+  framed as "a component whose plug reaches another project" instead of a fourth node type.
+- **Helper-agent-as-component (was task 5):** instead of one agent with a global, board-wide grant (the
+  containment problem task 5 never fully solved — blast radius of the whole board), the agent lives *inside*
+  a component with wide access scoped to that component's contents only. This may actually be a cleaner
+  containment story than task 5's original shape: "global" becomes "everything inside this one packaged
+  unit," which is a real, visible, revocable boundary (the component's own edge) rather than a board-wide
+  flag. The operator's binding directive from task 5 carries over unchanged: the agent's `system_prompt`
+  must execute exactly what the user describes in a turn, no inferred/extrapolated scope creep — still a
+  hard design requirement, not a nice-to-have.
+- **Loop-as-component (was task 8):** a timed-trigger component — wired to an agent or tool inside the
+  component, fires on `interval_ms` same as task 8 specified (UI defaults to minutes/hours, operator's final
+  answer on units). The interval-floor safety valve and start/stop lifecycle questions from task 8 are
+  unchanged and still non-negotiable.
+
+This consolidation changes what "a proposal" means for task 9: it's no longer just the packaging mechanism
+(ingress/egress, copy semantics, vault-reference travel — the open questions already listed above), it's
+also validating that mechanism against three real, previously-designed use cases rather than inventing it
+in the abstract. Whoever picks this up should read tasks 1/5/8 in full (left in place, marked retired, not
+deleted) before writing the task-9 proposal — their non-negotiable constraints and open design questions are
+still live requirements, just relocated.
 
 ## 10. Close redteam finding 062 — guest tier can read full agent transcripts
 
