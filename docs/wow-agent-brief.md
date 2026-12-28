@@ -714,6 +714,21 @@ who merges into `main` themselves** — this is now the standing flow for anythi
 the auto-mode push-to-main block, not a one-off workaround. `main` stays production/deployed; `dev` is where
 in-progress work lives until a PR promotes it.
 
+**#174 merged (2026-12-28, 22:45:43Z): `main` is now `e6dcce5`.** The "fast forward dev to main" step from the
+operator's standing-workflow answer above is now due, but turns out not to be literally possible as a plain
+fast-forward: `origin/dev` (still `794b26f`) has 11 commits of its own `main` doesn't have — the same list
+this task's "Source" section named above (docker socket proxy M2, external-auth EdDSA M0, invite 404 handling,
+events-websocket tier-forging test, host bearer-limiter fix, finding-062 via `0ccfaff`) — real divergence
+`git merge-base --is-ancestor` confirms is NOT a simple ancestor relationship, not just staleness. Before
+moving `dev` at all, this needs a content audit: does `main`'s current tree already cover what those 11
+commits did (true for finding-062 at least — fixed on `main` separately via `48748e1`, different commit,
+same content) via different commits/paths, or is any of it a real gap that a hard-reset-style "fast forward"
+would silently discard? Flagged to `sdk` to check rather than PM guessing or resetting blind. Also blocks QA's
+[PR #176](https://github.com/Morgandri1/wheel/pull/176) (wire-matrix fixture) from having anywhere correct to
+target right now — its actual dependency, sdk-core's extension-node-type, isn't on `main` either (confirmed
+`crates/wheel-board/src/extension.rs` doesn't exist there yet), so #176 needs its own stacking PR once
+extension-node-type lands on `main`, same pattern as #174→#175, not a dev/main base-picking problem.
+
 **Infra note (2026-12-28):** GITHUB_TOKEN was genuinely dead this whole session; fixed by PM authenticating
 `gh` via its own device-flow OAuth (bypasses the dead env var for PM's session specifically). Operator then
 clarified only PM should ever push — matches the existing "PM is the only merger" rule. Better still: every
