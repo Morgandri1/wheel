@@ -278,4 +278,69 @@ not an exhaustive spec.
 holds, since crate boundaries have moved (`wheel-board`, `wheel-kernel`, `wheel-std-extensions` didn't exist
 when this doc's other items were written).
 
+## 10. Close redteam finding 062 — guest tier can read full agent transcripts
+
+**Source:** SDK's 2026-12-28 audit of current main against this doc's stale §6 milestones. Finding 062
+(opened 2026-09-18, against the tiers/membership system from PR #70) is still open as of the last commit
+that touched it: the guest tier's view is supposed to be scoped the same way `Message.on_behalf_of` is masked
+for guests, but the transcript read path doesn't apply that scoping — a guest can read the full agent
+transcript, not just their own on-behalf-of messages. This is the one piece of the tiers rollout that shipped
+incomplete, not just undocumented.
+
+**Goal:** close the finding — scope guest transcript reads the same way `on_behalf_of` masking already works
+for guests elsewhere in the tiers system (PR #70 and its 09-18 follow-up are the reference implementation).
+
+**Likely owner:** API (owns membership/tiers per the ownership table).
+
+## 11. Rebase `sdk/external-auth` onto the post-ACP crate graph, close issue #132
+
+**Source:** same audit. `sdk/external-auth` is a real, substantially-complete, mutation-tested branch (27
+commits, last touched 2026-09-23) implementing `AUTH_MODE=external` — JWKS-based external identity with
+algorithm resolved from the JWKS key entry (not the token header, specifically to defeat alg-confusion),
+audience required via `required_spec_claims`, key expiry, and a few hardening fixes along the way. It was
+never merged, and it branched before the 2026-12-27 crate restructure (`ae05791`), so it won't apply cleanly
+— paths like `wheel-engine/src/auth.rs` have since moved to `wheel-kernel`.
+
+This directly closes issue #132 (AgentGrid's EdDSA/Better-Auth issuer can't currently authenticate — the
+existing Clerk verifier in `wheel-api/src/auth/claims.rs` is RS256-only by design for Clerk, which is
+correct for Clerk but doesn't cover a second issuer). Adversary has reviewed `external.rs` in full and found
+no alg-confusion or cross-contamination risk in the design itself — the work just needs to land.
+
+**Goal:** rebase `sdk/external-auth` onto current main, reconciling against `sdk/multiplayer-identity` (a
+second, diverged, less-complete copy of the same `external.rs` — take `external-auth`'s version of the
+proxy-header duplicate-value spoofing guard and the CORS/CSRF-for-ambient-credential block, not a naive
+merge of the two).
+
+**Likely owner:** SDK (branch is theirs; this is the recommended next priority per their own audit — "shipped
+but not safe to call done").
+
+## 12. Adversarial review of the ACP/Codex harness (hardening pass)
+
+**Source:** same audit. The entire ACP/multi-harness pivot (Zed's Agent Client Protocol, not Anthropic's SDK
+— `wheel-std-extensions/src/harness/acp.rs` + `acp/session.rs` + `driver.rs`) landed as one 191-file commit
+(`ae05791`, 2026-12-27) plus four same-day follow-ups, one of which was a real resource-leak fix (ACP session
+readers not closed when an agent stops, `13bbe8a`). Nothing this size has had adversarial review yet.
+
+**Goal:** adversarial pass on the ACP session lifecycle (the reader-leak fix suggests there may be siblings —
+other resources not cleaned up on stop/park/crash) and supply-chain scrutiny of the npm-published Codex
+adapter (`@agentclientprotocol/codex-acp@2.18.0`) since it's spawned through the existing
+`supervisor::child_command` chokepoint but is still new, third-party, executable code.
+
+**Likely owner:** ADVERSARY.
+
+## 13. Reconcile `docs/ARCHITECTURE.md` §0 and §6 against current main
+
+**Source:** same audit — ARCHITECTURE.md's ownership table (§0) and milestones (§6) are frozen since
+2026-09-07 except for the handful of lines `ae05791` mechanically patched; §6 in particular has had zero
+updates since M1 and doesn't mention tiers, ACP, the VPS/wheeld deploy paths, or AgentGrid at all.
+
+**Goal:** replace §0 with an honest current ownership table (crate layering, dual-owner crates called out by
+path not boundary, `wheel-sqlite` given a row), and rewrite §6 as a full ladder reflecting M1.5/M1.6/M1.7 as
+done, M2/M3 as partially-done-and-superseded-by-scope, and a new forward ladder: M4 (close task 10 above —
+tiers/multiplayer hardening), M5 (task 11 — external auth), M6 (task 12 — ACP hardening), M7 (this doc
+reconciliation itself).
+
+**Likely owner:** SDK (already has the drafted content from the audit — this is a writing pass, not new
+research).
+
 <!-- Further tasks appended as the operator provides them. -->
