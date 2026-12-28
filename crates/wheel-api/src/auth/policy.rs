@@ -64,6 +64,20 @@ const RULES: &[Rule] = &[
         path: "v1/board",
         tier: Tier::Guest,
     },
+    // These four routes carry message/transcript CONTENT, not just board structure -- exactly
+    // the thing this table cannot filter on, since matching is (method, path) only, never body
+    // (see the module doc). `redteam/findings/062-guest-tier-reads-full-agent-transcript.md`
+    // raised precisely that: is "guest: view only" meant to include every operator instruction
+    // and ctx injection an agent was ever handed, not just what it said back? Resolved as a
+    // narrower-route-equivalent one layer down instead of here: the engine (which DOES see the
+    // body/stream) enforces `may_read_bodies(tier)` -- a guest gets `403 tier_required` for
+    // `?stream=transcript`, transcript rows/frames omitted elsewhere, and another principal's
+    // message body replaced with a placeholder; Prompter and Admin are unchanged. Full contract
+    // and the accepted residual (the board's own `system_prompt`/ctx content stays guest-
+    // readable by design, separate from the *conversation* an agent was handed) is
+    // `docs/PROTOCOL.md`'s "Who may read message bodies (finding 062)" section. These rules stay
+    // at `Tier::Guest` because the route itself is still correctly guest-reachable; what changed
+    // is what the engine puts in the response.
     Rule {
         methods: GET,
         path: "v1/events",
