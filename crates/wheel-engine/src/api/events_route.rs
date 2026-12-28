@@ -105,6 +105,7 @@ fn frame_for(
 mod tests {
     use super::super::actor::{ActorTier, HIDDEN_BODY};
     use super::*;
+    use crate::host::sandbox::Secrets;
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -126,6 +127,16 @@ mod tests {
     /// The bearer is the engine's own secret, because `/v1/events` is behind
     /// the control plane's boundary like every other `/v1/*` route.
     async fn connect(addr: std::net::SocketAddr, path: &str, secret: &str) -> TcpStream {
+        connect_with(addr, path, secret, "").await
+    }
+
+    /// `extra` is whole header lines, each ending in CRLF.
+    async fn connect_with(
+        addr: std::net::SocketAddr,
+        path: &str,
+        secret: &str,
+        extra: &str,
+    ) -> TcpStream {
         let mut stream = TcpStream::connect(addr).await.expect("connect");
 
         let request = format!(
@@ -136,7 +147,7 @@ mod tests {
              Upgrade: websocket\r\n\
              Sec-WebSocket-Version: 13\r\n\
              Sec-WebSocket-Key: {}\r\n\
-             \r\n",
+             {extra}\r\n",
             ws_key()
         );
         stream.write_all(request.as_bytes()).await.expect("write");
@@ -369,5 +380,128 @@ mod tests {
         )
         .unwrap();
         assert!(json.contains("secret instruction"), "{json}");
+    }
+
+    struct EngineAt(String);
+
+    #[async_trait::async_trait]
+    impl crate::host::sandbox::Sandbox for EngineAt {
+        async fn provision(&self, _: &uuid::Uuid, _: &Secrets) -> anyhow::Result<()> {
+            unreachable!("the relay only asks where the engine is")
+        }
+        async fn start(&self, _: &uuid::Uuid, _: &Secrets) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn stop(&self, _: &uuid::Uuid) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn restart(&self, _: &uuid::Uuid, _: &Secrets) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn destroy(&self, _: &uuid::Uuid) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn status(&self, _: &uuid::Uuid) -> anyhow::Result<crate::host::sandbox::Status> {
+            unreachable!()
+        }
+        fn engine_base(&self, _: &uuid::Uuid) -> String {
+            self.0.clone()
+        }
+    }
+
+    /// The host's router in front of a real engine, and the URL of one project's event stream.
+    async fn serve_through_host(state: &super::AppState, engine: std::net::SocketAddr) -> Relayed {
+        let secret = "host-secret-at-least-16-chars";
+        let cfg = crate::host::config::Config {
+            bind_addr: "127.0.0.1:0".into(),
+            secret: secret.into(),
+            backend: crate::host::config::Backend::Docker,
+            data_dir: "/tmp".into(),
+            engine_image: "unused".into(),
+            docker_network: "unused".into(),
+            engine_port: 7000,
+            memory_bytes: 1 << 30,
+            nano_cpus: 1_000_000_000,
+            pids_limit: 512,
+            start_timeout_secs: 30,
+            uid_range_start: 20_000,
+            uid_stride: 64,
+            run_dir: "/tmp".into(),
+            rlimit_nproc: 4096,
+            rlimit_address_space_bytes: None,
+            rlimit_fsize_bytes: 1 << 30,
+            rlimit_nofile: 1024,
+            rlimit_cpu_secs: None,
+            reap_grace_secs: 1,
+            disk_floor_mb: 1,
+            reconcile_concurrency: 1,
+            engine_base_url: "http://127.0.0.1:1".into(),
+            oauth_allowed_projects: Vec::new(),
+        };
+        let path = std::env::temp_dir().join(format!("wheel-relay-{}.db", uuid::Uuid::new_v4()));
+        let store = Arc::new(crate::host::store::Store::open(path.to_str().unwrap()).unwrap());
+        let id = uuid::Uuid::new_v4();
+        store
+            .upsert(&id, &state.cfg.engine_secret, "vault-key")
+            .await
+            .unwrap();
+        let app = crate::host::build_router(crate::host::HostState {
+            cfg,
+            sandbox: Arc::new(EngineAt(format!("http://{engine}"))),
+            store,
+            http: reqwest::Client::new(),
+            auth_limiter: Arc::new(crate::host::auth_limit::AuthLimiter::new(30)),
+            ready: crate::host::Readiness::serving_from_start(),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Relayed {
+            addr,
+            path: format!("/host/v1/projects/{id}/engine/v1/events"),
+            secret: secret.into(),
+        }
+    }
+
+    struct Relayed {
+        addr: std::net::SocketAddr,
+        path: String,
+        secret: String,
+    }
+
+    /// Each hop was tested against a stand-in for the next, so nothing showed the engine never
+    /// learned who was listening.
+    #[tokio::test]
+    async fn an_admins_live_message_is_not_masked_through_the_host() {
+        let (engine, state, _) = serve().await;
+        let host = serve_through_host(&state, engine).await;
+
+        for (tier, sees_body) in [(Some("admin"), true), (None, false)] {
+            let extra = tier.map(|t| format!("x-wheel-actor-tier: {t}\r\n"));
+            let mut client = connect_with(
+                host.addr,
+                &host.path,
+                &host.secret,
+                extra.as_deref().unwrap_or(""),
+            )
+            .await;
+            let published = message("someone@example.com", "secret instruction");
+            // The engine subscribes after the upgrade response has already crossed the host.
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let read = read_text_frame(&mut client);
+                tokio::pin!(read);
+                loop {
+                    state.events.publish(published.clone());
+                    tokio::select! {
+                        frame = &mut read => break frame,
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+                    }
+                }
+            })
+            .await
+            .expect("the message must arrive");
+            assert_eq!(frame.contains("secret instruction"), sees_body, "{frame}");
+            assert_eq!(frame.contains(HIDDEN_BODY), !sees_body, "{frame}");
+        }
     }
 }
