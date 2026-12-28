@@ -209,6 +209,12 @@ pub const INTERRUPTED_BY_SHUTDOWN: &str = "interrupted by engine shutdown";
 /// What a turn is consumed with when [`Supervisor::interrupt`] cancels it. Never requeued, for the
 /// same reason as [`INTERRUPTED_BY_SHUTDOWN`].
 pub const INTERRUPTED_BY_USER: &str = "interrupted at the caller's request";
+/// The other ways a turn in flight loses its process. Consumed, never requeued, for the same reason.
+pub const INTERRUPTED_BY_STOP: &str = "interrupted: the agent was stopped";
+pub const INTERRUPTED_BY_CLEAR: &str = "interrupted: the agent's context was cleared";
+pub const INTERRUPTED_BY_POLICY: &str =
+    "interrupted: the agent was stopped by the api-key-only policy";
+pub const INTERRUPTED_BY_CRASH: &str = "interrupted: the engine exited during this turn";
 
 impl Running {
     /// SIGKILL the agent's whole process group, then reap the leader.
@@ -1511,6 +1517,7 @@ impl Supervisor {
         // a live process while the board says otherwise. `kill_on_drop(true)`
         // still reaps `r` when it drops, so the process does die either way;
         // what matters is that a failure here is heard.
+        self.abandon_turn(&r, INTERRUPTED_BY_POLICY);
         if let Err(e) = r.kill().await {
             tracing::warn!(
                 %agent,
@@ -1544,6 +1551,34 @@ impl Supervisor {
         true
     }
 
+    /// Settle the turn a child is about to be killed under. Call BEFORE the kill: the request
+    /// asking for it can come from that child (`wheel ctx clear`) and be dropped when it dies.
+    fn abandon_turn(&self, running: &Running, reason: &str) {
+        let Some(mid) = running.in_flight else { return };
+        let conn = self.db.lock().unwrap();
+        if let Err(e) = messages::mark_error(&conn, mid, reason) {
+            tracing::warn!(message_id = %mid, error = %e, "could not settle an abandoned turn");
+        }
+        publish_message(&self.events, &conn, mid);
+    }
+
+    /// No child survives its engine, so anything still `delivered` at boot will never be
+    /// settled by one. Consumed rather than requeued: the turn may already have had effects.
+    fn settle_stranded_turns(&self) {
+        let conn = self.db.lock().unwrap();
+        for node in board::list(&conn).unwrap_or_default() {
+            match messages::consume_all_delivered_as_interrupted(
+                &conn,
+                node.id,
+                INTERRUPTED_BY_CRASH,
+            ) {
+                Ok(0) => {}
+                Ok(n) => tracing::warn!(agent = %node.id, turns = n, "settled stranded turns"),
+                Err(e) => tracing::warn!(agent = %node.id, error = %e, "could not settle turns"),
+            }
+        }
+    }
+
     pub async fn stop(&self, agent: Uuid) -> Result<AgentStatus> {
         // Before the slot, so a start that is mid-renewal sees this even
         // though it holds nothing right now.
@@ -1551,6 +1586,7 @@ impl Supervisor {
         let slot = self.slot(agent).await;
         let mut guard = slot.lock().await;
         if let Some(mut r) = guard.take() {
+            self.abandon_turn(&r, INTERRUPTED_BY_STOP);
             // Same reasoning as `park`: kill_on_drop reaps it either way, but a
             // failure that nobody hears is a process the board thinks is gone.
             if let Err(e) = r.kill().await {
@@ -1816,14 +1852,6 @@ impl Supervisor {
         });
         let db = self.db.clone();
         let bus = self.events.clone();
-        let ephemeral = {
-            let conn = db.lock().unwrap();
-            board::get(&conn, agent)
-                .ok()
-                .flatten()
-                .and_then(|n| n.config.as_agent().map(|a| a.ephemeral_context))
-                .unwrap_or(false)
-        };
         tokio::spawn(async move {
             while let Some(event) = event_rx.recv().await {
                 // Old events must never settle a replacement process's slot.
@@ -2029,7 +2057,7 @@ impl Supervisor {
                         // and rebuilt first, or the next queued message may be
                         // written now. This is the only place delivery
                         // resumes: one message per turn, never mid-turn.
-                        if ephemeral {
+                        if self.ephemeral_context(agent) {
                             if let Err(e) = self.clear_context(agent).await {
                                 tracing::warn!(agent = %agent, error = %e, "ephemeral restart failed");
                             }
@@ -2262,6 +2290,16 @@ impl Supervisor {
         }
     }
 
+    /// Read at turn end, not at spawn: a config PATCH does not restart the child.
+    fn ephemeral_context(&self, agent: Uuid) -> bool {
+        let conn = self.db.lock().unwrap();
+        board::get(&conn, agent)
+            .ok()
+            .flatten()
+            .and_then(|n| n.config.as_agent().map(|a| a.ephemeral_context))
+            .unwrap_or(false)
+    }
+
     /// Discard an agent's context and rebuild it: a NEW harness session with
     /// the system prompt and every wired ctx node re-injected, then the queue
     /// drains again.
@@ -2275,6 +2313,7 @@ impl Supervisor {
             let slot = self.slot(agent).await;
             let mut guard = slot.lock().await;
             if let Some(mut r) = guard.take() {
+                self.abandon_turn(&r, INTERRUPTED_BY_CLEAR);
                 if let Err(e) = r.kill().await {
                     tracing::warn!(%agent, error = %e, "killing a cleared agent's process failed");
                 }
@@ -2327,6 +2366,7 @@ impl Supervisor {
     /// project exists to avoid. An agent that is never messaged therefore
     /// never spawns — that is the intended trade, not an oversight.
     pub async fn start_configured_agents(self: &Arc<Self>) {
+        self.settle_stranded_turns();
         // The resume timers died with the last process; their resume times
         // did not, because they are in agent_state.
         self.rearm_quota_timers();
@@ -6044,6 +6084,69 @@ done
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    fn set_ephemeral(sup: &Supervisor, id: Uuid, on: bool) {
+        let conn = sup.db.lock().unwrap();
+        let mut node = board::get(&conn, id).unwrap().unwrap();
+        match &mut node.config {
+            wheel_board::NodeConfig::Agent(c) => c.ephemeral_context = on,
+            other => panic!("not an agent: {other:?}"),
+        }
+        board::update(&conn, &node).unwrap();
+    }
+
+    fn consumed(sup: &Supervisor) -> i64 {
+        let conn = sup.db.lock().unwrap();
+        conn.query_row(
+            "SELECT count(*) FROM messages WHERE state = 'consumed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// The turn is marked consumed just before the clear decision, so give the
+    /// event loop time to act on it.
+    async fn turn_settled(sup: &Supervisor, turns: i64) {
+        until("the turn to be consumed", || consumed(sup) == turns).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+
+    #[tokio::test]
+    async fn enabling_ephemeral_context_on_a_live_agent_clears_after_the_next_turn() {
+        let (sup, id, dir) = shim_supervisor("toggle-on", ECHO_HARNESS);
+
+        enqueue(&sup, id, "first");
+        sup.start(id).await.unwrap();
+        sup.deliver(id).await.unwrap();
+        turn_settled(&sup, 1).await;
+
+        set_ephemeral(&sup, id, true);
+        enqueue(&sup, id, "second");
+        sup.deliver(id).await.unwrap();
+        turn_settled(&sup, 2).await;
+
+        assert_eq!(status_of(&sup, id), AgentStatus::Parked);
+        sup.stop(id).await.unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn disabling_ephemeral_context_on_a_live_agent_keeps_the_next_turns_context() {
+        let (sup, id, dir) = shim_supervisor_cfg("toggle-off", ECHO_HARNESS, |c| {
+            c.ephemeral_context = true;
+        });
+
+        sup.start(id).await.unwrap();
+        set_ephemeral(&sup, id, false);
+        enqueue(&sup, id, "first");
+        sup.deliver(id).await.unwrap();
+        turn_settled(&sup, 1).await;
+
+        assert_eq!(status_of(&sup, id), AgentStatus::Idle);
+        sup.stop(id).await.unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// `run_on_startup` comes up PARKED, not running (§2). A board of twenty
     /// agents must not cost twenty idle processes at boot.
     #[tokio::test]
@@ -6290,6 +6393,95 @@ done
     /// Review round 1, finding 5: shutdown took the slot out from under a turn, so the result never
     /// landed and the message sat `delivered` for ever. A turn that can finish inside the drain must
     /// be consumed as any other.
+    /// A turn whose process is taken away must be settled then. Left `delivered`, a later child
+    /// crash requeues it with everything else delivered, and the turn runs twice.
+    #[tokio::test]
+    async fn stop_and_clear_consume_the_turn_they_kill() {
+        for (name, clear, reason) in [
+            ("stop-mid-turn", false, INTERRUPTED_BY_STOP),
+            ("clear-mid-turn", true, INTERRUPTED_BY_CLEAR),
+        ] {
+            let (sup, id, dir) = shim_supervisor(name, SLOW_TURN_HARNESS);
+            std::fs::write(dir.join("turn_secs"), "3600").unwrap();
+            let mid = deliver_one(&sup, id, "never finishes").await;
+
+            if clear {
+                sup.clear_context(id).await.unwrap();
+            } else {
+                sup.stop(id).await.unwrap();
+            }
+
+            assert_eq!(
+                state_and_error(&sup, mid),
+                (MessageState::Consumed, Some(reason.to_string()))
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[tokio::test]
+    async fn the_policy_kill_consumes_the_turn_it_kills() {
+        let (sup, id, dir) = shim_supervisor_inner(
+            "policy-mid-turn",
+            SLOW_TURN_HARNESS,
+            |cfg| cfg.idle_timeout_secs = Some(1),
+            wheel_kernel::config::DEFAULT_STARTUP_DEADLINE_SECS,
+            None,
+            wheel_kernel::config::HarnessAuthPolicy::ApiKeyOnly,
+        );
+        // The re-check is armed by a finished turn, so it takes one to have it running
+        // while the next is in flight.
+        std::fs::write(dir.join("turn_secs"), "0").unwrap();
+        let first = deliver_one(&sup, id, "warm up").await;
+        until("the first turn to finish", || {
+            state_and_error(&sup, first).0 == MessageState::Consumed
+        })
+        .await;
+        std::fs::write(dir.join("turn_secs"), "3600").unwrap();
+        let mid = send_user(&sup, id, "logs itself in");
+        sup.deliver(id).await.unwrap();
+        std::fs::write(
+            dir.join("creds")
+                .join(id.to_string())
+                .join(".credentials.json"),
+            r#"{"accessToken":"sk-ant-oat01-selfprovisioned"}"#,
+        )
+        .unwrap();
+
+        until("the re-check to stop the agent", || {
+            matches!(status_of(&sup, id), AgentStatus::Error)
+        })
+        .await;
+
+        assert_eq!(
+            state_and_error(&sup, mid),
+            (
+                MessageState::Consumed,
+                Some(INTERRUPTED_BY_POLICY.to_string())
+            )
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A killed engine leaves its turns `delivered`. The next boot settles them.
+    #[tokio::test]
+    async fn boot_consumes_a_turn_the_last_engine_never_finished() {
+        let (sup, id, dir) = shim_supervisor("boot-stranded", ECHO_HARNESS);
+        let mid = send_user(&sup, id, "half done");
+        messages::advance(&sup.db.lock().unwrap(), mid, MessageState::Delivered).unwrap();
+
+        sup.start_configured_agents().await;
+
+        assert_eq!(
+            state_and_error(&sup, mid),
+            (
+                MessageState::Consumed,
+                Some(INTERRUPTED_BY_CRASH.to_string())
+            )
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[tokio::test]
     async fn shutdown_lets_a_turn_in_flight_finish() {
         let (sup, id, dir) = shim_supervisor("drain-finishes", SLOW_TURN_HARNESS);

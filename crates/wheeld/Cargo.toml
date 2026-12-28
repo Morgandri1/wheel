@@ -18,6 +18,7 @@ path = "src/lib.rs"
 wheel-api = { path = "../wheel-api", default-features = false, features = ["sqlite"] }
 wheel-engine = { path = "../wheel-engine" }
 wheel-board = { path = "../wheel-board" }
+bollard = "0.19"
 tokio = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"

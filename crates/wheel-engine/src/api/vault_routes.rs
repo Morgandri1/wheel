@@ -60,9 +60,14 @@ pub async fn put_value(
             ),
         ));
     }
-    // Under any key name: an agent can export whatever it can read.
+    // Under any key name: an agent can export whatever it can read. A vault
+    // has no harness of its own -- any agent that later wires to it might be
+    // Claude or codex -- but the `sk-ant-oat` prefix is unambiguous regardless
+    // of who eventually reads the key, so `Harness::Claude` here is a
+    // deliberate constant for the shape check, not a claim about the reader.
     if s.cfg.harness_auth == crate::config::HarnessAuthPolicy::ApiKeyOnly
-        && body.value.contains("sk-ant-oat")
+        && crate::auth::classify_token(&body.value, wheel_board::Harness::Claude)
+            == wheel_board::CredentialKind::OauthToken
     {
         return Err(ApiError::policy_denied("an OAuth token"));
     }

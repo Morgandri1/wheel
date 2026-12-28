@@ -405,6 +405,64 @@ pub fn requeue_all_undelivered(conn: &Connection, node: Uuid, reason: &str) -> R
     )?)
 }
 
+/// How many child crashes one message survives before it is consumed with an error.
+pub const MAX_CRASHES_PER_MESSAGE: u32 = 3;
+
+/// What [`requeue_after_crash`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CrashRequeue {
+    pub requeued: usize,
+    /// Consumed with an error; nothing has been published or notified for these.
+    pub exhausted: Vec<Uuid>,
+}
+
+/// [`requeue_all_undelivered`] for a child that crashed, counting the crash against each message.
+///
+/// Without a limit, a turn that crashes its child runs again at every later start. Requeues for
+/// environmental reasons (auth, usage limits) must use the uncounted functions.
+pub fn requeue_after_crash(conn: &Connection, node: Uuid, reason: &str) -> Result<CrashRequeue> {
+    let tx = conn.unchecked_transaction()?;
+    let exhausted = {
+        let mut stmt = tx.prepare(
+            "UPDATE messages
+             SET state = 'consumed', consumed_at = ?3, is_error = 1, last_error = ?2,
+                 crash_requeues = crash_requeues + 1
+             WHERE to_id = ?1 AND state = 'delivered' AND crash_requeues + 1 >= ?4
+             RETURNING id",
+        )?;
+        let error = format!(
+            "{reason}; its harness crashed {MAX_CRASHES_PER_MESSAGE} times on this message, so it \
+             was not queued again"
+        );
+        let ids = stmt
+            .query_map(
+                params![
+                    node.to_string(),
+                    error,
+                    Timestamp::now().to_rfc3339(),
+                    MAX_CRASHES_PER_MESSAGE
+                ],
+                |r| r.get::<_, String>(0),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        ids.iter()
+            .map(|id| id.parse())
+            .collect::<Result<Vec<Uuid>, _>>()?
+    };
+    let requeued = tx.execute(
+        "UPDATE messages
+         SET state = 'queued', delivered_at = NULL, last_error = ?2,
+             crash_requeues = crash_requeues + 1
+         WHERE to_id = ?1 AND state = 'delivered'",
+        params![node.to_string(), reason],
+    )?;
+    tx.commit()?;
+    Ok(CrashRequeue {
+        requeued,
+        exhausted,
+    })
+}
+
 /// Consume every `delivered`-but-unconsumed message for an agent as an error, instead of
 /// returning it to the queue (review round 2, finding 1).
 ///
@@ -1193,5 +1251,88 @@ mod quarantine_tests {
             "the stored state did not survive the round trip; it will be read as \
              queued and retried for ever"
         );
+    }
+}
+
+#[cfg(test)]
+mod crash_requeue_tests {
+    use super::tests::agent;
+    use super::*;
+
+    fn deliver(conn: &Connection, id: Uuid) {
+        advance(conn, id, MessageState::Delivered).unwrap();
+    }
+
+    fn send(conn: &Connection, to: Uuid) -> Uuid {
+        enqueue(conn, MessageSender::User, to, "boom".into(), None, None)
+            .unwrap()
+            .id
+    }
+
+    fn state_of(conn: &Connection, id: Uuid) -> MessageState {
+        get(conn, id).unwrap().unwrap().state
+    }
+
+    #[test]
+    fn a_message_is_consumed_on_its_last_allowed_crash() {
+        let c = crate::db::open_memory().unwrap();
+        let to = agent(&c, "worker");
+        let id = send(&c, to);
+
+        for _ in 1..MAX_CRASHES_PER_MESSAGE {
+            deliver(&c, id);
+            let out = requeue_after_crash(&c, to, "harness died").unwrap();
+            assert_eq!((out.requeued, out.exhausted.len()), (1, 0));
+            assert_eq!(state_of(&c, id), MessageState::Queued);
+        }
+
+        deliver(&c, id);
+        let out = requeue_after_crash(&c, to, "harness died").unwrap();
+        assert_eq!((out.requeued, out.exhausted), (0, vec![id]));
+        let m = get(&c, id).unwrap().unwrap();
+        assert_eq!(m.state, MessageState::Consumed);
+        assert!(m.consumed_at.is_some());
+        assert!(m.last_error.unwrap().starts_with("harness died;"));
+        let is_error: bool = c
+            .query_row(
+                "SELECT is_error FROM messages WHERE id = ?1",
+                params![id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(is_error);
+    }
+
+    #[test]
+    fn uncounted_requeues_do_not_use_up_the_allowance() {
+        let c = crate::db::open_memory().unwrap();
+        let to = agent(&c, "worker");
+        let id = send(&c, to);
+
+        for _ in 0..MAX_CRASHES_PER_MESSAGE * 2 {
+            deliver(&c, id);
+            requeue_undelivered(&c, id, "not logged in").unwrap();
+            deliver(&c, id);
+            requeue_all_undelivered(&c, to, "not logged in").unwrap();
+        }
+
+        deliver(&c, id);
+        let out = requeue_after_crash(&c, to, "harness died").unwrap();
+        assert_eq!(out.requeued, 1);
+    }
+
+    #[test]
+    fn only_the_crashed_agents_delivered_messages_are_touched() {
+        let c = crate::db::open_memory().unwrap();
+        let (crashed, other) = (agent(&c, "crashed"), agent(&c, "other"));
+        let waiting = send(&c, crashed);
+        let elsewhere = send(&c, other);
+        deliver(&c, elsewhere);
+
+        let out = requeue_after_crash(&c, crashed, "harness died").unwrap();
+
+        assert_eq!(out, CrashRequeue::default());
+        assert_eq!(state_of(&c, waiting), MessageState::Queued);
+        assert_eq!(state_of(&c, elsewhere), MessageState::Delivered);
     }
 }

@@ -21,6 +21,12 @@ path = "src/main.rs"
 name = "wheel-host"
 path = "src/host_main.rs"
 
+# wheeld-docker-arm M2: a standalone proxy so a docker-backend sandbox reaches
+# the daemon through one policy-checked door instead of the raw socket.
+[[bin]]
+name = "wheel-docker-proxy"
+path = "src/docker_proxy_main.rs"
+
 [dependencies]
 wheel-board = { path = "../wheel-board" }
 # The primitives. `full` because the engine is exactly the crate that carries

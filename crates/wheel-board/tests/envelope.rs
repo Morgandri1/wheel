@@ -442,6 +442,7 @@ fn a_message(from: MessageSender, body: &str) -> Message {
         delivered_at: None,
         consumed_at: None,
         last_error: None,
+        redacted: false,
     }
 }
 
