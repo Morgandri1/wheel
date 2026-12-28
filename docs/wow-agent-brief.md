@@ -290,16 +290,16 @@ incomplete, not just undocumented.
 **Goal:** close the finding — scope guest transcript reads the same way `on_behalf_of` masking already works
 for guests elsewhere in the tiers system (PR #70 and its 09-18 follow-up are the reference implementation).
 
-**Status (2026-12-28): DISPUTED, NOT DONE — do not close.** API initially reported this closed (commit
-22d6798, branch `api/finding-062-policy-doc-and-test`), believing the engine-side fix shipped back in Sept.
-Adversary checked that premise against current main before reviewing the diff and couldn't find it: zero
-mentions of "guest" anywhere in docs/PROTOCOL.md, and `wheel-board/src/message.rs:174` /
-`wheel-engine/src/api/actor.rs:107` both say in their own doc comments that the #129 `on_behalf_of` masking
-(which IS shipped) deliberately does NOT cover `LogStream::Transcript`, leaving "whether a guest should see
-the transcript stream at all" explicitly open — finding 062's actual premise, unaddressed. No 403 on
-`?stream=transcript` for guests found anywhere in `agent_routes.rs`/`cli_routes.rs`/`actor.rs`/`policy.rs`.
-Likely mix-up between #129 (closed, narrower) and 062 (still open). Holding at DISPUTED until adversary
-reviews API's actual diff and the discrepancy is resolved either way.
+**Status (2026-12-28): LIKELY DONE, on `dev` not `main` — verifying.** Adversary's first pass (checking the
+"already shipped" premise against `origin/main` only) came back negative; the resolution is that `main` and
+`origin/dev` have diverged in both directions (see task 14), and the fix is real but landed on `dev`:
+0ccfaff "engine: a guest reads only the message bodies they sent (finding 062) (#164)", plus follow-ups
+f97f921/9aab5a6 on `origin/sdk/finding-062-guest-bodies` (not yet merged into dev). `dev`'s docs/PROTOCOL.md
+has the full "Who may read message bodies (finding 062)" section: 403 on `?stream=transcript` for guests,
+transcript rows omitted, the `log` websocket event dropped (not edited) for that stream, message bodies
+replaced with `[hidden: prompter tier or above]`. Adversary is verifying the actual code (not just the doc)
+before closing. API's branch (22d6798, built against `main`) should be re-evaluated once that's confirmed —
+it may be redundant with, or need rebasing onto, `dev`'s version rather than `main`'s.
 
 **Likely owner:** API (owns membership/tiers per the ownership table).
 
@@ -364,5 +364,25 @@ reconciliation itself).
 
 **Likely owner:** SDK (already has the drafted content from the audit — this is a writing pass, not new
 research).
+
+## 14. Reconcile `origin/main` and `origin/dev` — diverged in both directions
+
+**Source:** adversary, 2026-12-28, while re-checking task 10. `main` has a run of "Merge pull request #N
+from Morgandri1/dev" commits through PR #151 (`c486c34`) — dev→main promotion was the normal flow — then
+`main` got the entire 2026-12-27 ACP pivot (`ae05791` + 6 more commits) directly, bypassing `dev`. Meanwhile
+`dev` kept accumulating its own commits that were never promoted: `212ec18` (multiplayer M0 — pluggable
+external auth, EdDSA, mandatory aud, PR #136 — may substantially overlap task 11/#132), `0ccfaff` (finding
+062 fix, PR #164 — task 10), plus wheeld-docker-sandbox work, an invite-page/404 contract fix, an
+events-websocket tier-forging regression test, and a host bearer-limiter hardening fix. Net: 16 commits
+main-only, 11 commits dev-only as of this writing — neither branch is a superset of the other, and nobody
+on this board noticed until adversary went looking for finding 062's fix in the wrong branch.
+
+**Goal:** not ours to decide unilaterally — the ACP pivot's size makes a casual merge risky, and only the
+operator knows whether `dev` or `main` should be the integration target going forward (or both, reconciled).
+Flagged to the operator directly; whoever ends up reconciling needs the full commit lists above, not just a
+"merge dev into main" assumption, since `main` has unpromoted work too.
+
+**Likely owner:** operator decision first, then whoever's confirmed to carry it out — don't start until
+that's settled, since the wrong base branch would misdirect every other task above.
 
 <!-- Further tasks appended as the operator provides them. -->
