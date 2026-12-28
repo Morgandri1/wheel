@@ -448,6 +448,10 @@ row (PM, `6411702`). Remaining before extension-nodes is fully through: web's sc
 progress) and QA's `wire_matrix_conformance` fixture regen (requested). Once those land, loop (this task's
 underpinning) is ready to build on top of the generic mechanism.
 
+**Update (2026-12-28): QA's fixture regen also landed**, cherry-picked cleanly onto `sdk/dev-reconciled`
+(tip now `bf020ea`) — `wire_matrix_conformance` passes 27/27. Only web's schema/type-gen pull is left before
+extension-nodes step 1 is fully through end to end.
+
 ## 10. Close redteam finding 062 — guest tier can read full agent transcripts — **CLOSED, merged to main**
 
 **Source:** SDK's 2026-12-28 audit of current main against this doc's stale §6 milestones. Finding 062
