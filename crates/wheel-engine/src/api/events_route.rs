@@ -103,8 +103,8 @@ fn frame_for(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::actor::{ActorTier, HIDDEN_BODY};
+    use super::*;
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;

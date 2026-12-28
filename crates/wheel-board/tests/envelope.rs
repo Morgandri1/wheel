@@ -437,6 +437,7 @@ fn a_message(from: MessageSender, body: &str) -> Message {
         state: MessageState::Queued,
         reply_to: None,
         on_behalf_of: None,
+        redacted: false,
         created_at: wheel_core::Timestamp::now(),
         delivered_at: None,
         consumed_at: None,
