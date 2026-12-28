@@ -27,7 +27,7 @@
 //! module registers no notification handler for session updates at all.
 
 use agent_client_protocol::v1::schema::{
-    ContentBlock, InitializeRequest, NewSessionRequest, PermissionOptionKind,
+    ContentBlock, InitializeRequest, LoadSessionRequest, NewSessionRequest, PermissionOptionKind,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     SelectedPermissionOutcome, SessionNotification, SessionUpdate, TextContent,
 };
@@ -39,6 +39,16 @@ use tokio::process::{Child, ChildStdin};
 
 use super::super::driver::{BoxFuture, DriverEvent, DriverSession};
 use super::super::{SpawnSpec, StartupFailure};
+use super::AcpAdapter;
+
+#[path = "cost.rs"]
+mod cost;
+
+/// Put a warning where the operator will see it: the engine log and the agent's.
+fn warn(events: &tokio::sync::mpsc::UnboundedSender<Ev>, why: String) {
+    tracing::warn!("{why}");
+    let _ = events.send(Ev::Stderr(format!("wheel: warning: {why}")));
+}
 
 /// What the caller asks the session to do.
 enum Cmd {
@@ -55,12 +65,23 @@ enum Ev {
     /// A chunk of the agent's output.
     Text(String),
     Stderr(String),
+    /// The session's running cost in US dollars, as the adapter reports it.
+    Cost(f64),
+    /// The turn about to end was refused by a usage limit.
+    Limited(Limit),
     /// The turn ended.
     Done {
         error: Option<String>,
     },
     /// The session failed, and will not recover.
     Failed(String),
+}
+
+/// What a refused turn said about the limit that refused it.
+struct Limit {
+    window: Option<String>,
+    /// Unix seconds.
+    resets_at: Option<i64>,
 }
 
 /// One live ACP conversation with an adapter process.
@@ -85,6 +106,8 @@ pub struct AcpSession {
     initialised: bool,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     turns: u64,
+    /// Cumulative, like `turns`; kept across turns that report nothing.
+    cost_usd: Option<f64>,
     failure: Option<StartupFailure>,
 }
 
@@ -100,6 +123,7 @@ impl AcpSession {
         stdout: tokio::process::ChildStdout,
         stderr: tokio::process::ChildStderr,
         pgid: Option<libc::pid_t>,
+        adapter: AcpAdapter,
         spec: &SpawnSpec,
     ) -> std::io::Result<Box<dyn DriverSession>> {
         let (commands, command_rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
@@ -143,6 +167,7 @@ impl AcpSession {
         let prompt_file = spec.prompt_file.clone();
         let model = spec.model.clone();
         let resume = spec.resume.clone();
+        let config_dir = spec.config_dir.clone();
         let node_name = spec.node_name.clone();
         let mut command_rx = command_rx;
 
@@ -193,45 +218,64 @@ impl AcpSession {
                         .await?;
                     let caps = init.agent_capabilities.clone();
 
+                    // Read BEFORE the load, so it is what the adapter is about
+                    // to restore. Only Claude reports a cost.
+                    let mut cost_baseline = 0.0;
+                    if let Some(id) = resume.as_deref().filter(|_| adapter == AcpAdapter::Claude) {
+                        let version = init.agent_info.as_ref().map(|i| i.version.as_str());
+                        match cost::baseline(&config_dir, id, version) {
+                            Ok(total) => cost_baseline = total,
+                            Err(why) => warn(&event_tx, why),
+                        }
+                    }
+
                     // 2. `session/new`, or `session/load` when the supervisor
                     //    is resuming a parked agent. Which one is a driver
                     //    decision; the supervisor only said "here is a session
                     //    id, or none".
-                    let mut request =
-                        NewSessionRequest::new(cwd.clone()).mcp_servers(mcp_servers.clone());
+                    //
                     // The system prompt goes in the request, never argv: argv
-                    // is world-readable across uids (F007). Only sent when the
-                    // agent advertises the capability — ACP requires that.
-                    if caps.session_capabilities.system_prompt.is_some() {
-                        if let Some(prompt) = read_prompt(&prompt_file) {
-                            request = request.system_prompt(system_prompt_of(prompt));
-                        }
-                    }
-                    // The model is a session option, and only an agent that
-                    // advertises `sessionCapabilities.options` accepts one.
-                    if caps.session_capabilities.options.is_some() {
-                        if let Some(model) = &model {
-                            request = request.config_options(vec![model_option(model)]);
-                        }
-                    }
+                    // is world-readable across uids (F007). Each of the two
+                    // is only sent when the agent advertises the capability.
+                    let system_prompt = caps
+                        .session_capabilities
+                        .system_prompt
+                        .is_some()
+                        .then(|| read_prompt(&prompt_file))
+                        .flatten()
+                        .map(system_prompt_of);
+                    let config_options: Vec<_> = model
+                        .iter()
+                        .filter(|_| caps.session_capabilities.options.is_some())
+                        .map(|m| model_option(m))
+                        .collect();
 
                     let session = if let Some(id) = resume.as_deref() {
+                        // Both go on a load too: codex-acp 2.18.0 drops the
+                        // stored system prompt when a load switches the model
+                        // without repeating it.
+                        let mut request = LoadSessionRequest::new(id.to_string(), cwd.clone())
+                            .mcp_servers(mcp_servers.clone())
+                            .config_options(config_options);
+                        if let Some(prompt) = system_prompt {
+                            request = request.system_prompt(prompt);
+                        }
                         // `session/load` replays the conversation into a NEW
                         // session, so the id the agent assigns afterwards is
                         // the one to keep.
                         let loaded = cx
-                            .load_session_from(
-                                agent_client_protocol::v1::schema::LoadSessionRequest::new(
-                                    id.to_string(),
-                                    cwd.clone(),
-                                )
-                                .mcp_servers(mcp_servers.clone()),
-                            )
+                            .load_session_from(request)
                             .block_task()
                             .start_session()
                             .await?;
                         loaded.session
                     } else {
+                        let mut request = NewSessionRequest::new(cwd.clone())
+                            .mcp_servers(mcp_servers.clone())
+                            .config_options(config_options);
+                        if let Some(prompt) = system_prompt {
+                            request = request.system_prompt(prompt);
+                        }
                         cx.build_session_from(request)
                             .block_task()
                             .start_session()
@@ -276,16 +320,31 @@ impl AcpSession {
                             }
                             Either::Right(Ok(message)) => match message {
                                 SessionMessage::PromptResponse(result) => {
-                                    let error = result.err().map(|e| e.to_string());
+                                    let error = result.err();
+                                    if let Some(limit) = error.as_ref().and_then(limit_of) {
+                                        let _ = event_tx.send(Ev::Limited(limit));
+                                    }
+                                    let error = error.map(|e| e.to_string());
                                     let _ = event_tx.send(Ev::Done { error });
                                 }
                                 SessionMessage::Message(dispatch) => {
-                                    if let Some(text) =
-                                        chunk_text(dispatch, session.session_id().0.as_ref()).await
+                                    if let Some(mut event) =
+                                        read_update(dispatch, session.session_id().0.as_ref()).await
                                     {
-                                        if !text.is_empty() {
-                                            let _ = event_tx.send(Ev::Text(text));
+                                        if let Ev::Cost(total) = &mut event {
+                                            // Less than what was saved means it
+                                            // was not restored after all.
+                                            if *total + 1e-9 < cost_baseline {
+                                                warn(
+                                                    &event_tx,
+                                                    "the adapter did not restore the saved cost"
+                                                        .into(),
+                                                );
+                                                cost_baseline = 0.0;
+                                            }
+                                            *total = (*total - cost_baseline).max(0.0);
                                         }
+                                        let _ = event_tx.send(event);
                                     }
                                 }
                                 _ => {}
@@ -310,6 +369,7 @@ impl AcpSession {
             initialised: false,
             tasks: vec![task, stderr_task],
             turns: 0,
+            cost_usd: None,
             failure: None,
         };
 
@@ -401,6 +461,16 @@ impl DriverSession for AcpSession {
                             text,
                         };
                     }
+                    Ev::Cost(usd) => self.cost_usd = Some(usd),
+                    Ev::Limited(limit) => {
+                        return DriverEvent::RateLimited {
+                            session_id: self.session_id.clone(),
+                            status: "rejected".into(),
+                            window: limit.window,
+                            utilization: None,
+                            resets_at: limit.resets_at,
+                        };
+                    }
                     Ev::Done { error } => {
                         self.turns += 1;
                         let text = std::mem::take(&mut self.turn_text);
@@ -416,7 +486,7 @@ impl DriverSession for AcpSession {
                                 None => text,
                             }),
                             turns: Some(self.turns),
-                            cost_usd: None,
+                            cost_usd: self.cost_usd,
                         };
                     }
                     Ev::Failed(why) => {
@@ -432,39 +502,55 @@ impl DriverSession for AcpSession {
     }
 }
 
-/// The text of an `AgentMessageChunk`, if the dispatch is one.
+/// The limit behind a failed turn, if one caused it: ACP's quota code
+/// (`codex-acp`, `claude-agent-acp`) or the latter's `errorKind`.
+fn limit_of(error: &agent_client_protocol::Error) -> Option<Limit> {
+    use agent_client_protocol::ErrorCode;
+    const QUOTA_EXCEEDED: i32 = -32003;
+    let data = error.data.as_ref();
+    let kind = data.and_then(|d| d.get("errorKind")?.as_str());
+    if error.code != ErrorCode::from(QUOTA_EXCEEDED) && kind != Some("rate_limit") {
+        return None;
+    }
+    let info = data.and_then(|d| d.get("rateLimit"));
+    Some(Limit {
+        window: info.and_then(|i| Some(i.get("rateLimitType")?.as_str()?.to_string())),
+        resets_at: info.and_then(|i| i.get("resetsAt")?.as_i64()),
+    })
+}
+
+/// A `session/update` the engine acts on: a chunk of the reply, or the cost.
 ///
 /// The dispatch is matched by its METHOD, never by its content: an agent that
 /// puts something shaped like a completion event inside a text chunk must not
 /// have it read as one (F008). The chunk's text is content, and stays content.
-async fn chunk_text(
-    dispatch: agent_client_protocol::v1::Dispatch,
-    expected: &str,
-) -> Option<String> {
+async fn read_update(dispatch: agent_client_protocol::v1::Dispatch, expected: &str) -> Option<Ev> {
     use agent_client_protocol::util::MatchDispatch;
-    let mut text = String::new();
+    let mut event = None;
     let _ = MatchDispatch::new(dispatch.into_raw())
         .if_notification(async |n: SessionNotification| {
             if n.session_id.0.as_ref() != expected {
                 return Ok(());
             }
-            if let SessionUpdate::AgentMessageChunk(
-                agent_client_protocol::v1::schema::ContentChunk {
-                    content: ContentBlock::Text(t),
-                    ..
-                },
-            ) = n.update
-            {
-                text.push_str(&t.text);
+            match n.update {
+                SessionUpdate::AgentMessageChunk(
+                    agent_client_protocol::v1::schema::ContentChunk {
+                        content: ContentBlock::Text(t),
+                        ..
+                    },
+                ) if !t.text.is_empty() => event = Some(Ev::Text(t.text)),
+                SessionUpdate::UsageUpdate(usage) => {
+                    event = usage
+                        .cost
+                        .filter(|c| c.currency == "USD" && c.amount.is_finite())
+                        .map(|c| Ev::Cost(c.amount));
+                }
+                _ => {}
             }
             Ok(())
         })
         .await;
-    if text.is_empty() {
-        None
-    } else {
-        Some(text)
-    }
+    event
 }
 
 /// The prompt file's contents, if it is there.
@@ -548,4 +634,28 @@ fn read_mcp_servers(
             )
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_client_protocol::Error;
+
+    #[test]
+    fn only_quota_and_rate_limit_errors_are_limits() {
+        // codex-acp: the quota code alone, with no reset time.
+        let codex = Error::new(-32003, "You've hit your usage limit.");
+        let limit = limit_of(&codex).expect("the quota code is a limit");
+        assert_eq!(limit.resets_at, None);
+
+        let claude = Error::new(-32603, "Internal error").data(serde_json::json!({
+            "errorKind": "rate_limit",
+            "rateLimit": {"rateLimitType": "five_hour", "resetsAt": 4_102_444_800_i64},
+        }));
+        let limit = limit_of(&claude).expect("errorKind rate_limit is a limit");
+        assert_eq!(limit.window.as_deref(), Some("five_hour"));
+        assert_eq!(limit.resets_at, Some(4_102_444_800));
+
+        assert!(limit_of(&Error::new(-32603, "Internal error")).is_none());
+    }
 }

@@ -121,13 +121,14 @@ fn cfg(db_url: &str) -> Config {
         env: Env::Prod,
         bind_addr: "127.0.0.1:0".into(),
         database_url: db_url.into(),
-        clerk_jwks_url: "https://clerk.test/jwks".into(),
-        clerk_issuer: "https://clerk.test".into(),
-        clerk_azp: vec![],
+        jwks_url: "https://clerk.test/jwks".into(),
+        jwks_issuer: "https://clerk.test".into(),
+        jwks_azp: vec![],
         dev_secret: None,
         auth_mode: AuthMode::Local,
         session_secret: Secret::new("session-secret-that-is-at-least-32-chars"),
         signup: SignupPolicy::Open,
+        external: None,
         master_key: [3u8; 32],
         host_url: "http://host.invalid".into(),
         host_secret: Secret::new("host-secret"),
@@ -244,6 +245,7 @@ async fn harness_with_engine(engine_base: String, engine: EngineLog) -> Harness 
         auth_limiter: wheel_api::http::authlimit::AuthLimiter::new(10_000, 10_000),
         engine_base_override: Some(engine_base),
         membership: wheel_api::membership::MembershipEvents::new(),
+        external_jwks: None,
         bridges: wheel_api::http::bridges::BridgeCounter::new(),
     });
     let app = wheel_api::build_router(state, &[]);
@@ -976,7 +978,7 @@ async fn an_invite_is_single_use_by_default() {
         Some(json!({"token": token})),
     )
     .await;
-    assert_eq!(second, StatusCode::UNAUTHORIZED, "an invite was used twice");
+    assert_eq!(second, StatusCode::NOT_FOUND, "an invite was used twice");
 }
 
 /// A revoked invite is refused, and refused the same way an unknown one is — an invite link is a
@@ -1021,7 +1023,7 @@ async fn a_revoked_invite_is_indistinguishable_from_an_unknown_one() {
         Some(json!({"token": "wi_nosuchtokenatallreallynone"})),
     )
     .await;
-    assert_eq!(revoked, StatusCode::UNAUTHORIZED);
+    assert_eq!(revoked, StatusCode::NOT_FOUND);
     assert_eq!(revoked, unknown);
     assert_eq!(revoked_body, unknown_body, "the two answers differ");
 }
@@ -1050,7 +1052,7 @@ async fn an_email_locked_invite_only_opens_for_that_account() {
         Some(json!({"token": token.clone(), "email": "outsider@example.com"})),
     )
     .await;
-    assert_eq!(wrong, StatusCode::UNAUTHORIZED, "the lock was bypassed");
+    assert_eq!(wrong, StatusCode::NOT_FOUND, "the lock was bypassed");
 
     let (right, _) = call(
         &h.app,
@@ -1099,7 +1101,7 @@ async fn a_wrong_email_attempt_on_a_locked_invite_does_not_spend_a_use() {
     .await;
     assert_eq!(
         wrong,
-        StatusCode::UNAUTHORIZED,
+        StatusCode::NOT_FOUND,
         "a mismatched email must be refused"
     );
 
@@ -1187,7 +1189,7 @@ async fn a_revoked_member_cannot_walk_back_in_with_the_invite_they_joined_on() {
     .await;
     assert_eq!(
         status,
-        StatusCode::UNAUTHORIZED,
+        StatusCode::NOT_FOUND,
         "a revoked member must not be able to re-admit themselves with their old invite: {body}"
     );
     let (status, _) = call(&h.app, "GET", &uri, Some(&member), None).await;
@@ -1662,4 +1664,163 @@ async fn the_tier_is_checked_before_the_body_is_parsed() {
         status.is_client_error(),
         "a malformed body should still be a client error for an admin, got {status}"
     );
+}
+
+/// A dead invite link costs the visitor the LINK, not their login. It used to answer 401, which
+/// clients read as "your session is gone" — the web app then cleared the cookie of a signed-in user
+/// who had merely opened a stale link. Every way an invite can fail answers the same 404 with the
+/// same body, so nothing about which links exist leaks, and the caller's session is untouched.
+#[tokio::test]
+async fn a_dead_invite_link_is_a_404_and_leaves_the_visitors_session_alone() {
+    let h = harness().await;
+    let (_, created) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/projects/{}/invites", h.project),
+        Some(&h.creator),
+        Some(json!({"role": "guest"})),
+    )
+    .await;
+    let token = created["token"].as_str().unwrap().to_string();
+    let accept = |who: &String, token: String| {
+        let app = h.app.clone();
+        let who = who.clone();
+        async move {
+            call(
+                &app,
+                "POST",
+                "/v1/invites/accept",
+                Some(&who),
+                Some(json!({"token": token})),
+            )
+            .await
+        }
+    };
+    let (first, _) = accept(&h.outsider, token.clone()).await;
+    assert_eq!(first, StatusCode::OK);
+
+    // Spent, unknown and malformed all answer alike, for a visitor whose session is perfectly good.
+    let (spent, spent_body) = accept(&h.prompter, token).await;
+    let (unknown, unknown_body) = accept(&h.prompter, "wi_nosuchtokenatallreallynone".into()).await;
+    assert_eq!(spent, StatusCode::NOT_FOUND);
+    assert_eq!(unknown, StatusCode::NOT_FOUND);
+    assert_eq!(
+        spent_body, unknown_body,
+        "the answers differ, so links can be probed"
+    );
+    assert_eq!(
+        spent_body["error"]["code"], "invite_unusable",
+        "{spent_body}"
+    );
+
+    // The point: the visitor is still signed in.
+    let (status, _) = call(&h.app, "GET", "/v1/projects", Some(&h.prompter), None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a stale link ended the visitor's session"
+    );
+}
+
+// --------------------------------------------------------------------------- the events socket
+
+/// The handshake headers the engine received for `GET /v1/events`, waiting for them: the bridge
+/// connects upstream after the caller's upgrade, so the recorder can lag the client's own answer.
+async fn events_handshake(engine: &EngineLog) -> HeaderMap {
+    for _ in 0..100 {
+        let seen = engine.take();
+        if let Some((_, headers)) = seen.into_iter().find(|(t, _)| t.starts_with("/v1/events")) {
+            return headers;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the engine never received an events handshake");
+}
+
+/// Open the events socket against the real router. Whether the mock engine then completes the
+/// upgrade does not matter here — it answers plain JSON — only what it was TOLD does.
+async fn open_events(
+    addr: std::net::SocketAddr,
+    project: &str,
+    query: &str,
+    extra: &[(&str, &str)],
+) {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let url = format!("ws://{addr}/v1/projects/{project}/engine/v1/events{query}");
+    let mut req = url.into_client_request().unwrap();
+    for (k, v) in extra {
+        req.headers_mut().insert(
+            axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+            axum::http::HeaderValue::from_str(v).unwrap(),
+        );
+    }
+    let _ = tokio_tungstenite::connect_async(req).await;
+}
+
+/// The engine decides what a socket may see (the transcript, message bodies) from the tier this API
+/// forwards on the WebSocket handshake. Nothing pinned that the tier reaching it is the caller's REAL
+/// one — the redeemed ticket's, or the session's — rather than one the caller wrote themselves on
+/// the upgrade request, which a browser cannot do but a script can.
+#[tokio::test]
+async fn the_events_socket_tells_the_engine_the_callers_real_tier() {
+    let h = harness().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = h.app.clone();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let forged = [
+        ("x-wheel-actor-id", "creator@example.com"),
+        ("x-wheel-actor-tier", "admin"),
+    ];
+    for (tier, token, id) in [
+        ("guest", &h.guest, &h.guest_id),
+        ("prompter", &h.prompter, &h.prompter_id),
+        ("admin", &h.creator, &h.creator_id),
+    ] {
+        // The ticket door: a browser's, with the tier forged on the handshake as well.
+        let (status, minted) = call(
+            &h.app,
+            "POST",
+            &format!("/v1/projects/{}/ws-ticket", h.project),
+            Some(token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{minted}");
+        let ticket = minted["ticket"].as_str().unwrap().to_string();
+        open_events(addr, &h.project, &format!("?ticket={ticket}"), &forged).await;
+        let headers = events_handshake(&h.engine).await;
+        assert_eq!(
+            headers.get("x-wheel-actor-tier").unwrap(),
+            tier,
+            "ticket door"
+        );
+        assert_eq!(
+            headers.get("x-wheel-actor-id").unwrap(),
+            id.as_str(),
+            "ticket door"
+        );
+        assert_eq!(headers.get_all("x-wheel-actor-tier").iter().count(), 1);
+
+        // The header door: a script's, again with a forged tier riding along.
+        let mut with_auth = vec![
+            ("x-auth-token", token.as_str()),
+            ("x-project-id", h.project.as_str()),
+        ];
+        with_auth.extend_from_slice(&forged);
+        open_events(addr, &h.project, "", &with_auth).await;
+        let headers = events_handshake(&h.engine).await;
+        assert_eq!(
+            headers.get("x-wheel-actor-tier").unwrap(),
+            tier,
+            "header door"
+        );
+        assert_eq!(
+            headers.get("x-wheel-actor-id").unwrap(),
+            id.as_str(),
+            "header door"
+        );
+        assert_eq!(headers.get_all("x-wheel-actor-tier").iter().count(), 1);
+    }
 }

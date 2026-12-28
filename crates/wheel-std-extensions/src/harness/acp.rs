@@ -273,7 +273,8 @@ impl HarnessDriver for AcpDriver {
             let stdout = child.stdout.take().expect("stdout was piped");
             let stderr = child.stderr.take().expect("stderr was piped");
             let pgid = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok());
-            session::AcpSession::spawn(child, stdin, stdout, stderr, pgid, spec).await
+            let adapter = self.adapter.clone();
+            session::AcpSession::spawn(child, stdin, stdout, stderr, pgid, adapter, spec).await
         })
     }
 }
@@ -412,5 +413,300 @@ for line in sys.stdin:
                 }
             }
         }).await.expect("failed handshake must terminate");
+    }
+
+    // Records each session setup request. `argv[1]` is the log file; `argv[2]`
+    // says whether the agent advertises `sessionCapabilities.systemPrompt`.
+    const RECORDING_AGENT: &str = r#"
+import json, sys
+log, advertise = sys.argv[1], sys.argv[2] == 'advertise'
+caps = {'systemPrompt': {}, 'options': {}} if advertise else {'options': {}}
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req.get('method')
+    if method == 'initialize':
+        result = {'protocolVersion':1,'agentCapabilities':{'loadSession':True,'sessionCapabilities':caps},'authMethods':[]}
+    else:
+        with open(log, 'a') as f:
+            f.write(line)
+        result = {'sessionId':'wheel-session'}
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+"#;
+
+    /// Starts a session and returns the `(method, params)` that set it up.
+    async fn setup_request(resume: Option<&str>, advertise: bool) -> (String, serde_json::Value) {
+        let dir = std::env::temp_dir().join(format!("wheel-acp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("requests");
+        let prompt_file = dir.join("prompt");
+        std::fs::write(&prompt_file, "board preamble").unwrap();
+        let spec = SpawnSpec {
+            node_id: uuid::Uuid::new_v4(),
+            node_name: "test".into(),
+            model: Some("chosen-model".into()),
+            prompt_file,
+            mcp_config: None,
+            resume: resume.map(str::to_string),
+            config_dir: dir.clone(),
+            cwd: dir.clone(),
+        };
+        let capability = if advertise { "advertise" } else { "omit" };
+        let driver = AcpDriver::with_program(
+            AcpAdapter::Claude,
+            "python3",
+            vec![
+                "-u".into(),
+                "-c".into(),
+                RECORDING_AGENT.into(),
+                log.clone().into(),
+                capability.into(),
+            ],
+        );
+        let cmd = wheel_kernel::spawn::child_command(driver.program());
+        let mut session = driver.launch(cmd, &spec).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match session.next_event().await {
+                    DriverEvent::SessionStarted { .. } => break,
+                    DriverEvent::StderrLine(_) => {}
+                    other => panic!("unexpected startup event: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("the session must start");
+        let recorded = std::fs::read_to_string(&log).unwrap();
+        let request: serde_json::Value =
+            serde_json::from_str(recorded.lines().next().unwrap()).unwrap();
+        session.interrupt().await;
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
+        (
+            request["method"].as_str().unwrap().to_string(),
+            request["params"].clone(),
+        )
+    }
+
+    fn assert_carries_prompt_and_model(params: &serde_json::Value) {
+        assert_eq!(params["systemPrompt"]["mode"], "append");
+        assert_eq!(
+            params["systemPrompt"]["content"][0]["text"],
+            "board preamble"
+        );
+        assert_eq!(params["configOptions"][0]["configId"], "model");
+        assert_eq!(params["configOptions"][0]["value"], "chosen-model");
+    }
+
+    #[tokio::test]
+    async fn a_new_session_carries_the_system_prompt_and_model() {
+        let (method, params) = setup_request(None, true).await;
+        assert_eq!(method, "session/new");
+        assert_carries_prompt_and_model(&params);
+    }
+
+    // Both, never the model alone: codex-acp 2.18.0 drops the stored preamble
+    // when a load switches model without repeating the system prompt.
+    #[tokio::test]
+    async fn a_resumed_session_carries_the_system_prompt_and_model() {
+        let (method, params) = setup_request(Some("wheel-session"), true).await;
+        assert_eq!(method, "session/load");
+        assert_carries_prompt_and_model(&params);
+    }
+
+    // Current behaviour, unreachable with the two pinned adapters (both
+    // advertise the capability). A configurable adapter must fail visibly.
+    #[tokio::test]
+    async fn an_adapter_without_the_capability_is_started_without_a_system_prompt() {
+        let (_, params) = setup_request(None, false).await;
+        assert!(params.get("systemPrompt").is_none());
+    }
+
+    // The two shapes observed from claude-agent-acp 0.120.1: a cumulative cost
+    // on `usage_update`, and a -32003 error for a rate-limited turn.
+    const USAGE_AGENT: &str = r#"
+import json, sys
+def send(v):
+    print(json.dumps(dict(v, jsonrpc='2.0')), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req.get('method')
+    if method == 'initialize':
+        send({'id':req['id'],'result':{'protocolVersion':1,'agentCapabilities':{},'authMethods':[]}})
+    elif method == 'session/new':
+        send({'id':req['id'],'result':{'sessionId':'wheel-session'}})
+    elif 'limit' in req['params']['prompt'][0]['text']:
+        send({'id':req['id'],'error':{'code':-32003,'message':'Internal error: API Error: Request rejected (429)','data':{'errorKind':'rate_limit'}}})
+    else:
+        send({'method':'session/update','params':{'sessionId':'wheel-session','update':{'sessionUpdate':'usage_update','used':105000,'size':200000,'cost':{'amount':0.5,'currency':'USD'}}}})
+        send({'id':req['id'],'result':{'stopReason':'end_turn'}})
+"#;
+
+    /// Runs one turn and returns every event up to and including its end.
+    async fn turn_events(prompt: &str) -> Vec<DriverEvent> {
+        let dir = std::env::temp_dir().join(format!("wheel-acp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = SpawnSpec {
+            node_id: uuid::Uuid::new_v4(),
+            node_name: "test".into(),
+            model: None,
+            prompt_file: dir.join("prompt"),
+            mcp_config: None,
+            resume: None,
+            config_dir: dir.clone(),
+            cwd: dir.clone(),
+        };
+        let driver = AcpDriver::with_program(
+            AcpAdapter::Claude,
+            "python3",
+            vec!["-u".into(), "-c".into(), USAGE_AGENT.into()],
+        );
+        let cmd = wheel_kernel::spawn::child_command(driver.program());
+        let mut session = driver.launch(cmd, &spec).await.unwrap();
+        let events = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut events = Vec::new();
+            loop {
+                match session.next_event().await {
+                    DriverEvent::SessionStarted { .. } => session.send_turn(prompt).await.unwrap(),
+                    end @ DriverEvent::TurnComplete { .. } => {
+                        events.push(end);
+                        return events;
+                    }
+                    DriverEvent::Exited { .. } => panic!("the adapter exited"),
+                    other => events.push(other),
+                }
+            }
+        })
+        .await
+        .expect("the turn must end");
+        session.interrupt().await;
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
+        events
+    }
+
+    /// A Claude adapter resuming a session that had saved $1.20: it reports
+    /// that plus this turn's $0.60.
+    const RESUMED_AGENT: &str = r#"
+import json, sys
+def send(v):
+    v['jsonrpc'] = '2.0'
+    print(json.dumps(v), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req.get('method')
+    if method == 'initialize':
+        send({'id':req['id'],'result':{'protocolVersion':1,'agentCapabilities':{'loadSession':True},'agentInfo':{'name':'claude-agent-acp','version':sys.argv[1]},'authMethods':[]}})
+    elif method == 'session/load':
+        send({'id':req['id'],'result':{}})
+    elif method == 'session/prompt':
+        send({'method':'session/update','params':{'sessionId':'s1','update':{'sessionUpdate':'usage_update','used':1,'size':2,'cost':{'amount':1.8,'currency':'USD'}}}})
+        send({'id':req['id'],'result':{'stopReason':'end_turn'}})
+"#;
+
+    /// The cost and warnings of one turn of a resumed session.
+    async fn resumed_turn(version: &str, transcript: Option<&str>) -> (f64, Vec<String>) {
+        let dir = std::env::temp_dir().join(format!("wheel-acp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("projects/-work")).unwrap();
+        if let Some(text) = transcript {
+            std::fs::write(dir.join("projects/-work/s1.jsonl"), text).unwrap();
+        }
+        let spec = SpawnSpec {
+            node_id: uuid::Uuid::new_v4(),
+            node_name: "test".into(),
+            model: None,
+            prompt_file: dir.join("prompt"),
+            mcp_config: None,
+            resume: Some("s1".into()),
+            config_dir: dir.clone(),
+            cwd: dir.clone(),
+        };
+        let driver = AcpDriver::with_program(
+            AcpAdapter::Claude,
+            "python3",
+            vec![
+                "-u".into(),
+                "-c".into(),
+                RESUMED_AGENT.into(),
+                version.into(),
+            ],
+        );
+        let cmd = wheel_kernel::spawn::child_command(driver.program());
+        let mut session = driver.launch(cmd, &spec).await.unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut warnings = Vec::new();
+            loop {
+                match session.next_event().await {
+                    DriverEvent::SessionStarted { .. } => session.send_turn("hi").await.unwrap(),
+                    DriverEvent::TurnComplete { cost_usd, .. } => {
+                        return (cost_usd.expect("a cost"), warnings)
+                    }
+                    DriverEvent::StderrLine(line) => warnings.push(line),
+                    DriverEvent::Exited { .. } => panic!("the adapter exited"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the turn must end");
+        session.interrupt().await;
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
+        outcome
+    }
+
+    fn saved(total: f64) -> String {
+        format!("{{\"type\":\"cost-state\",\"totalCostUSD\":{total}}}\n")
+    }
+
+    #[tokio::test]
+    async fn a_resumed_session_does_not_report_the_saved_cost_again() {
+        let (cost, warnings) = resumed_turn("0.120.1", Some(&saved(1.2))).await;
+        assert!((cost - 0.6).abs() < 1e-9, "{cost}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[tokio::test]
+    async fn a_session_that_never_saved_a_cost_resumes_from_zero_quietly() {
+        let (cost, warnings) = resumed_turn("0.120.1", Some("{\"type\":\"user\"}\n")).await;
+        assert!((cost - 1.8).abs() < 1e-9, "{cost}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[tokio::test]
+    async fn an_untrusted_or_unreadable_record_resumes_from_zero_and_says_so() {
+        for (version, transcript) in [
+            ("0.120.1", None),
+            (
+                "0.120.1",
+                Some("{\"type\":\"cost-state\",\"tot".to_string()),
+            ),
+            ("9.9.9", Some(saved(1.2))),
+            // More than the adapter reports: it restored nothing.
+            ("0.120.1", Some(saved(5.0))),
+        ] {
+            let (cost, warnings) = resumed_turn(version, transcript.as_deref()).await;
+            assert!((cost - 1.8).abs() < 1e-9, "{cost}");
+            assert!(
+                warnings.iter().any(|w| w.starts_with("wheel: warning:")),
+                "{warnings:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_reports_the_cost_the_adapter_sent() {
+        let events = turn_events("hello").await;
+        assert!(matches!(
+            events.last(),
+            Some(DriverEvent::TurnComplete { cost_usd: Some(cost), .. }) if *cost == 0.5
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_turn_is_reported_as_rate_limited() {
+        let events = turn_events("limit").await;
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, DriverEvent::RateLimited { .. })));
     }
 }
