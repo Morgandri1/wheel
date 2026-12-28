@@ -326,6 +326,22 @@ in the abstract. Whoever picks this up should read tasks 1/5/8 in full (left in 
 deleted) before writing the task-9 proposal — their non-negotiable constraints and open design questions are
 still live requirements, just relocated.
 
+**Operator's answer on the loop-component tradeoff (2026-12-28):** sdk-extensions flagged that implementing
+loop as an instance-trigger capability (inside `wheel-std-extensions`, no new node type — the approach PM
+sided with) makes its cost a hidden capability check instead of a visible wire-matrix cell, unlike the
+original `loop-node.md` spec. Operator's answer, verbatim-ish: the loop should be **clearly wired to any
+affected agents, or set in the agent's own settings** — i.e. not acceptable as a fully invisible capability
+check; some visible wiring or an explicit agent-settings surface is required even without a new node type.
+
+**Operator also redefined the trigger semantics (2026-12-28), superseding task 8's pure `interval_ms` spec:**
+a loop iteration fires every time a turn finishes, where "turn" means the agent finishing its current task —
+not a fixed timer. A new task arriving mid-turn becomes a second, queued turn, **unless it's explicitly a
+repoint** (in which case it presumably preempts/replaces the current turn rather than queuing — operator
+didn't elaborate on repoint's exact mechanics, worth a direct follow-up question if the proposal needs it).
+Open question for whoever writes this up: does turn-completion triggering fully replace `interval_ms`, or
+does the component support both (timer AND turn-completion) as distinct trigger modes? Not yet asked —
+don't assume either answer.
+
 **Operator's instruction (2026-12-28): implement the component extensions in `wheel-std-extensions`,** not
 as new `wheel-board` node types or bespoke engine primitives elsewhere. Consistent with that crate's own
 framing ("extensions Wheel ships with" — already home to the harnesses, the supervisor, and the Workflow
