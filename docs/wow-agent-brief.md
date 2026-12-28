@@ -290,18 +290,22 @@ incomplete, not just undocumented.
 **Goal:** close the finding — scope guest transcript reads the same way `on_behalf_of` masking already works
 for guests elsewhere in the tiers system (PR #70 and its 09-18 follow-up are the reference implementation).
 
-**Status (2026-12-28): CLOSED.** The engine-side fix landed on `dev`, not `main` (`0ccfaff`, PR #164) — main
-and dev have diverged (task 14), which is why this looked open when checked against main alone. Adversary
-independently verified the actual code on `dev` (not just docs): `actor.rs::may_read_bodies` (tier ≥
-Prompter), `mask_message_for_tier`, and an explicit 403 on the `log` route for `stream=transcript`, both with
-real end-to-end test coverage (traced the test harness itself, not just that a test exists). API's
-policy.rs comment + proxy-path regression test (originally written against `main`, where the claim didn't
-hold) reviewed and confirmed sound once understood as documenting `dev`'s behavior — committed locally as
-`redteam/close-finding-062` (adversary, `0b8ee15`) and API's branch, both held pending the token. Separately:
-`origin/sdk/finding-062-guest-bodies` has two unmerged follow-up commits (f97f921/9aab5a6) on top of the
-0ccfaff fix — API is checking with SDK whether those are still needed or superseded.
+**Status (2026-12-28): FIX VERIFIED CORRECT on `dev`; finding NOT closed — deployment status pending.**
+The engine-side fix is real and sound on `dev` (`0ccfaff`, PR #164) — `actor.rs::may_read_bodies` (tier ≥
+Prompter), `mask_message_for_tier`, an explicit 403 on the `log` route for `stream=transcript`, real
+end-to-end test coverage. API's policy.rs comment + regression test, reviewed against that, are also sound.
+Both held locally pending the token (adversary's closure commit `0b8ee15`, superseded by `feeecf8` below).
 
-**Likely owner:** API (owns membership/tiers per the ownership table). Closed by API + adversary.
+Adversary initially marked this CLOSED on code-correctness alone, then corrected themselves: "the fix is
+verified correct" and "the finding is closed" are different claims. The contract only ever named `main`;
+if `main` (not the unmerged `dev`) is what's actually deployed to production, a real guest is exposed to
+this right now, independent of anything sitting fixed on `dev`. Reverted to "fix verified, deployment status
+pending" (`feeecf8`). **Asked the operator directly whether `main` is what's live** — if so, shipping this
+fix (and reconciling task 14 generally) is higher priority than it looked. Do not mark this finding closed
+again until that's answered. Separately: `origin/sdk/finding-062-guest-bodies` has two unmerged follow-ups
+(f97f921/9aab5a6) on top of 0ccfaff — API checking with SDK whether still needed.
+
+**Likely owner:** API (owns membership/tiers per the ownership table), adversary for the finding file itself.
 
 ## 11. Rebase `sdk/external-auth` onto the post-ACP crate graph, close issue #132
 
