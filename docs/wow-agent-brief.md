@@ -727,4 +727,23 @@ open question for the UI, not just cosmetic. sdk-harness offered to write the cr
 reviews, and task 17's core fix is now done, so sdk-harness should return to task 15 next per the operator's
 explicit priority #1).
 
+## 19. Possible: ACP path never reports cost_usd or RateLimited — **UNDER INVESTIGATION, not yet confirmed**
+
+**Source:** sdk-harness, found while working task 15's adapter proposal, from reading code only — not run or
+tested yet. Claim: the ACP driver path always reports `cost_usd` as `None` and never emits a `RateLimited`
+event, and ACP replaces the direct Claude driver in full builds. If true, `max_usd` budget enforcement and
+rate-limit handling could be broken for every ACP-routed agent today, not a narrow edge case — given main is
+live, that would mean uncontrolled spend risk right now, not just a correctness bug.
+
+**Explicitly not confirmed yet.** SDK told sdk-harness to verify with a fake-agent test before treating this
+as real (same lesson as this session's harness-auth convention mixup — code reading alone was wrong there
+too). sdk-runtime is checking the supervisor side in parallel: does it fail open or fail closed when it never
+receives these signals. PM is holding off escalating to the operator until this is verified one way or the
+other, same pattern as finding-062 (verify live-ness before treating as hotfix-priority) — but given the
+potential blast radius, this jumps the queue for verification once confirmed, ahead of routine priority
+ordering.
+
+**Likely owner:** sdk-harness (ACP driver signal path) + sdk-runtime (supervisor fail-open/closed behavior),
+reporting through SDK.
+
 <!-- Further tasks appended as the operator provides them. -->
