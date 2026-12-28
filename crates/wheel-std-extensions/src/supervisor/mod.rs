@@ -2210,12 +2210,7 @@ impl Supervisor {
         );
 
         let initialised = startup_failure.is_none();
-        // The drivers give every exit before initialisation one of these two diagnoses.
-        let never_started = match &startup_failure {
-            Some(StartupFailure::NeedsAuth) => true,
-            Some(StartupFailure::Misconfigured(why)) => !why.trim().is_empty(),
-            None => false,
-        };
+        let logged_out = matches!(startup_failure, Some(StartupFailure::NeedsAuth));
         let mut to_notify = Vec::new();
         let (status, detail) = match startup_failure {
             None => (AgentStatus::Stopped, None),
@@ -2254,9 +2249,10 @@ impl Supervisor {
                 }
             } else {
                 let reason = "the harness exited before this message could be processed";
-                // Only a crash counts against a message. A harness that could not start is the
-                // operator's to fix, and the message waits however many starts that takes.
-                if never_started {
+                // Only missing credentials are exempt: they are the operator's to fix, and the
+                // message waits. `Misconfigured` covers every other exit before a session
+                // starts, crashes included, so it counts.
+                if logged_out {
                     if let Err(e) = messages::requeue_all_undelivered(&conn, agent, reason) {
                         tracing::warn!(agent = %agent, error = %e, "could not requeue");
                     }
@@ -6561,13 +6557,19 @@ exit 1
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A harness that cannot start for want of credentials or a working config says nothing
-    /// about the message, however often it is tried.
+    /// Only missing credentials are exempt. Any other exit before a session starts may well be
+    /// the message crashing the harness, so it counts.
     #[tokio::test]
-    async fn a_harness_that_cannot_start_does_not_count_against_the_message() {
-        for (name, complaint) in [
-            ("crash-auth", "Not logged in · Please run /login"),
-            ("crash-config", "unknown model"),
+    async fn only_a_logged_out_start_does_not_count_against_the_message() {
+        for (name, complaint, runs_wanted, state, crashes) in [
+            (
+                "crash-auth",
+                "Not logged in · Please run /login",
+                4,
+                MessageState::Queued,
+                0,
+            ),
+            ("crash-early", "unknown model", 3, MessageState::Consumed, 3),
         ] {
             let script = format!(
                 "#!/bin/sh\necho run >> \"$(dirname \"$0\")/runs\"\nIFS= read -r line\n\
@@ -6576,18 +6578,18 @@ exit 1
             let (sup, id, dir) = shim_supervisor(name, &script);
             let mid = send_user(&sup, id, "wait for me");
 
-            for run in 1..=3 {
+            for run in 1..=runs_wanted {
                 run_until_it_dies(&sup, id, &dir, run).await;
             }
 
-            assert_eq!(state_and_error(&sup, mid).0, MessageState::Queued, "{name}");
+            assert_eq!(state_and_error(&sup, mid).0, state, "{name}");
             assert_eq!(
                 count_where(
                     &sup,
                     "SELECT crash_requeues FROM messages WHERE to_id = ?1",
                     id
                 ),
-                0,
+                crashes,
                 "{name}"
             );
             std::fs::remove_dir_all(&dir).ok();
