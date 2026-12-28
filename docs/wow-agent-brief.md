@@ -358,10 +358,19 @@ approved Phase 1 "steer" mechanism (write into the running turn) — not an inte
 Issuer is the operator or an agent holding an oversight (`manage`) wire on the target, never inferred from
 message text. Refused outright if there's no turn in flight or the harness can't steer — no fallback.
 
-**Action item for PM, not yet done:** `docs/ARCHITECTURE.md` §3c #12 currently says context is "never
-injected mid-turn," which directly contradicts repoint's design (which explicitly injects into the running
-turn). Needs an amendment once repoint is settled — correctly flagged by sdk-extensions as PM's doc to carry,
-not theirs.
+**Repoint's authorization model settled (2026-12-28):** sdk-extensions picked explicit gating over scope
+widening — the wire carries a `grants: ["repoint"]` list, deny-by-default for anything unlisted, so a later
+"manage" bundle widens nothing automatically. Repoint is its own engine call (`wheel repoint`), checked at
+call time and again at delivery, operator exempt from the wire requirement.
+
+**Action items for PM, not yet done — two now, both ARCHITECTURE.md:**
+1. §3c #12 currently says context is "never injected mid-turn," contradicting repoint's design (which
+   explicitly injects into the running turn).
+2. §3e needs amending too — `manage` is no longer an automatic all-or-nothing bundle under this design, now
+   that `grants: ["repoint"]` is its own explicit, separately-gated capability.
+Both correctly flagged by sdk-extensions as PM's doc to carry, not theirs. Hold until repoint is fully
+settled (pending the mid-turn-steering-support question below) before amending, so the doc doesn't need a
+second pass.
 
 **Open, unverified:** whether the real Claude/ACP adapters even support mid-turn steering at all —
 `DriverSession` has no `steer` method today. sdk-harness checking once the process situation clears. If the
