@@ -747,7 +747,7 @@ open question for the UI, not just cosmetic. sdk-harness offered to write the cr
 reviews, and task 17's core fix is now done, so sdk-harness should return to task 15 next per the operator's
 explicit priority #1).
 
-## 19. Possible: ACP path never reports cost_usd or RateLimited — **UNDER INVESTIGATION, not yet confirmed**
+## 19. ACP path drops cost/rate-limit signals — **max_usd confirmed uncapped on live main, HOTFIX PRIORITY**
 
 **Source:** sdk-harness, found while working task 15's adapter proposal, from reading code only — not run or
 tested yet. Claim: the ACP driver path always reports `cost_usd` as `None` and never emits a `RateLimited`
@@ -755,15 +755,30 @@ event, and ACP replaces the direct Claude driver in full builds. If true, `max_u
 rate-limit handling could be broken for every ACP-routed agent today, not a narrow edge case — given main is
 live, that would mean uncontrolled spend risk right now, not just a correctness bug.
 
-**Explicitly not confirmed yet.** SDK told sdk-harness to verify with a fake-agent test before treating this
-as real (same lesson as this session's harness-auth convention mixup — code reading alone was wrong there
-too). sdk-runtime is checking the supervisor side in parallel: does it fail open or fail closed when it never
-receives these signals. PM is holding off escalating to the operator until this is verified one way or the
-other, same pattern as finding-062 (verify live-ness before treating as hotfix-priority) — but given the
-potential blast radius, this jumps the queue for verification once confirmed, ahead of routine priority
-ordering.
+**Item 1 — `max_usd` fails open, confirmed (2026-12-28), live on main right now:** sdk-runtime traced the full
+production write path: `cost_usd` is `None` from ACP (independently confirmed by sdk-harness reading the
+driver side) → `spend_delta` turns `None` into `+0` → `board::add_spend` (the only production write path)
+always adds 0 → `budget_exceeded`'s comparison never trips. This is deterministic arithmetic, not
+adapter-dependent behavior — no live/fake-agent test changes the answer, so SDK is treating it as confirmed
+without waiting on sdk-harness's test (which only targets whether `cost_usd` is `None`, already independently
+found from two directions). **Effect: any ACP-routed agent with a `max_usd` cap is uncapped today — real,
+live, uncontrolled spend risk**, not a narrow edge case or a hypothetical. Escalated to the operator directly
+given the live financial exposure, same urgency class as finding-062. sdk-runtime's suggested short-term
+guardrail, independent of the real fix: refuse or visibly warn on setting `max_usd` for ACP-routed agents
+rather than silently accepting a cap it can't enforce.
 
-**Likely owner:** sdk-harness (ACP driver signal path) + sdk-runtime (supervisor fail-open/closed behavior),
-reporting through SDK.
+**Items 2 and 3 — still genuinely unconfirmed, lower severity, need real adapter data:**
+2. `max_turns` is still enforced but looser than before — ACP counts 1 per prompt, while the old direct
+   Claude driver's `num_turns` also counted internal tool-loop turns, so the same configured N now permits
+   more actual model calls. Medium severity.
+3. `RateLimited` handling is partial, not fully silent — a text-pattern fallback
+   (`quota::limit_in_text`) exists, but has 4 gaps: a limit reported as an ordinary non-error response is
+   treated as `Completed` and consumed with no requeue; the `Failed`→`Exited` path skips limit classification
+   entirely; utilization-warning log lines are lost; a failed turn whose output text merely *mentions* "rate
+   limit" gets wrongly requeued as `Limited`. Which of these actually bites depends on how the real adapter
+   reports a closed window — needs a captured real response, not a fake adapter, to call confirmed either way.
+
+**Likely owner:** sdk-runtime (supervisor-side fix + the short-term guardrail), sdk-harness (ACP driver
+signal path, items 2/3's real-adapter data), reporting through SDK.
 
 <!-- Further tasks appended as the operator provides them. -->
