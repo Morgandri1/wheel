@@ -290,14 +290,16 @@ incomplete, not just undocumented.
 **Goal:** close the finding — scope guest transcript reads the same way `on_behalf_of` masking already works
 for guests elsewhere in the tiers system (PR #70 and its 09-18 follow-up are the reference implementation).
 
-**Status (2026-12-28): DONE, pending formal finding close-out.** API investigated and found the premise
-above was slightly off — the engine-side fix was already shipped in Sept (docs/PROTOCOL.md's finding-062
-section: 403 on `?stream=transcript` for guests, transcript rows omitted, other principals' bodies
-placeholder'd). What was actually missing: `policy.rs` had no reference to the finding, and there was no
-wheel-api test proving the actor-header + query-string mechanism survives the real authenticated proxy for
-this route. API closed both gaps (commit 22d6798, branch `api/finding-062-policy-doc-and-test`, held locally
-pending the token, gate green). Formal close-out of the finding file itself routed to adversary, since API
-doesn't own `redteam/`.
+**Status (2026-12-28): DISPUTED, NOT DONE — do not close.** API initially reported this closed (commit
+22d6798, branch `api/finding-062-policy-doc-and-test`), believing the engine-side fix shipped back in Sept.
+Adversary checked that premise against current main before reviewing the diff and couldn't find it: zero
+mentions of "guest" anywhere in docs/PROTOCOL.md, and `wheel-board/src/message.rs:174` /
+`wheel-engine/src/api/actor.rs:107` both say in their own doc comments that the #129 `on_behalf_of` masking
+(which IS shipped) deliberately does NOT cover `LogStream::Transcript`, leaving "whether a guest should see
+the transcript stream at all" explicitly open — finding 062's actual premise, unaddressed. No 403 on
+`?stream=transcript` for guests found anywhere in `agent_routes.rs`/`cli_routes.rs`/`actor.rs`/`policy.rs`.
+Likely mix-up between #129 (closed, narrower) and 062 (still open). Holding at DISPUTED until adversary
+reviews API's actual diff and the discrepancy is resolved either way.
 
 **Likely owner:** API (owns membership/tiers per the ownership table).
 
