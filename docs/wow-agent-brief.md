@@ -351,6 +351,25 @@ Builder per task 13's ownership audit) and with how `HarnessDriver`/ACP already 
 surface a `wheel-std-extensions`-hosted component needs (placement, config editors, revoke/badge UI per
 task 5's containment requirement), decided in the proposal, not assumed up front.
 
+**Adversary's review of the proposal (2026-12-28): sound, no blocking issues** — `components.md`
+(`sdk-extensions/components-proposal @ 0b613fc`, docs only) already names most of the threats adversary would
+raise (untrusted-code paste, secret export filtering, URL allowlist reuse, `NOT_PROXIED` tier gating, no
+MCP/CLI node-creation path). Four notes to fold in during/before phase 1, none blocking the doc itself:
+1. Paste rollback should reuse `wheel-api/src/apply.rs`'s `ApplyReport.created_nodes/created_wires` (already
+   tracked live during apply) rather than re-deriving "nodes this paste created" by instance-name-prefix
+   matching, which could over/under-match.
+2. Loop safety valves (phase 3) name `max_iterations`/budget/stop-on-error but have no floor on iteration
+   rate now that the old 30s timer floor is gone — worth an explicit decision at phase 3 on whether a cheap
+   local-harness loop with a generous budget needs a minimum turn-to-turn interval.
+3. Add a lightweight heuristic scan for secret-shaped tokens (`sk-`, `Bearer`, `key=`/`token=`/`secret=` in
+   query strings) as a second-line warning on top of the human-review mitigation already named for free-text
+   secret export — not a replacement for it.
+4. Add an explicit phase-1 test asserting the paste dry-run output actually surfaces commands/URLs for
+   scripts/stdio-MCP/tool targets (the risks section requires this but the current phase-1 test list only
+   covers created nodes, external wires, unfilled slots, public endpoints).
+
+Proposal cleared to proceed; these four fold into implementation, not a revision cycle.
+
 ## 10. Close redteam finding 062 — guest tier can read full agent transcripts
 
 **Source:** SDK's 2026-12-28 audit of current main against this doc's stale §6 milestones. Finding 062
