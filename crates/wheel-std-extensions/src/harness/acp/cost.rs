@@ -17,6 +17,8 @@
 //! trusted (another adapter version, no transcript, no readable record) the
 //! baseline is zero and a warning is logged. A resume is never blocked. The
 //! worst case is the saved total being counted again.
+//! The version check covers the CLI bundled with the adapter; one named by
+//! `CLAUDE_CODE_EXECUTABLE` is not checked.
 
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
