@@ -437,4 +437,70 @@ gate as any other implementation-sized change — not a judgment call PM should 
 succeeding cleanly alone. Every task above that targets a specific branch (10, 11, 13) should re-point at
 `dev` once this lands.
 
+**Infra note (2026-12-28):** GITHUB_TOKEN was genuinely dead this whole session; fixed by PM authenticating
+`gh` via its own device-flow OAuth (bypasses the dead env var for PM's session specifically). Operator then
+clarified only PM should ever push — matches the existing "PM is the only merger" rule. Better still: every
+agent's workspace sits on the same shared filesystem volume (`/data/projects/.../ws/<role>/wheel`), so PM
+can `git fetch` directly from any agent's local worktree with no GitHub credential involved at all, and push
+from PM's session alone. No other agent needs push/gh access — confirmed this also works for adversary's
+read-only review needs, not just PM's merges.
+
+## 15. Agent-agnostic ACP server integration — any adapter ACP has, not just Claude/Codex
+
+**Operator's ask (2026-12-28), verbatim priority #1 of two new asks, ahead of task 16.**
+
+**Current state:** `wheel-std-extensions/src/harness/acp.rs` supports exactly two adapters through a closed
+`AcpAdapter` enum (`Claude`, `Codex`), each hardcoded to one pinned npm package
+(`@agentclientprotocol/codex-acp@2.18.0`, `@agentclientprotocol/claude-agent-acp@0.120.1`) and one matching
+variant of `wheel_board::Harness` — itself a closed, 2-variant enum (`crates/wheel-board/src/node.rs:150`,
+`Harness::ALL` is a fixed `[Harness; 2]`). The `HarnessDriver` trait (task 12's subject) is already
+protocol-generic — it doesn't know or care which adapter it's driving — so the generalization is about the
+adapter-selection and config layer, not the session/lifecycle machinery adversary already reviewed clean.
+
+**Goal:** let an operator point Wheel at any ACP-speaking adapter (anything agentclientprotocol.com lists,
+or a self-hosted one) without a code change per adapter — `Harness` needs to stop being a closed Rust enum
+and become something config-driven (a registered adapter: name, npm package + pinned version or a path, the
+command line, required env). This is a bigger shape change than it sounds: `Harness` is almost certainly
+persisted in node config/schema today as a 2-variant enum, so this touches serialization, the schema export
+`wheel-board` ships, and the Web UI's harness picker (task 16 depends on this existing in some form before
+"control everything" means anything for agent nodes).
+
+**Open design questions for a proposal:**
+- Registry shape: a config file the operator edits, an API-managed table (consistent with `wheel-api`
+  already owning registration-like state for tiers/members), or both (static defaults + runtime overrides)?
+- Supply chain: task 12 already flagged that pinning an npm package's version doesn't pin its *transitive*
+  deps, and that's for two packages PM/SDK can vet. Opening this to arbitrary operator-specified packages
+  multiplies that exposure — needs its own stance (maybe: still version-pinned, but operator-supplied pins,
+  not just Wheel's own two), not an afterthought bolted onto the existing child_command chokepoint.
+- Does every ACP adapter actually speak the same session/approval shape `acp/session.rs` assumes, or did
+  `HarnessDriver` get designed against exactly two real implementations and need to flex further once a
+  third, unknown one shows up?
+
+**Likely owner:** SDK (owns the harness/driver layer and wheel-board's schema). Needs a proposal + adversary
+review before implementation, same gate as everything else — this one especially, given the supply-chain
+surface it opens.
+
+## 16. Web package overhaul — full board control from the webapp
+
+**Operator's ask (2026-12-28), verbatim priority #2 of two new asks, explicitly after task 15.**
+
+**Goal:** per the operator, "spruce up the web package so the webapp can actually control everything" —
+read as: close the gap between what the board/API can do and what's actually reachable from the web UI.
+SDK's audit already found Web picked up tiers/membership UI and a Workflow Builder panel since the dormancy
+gap, so this isn't starting from nothing — the ask is likely about depth/completeness of that surface, not a
+net-new feature. Whoever picks this up should start by inventorying what's control-able via `wheel-api`
+routes today vs. what's actually exposed in `web/src/components/board/`, rather than guessing at gaps.
+
+**Open design questions for a proposal:**
+- Scope check against task 15: if ACP adapter selection becomes config-driven rather than a fixed 2-item
+  enum, does "control everything" include picking/configuring an arbitrary adapter from the web UI, or is
+  that an operator/ops-level config surface outside the board UI's scope?
+- What's actually missing today — specific routes/node types with no UI control surface — versus what's
+  present but rough? These need different kinds of work (new UI vs. polish), and this ask is vague enough
+  that the first deliverable should probably be that inventory, not code.
+
+**Likely owner:** Web. Lower priority than task 15 per the operator's explicit ordering — don't start until
+task 15 is at least scoped, since its outcome (how adapters get configured) affects what "everything" means
+for agent nodes here.
+
 <!-- Further tasks appended as the operator provides them. -->
