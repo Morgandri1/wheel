@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 use uuid::Uuid;
-use wheel_host::sandbox::{Sandbox, Secrets, Status};
+use wheel_engine::host::sandbox::{Sandbox, Secrets, Status};
 use wheeld::embedded::EmbeddedSandbox;
 
 fn dirs() -> (std::path::PathBuf, std::path::PathBuf) {

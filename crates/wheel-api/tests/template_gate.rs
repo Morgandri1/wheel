@@ -27,7 +27,7 @@
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use wheel_api::apply::{validate, ApplyPolicy, EmittedBoard, ExistingBoard};
-use wheel_core::{validate_config_with, validate_name, validate_table_name, NodeType};
+use wheel_board::{validate_config_with, validate_name, validate_table_name, NodeType};
 
 #[derive(Debug, Deserialize)]
 struct TemplateFile {

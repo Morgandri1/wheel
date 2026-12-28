@@ -1,5 +1,5 @@
 {
-  "$comment": "Generated from wheel_core::wire_allowed. Default DENY: any triple absent from `allowed` is rejected.",
+  "$comment": "Generated from wheel_board::wire_allowed. Default DENY: any triple absent from `allowed` is rejected.",
   "allowed": [
     {
       "from": "agent",

@@ -855,7 +855,7 @@ Deliberately NOT asserted: that the status never touches `starting`. Restarting 
 
 | ID | Asserts | Sev |
 |---|---|---|
-| `SCHEMA-generated-ts-matches-core` | Regenerating from source produces no diff: `cargo run -p wheel-core --bin export-schema` then `pnpm -C web gen:types`, then `git diff --exit-code` over `docs/schema/` and `web/src/lib/schema/generated.ts`. Drift is red. | **S2** |
+| `SCHEMA-generated-ts-matches-core` | Regenerating from source produces no diff: `cargo run -p wheel-board --bin export-schema` then `pnpm -C web gen:types`, then `git diff --exit-code` over `docs/schema/` and `web/src/lib/schema/generated.ts`. Drift is red. | **S2** |
 
 **Sequencing (ARCHITECTURE.md):** this gate is RED today, because the drift is real and Web is regenerating. It therefore lands WITH that regeneration, not before it — a deliberately-red gate merged ahead of its fix is what froze four lanes on 2026-09-06.
 

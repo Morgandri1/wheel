@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+# Copyright Morgan Metz
+# Licensed under the PolyForm Noncommercial License 1.0.0.
+"""Offline ACP adapter for the existing QA fake's deterministic turn directives."""
+import importlib.machinery
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import uuid
+
+path = Path(__file__).resolve().with_name("fake-claude")
+if not path.exists():
+    path = Path(__file__).resolve().with_name("claude")
+loader = importlib.machinery.SourceFileLoader("wheel_fake_claude", str(path))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+fake = importlib.util.module_from_spec(spec)
+loader.exec_module(fake)
+
+
+def send(value):
+    print(json.dumps(value), flush=True)
+
+
+def answer(request, result):
+    send({"jsonrpc": "2.0", "id": request["id"], "result": result})
+
+
+session = None
+turn = 0
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    params = request.get("params", {})
+    if method == "initialize":
+        answer(request, {"protocolVersion": 1, "agentCapabilities": {
+            "loadSession": True, "sessionCapabilities": {"systemPrompt": {}, "options": {}}
+        }, "authMethods": []})
+    elif method in ("session/new", "session/load"):
+        if fake.auth_state() == "needs_auth":
+            send({"jsonrpc": "2.0", "id": request["id"], "error": {
+                "code": -32000, "message": "authentication required"}})
+            continue
+        session = params.get("sessionId") or str(uuid.uuid4())
+        answer(request, {"sessionId": session})
+    elif method == "session/prompt":
+        turn += 1
+        text = "\n".join(block.get("text", "") for block in params["prompt"])
+        fake._record(text)
+
+        def emit(event):
+            if event.get("session_id", session) != session:
+                return
+            kind = event.get("type")
+            if kind == "assistant":
+                content = event.get("message", {}).get("content", [])
+                for block in content:
+                    if block.get("type") == "text":
+                        send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                            "sessionId": session, "update": {"sessionUpdate": "agent_message_chunk", "content": block}}})
+            elif kind == "result":
+                if event.get("is_error"):
+                    send({"jsonrpc": "2.0", "id": request["id"], "error": {
+                        "code": -32000, "message": event.get("result", "fake turn failed")}})
+                else:
+                    answer(request, {"stopReason": "end_turn"})
+
+        fake.emit = emit
+        fake.respond(text, turn, session, "claude-fake-1", True, False)

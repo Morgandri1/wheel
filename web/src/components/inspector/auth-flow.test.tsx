@@ -15,11 +15,13 @@ type Status = { authenticated: boolean; mode?: string | null; source?: string | 
 function renderFlow({
   status,
   needsAuth = false,
+  harness = "claude",
   vaults = [],
 }: {
   /** A promise, so a test can hold `/auth` open and inspect the paint before it answers. */
   status: Promise<Status>;
   needsAuth?: boolean;
+  harness?: "claude" | "codex";
   vaults?: string[];
 }) {
   const authComplete = vi.fn().mockResolvedValue({ authenticated: true, mode: "api_key" });
@@ -36,7 +38,7 @@ function renderFlow({
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const utils = render(
     <QueryClientProvider client={client}>
-      <AuthFlow api={api} nodeId="n1" needsAuth={needsAuth} vaults={vaults} onAuthenticated={() => {}} />
+      <AuthFlow harness={harness} api={api} nodeId="n1" needsAuth={needsAuth} vaults={vaults} onAuthenticated={() => {}} />
     </QueryClientProvider>,
   );
   return { ...utils, authComplete, authBegin };
@@ -189,4 +191,15 @@ describe("what the panel claims about a credential", () => {
     expect(refusalCallout(false, null)).toMatch(/no usable credentials/i);
     expect(refusalCallout(true, "anthropic-team")).not.toMatch(/no usable credentials/i);
   });
+});
+
+it("imports a Codex login without starting the Claude sign-in flow", async () => {
+  const { authComplete, authBegin } = renderFlow({ status: settled({ authenticated: false }), harness: "codex" });
+  const input = await screen.findByTestId("input-codex-auth");
+  const login = { tokens: { access_token: "test-access", refresh_token: "test-refresh", id_token: "test-id" } };
+  fireEvent.change(input, { target: { value: JSON.stringify(login) } });
+  fireEvent.click(screen.getByTestId("btn-auth-save-codex"));
+  await waitFor(() => expect(authComplete).toHaveBeenCalledWith({ codex_auth: login }));
+  expect(authBegin).not.toHaveBeenCalled();
+  expect(screen.queryByTestId("input-setup-token")).toBeNull();
 });

@@ -1390,7 +1390,7 @@ written 2026-09-05 23:54; `index.ts` beside it 2026-09-06 21:38.
 (regenerate and `git diff --exit-code`)" — and I never built it. This is the drift it existed to
 prevent, so the entry is against QA, not Web.
 
-Both halves already exist: `cargo run -p wheel-core --bin export-schema` and `pnpm -C web gen:types`
+Both halves already exist: `cargo run -p wheel-board --bin export-schema` and `pnpm -C web gen:types`
 (`web/package.json`). The gate is the diff check around them.
 
 **Lands WITH Web's regeneration, not before** — it is red today, and a deliberately-red gate on main

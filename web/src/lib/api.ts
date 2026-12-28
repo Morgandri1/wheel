@@ -331,6 +331,7 @@ export function engineApi(projectId: string) {
         code?: string;
         api_key?: string;
         setup_token?: string;
+        codex_auth?: unknown;
         /** Ties a paste-code submission to the `auth/begin` that issued it. */
         session?: string;
         /** Name of a vault to also store this credential in, so peers wired to it inherit it. */

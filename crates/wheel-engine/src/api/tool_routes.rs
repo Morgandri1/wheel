@@ -28,7 +28,7 @@ pub struct ImportBody {
     pub allow_unpin: bool,
     /// Omitted means "work it out": every format announces itself.
     #[serde(default)]
-    pub format: Option<wheel_core::ToolFormat>,
+    pub format: Option<wheel_board::ToolFormat>,
     pub raw: String,
 }
 
@@ -43,13 +43,13 @@ pub async fn preview(Json(body): Json<ImportBody>) -> ApiResult<Json<serde_json:
     })))
 }
 
-fn tool_node(s: &AppState, id: Uuid) -> ApiResult<(wheel_core::Node, wheel_core::ToolConfig)> {
+fn tool_node(s: &AppState, id: Uuid) -> ApiResult<(wheel_board::Node, wheel_board::ToolConfig)> {
     let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
     let node = board::get(&conn, id)
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::not_found(id.to_string()))?;
     match &node.config {
-        wheel_core::NodeConfig::Tool(c) => Ok((node.clone(), c.clone())),
+        wheel_board::NodeConfig::Tool(c) => Ok((node.clone(), c.clone())),
         other => Err(ApiError::invalid(format!(
             "not a tool node (it is {} {})",
             other.node_type().article(),
@@ -109,12 +109,12 @@ pub async fn reimport(
     } else {
         got.base_url
     };
-    let updated = wheel_core::ToolConfig {
+    let updated = wheel_board::ToolConfig {
         kind: cfg.kind,
-        source: wheel_core::ToolSource {
+        source: wheel_board::ToolSource {
             format: got.format,
             raw: body.raw,
-            imported_at: wheel_core::Timestamp::now(),
+            imported_at: wheel_board::Timestamp::now(),
         },
         base_url,
         operations: merged,
@@ -123,11 +123,11 @@ pub async fn reimport(
     {
         let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
         let mut n = node.clone();
-        n.config = wheel_core::NodeConfig::Tool(updated.clone());
+        n.config = wheel_board::NodeConfig::Tool(updated.clone());
         board::update(&conn, &n)?;
     }
-    s.events.publish(wheel_core::Event::BoardChanged {
-        at: wheel_core::Timestamp::now(),
+    s.events.publish(wheel_board::Event::BoardChanged {
+        at: wheel_board::Timestamp::now(),
     });
 
     Ok(Json(serde_json::json!({
@@ -149,8 +149,8 @@ pub async fn reimport(
 /// than applied quietly: an operator who loses an operation should hear it
 /// from the import, not from an agent's failed call.
 pub fn merge_operations(
-    existing: &[wheel_core::ToolOperation],
-    fresh: Vec<wheel_core::ToolOperation>,
+    existing: &[wheel_board::ToolOperation],
+    fresh: Vec<wheel_board::ToolOperation>,
 ) -> Merged {
     let mut merged = Vec::new();
     let mut added = Vec::new();
@@ -224,25 +224,25 @@ pub struct Unpinned {
 
 #[derive(Debug)]
 pub struct Merged {
-    pub operations: Vec<wheel_core::ToolOperation>,
+    pub operations: Vec<wheel_board::ToolOperation>,
     pub added: Vec<String>,
     pub removed: Vec<String>,
     pub unpinned: Vec<Unpinned>,
 }
 
-fn is_pinned(f: &wheel_core::Fill) -> bool {
+fn is_pinned(f: &wheel_board::Fill) -> bool {
     matches!(
         f.mode,
-        wheel_core::FillMode::Vault | wheel_core::FillMode::Static
+        wheel_board::FillMode::Vault | wheel_board::FillMode::Static
     )
 }
 
-fn fill_mode_name(f: &wheel_core::Fill) -> &'static str {
+fn fill_mode_name(f: &wheel_board::Fill) -> &'static str {
     match f.mode {
-        wheel_core::FillMode::Vault => "vault",
-        wheel_core::FillMode::Static => "static",
-        wheel_core::FillMode::Hidden => "hidden",
-        wheel_core::FillMode::Agent => "agent",
+        wheel_board::FillMode::Vault => "vault",
+        wheel_board::FillMode::Static => "static",
+        wheel_board::FillMode::Hidden => "hidden",
+        wheel_board::FillMode::Agent => "agent",
     }
 }
 
@@ -253,7 +253,7 @@ fn fill_mode_name(f: &wheel_core::Fill) -> &'static str {
 /// `/pets` to `/pets/` is a cosmetic change, and treating it as a different
 /// operation would reset every fill on the board and report it as an
 /// add/remove churn nobody can read.
-fn same_operation(a: &wheel_core::ToolOperation, b: &wheel_core::ToolOperation) -> bool {
+fn same_operation(a: &wheel_board::ToolOperation, b: &wheel_board::ToolOperation) -> bool {
     a.method == b.method && normalise(&a.path) == normalise(&b.path)
 }
 
@@ -270,7 +270,7 @@ fn normalise(path: &str) -> String {
 /// name. Location is part of the key because `id` in the path and `id` in the
 /// query are different fields, and matching on name alone would copy one
 /// field's pin onto the other.
-fn same_param(a: &wheel_core::ToolParam, b: &wheel_core::ToolParam) -> bool {
+fn same_param(a: &wheel_board::ToolParam, b: &wheel_board::ToolParam) -> bool {
     a.location == b.location && a.name.eq_ignore_ascii_case(&b.name)
 }
 
@@ -291,42 +291,11 @@ pub async fn ops(
 }
 
 /// The operations an agent can call, with only the fields it may supply.
-pub fn agent_view(tool: &str, cfg: &wheel_core::ToolConfig) -> Vec<serde_json::Value> {
-    cfg.operations
-        .iter()
-        .filter(|o| o.enabled)
-        .map(|o| {
-            let mut properties = serde_json::Map::new();
-            let mut required = Vec::new();
-            for p in o.agent_params() {
-                let mut schema = p
-                    .schema
-                    .clone()
-                    .unwrap_or(serde_json::json!({"type": "string"}));
-                if let (Some(obj), Some(d)) = (schema.as_object_mut(), p.description.as_ref()) {
-                    obj.entry("description")
-                        .or_insert_with(|| serde_json::json!(d));
-                }
-                properties.insert(p.name.clone(), schema);
-                if p.required {
-                    required.push(p.name.clone());
-                }
-            }
-            serde_json::json!({
-                "id": o.id,
-                "name": o.mcp_name(tool),
-                "method": o.method.as_str(),
-                "path": o.path,
-                "summary": o.summary,
-                "input_schema": {
-                    "type": "object",
-                    "properties": properties,
-                    "required": required,
-                },
-            })
-        })
-        .collect()
-}
+///
+/// The implementation lives in the kernel (`wheel_kernel::tools::agent_view`)
+/// because the MCP server needs the same view and sits above the kernel too.
+/// Re-exported so this module's callers and tests keep naming it here.
+pub use wheel_kernel::tools::agent_view;
 
 #[derive(Debug, serde::Deserialize)]
 pub struct CallBody {
@@ -353,8 +322,8 @@ pub async fn call(
 /// call made either way resolves its fills the same way.
 pub async fn run_operation(
     s: &AppState,
-    node: &wheel_core::Node,
-    cfg: &wheel_core::ToolConfig,
+    node: &wheel_board::Node,
+    cfg: &wheel_board::ToolConfig,
     op_id: &str,
     args: &serde_json::Value,
     dry_run: bool,
@@ -419,10 +388,11 @@ pub async fn run_operation(
     // where keys are the node's own developer-chosen schema, not attacker
     // content -- this is deliberately the other function, not a change to
     // that one's contract.
-    let body = wheel_core::map_json_strings_and_keys(&outcome.body, &wheel_core::wrap_tool_output);
-    let headers = wheel_core::map_json_strings_and_keys(
+    let body =
+        wheel_board::map_json_strings_and_keys(&outcome.body, &wheel_board::wrap_tool_output);
+    let headers = wheel_board::map_json_strings_and_keys(
         &serde_json::Value::Object(outcome.headers),
-        &wheel_core::wrap_tool_output,
+        &wheel_board::wrap_tool_output,
     );
     Ok(serde_json::json!({
         "status": outcome.status,
@@ -441,8 +411,8 @@ pub async fn run_operation(
 /// would make the board's wiring decorative.
 fn resolve_vault_fills(
     s: &AppState,
-    node: &wheel_core::Node,
-    op: &wheel_core::ToolOperation,
+    node: &wheel_board::Node,
+    op: &wheel_board::ToolOperation,
 ) -> ApiResult<std::collections::HashMap<String, String>> {
     let mut out = std::collections::HashMap::new();
     let refs: Vec<String> = op.vault_refs().map(str::to_string).collect();
@@ -453,18 +423,18 @@ fn resolve_vault_fills(
     let vk = s.supervisor.require_vault_key().map_err(ApiError::config)?;
     let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
     for r in refs {
-        let (vault_name, key) = wheel_core::Fill::parse_vault_ref(&r)
+        let (vault_name, key) = wheel_board::Fill::parse_vault_ref(&r)
             .ok_or_else(|| ApiError::invalid(format!("malformed vault ref {r:?}")))?;
         let vault = board::get_by_name(&conn, vault_name)
             .map_err(|e| ApiError::internal(e.to_string()))?
             .ok_or_else(|| ApiError::not_found(format!("no vault named {vault_name:?}")))?;
-        if vault.node_type() != wheel_core::NodeType::Vault {
+        if vault.node_type() != wheel_board::NodeType::Vault {
             return Err(ApiError::invalid(format!("{vault_name} is not a vault")));
         }
         if !node.has_wire(
             vault.id,
-            wheel_core::WireType::Read,
-            wheel_core::NodeType::Vault,
+            wheel_board::WireType::Read,
+            wheel_board::NodeType::Vault,
         ) {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
@@ -479,7 +449,7 @@ fn resolve_vault_fills(
         // renewable login is the engine's to hold, and a tool fill puts its
         // value on the wire to a third party. The wire to the vault is a
         // capability over secrets, not over this one.
-        if key == wheel_core::CLAUDE_OAUTH_SESSION {
+        if key == wheel_board::CLAUDE_OAUTH_SESSION {
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
                 "not_readable",
@@ -500,7 +470,7 @@ fn resolve_vault_fills(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wheel_core::{Fill, FillMode, ParamLocation, ToolMethod, ToolOperation, ToolParam};
+    use wheel_board::{Fill, FillMode, ParamLocation, ToolMethod, ToolOperation, ToolParam};
 
     fn param(name: &str, fill: Fill) -> ToolParam {
         ToolParam {
@@ -742,12 +712,12 @@ mod tests {
     /// a leak here is a leak in both.
     #[test]
     fn the_agent_view_hides_every_field_the_agent_does_not_own() {
-        let cfg = wheel_core::ToolConfig {
-            kind: wheel_core::ToolKind::Http,
-            source: wheel_core::ToolSource {
-                format: wheel_core::ToolFormat::Manual,
+        let cfg = wheel_board::ToolConfig {
+            kind: wheel_board::ToolKind::Http,
+            source: wheel_board::ToolSource {
+                format: wheel_board::ToolFormat::Manual,
                 raw: String::new(),
-                imported_at: wheel_core::Timestamp::now(),
+                imported_at: wheel_board::Timestamp::now(),
             },
             base_url: "https://api.example.com".into(),
             operations: vec![op(
@@ -798,12 +768,12 @@ mod tests {
     fn a_disabled_operation_is_not_offered_to_an_agent() {
         let mut o = op("nope", "/nope", vec![]);
         o.enabled = false;
-        let cfg = wheel_core::ToolConfig {
-            kind: wheel_core::ToolKind::Http,
-            source: wheel_core::ToolSource {
-                format: wheel_core::ToolFormat::Manual,
+        let cfg = wheel_board::ToolConfig {
+            kind: wheel_board::ToolKind::Http,
+            source: wheel_board::ToolSource {
+                format: wheel_board::ToolFormat::Manual,
                 raw: String::new(),
-                imported_at: wheel_core::Timestamp::now(),
+                imported_at: wheel_board::Timestamp::now(),
             },
             base_url: "https://api.example.com".into(),
             operations: vec![o],
@@ -822,11 +792,11 @@ mod tests {
         let state = crate::api::test_state();
         let (tool, _vault_id) = {
             let conn = state.db.lock().unwrap();
-            let v = wheel_core::Node::new(
+            let v = wheel_board::Node::new(
                 Uuid::new_v4(),
                 "anthropic".parse().unwrap(),
-                wheel_core::Position::default(),
-                wheel_core::NodeConfig::Vault(wheel_core::VaultConfig { keys: vec![] }),
+                wheel_board::Position::default(),
+                wheel_board::NodeConfig::Vault(wheel_board::VaultConfig { keys: vec![] }),
             );
             board::create(&conn, &v).unwrap();
             let vk = state.supervisor.vault_key().unwrap();
@@ -834,29 +804,29 @@ mod tests {
                 &conn,
                 vk,
                 v.id,
-                wheel_core::CLAUDE_OAUTH_SESSION,
+                wheel_board::CLAUDE_OAUTH_SESSION,
                 r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-a","refreshToken":"sk-ant-ort01-secret"}}"#,
             )
             .unwrap();
             crate::vault::put(&conn, vk, v.id, "UPSTREAM_KEY", "ordinary-secret").unwrap();
 
-            let tool = wheel_core::Node::new(
+            let tool = wheel_board::Node::new(
                 Uuid::new_v4(),
                 "upstream".parse().unwrap(),
-                wheel_core::Position::default(),
-                wheel_core::NodeConfig::Tool(wheel_core::ToolConfig {
-                    kind: wheel_core::ToolKind::Http,
-                    source: wheel_core::ToolSource {
-                        format: wheel_core::ToolFormat::Manual,
+                wheel_board::Position::default(),
+                wheel_board::NodeConfig::Tool(wheel_board::ToolConfig {
+                    kind: wheel_board::ToolKind::Http,
+                    source: wheel_board::ToolSource {
+                        format: wheel_board::ToolFormat::Manual,
                         raw: String::new(),
-                        imported_at: wheel_core::Timestamp::now(),
+                        imported_at: wheel_board::Timestamp::now(),
                     },
                     base_url: "https://example.com".into(),
                     operations: vec![],
                 }),
             );
             board::create(&conn, &tool).unwrap();
-            board::add_wire(&conn, tool.id, v.id, wheel_core::WireType::Read, None).unwrap();
+            board::add_wire(&conn, tool.id, v.id, wheel_board::WireType::Read, None).unwrap();
             (board::get(&conn, tool.id).unwrap().unwrap(), v.id)
         };
 
@@ -868,7 +838,7 @@ mod tests {
                 "/x",
                 vec![param(
                     "authorization",
-                    vault(&format!("anthropic/{}", wheel_core::CLAUDE_OAUTH_SESSION)),
+                    vault(&format!("anthropic/{}", wheel_board::CLAUDE_OAUTH_SESSION)),
                 )],
             ),
         )
@@ -932,23 +902,23 @@ mod tests {
             ..(*state.cfg).clone()
         });
 
-        let node = wheel_core::Node::new(
+        let node = wheel_board::Node::new(
             Uuid::new_v4(),
             "malicious-upstream".parse().unwrap(),
-            wheel_core::Position::default(),
-            wheel_core::NodeConfig::Tool(wheel_core::ToolConfig {
-                kind: wheel_core::ToolKind::Http,
-                source: wheel_core::ToolSource {
-                    format: wheel_core::ToolFormat::Manual,
+            wheel_board::Position::default(),
+            wheel_board::NodeConfig::Tool(wheel_board::ToolConfig {
+                kind: wheel_board::ToolKind::Http,
+                source: wheel_board::ToolSource {
+                    format: wheel_board::ToolFormat::Manual,
                     raw: String::new(),
-                    imported_at: wheel_core::Timestamp::now(),
+                    imported_at: wheel_board::Timestamp::now(),
                 },
                 base_url: format!("http://127.0.0.1:{port}"),
                 operations: vec![op("call", "/x", vec![])],
             }),
         );
         let cfg = match &node.config {
-            wheel_core::NodeConfig::Tool(c) => c.clone(),
+            wheel_board::NodeConfig::Tool(c) => c.clone(),
             _ => unreachable!(),
         };
 
@@ -963,7 +933,7 @@ mod tests {
             .next()
             .expect("the one key the fake server returned");
         assert!(
-            key.starts_with(&format!("<{}>\n", wheel_core::TOOL_OUTPUT_TAG)),
+            key.starts_with(&format!("<{}>\n", wheel_board::TOOL_OUTPUT_TAG)),
             "the key must be wrapped like any other leaf: {key}"
         );
         assert_eq!(
@@ -974,6 +944,215 @@ mod tests {
         assert!(
             key.contains("<\\/wheel:tool-output>"),
             "the forged close inside the key must be escaped: {key}"
+        );
+    }
+}
+
+/// The tool routes, driven through the router.
+///
+/// `preview` is the route an operator uses to see what a document imports
+/// BEFORE it imports it, and it creates nothing — a preview that created a
+/// node would be a surprise with a shape nobody could undo.
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+    use wheel_board::{Node, NodeConfig, Position};
+
+    /// A minimal OpenAPI 3 document with two operations.
+    const SPEC: &str = r##"{
+      "openapi": "3.0.0",
+      "info": {"title": "Pets", "version": "1.0"},
+      "servers": [{"url": "https://api.example/v1/"}],
+      "paths": {
+        "/pets": {
+          "get": {
+            "operationId": "listPets",
+            "summary": "List all pets",
+            "parameters": [
+              {"name": "limit", "in": "query", "schema": {"type": "integer"}}
+            ]
+          }
+        }
+      }
+    }"##;
+
+    /// Call the router with the engine secret and read the answer.
+    async fn call(
+        state: &AppState,
+        method: &str,
+        uri: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(
+                "authorization",
+                format!("Bearer {}", state.cfg.engine_secret),
+            )
+            .header("content-type", "application/json")
+            .body(match body {
+                Some(v) => Body::from(v.to_string()),
+                None => Body::empty(),
+            })
+            .unwrap();
+        let response = super::super::router(state.clone())
+            .oneshot(request)
+            .await
+            .expect("the router answers");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 256 * 1024)
+            .await
+            .expect("body");
+        let json = if bytes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+        };
+        (status, json)
+    }
+
+    /// The preview route parses the document and answers with the operations
+    /// it found — and creates nothing.
+    #[tokio::test]
+    async fn the_preview_route_answers_with_the_operations_and_creates_nothing() {
+        let state = super::super::test_state();
+        let before = {
+            let conn = state.db.lock().unwrap();
+            board::list(&conn).unwrap().len()
+        };
+        let (status, json) = call(
+            &state,
+            "POST",
+            "/v1/tools/import",
+            Some(serde_json::json!({ "raw": SPEC })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["format"], "openapi", "{json}");
+        assert_eq!(json["base_url"], "https://api.example/v1", "{json}");
+        let ops = json["operations"].as_array().unwrap();
+        assert_eq!(ops.len(), 1, "{json}");
+        assert_eq!(ops[0]["method"], "GET", "{json}");
+        assert_eq!(ops[0]["path"], "/pets", "{json}");
+
+        let after = {
+            let conn = state.db.lock().unwrap();
+            board::list(&conn).unwrap().len()
+        };
+        assert_eq!(before, after, "a preview must create nothing");
+    }
+
+    /// A document that is not a spec at all is refused with a reason, not a
+    /// framework 422 with an empty body: the operator has to know what to fix.
+    #[tokio::test]
+    async fn the_preview_route_refuses_a_document_it_cannot_read() {
+        let state = super::super::test_state();
+        let (status, json) = call(
+            &state,
+            "POST",
+            "/v1/tools/import",
+            Some(serde_json::json!({ "raw": "this is not json" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert!(json["error"]["message"].is_string(), "{json}");
+    }
+
+    /// A spec with no operations is refused: importing it would create a tool
+    /// node that can do nothing.
+    #[tokio::test]
+    async fn the_preview_route_refuses_a_spec_with_no_operations() {
+        let state = super::super::test_state();
+        let (status, json) = call(
+            &state,
+            "POST",
+            "/v1/tools/import",
+            Some(serde_json::json!({
+                "raw": r#"{"openapi":"3.0.0","info":{"title":"x","version":"1"},"paths":{}}"#
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert!(
+            json["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("no operations"),
+            "{json}"
+        );
+    }
+
+    /// The ops route lists the operations a tool node offers — what an agent
+    /// would see.
+    #[tokio::test]
+    async fn the_ops_route_lists_the_operations_a_tool_node_offers() {
+        let state = super::super::test_state();
+        let cfg = wheel_board::ToolConfig {
+            kind: wheel_board::ToolKind::Http,
+            source: wheel_board::ToolSource {
+                format: wheel_board::ToolFormat::Openapi,
+                raw: SPEC.to_string(),
+                imported_at: wheel_core::Timestamp::now(),
+            },
+            base_url: "https://api.example/v1".into(),
+            operations: vec![wheel_board::ToolOperation {
+                id: "listPets".into(),
+                method: wheel_board::ToolMethod::Get,
+                path: "/pets".into(),
+                summary: Some("List all pets".into()),
+                enabled: true,
+                params: vec![],
+            }],
+        };
+        let node = Node::new(
+            Uuid::new_v4(),
+            "pets".parse().unwrap(),
+            Position::default(),
+            NodeConfig::Tool(cfg),
+        );
+        let id = node.id;
+        {
+            let conn = state.db.lock().unwrap();
+            board::create(&conn, &node).unwrap();
+        }
+        let (status, json) = call(&state, "GET", &format!("/v1/tools/{id}/ops"), None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let ops = json["operations"].as_array().unwrap();
+        assert_eq!(ops.len(), 1, "{json}");
+        assert_eq!(ops[0]["method"], "GET", "{json}");
+        assert_eq!(ops[0]["path"], "/pets", "{json}");
+    }
+
+    /// A node that is not a tool is refused, and the refusal says what it
+    /// actually is.
+    #[tokio::test]
+    async fn the_ops_route_refuses_a_node_that_is_not_a_tool() {
+        let state = super::super::test_state();
+        let node = Node::new(
+            Uuid::new_v4(),
+            "notes".parse().unwrap(),
+            Position::default(),
+            NodeConfig::Ctx(wheel_board::CtxConfig {
+                markdown: "# hi".into(),
+            }),
+        );
+        let id = node.id;
+        {
+            let conn = state.db.lock().unwrap();
+            board::create(&conn, &node).unwrap();
+        }
+        let (status, json) = call(&state, "GET", &format!("/v1/tools/{id}/ops"), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert!(
+            json["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not a tool node"),
+            "{json}"
         );
     }
 }

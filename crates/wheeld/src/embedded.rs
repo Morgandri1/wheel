@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, Mutex};
 use uuid::Uuid;
-use wheel_host::sandbox::{Sandbox, Secrets, Status};
+use wheel_engine::host::sandbox::{Sandbox, Secrets, Status};
 
 /// A backstop only: an engine bounds its own stop (a 2 s HTTP drain, up to 20 s for turns in
 /// flight, a 3 s SIGTERM grace), so this is reached only if that bound itself failed.
@@ -150,7 +150,7 @@ impl Sandbox for EmbeddedSandbox {
             engine_secret: secrets.engine_secret.clone(),
             vault_key: Some(secrets.vault_key.clone()),
             data_dir: self.project_dir(id),
-            listen: wheel_core::ListenAddr::Unix(socket.clone()),
+            listen: wheel_board::ListenAddr::Unix(socket.clone()),
             json_logs: false,
             // Empty, deliberately. This is the SSRF escape hatch for red-team probes, and a local
             // install has no reason to hold one open — the engine refuses it in production for the

@@ -67,6 +67,21 @@ async fn recording_engine_with_board(board: serde_json::Value) -> (String, Engin
     let log = EngineLog::default();
     let app = Router::new()
         .route(
+            "/v1/engine",
+            axum::routing::get(
+                |State(log): State<EngineLog>, req: Request<Body>| async move {
+                    log.0
+                        .lock()
+                        .unwrap()
+                        .push(("/v1/engine".into(), req.headers().clone()));
+                    axum::Json(
+                        serde_json::json!({"version":"test", "build":"test", "api_version":"v1",
+                "harnesses":["claude"], "profiles":["sandboxed"], "features":[]}),
+                    )
+                },
+            ),
+        )
+        .route(
             "/v1/board",
             axum::routing::get({
                 let log = log.clone();

@@ -1,0 +1,544 @@
+// Copyright Morgan Metz
+// Licensed under the PolyForm Noncommercial License 1.0.0.
+// See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
+
+//! The live ACP session: the protocol mechanics behind [`AcpDriver`](super::AcpDriver).
+//!
+//! ## The shape, and why it is this shape
+//!
+//! The ACP SDK's `connect_with` gives the closure a connection and expects it
+//! back when the closure returns. A session cannot outlive that: the transport
+//! is owned by the connection, so returning drops it and the next prompt fails
+//! with "send failed because receiver is gone" — a real error, measured, not
+//! a guess.
+//!
+//! So the session task OWNS the connection for the session's whole life, and
+//! everything else talks to it through channels: commands in, events out. This
+//! is the same conclusion docs/proposals/harness-driver-contract.md §9.2 reached
+//! for the supervisor, arrived at from the protocol side: one task owns the
+//! session, and the rest of the engine only ever ASKS.
+//!
+//! ## Reading updates
+//!
+//! `session/update` notifications arrive on the SESSION's own update stream,
+//! not on the connection's notification handler. Registering a connection-level
+//! handler for them STEALS them: the agent's text never reaches the session,
+//! and the turn completes with nothing in it. Measured, and the reason this
+//! module registers no notification handler for session updates at all.
+
+use agent_client_protocol::v1::schema::{
+    ContentBlock, InitializeRequest, NewSessionRequest, PermissionOptionKind,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    SelectedPermissionOutcome, SessionNotification, SessionUpdate, TextContent,
+};
+use agent_client_protocol::v1::{ConnectionTo, SessionMessage};
+use agent_client_protocol::{Agent, Client};
+use futures_util::future::Either;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin};
+
+use super::super::driver::{BoxFuture, DriverEvent, DriverSession};
+use super::super::{SpawnSpec, StartupFailure};
+
+/// What the caller asks the session to do.
+enum Cmd {
+    /// Write one turn.
+    SendTurn(String),
+}
+
+/// What the session reports back.
+enum Ev {
+    /// The session is up, with the id the agent assigned.
+    Started {
+        session_id: String,
+    },
+    /// A chunk of the agent's output.
+    Text(String),
+    Stderr(String),
+    /// The turn ended.
+    Done {
+        error: Option<String>,
+    },
+    /// The session failed, and will not recover.
+    Failed(String),
+}
+
+/// One live ACP conversation with an adapter process.
+pub struct AcpSession {
+    /// The adapter process. Held so a `stop` can reap it, and so an exit can
+    /// be reported with its code.
+    child: Child,
+    /// The process group the adapter leads, so an `interrupt` can reach
+    /// everything it started.
+    pgid: Option<libc::pid_t>,
+    /// Commands into the session task.
+    commands: tokio::sync::mpsc::UnboundedSender<Cmd>,
+    /// Events out of the session task.
+    events: tokio::sync::mpsc::UnboundedReceiver<Ev>,
+    /// The session id, once it is known.
+    session_id: Option<String>,
+    /// The text this turn has produced, so a `TurnComplete` carries it even
+    /// when the agent streamed it in pieces.
+    turn_text: String,
+    /// Whether the session ever came up. A child that started and later exited
+    /// did not FAIL to start, whatever it printed on the way.
+    initialised: bool,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    turns: u64,
+    failure: Option<StartupFailure>,
+}
+
+impl AcpSession {
+    /// Start the adapter and bring the session up.
+    ///
+    /// The handshake runs in the connection task and emits `SessionStarted` or
+    /// a failure through the event stream. Launch never waits for provider I/O,
+    /// so the supervisor can stop an adapter that stalls during initialization.
+    pub async fn spawn(
+        child: Child,
+        stdin: ChildStdin,
+        stdout: tokio::process::ChildStdout,
+        stderr: tokio::process::ChildStderr,
+        pgid: Option<libc::pid_t>,
+        spec: &SpawnSpec,
+    ) -> std::io::Result<Box<dyn DriverSession>> {
+        let (commands, command_rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
+        let (event_tx, events) = tokio::sync::mpsc::unbounded_channel::<Ev>();
+
+        // The outgoing sink writes one JSON-RPC frame per line; the incoming
+        // stream reads one line per frame. Both are over the pipes the
+        // SUPERVISOR spawned, so the adapter's environment is exactly what
+        // `child_command` gave it and nothing else (F015).
+        let outgoing = futures_util::sink::unfold(stdin, |mut w, line: String| async move {
+            w.write_all(line.as_bytes()).await?;
+            w.write_all(b"\n").await?;
+            w.flush().await?;
+            Ok::<_, std::io::Error>(w)
+        });
+        let lines = BufReader::new(stdout).lines();
+        let incoming = futures_util::stream::unfold(lines, |mut lines| async move {
+            match lines.next_line().await {
+                Ok(Some(line)) => Some((Ok(line), lines)),
+                Ok(None) => None,
+                Err(e) => Some((Err(e), lines)),
+            }
+        });
+        let transport = agent_client_protocol::Lines::new(outgoing, incoming);
+
+        // stderr is drained on its own task, and its lines are forwarded as
+        // events: the adapter's own diagnostics belong in the agent's log, and
+        // a chatty adapter must not be able to wedge the protocol.
+        let stderr_tx = event_tx.clone();
+        let stderr_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if stderr_tx.send(Ev::Stderr(line)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mcp_servers = read_mcp_servers(spec.mcp_config.as_deref())?;
+        let cwd = spec.cwd.clone();
+        let prompt_file = spec.prompt_file.clone();
+        let model = spec.model.clone();
+        let resume = spec.resume.clone();
+        let node_name = spec.node_name.clone();
+        let mut command_rx = command_rx;
+
+        let failure_tx = event_tx.clone();
+        let task = tokio::spawn(async move {
+            let result = Client
+                .v1()
+                .name(format!("wheel-acp-{node_name}"))
+                .on_receive_request(
+                    async move |req: RequestPermissionRequest, responder, _cx| {
+                        // The sandbox, not the agent's restraint, is the
+                        // boundary — the same posture the Claude harness takes
+                        // with `bypassPermissions`. The NARROWEST allow option
+                        // wins: an agent offering `allow_once` and
+                        // `allow_always` gets `allow_once`.
+                        let chosen = [
+                            PermissionOptionKind::AllowOnce,
+                            PermissionOptionKind::AllowAlways,
+                        ]
+                        .into_iter()
+                        .find_map(|kind| {
+                            req.options
+                                .iter()
+                                .find(|o| o.kind == kind)
+                                .map(|o| o.option_id.clone())
+                        });
+                        match chosen {
+                            Some(option_id) => responder.respond(RequestPermissionResponse::new(
+                                RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
+                                    option_id,
+                                )),
+                            )),
+                            None => responder.respond(RequestPermissionResponse::new(
+                                RequestPermissionOutcome::Cancelled,
+                            )),
+                        }
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_with(transport, move |cx: ConnectionTo<Agent>| async move {
+                    // 1. `initialize`: the handshake every ACP agent requires
+                    //    before anything else. Its response says which
+                    //    capabilities this agent has, and the rest of this
+                    //    function obeys them.
+                    let init = cx
+                        .send_request(InitializeRequest::new(super::PROTOCOL_VERSION))
+                        .block_task()
+                        .await?;
+                    let caps = init.agent_capabilities.clone();
+
+                    // 2. `session/new`, or `session/load` when the supervisor
+                    //    is resuming a parked agent. Which one is a driver
+                    //    decision; the supervisor only said "here is a session
+                    //    id, or none".
+                    let mut request =
+                        NewSessionRequest::new(cwd.clone()).mcp_servers(mcp_servers.clone());
+                    // The system prompt goes in the request, never argv: argv
+                    // is world-readable across uids (F007). Only sent when the
+                    // agent advertises the capability — ACP requires that.
+                    if caps.session_capabilities.system_prompt.is_some() {
+                        if let Some(prompt) = read_prompt(&prompt_file) {
+                            request = request.system_prompt(system_prompt_of(prompt));
+                        }
+                    }
+                    // The model is a session option, and only an agent that
+                    // advertises `sessionCapabilities.options` accepts one.
+                    if caps.session_capabilities.options.is_some() {
+                        if let Some(model) = &model {
+                            request = request.config_options(vec![model_option(model)]);
+                        }
+                    }
+
+                    let session = if let Some(id) = resume.as_deref() {
+                        // `session/load` replays the conversation into a NEW
+                        // session, so the id the agent assigns afterwards is
+                        // the one to keep.
+                        let loaded = cx
+                            .load_session_from(
+                                agent_client_protocol::v1::schema::LoadSessionRequest::new(
+                                    id.to_string(),
+                                    cwd.clone(),
+                                )
+                                .mcp_servers(mcp_servers.clone()),
+                            )
+                            .block_task()
+                            .start_session()
+                            .await?;
+                        loaded.session
+                    } else {
+                        cx.build_session_from(request)
+                            .block_task()
+                            .start_session()
+                            .await?
+                            .session
+                    };
+
+                    let mut session = session;
+                    let _ = event_tx.send(Ev::Started {
+                        session_id: session.session_id().to_string(),
+                    });
+
+                    // The session's whole life. The closure NEVER returns while
+                    // the session is usable: returning drops the transport, and
+                    // the next prompt would fail with "receiver is gone".
+                    loop {
+                        let next = {
+                            let read = session.read_update();
+                            tokio::pin!(read);
+                            tokio::select! {
+                                cmd = command_rx.recv() => Either::Left(cmd),
+                                update = &mut read => Either::Right(update),
+                            }
+                        };
+                        match next {
+                            Either::Left(Some(Cmd::SendTurn(text))) => {
+                                session
+                                    .send_prompt_blocks(vec![ContentBlock::Text(TextContent::new(
+                                        text,
+                                    ))])
+                                    .map_err(|e| {
+                                        agent_client_protocol::v1::schema::Error::new(
+                                            -32603,
+                                            e.to_string(),
+                                        )
+                                    })?;
+                            }
+                            Either::Left(None) => break,
+                            Either::Right(Err(e)) => {
+                                let _ = event_tx.send(Ev::Failed(e.to_string()));
+                                break;
+                            }
+                            Either::Right(Ok(message)) => match message {
+                                SessionMessage::PromptResponse(result) => {
+                                    let error = result.err().map(|e| e.to_string());
+                                    let _ = event_tx.send(Ev::Done { error });
+                                }
+                                SessionMessage::Message(dispatch) => {
+                                    if let Some(text) =
+                                        chunk_text(dispatch, session.session_id().0.as_ref()).await
+                                    {
+                                        if !text.is_empty() {
+                                            let _ = event_tx.send(Ev::Text(text));
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            },
+                        }
+                    }
+                    Ok(())
+                })
+                .await;
+            if let Err(error) = result {
+                let _ = failure_tx.send(Ev::Failed(error.to_string()));
+            }
+        });
+
+        let session = Self {
+            child,
+            pgid,
+            commands,
+            events,
+            session_id: None,
+            turn_text: String::new(),
+            initialised: false,
+            tasks: vec![task, stderr_task],
+            turns: 0,
+            failure: None,
+        };
+
+        Ok(Box::new(session) as Box<dyn DriverSession>)
+    }
+}
+
+impl DriverSession for AcpSession {
+    fn pgid(&self) -> Option<libc::pid_t> {
+        self.pgid
+    }
+
+    fn send_turn<'a>(&'a mut self, encoded: &'a str) -> BoxFuture<'a, std::io::Result<()>> {
+        Box::pin(async move {
+            self.turn_text.clear();
+            self.commands
+                .send(Cmd::SendTurn(encoded.to_string()))
+                .map_err(|_| io_error("the ACP session is gone".to_string()))
+        })
+    }
+
+    fn interrupt(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            // The protocol has a cancellation (`session/cancel`), but the
+            // supervisor's `interrupt` means "stop this turn AND the process":
+            // it reaps the child and re-spawns it on the next message. Killing
+            // the group is what that means here, exactly as the Claude session
+            // does it.
+            if let Some(pgid) = self.pgid {
+                // SAFETY: killpg only delivers a signal, to the group this
+                // session's own child leads.
+                unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            }
+            if !matches!(self.child.try_wait(), Ok(Some(_))) {
+                let _ = self.child.kill().await;
+            }
+        })
+    }
+
+    fn next_event(&mut self) -> BoxFuture<'_, DriverEvent> {
+        Box::pin(async move {
+            loop {
+                if self.failure.is_some() {
+                    self.interrupt().await;
+                    let code = self.child.wait().await.ok().and_then(|s| s.code());
+                    return DriverEvent::Exited {
+                        code,
+                        startup_failure: if self.initialised {
+                            self.failure.take();
+                            None
+                        } else {
+                            self.failure.take()
+                        },
+                    };
+                }
+                let Some(event) = self.events.recv().await else {
+                    // The session task is gone: the adapter is too.
+                    let code = self.child.wait().await.ok().and_then(|s| s.code());
+                    let startup_failure = if self.initialised {
+                        None
+                    } else {
+                        Some(StartupFailure::Misconfigured(
+                            "the ACP adapter exited before the session started".into(),
+                        ))
+                    };
+                    return DriverEvent::Exited {
+                        code,
+                        startup_failure,
+                    };
+                };
+                match event {
+                    Ev::Stderr(line) => return DriverEvent::StderrLine(line),
+                    Ev::Started { session_id } => {
+                        self.initialised = true;
+                        self.session_id = Some(session_id.clone());
+                        return DriverEvent::SessionStarted { session_id };
+                    }
+                    Ev::Text(text) => {
+                        self.turn_text.push_str(&text);
+                        return DriverEvent::Frame {
+                            session_id: self.session_id.clone(),
+                            text,
+                        };
+                    }
+                    Ev::Done { error } => {
+                        self.turns += 1;
+                        let text = std::mem::take(&mut self.turn_text);
+                        return DriverEvent::TurnComplete {
+                            session_id: self.session_id.clone(),
+                            is_error: error.is_some(),
+                            // The error text is the reason the turn failed, and
+                            // the supervisor decides what to do with it —
+                            // including recognising "not logged in" as
+                            // needs-auth.
+                            text: Some(match error {
+                                Some(e) => format!("{e}\n{text}"),
+                                None => text,
+                            }),
+                            turns: Some(self.turns),
+                            cost_usd: None,
+                        };
+                    }
+                    Ev::Failed(why) => {
+                        use super::super::driver::HarnessDriver;
+                        self.failure = Some(
+                            super::AcpDriver::new(super::AcpAdapter::Codex)
+                                .classify_startup_failure(None, &why),
+                        );
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// The text of an `AgentMessageChunk`, if the dispatch is one.
+///
+/// The dispatch is matched by its METHOD, never by its content: an agent that
+/// puts something shaped like a completion event inside a text chunk must not
+/// have it read as one (F008). The chunk's text is content, and stays content.
+async fn chunk_text(
+    dispatch: agent_client_protocol::v1::Dispatch,
+    expected: &str,
+) -> Option<String> {
+    use agent_client_protocol::util::MatchDispatch;
+    let mut text = String::new();
+    let _ = MatchDispatch::new(dispatch.into_raw())
+        .if_notification(async |n: SessionNotification| {
+            if n.session_id.0.as_ref() != expected {
+                return Ok(());
+            }
+            if let SessionUpdate::AgentMessageChunk(
+                agent_client_protocol::v1::schema::ContentChunk {
+                    content: ContentBlock::Text(t),
+                    ..
+                },
+            ) = n.update
+            {
+                text.push_str(&t.text);
+            }
+            Ok(())
+        })
+        .await;
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// The prompt file's contents, if it is there.
+fn read_prompt(path: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+}
+
+/// The system prompt, in the shape ACP expects.
+fn system_prompt_of(text: String) -> agent_client_protocol::v1::schema::SystemPrompt {
+    agent_client_protocol::v1::schema::SystemPrompt::new(vec![ContentBlock::Text(
+        TextContent::new(text),
+    )])
+}
+
+/// The `model` config option, in the shape ACP expects.
+fn model_option(model: &str) -> agent_client_protocol::v1::schema::InitialSessionConfigOption {
+    use agent_client_protocol::v1::schema::{
+        InitialSessionConfigOption, SessionConfigId, SessionConfigOptionValue, SessionConfigValueId,
+    };
+    InitialSessionConfigOption::new(
+        SessionConfigId::new("model"),
+        SessionConfigOptionValue::ValueId {
+            value: SessionConfigValueId::new(model),
+        },
+    )
+}
+
+/// An error in the shape `launch` reports.
+fn io_error(message: String) -> std::io::Error {
+    std::io::Error::other(message)
+}
+
+impl Drop for AcpSession {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.pgid {
+            // SAFETY: this is the group created for this session.
+            unsafe {
+                libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+fn read_mcp_servers(
+    path: Option<&std::path::Path>,
+) -> std::io::Result<Vec<agent_client_protocol::v1::schema::McpServer>> {
+    use agent_client_protocol::v1::schema::{EnvVariable, McpServer, McpServerStdio};
+    #[derive(serde::Deserialize)]
+    struct Config {
+        #[serde(rename = "mcpServers")]
+        servers: std::collections::BTreeMap<String, Server>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Server {
+        command: std::path::PathBuf,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: std::collections::BTreeMap<String, String>,
+    }
+    let Some(path) = path else {
+        return Ok(Vec::new());
+    };
+    let config: Config = serde_json::from_slice(&std::fs::read(path)?)?;
+    Ok(config
+        .servers
+        .into_iter()
+        .map(|(name, s)| {
+            McpServer::Stdio(
+                McpServerStdio::new(name, s.command).args(s.args).env(
+                    s.env
+                        .into_iter()
+                        .map(|(k, v)| EnvVariable::new(k, v))
+                        .collect(),
+                ),
+            )
+        })
+        .collect())
+}

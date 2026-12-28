@@ -13,8 +13,27 @@ path = "src/lib.rs"
 name = "wheel-engine"
 path = "src/main.rs"
 
+# The sandbox supervisor (ARCHITECTURE §4b). It shares this crate's library so a
+# host and an engine cannot drift, but it is its own binary: the docker backend
+# runs `WHEEL_ROLE=engine`, the supervisor runs `WHEEL_ROLE=host`, and the two
+# need different privilege (docker/entrypoint.sh).
+[[bin]]
+name = "wheel-host"
+path = "src/host_main.rs"
+
 [dependencies]
-wheel-core = { path = "../wheel-core" }
+wheel-board = { path = "../wheel-board" }
+# The primitives. `full` because the engine is exactly the crate that carries
+# the derived elements (scripts, endpoints, databases, secrets, contexts,
+# stores) and their bundled adapters.
+wheel-core = { path = "../wheel-core", features = ["full"] }
+# The infrastructure below both the control plane and the extensions.
+wheel-kernel = { path = "../wheel-kernel" }
+# The pluggable behaviours: the agent supervisor, the harnesses, the builder,
+# and the bundled adapter implementations. `full` — the engine is exactly the
+# deployment that wants every standard extension; a smaller one asks for the
+# features it uses.
+wheel-std-extensions = { path = "../wheel-std-extensions", features = ["full"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true }
@@ -30,17 +49,33 @@ tracing-subscriber = { workspace = true }
 rusqlite = { version = "0.32", features = ["bundled", "hooks", "limits"] }
 wheel-sqlite = { path = "../wheel-sqlite" }
 tower-http = { version = "0.6", features = ["trace"] }
-hyper = "1"
-hyper-util = { version = "0.1", features = ["tokio", "server"] }
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "client-legacy", "http1"] }
 rand = "0.8"
 time = { version = "0.3", features = ["std"] }
 serde_yaml = "0.9"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-# Already in the tree via reqwest/hyper; used for the builder's SSE body stream.
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+# Already in the tree via reqwest/hyper; used for the builder's SSE body stream
+# and the host proxy's body forwarding.
 futures-util = { version = "0.3", default-features = false }
+# The sandbox supervisor's own dependencies, absorbed with it.
+bollard = "0.19"
+async-trait = "0.1"
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+http = "1"
+bytes = "1"
+hyperlocal = "0.9"
+http-body-util = "0.1"
 
 [dev-dependencies]
 # Digest comparison in the builder route tests: a secret that reached a child under a DIFFERENT
 # name would pass a name check, so values are compared by hash.
 sha2 = "0.10"
 tower = { version = "0.5", features = ["util"] }
+# Turn on the fixtures the engine's own tests need from the two crates below:
+# the kernel's `OauthSession` constructor, and the extensions' QA-fake harness
+# driver and the broker seam. A dev-dependency entry with the same path as the
+# normal one unifies features for the test build only, so a plain `cargo build`
+# still leaves them out.
+wheel-kernel = { path = "../wheel-kernel", features = ["test-support"] }
+wheel-std-extensions = { path = "../wheel-std-extensions", features = ["full", "test-support"] }

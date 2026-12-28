@@ -1,0 +1,97 @@
+[package]
+name = "wheel-std-extensions"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Wheel's standard extensions: the agent supervisor, the coding-agent harnesses, and the Workflow Builder. The extensions Wheel ships with; a deployment adds its own against wheel-core's primitives."
+
+[features]
+# The standard extensions are ON by default: this crate exists to hold them,
+# and a crate that wants a subset names the features it wants. `full` is the
+# explicit spelling of "all of them", for a dependent that wants to be
+# unambiguous about it.
+default = ["full"]
+
+# Every standard extension, on. This is the feature a deployment that wants
+# "the whole engine" asks for, and it is what the engine and `wheeld` use.
+full = [
+    "supervisor",
+    "harness-claude",
+    "harness-acp",
+    "builder",
+    "adapters-http",
+    "adapters-process",
+    "adapters-net",
+]
+
+# The agent supervisor: one actor per agent node, owning its child process and
+# its message queue. Without it the engine serves a board and runs no agents.
+supervisor = ["dep:wheel-kernel", "harness-claude"]
+
+# The Claude Code harness: how the supervisor drives a coding-agent CLI.
+# A deployment that drives a different CLI compiles this out and supplies its
+# own harness against `wheel_core::agent::Agent`.
+harness-claude = []
+
+# The ACP harness: one adapter that drives ANY agent speaking the Agent Client
+# Protocol, over a stdio transport WE spawn.
+#
+# Its own feature because it is the first harness with a dependency of its
+# own: the official `agent-client-protocol` SDK (Apache-2.0, transport
+# agnostic, no runtime of its own). A deployment that drives only Claude
+# compiles this out and never links the protocol crate.
+harness-acp = ["dep:agent-client-protocol"]
+
+# The Workflow Builder: the conversation that turns a request into a board.
+builder = ["dep:wheel-kernel", "harness-claude"]
+
+# The bundled adapter implementations. One feature per dependency they pull in,
+# because these are the only things in the workspace that need an HTTP client,
+# a process spawner or a network stack — and Cargo unifies features
+# workspace-wide, so a dependency that is optional HERE still reaches every
+# dependent of this crate. Hence separate crates, not separate features.
+adapters-http = ["dep:reqwest"]
+adapters-process = []
+adapters-net = []
+
+# Fixtures a downstream crate's tests need but production must not build: the
+# QA-fake harness driver, the `Broker` seam a test reaches through to point the
+# supervisor at another binary. `cfg(test)` is per-crate, so `wheel-engine`'s
+# tests cannot see what this crate marks test-only; this is the deliberate way
+# to widen it.
+test-support = ["wheel-kernel/test-support"]
+
+[dependencies]
+wheel-board = { path = "../wheel-board" }
+# The primitives: the traits the adapters implement. No feature — the traits
+# need no dependency, and asking for `full` here would drag the adapter
+# implementations' dependencies back into every dependent of this crate.
+wheel-core = { path = "../wheel-core" }
+wheel-kernel = { path = "../wheel-kernel", optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+tokio = { workspace = true }
+libc = "0.2"
+rand = "0.8"
+tracing = { workspace = true }
+rusqlite = { version = "0.32", features = ["bundled", "hooks", "limits"] }
+time = { version = "0.3", features = ["std"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
+futures-util = { version = "0.3", default-features = false }
+# The official ACP SDK. `default-features = false` keeps the `process`/`stdio`
+# native-IO features off: Wheel spawns the adapter ITSELF, over pipes it owns,
+# so the SDK's own process and stdio transports are never used. What is left is
+# the protocol: types, JSON-RPC, and the `Lines` transport that takes a sink
+# and a stream we provide.
+agent-client-protocol = { version = "5.10", default-features = false, optional = true }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+base64 = "0.22"
+# Enable the kernel's test fixtures for this crate's tests only. A dev-dependency
+# entry with the same path as the normal one unifies features for the test build
+# without turning the feature on for a plain `cargo build`.
+wheel-kernel = { path = "../wheel-kernel", features = ["test-support"] }

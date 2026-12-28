@@ -21,7 +21,7 @@ use axum::{
     Json,
 };
 use serde::Deserialize;
-use wheel_core::ErrorBody;
+use wheel_board::ErrorBody;
 
 use super::{ApiError, ApiResult, AppState};
 use crate::builder::{self, CredentialError, Mode, TurnsRequest};
@@ -115,7 +115,7 @@ async fn start(s: &AppState, raw: serde_json::Value) -> Result<Response, Refused
         .into_response())
 }
 
-fn board_nodes(conn: &rusqlite::Connection) -> Result<Vec<wheel_core::Node>, ApiError> {
+fn board_nodes(conn: &rusqlite::Connection) -> Result<Vec<wheel_board::Node>, ApiError> {
     crate::db::board::list(conn).map_err(|e| ApiError::internal(e.to_string()))
 }
 
@@ -155,7 +155,7 @@ pub struct StoreCredential {
 
 pub async fn credential_status(State(s): State<AppState>) -> Json<serde_json::Value> {
     let kind =
-        crate::auth::stored_token_kind(&builder::builder_dir(&s.cfg), wheel_core::Harness::Claude);
+        crate::auth::stored_token_kind(&builder::builder_dir(&s.cfg), wheel_board::Harness::Claude);
     Json(serde_json::json!({ "configured": kind.is_some(), "kind": kind }))
 }
 
@@ -174,8 +174,8 @@ pub async fn credential_put(
         }
     };
     let value = value.trim().to_string();
-    let kind = crate::auth::classify_token(&value, wheel_core::Harness::Claude);
-    if must_be_durable && kind != wheel_core::CredentialKind::OauthToken {
+    let kind = crate::auth::classify_token(&value, wheel_board::Harness::Claude);
+    if must_be_durable && kind != wheel_board::CredentialKind::OauthToken {
         return Err(ApiError::invalid(
             "that is not a `claude setup-token` credential (expected one starting `sk-ant-oat`); \
              submit a provider key as api_key instead",
@@ -184,7 +184,7 @@ pub async fn credential_put(
     // The store is gated as well as the spawn. Both, because failing here says why while the
     // credential can still be changed, and failing at spawn is what an agent cannot walk around.
     if s.cfg.harness_auth == crate::config::HarnessAuthPolicy::ApiKeyOnly
-        && kind == wheel_core::CredentialKind::OauthToken
+        && kind == wheel_board::CredentialKind::OauthToken
     {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -197,7 +197,7 @@ pub async fn credential_put(
     crate::auth::store_token(
         &builder::builder_dir(&s.cfg),
         &value,
-        wheel_core::Harness::Claude,
+        wheel_board::Harness::Claude,
     )
     .map_err(|e| ApiError::invalid(e.to_string()))?;
     Ok(Json(
@@ -322,7 +322,7 @@ mod tests {
             crate::auth::store_token(
                 &crate::builder::builder_dir(&self.state.cfg),
                 key,
-                wheel_core::Harness::Claude,
+                wheel_board::Harness::Claude,
             )
             .unwrap();
         }
@@ -509,11 +509,11 @@ mod tests {
         h.sign_in("sk-ant-api03-builderkey");
         {
             let conn = h.state.db.lock().unwrap();
-            let mcp = wheel_core::Node::new(
+            let mcp = wheel_board::Node::new(
                 uuid::Uuid::new_v4(),
                 "server".parse().unwrap(),
-                wheel_core::Position::default(),
-                wheel_core::NodeConfig::Mcp(wheel_core::McpConfig::Stdio {
+                wheel_board::Position::default(),
+                wheel_board::NodeConfig::Mcp(wheel_board::McpConfig::Stdio {
                     command: "run".into(),
                     args: None,
                     env: Some(

@@ -5,9 +5,10 @@
 //! `GET /v1/engine`: capability discovery (`docs/PROTOCOL.md` §2).
 
 use axum::{extract::State, Json};
-use wheel_core::{EngineInfo, Harness};
+use wheel_board::{EngineInfo, Harness};
 
 use super::AppState;
+use crate::adapters::PrimitiveSummary;
 use crate::config::HarnessAuthPolicy;
 
 /// Stable ids a client may test for before depending on a capability. Every id
@@ -35,6 +36,9 @@ const FEATURES: &[&str] = &[
     "oauth_refresh",
     "interrupt",
     "script_run",
+    // `GET /v1/primitives`: what implementations this build carries. Named so a
+    // client can tell an engine built on extensions from one that predates them.
+    "primitives",
 ];
 
 pub async fn engine_info(State(s): State<AppState>) -> Json<EngineInfo> {
@@ -44,12 +48,24 @@ pub async fn engine_info(State(s): State<AppState>) -> Json<EngineInfo> {
         api_version: "v1".into(),
         harnesses: Harness::ALL
             .into_iter()
-            .filter(|h| crate::harness::has_driver(*h))
+            .filter(|h| s.supervisor.supports_harness(*h))
             .map(|h| h.as_str().into())
             .collect(),
         profiles: vec!["sandboxed".into()],
         features: features(s.cfg.harness_auth).map(String::from).collect(),
     })
+}
+
+/// `GET /v1/primitives`: what this build carries, across the four primitives
+/// and the derived elements.
+///
+/// Where `/v1/engine` names the *protocol* capabilities this deployment
+/// honours, this names the *implementations* it holds: which agent sources,
+/// which program languages, which codecs and socket dialers, and how many of
+/// each derived node. The engine runs on extensions, so an operator client can
+/// see what a build actually carries rather than assuming a fixed set.
+pub async fn primitives(State(s): State<AppState>) -> Json<PrimitiveSummary> {
+    Json(s.components.summary())
 }
 
 /// The ids this deployment can honour. A paste-code login produces an OAuth
@@ -71,7 +87,7 @@ mod tests {
     };
     use serde_json::{json, Value};
     use tower::ServiceExt;
-    use wheel_core::{EngineInfo, ErrorBody, Harness};
+    use wheel_board::{EngineInfo, ErrorBody, Harness};
 
     use std::sync::Arc;
 
@@ -197,7 +213,7 @@ mod tests {
         assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(info.build, super::super::build_id());
         assert_eq!(info.api_version, "v1");
-        assert_eq!(info.harnesses, ["claude"]);
+        assert_eq!(info.harnesses, ["claude", "codex"]);
         assert_eq!(info.profiles, ["sandboxed"]);
         assert_eq!(
             info.features,
@@ -221,8 +237,57 @@ mod tests {
                 "oauth_refresh",
                 "interrupt",
                 "script_run",
+                "primitives",
             ]
         );
+    }
+
+    /// `/v1/primitives` names the implementations this build carries, from the
+    /// same registry the engine runs on — so what a client sees is what a
+    /// caller can resolve, not a hand-written list that could drift.
+    #[tokio::test]
+    async fn the_primitives_route_reports_what_this_build_carries() {
+        let engine = Engine::new();
+        let (status, body) = engine.authed("GET", "/v1/primitives", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let summary: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+        // The agent sources are exactly the harnesses the engine advertises.
+        let advertised = engine.info().await.harnesses;
+        let agents: Vec<String> = summary["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(agents.len(), advertised.len());
+        assert!(agents.contains(&"claude-cli".to_string()), "{agents:?}");
+
+        // The program languages are the ones `Script` can run.
+        let programs: Vec<String> = summary["programs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        for lang in ["python", "js", "ts"] {
+            assert!(
+                programs.contains(&lang.to_string()),
+                "{lang} missing: {programs:?}"
+            );
+        }
+
+        // The codecs and dialers come from the registry.
+        assert!(summary["codecs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "vec" || c == "agent-prompt"));
+        assert!(summary["dialers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d == "tcp"));
     }
 
     /// A client that sends a harness it saw advertised must not be refused for
@@ -365,6 +430,7 @@ mod tests {
             // build has the route," matching every other entry here, not "this deployment has
             // opted in."
             "script_run" => Routes(&[("POST", "/v1/scripts/{id}/run")]),
+            "primitives" => Routes(&[("GET", "/v1/primitives")]),
             other => panic!("{other:?} is advertised with no evidence that it exists"),
         }
     }
@@ -421,7 +487,7 @@ mod tests {
                     .await;
                 assert_eq!(status, StatusCode::CREATED, "{feature}: {node}");
                 let id: uuid::Uuid = node["id"].as_str().unwrap().parse().unwrap();
-                let reset = wheel_core::Timestamp::from(
+                let reset = wheel_board::Timestamp::from(
                     time::OffsetDateTime::now_utc() + time::Duration::seconds(900),
                 );
                 {

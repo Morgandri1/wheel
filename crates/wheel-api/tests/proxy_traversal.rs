@@ -458,7 +458,7 @@ async fn a_websocket_upgrade_on_a_traversing_path_is_refused_before_the_bridge()
     assert!(seen.is_empty(), "the host was dialled: {seen:?}");
 }
 
-/// The `%` refusal in `wheel_core::proxy_path` is sound only because axum decodes a wildcard
+/// The `%` refusal in `wheel_board::proxy_path` is sound only because axum decodes a wildcard
 /// exactly once: a second decode would hand the proxy something the check never saw. This pins
 /// the extractor shape the proxies use, so an axum upgrade that changes it goes red here.
 #[tokio::test]

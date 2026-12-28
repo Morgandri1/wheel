@@ -1,0 +1,37 @@
+[package]
+name = "wheel-kernel"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "The per-project engine's infrastructure, below both the control plane and the extensions: config, sqlite, vault, auth, events, caps, tools, mcp, spawn."
+
+[features]
+# Fixtures a downstream crate's tests need but production must not build: the
+# `OauthSession` constructor, and anything else the kernel exposes only so a
+# caller's test can build a realistic value. `cfg(test)` is per-crate, so a
+# helper the kernel marks `#[cfg(test)]` is invisible to `wheel-std-extensions`'
+# and `wheel-engine`'s tests; this feature is the deliberate way to widen it.
+test-support = []
+
+[dependencies]
+wheel-board = { path = "../wheel-board" }
+wheel-sqlite = { path = "../wheel-sqlite" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+tokio = { workspace = true }
+axum = { workspace = true }
+rusqlite = { version = "0.32", features = ["bundled", "hooks", "limits"] }
+aes-gcm = "0.10"
+base64 = "0.22"
+rand = "0.8"
+libc = "0.2"
+serde_yaml = "0.9"
+time = { version = "0.3", features = ["std"] }
+tracing = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

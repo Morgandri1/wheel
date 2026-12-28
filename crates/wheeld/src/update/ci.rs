@@ -126,7 +126,7 @@ impl CiGate for GithubChecks {
                 super::policy::ENV_GITHUB_REPO
             ));
         };
-        if wheel_core::Sha::parse(sha).is_none() {
+        if wheel_board::Sha::parse(sha).is_none() {
             return Verdict::Unverifiable(format!("{sha:?} is not a commit id"));
         }
         let url = format!(

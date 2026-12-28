@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use uuid::Uuid;
-use wheel_core::{BlockReason, Component, UpdateNotice};
+use wheel_board::{BlockReason, Component, UpdateNotice};
 
 pub const HISTORY_CAP: usize = 100;
 pub const BREAKER_FAILURES: usize = 3;

@@ -51,6 +51,14 @@ const RULES: &[Rule] = &[
         path: "v1/engine",
         tier: Tier::Guest,
     },
+    // What implementations this build carries (agent sources, program languages,
+    // codecs, dialers). A capability list, like `/v1/engine` -- no board data,
+    // no secret, so a guest may read it.
+    Rule {
+        methods: GET,
+        path: "v1/primitives",
+        tier: Tier::Guest,
+    },
     Rule {
         methods: GET,
         path: "v1/board",
@@ -248,7 +256,7 @@ const RULES: &[Rule] = &[
 /// multiplayer design's rule made mechanical: the actor is ignored entirely on the agent-token
 /// plane, and the cleanest way to ignore it is to refuse to carry it there.
 /// `segments` must be the **same decoded segments the upstream URL is built from**
-/// (`wheel_core::proxy_path::proxy_segments`), never the raw suffix. Matching one spelling of a
+/// (`wheel_board::proxy_path::proxy_segments`), never the raw suffix. Matching one spelling of a
 /// path and forwarding another is how an authorisation check comes to be about a different request
 /// than the one that happens — the same confusion `extractor.rs` refuses for `x-project-id`.
 pub fn engine_tier(method: &Method, segments: &[&str]) -> Option<Tier> {
@@ -293,7 +301,8 @@ mod tests {
     /// Drives the real entry point through the same decoder the proxy uses, so a test can be
     /// written as a path while still exercising the segment contract.
     fn tier(m: &str, p: &str) -> Option<Tier> {
-        let segments = wheel_core::proxy_path::proxy_segments(p).expect("test path is forwardable");
+        let segments =
+            wheel_board::proxy_path::proxy_segments(p).expect("test path is forwardable");
         engine_tier(&Method::from_bytes(m.as_bytes()).unwrap(), &segments)
     }
 
@@ -449,6 +458,7 @@ mod tests {
     fn a_guest_may_read_the_board_and_the_transcripts() {
         assert_eq!(tier("GET", "v1/board"), Some(Tier::Guest));
         assert_eq!(tier("GET", "v1/engine"), Some(Tier::Guest));
+        assert_eq!(tier("GET", "v1/primitives"), Some(Tier::Guest));
         assert_eq!(tier("GET", "v1/events"), Some(Tier::Guest));
         assert_eq!(
             tier("GET", &format!("v1/agents/{AGENT}/log")),
@@ -627,7 +637,7 @@ mod tests {
             "v1/bo\\ard",
         ] {
             assert!(
-                wheel_core::proxy_path::proxy_segments(p).is_err(),
+                wheel_board::proxy_path::proxy_segments(p).is_err(),
                 "{p} must be refused by the decoder"
             );
         }

@@ -4,108 +4,79 @@
 
 //! # wheel-core
 //!
-//! Canonical shared types for Wheel. **This crate is the source of truth**: the
-//! engine, the host, the CLI and the API all depend on it, and the web UI
-//! consumes the JSON Schema exported from it
-//! (`cargo run -p wheel-core --bin export-schema`).
+//! Wheel's primitives, and nothing above them. This is the lowest crate in the
+//! workspace: it depends on no other Wheel crate, and everything else depends
+//! on it. Two things live here and only here — the four primitive traits, and
+//! the two canonical scalars every layer agrees on byte-for-byte
+//! ([`Timestamp`] and [`digest::sha256_hex`]).
 //!
-//! Everything here is pure data + pure functions — no I/O, no async, no
-//! database, so it stays cheap to depend on and exhaustively testable.
+//! Wheel is built around four primitives:
 //!
-//! The shapes are fixed by `docs/ARCHITECTURE.md` §3/§4/§4b. If you change a
-//! JSON shape here you must regenerate `docs/schema/` in the same commit and
-//! tell PM, because Web regenerates its TypeScript types from it.
+//! | primitive | what it is                                    | trait            |
+//! |-----------|-----------------------------------------------|------------------|
+//! | **Agent** | an agnostic handle on any OpenAI-compatible source | [`Agent`]   |
+//! | **Socket**| any line of communication — a pipe, a tunnel  | [`Socket`]       |
+//! | **Packet**| any finite, addressable piece of data         | [`Packet`]       |
+//! | **Program**| any deterministic / authored compute object  | [`Program`]      |
+//!
+//! Everything Wheel does is derived from those four. The derived elements —
+//! [`Script`](derived::Script), [`Endpoint`](derived::Endpoint),
+//! [`Database`](derived::Database), [`SecretStore`](derived::SecretStore),
+//! [`Context`](derived::Context) and [`Store`](derived::Store) — are gated
+//! behind the `full` feature (and its `derived` sub-feature), because a crate
+//! that only wants to move a [`Packet`] must not drag in an HTTP client, a
+//! process spawner or a network stack.
+//!
+//! ## Extensions
+//!
+//! The engine runs on extensions. Every function that needs an agent takes an
+//! [`Agent`]; every function that needs a socket takes a [`Socket`]; every
+//! function that needs a packet takes a [`Packet`]; every function that takes a
+//! [`Program`] executes it immediately. Concretely, anything that can take a
+//! trait object does, and the implementations are collected in one
+//! [`Extensions`] registry handed to the engine at boot rather than hardcoded
+//! at the call site.
+//!
+//! ## What is NOT here
+//!
+//! The bundled *implementations* — an OpenAI-compatible agent, a command
+//! program, sockets for memory, TCP, UDP and unix — live in
+//! `wheel-std-extensions`, one feature each. They are implementations, and
+//! implementations pull dependencies; a crate that wants only the traits must
+//! not compile an HTTP client, and Cargo unifies features workspace-wide, so
+//! an implementation behind a feature of THIS crate still reaches every
+//! dependent of this crate.
 
-pub mod engine;
-pub mod event;
-pub mod host;
-pub mod identity_mask;
-pub mod message;
-pub mod name;
-pub mod node;
-pub mod preamble;
-pub mod proxy_path;
-pub mod spawn;
-pub mod state;
+pub mod agent;
+pub mod digest;
+pub mod packet;
+pub mod program;
+pub mod registry;
+pub mod socket;
 pub mod timestamp;
-pub mod tool;
-pub mod update;
-pub mod validate;
-pub mod wire;
 
-pub use engine::EngineInfo;
-pub use event::{Event, LogLine, LogStream, WireDenial, LAGGED_HINT};
-pub use host::{
-    Capabilities, ErrorBody, ErrorDetail, HostHealth, SandboxBackend, SandboxInfo, SandboxStatus,
-    SandboxUpsert, UidIsolation, ENV_ALLOW_SHARED_UID, SHARED_UID_WARNING,
+#[cfg(feature = "derived")]
+pub mod derived;
+
+pub use agent::{
+    Agent, AgentError, AgentEvent, AgentMessage, AgentReply, AgentSession, AgentSource, AgentTurn,
+    Usage,
 };
-pub use identity_mask::mask_identifier;
-pub use message::{
-    escape_envelope_body, escape_tool_output_marker, map_json_strings, map_json_strings_and_keys,
-    sha256_hex, wrap_tool_output, Message, MessageReceipt, MessageSender, MessageState,
-    DEFAULT_AWAIT_SECS, MAX_AWAIT_SECS, MAX_MESSAGE_BODY, TOOL_OUTPUT_TAG,
-};
-pub use name::{
-    validate_name, validate_table_name, Ident, NameError, NodeName, NAME_MAX_LEN, RESERVED_NAMES,
-};
-pub use node::{
-    AgentConfig, Budget, ChestConfig, Column, ColumnType, CtxConfig, EndpointAuth, EndpointConfig,
-    GitSource, Harness, HttpMethod, McpConfig, McpTransport, Node, NodeConfig, NodeType, Position,
-    ResponseMode, ScriptConfig, ScriptLanguage, TableConfig, VaultConfig, Workspace,
-    DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_SCRIPT_TIMEOUT_SECS,
-};
-pub use preamble::{compose_system_prompt, orchestration_block, PreambleInput, WireLine};
-pub use spawn::{ListenAddr, ListenAddrError};
-pub use state::{
-    is_credential_key, AgentState, AgentStatus, AuthBegin, AuthMode, AuthStatus, BudgetStatus,
-    CredentialKind, NodeState, NodeWithState, QuotaWindow, Spend, CLAUDE_OAUTH_SESSION,
-    CREDENTIAL_KEYS,
-};
+pub use digest::{sha256, sha256_hex};
+pub use packet::{Address, AddressKind, CodecError, EncodedPacket, Packet, PacketCodec};
+pub use program::{Program, ProgramError, ProgramInput, ProgramOutcome, ProgramSource};
+pub use registry::Extensions;
+pub use socket::{Socket, SocketDialer, SocketError, SocketKind, SocketListener};
 pub use timestamp::Timestamp;
-pub use tool::{
-    embedded_ipv4, host_is_denied, ip_is_denied, Fill, FillMode, ParamLocation, ToolConfig,
-    ToolFormat, ToolKind, ToolMethod, ToolOperation, ToolParam, ToolSource,
+
+#[cfg(feature = "derived")]
+pub use derived::{
+    Context, Database, Endpoint, EndpointRequest, EndpointResponse, QueryError, QueryResult,
+    Script, SecretContext, SecretError, SecretStore, SecretValue, Store, StoreEntry, StoreError,
 };
-pub use update::{BlockReason, Component, Sha, UpdateNotice, UpdateState, UPDATE_HEADER};
-pub use validate::{
-    normalize_chest_key, url_host, url_host_port, validate_config, validate_config_with,
-    validate_endpoint_path, ConfigError,
-};
-pub use wire::{allowed_wires, check_wire, wire_allowed, Wire, WireError, WireSpec, WireType};
 
-/// The implicit primary-key column every `table` node has, in addition to its
-/// configured columns (ARCHITECTURE.md §3: "Table nodes therefore always have
-/// an implicit primary key column `key TEXT`").
-///
-/// `wheel write <table>/<row>` upserts by this key. User configs may not
-/// declare a column with this name — [`validate::validate_config`] rejects it.
-pub const TABLE_KEY_COLUMN: &str = "key";
-
-/// Engine control-plane port in `docker` sandbox mode. In `process` mode the
-/// engine listens on a unix socket instead and this is unused.
-pub const ENGINE_PORT: u16 = 7000;
-
-/// Host API port (private network only).
-pub const HOST_PORT: u16 = 7100;
-
-/// Exit code the `wheel` CLI returns when a call is denied because the caller's
-/// node has no wire granting it. Mirrors `yoke`, which agents already know.
-pub const EXIT_WIRE_DENIED: i32 = 3;
-
-/// Exit code for "the node you named does not exist".
-pub const EXIT_NOT_FOUND: i32 = 4;
-
-// ---------------------------------------------------------------------------
-// Limits (ARCHITECTURE.md §3c#6). Documented in PROTOCOL.md and enforced by
-// the CLI/MCP tools *before* sending, so callers get a clear error instead of
-// discovering a limit by failing. The engine re-checks: never trust the child.
-// ---------------------------------------------------------------------------
-
-/// Max `ctx` markdown / table row value.
-pub const MAX_VALUE_BYTES: usize = 1024 * 1024;
-
-/// Max chest blob.
-pub const MAX_BLOB_BYTES: usize = 50 * 1024 * 1024;
-
-/// Max bytes captured from a script run's stdout/stderr.
-pub const MAX_SCRIPT_OUTPUT_BYTES: usize = 1024 * 1024;
+/// A boxed future, hand-written rather than pulled from `async-trait`: these
+/// traits must stay object-safe so a registry can hold `Arc<dyn Agent>` and
+/// friends, and the workspace's dependency budget has no room for a proc macro
+/// to do the same job.
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;

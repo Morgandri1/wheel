@@ -6,8 +6,8 @@
 
 use axum::{extract::State, http::StatusCode, Json};
 use uuid::Uuid;
-use wheel_core::node::RedactCredentials;
-use wheel_core::{Event, Node, NodeState, NodeType, NodeWithState, Timestamp, WireSpec};
+use wheel_board::node::RedactCredentials;
+use wheel_board::{Event, Node, NodeState, NodeType, NodeWithState, Timestamp, WireSpec};
 
 use axum::extract::Path;
 use serde::Deserialize;
@@ -26,7 +26,7 @@ pub async fn get_board(
     // `GET /v1/board` is a GUEST route, and the board is where a project's whole credential map
     // would otherwise be handed out in one response: vault key names, every `vault_ref` naming
     // `<vault>/<KEY>`, and every static fill's operator-typed value in plaintext. Below admin the
-    // config is projected — see `wheel_core::node::RedactCredentials` for what goes and what stays.
+    // config is projected — see `wheel_board::node::RedactCredentials` for what goes and what stays.
     let tier = super::actor::tier_from_headers(&headers);
     let redact = tier < super::actor::ActorTier::Admin;
 
@@ -95,9 +95,12 @@ fn admin_headers() -> axum::http::HeaderMap {
 /// this, a `codex` node is created, handed `CODEX_API_KEY`, and then `claude`
 /// is spawned with it: the operator's harness choice is silently substituted
 /// and nothing says so. Refusing beats running the wrong thing quietly.
-fn reject_unsupported_harness(config: &wheel_core::NodeConfig) -> Result<(), ApiError> {
-    if let wheel_core::NodeConfig::Agent(a) = config {
-        if !crate::harness::has_driver(a.harness) {
+fn reject_unsupported_harness(
+    supervisor: &crate::supervisor::Supervisor,
+    config: &wheel_board::NodeConfig,
+) -> Result<(), ApiError> {
+    if let wheel_board::NodeConfig::Agent(a) = config {
+        if !supervisor.supports_harness(a.harness) {
             let h = a.harness;
             return Err(ApiError::invalid(format!(
                 "harness \"{h}\" is not supported by this build (M2): there is no {h} driver, \
@@ -112,7 +115,7 @@ pub async fn create_node(
     State(s): State<AppState>,
     Json(body): Json<CreateNode>,
 ) -> ApiResult<(StatusCode, Json<Node>)> {
-    reject_unsupported_harness(&body.config)?;
+    reject_unsupported_harness(&s.supervisor, &body.config)?;
     let node = Node {
         id: Uuid::new_v4(),
         name: body.name,
@@ -156,14 +159,14 @@ pub async fn put_content(
     Path(id): Path<Uuid>,
     Json(body): Json<NodeContent>,
 ) -> ApiResult<Json<Node>> {
-    if body.markdown.len() > wheel_core::MAX_VALUE_BYTES {
+    if body.markdown.len() > wheel_board::MAX_VALUE_BYTES {
         return Err(ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             "too_large",
             format!(
                 "content is {} bytes; the limit is {}",
                 body.markdown.len(),
-                wheel_core::MAX_VALUE_BYTES
+                wheel_board::MAX_VALUE_BYTES
             ),
         ));
     }
@@ -176,7 +179,7 @@ pub async fn put_content(
     // Only a ctx node has operator-editable content. Refusing by node *type* rather than by
     // ignoring the field keeps the route's meaning narrow: it can never become a second way to
     // patch something a prompter is not allowed to patch.
-    if !matches!(node.config, wheel_core::NodeConfig::Ctx(_)) {
+    if !matches!(node.config, wheel_board::NodeConfig::Ctx(_)) {
         return Err(ApiError::invalid(format!(
             "{} is {} {}, and only a ctx node has editable content",
             node.name,
@@ -186,7 +189,7 @@ pub async fn put_content(
     }
 
     let mut updated = node;
-    updated.config = wheel_core::NodeConfig::Ctx(wheel_core::CtxConfig {
+    updated.config = wheel_board::NodeConfig::Ctx(wheel_board::CtxConfig {
         markdown: body.markdown,
     });
     board::update(&conn, &updated)?;
@@ -272,7 +275,7 @@ pub async fn patch_node(
             .map_err(|e| ApiError::invalid(format!("config does not match node type: {e}")))?;
     }
 
-    reject_unsupported_harness(&node.config)?;
+    reject_unsupported_harness(&s.supervisor, &node.config)?;
     board::update_with(&conn, &node, &s.cfg.tool_allow_hosts)?;
 
     // A workspace is keyed by the agent's name (§3e `ws/<name>`), so a rename
@@ -357,8 +360,8 @@ fn merge_patch(target: &mut serde_json::Value, patch: &serde_json::Value) {
 /// A live agent is any holding a process: running, starting, or idle. `idle` is
 /// included deliberately — it is where an agent spends most of its life, and a
 /// guard omitting it would be true on paper and never fire.
-fn rename_is_refused(node_type: NodeType, status: wheel_core::AgentStatus) -> bool {
-    use wheel_core::AgentStatus::*;
+fn rename_is_refused(node_type: NodeType, status: wheel_board::AgentStatus) -> bool {
+    use wheel_board::AgentStatus::*;
     node_type == NodeType::Agent && matches!(status, Running | Starting | Idle)
 }
 
@@ -497,7 +500,7 @@ mod merge_tests {
 #[cfg(test)]
 mod rename_tests {
     use super::*;
-    use wheel_core::AgentStatus::*;
+    use wheel_board::AgentStatus::*;
 
     /// The states holding a process are exactly the states a rename must be
     /// refused in, and `idle` is the one that matters: it is where an agent
@@ -593,32 +596,10 @@ mod rename_tests {
     }
 
     #[test]
-    fn a_codex_agent_config_is_refused_and_a_claude_one_is_not() {
-        let codex = wheel_core::NodeConfig::Agent(wheel_core::AgentConfig {
-            harness: wheel_core::Harness::Codex,
-            ..Default::default()
-        });
-        let err = super::reject_unsupported_harness(&codex)
-            .expect_err("a harness this build cannot run must be refused");
-        let msg = err.2.clone();
-        assert!(
-            msg.contains("codex"),
-            "the refusal must name the harness so the operator knows what to change, got: {msg}"
-        );
-        assert_eq!(
-            err.0,
-            StatusCode::BAD_REQUEST,
-            "a bad config is the caller's error"
-        );
-
-        let claude = wheel_core::NodeConfig::Agent(wheel_core::AgentConfig {
-            harness: wheel_core::Harness::Claude,
-            ..Default::default()
-        });
-        assert!(
-            super::reject_unsupported_harness(&claude).is_ok(),
-            "the supported harness must still be accepted"
-        );
+    fn the_shipped_registry_supports_both_harnesses() {
+        for harness in wheel_board::Harness::ALL {
+            assert!(crate::harness::has_driver(harness));
+        }
     }
 }
 
@@ -632,7 +613,7 @@ mod rename_tests {
 #[cfg(test)]
 mod wire_warning_tests {
     use super::*;
-    use wheel_core::{AgentConfig, NodeConfig, Position, VaultConfig, WireType};
+    use wheel_board::{AgentConfig, NodeConfig, Position, VaultConfig, WireType};
 
     fn mk(conn: &rusqlite::Connection, name: &str, config: NodeConfig) -> Uuid {
         let n = Node::new(
@@ -741,7 +722,7 @@ mod wire_warning_tests {
 #[cfg(test)]
 mod budget_status_tests {
     use super::*;
-    use wheel_core::{AgentConfig, Budget, NodeConfig, Position};
+    use wheel_board::{AgentConfig, Budget, NodeConfig, Position};
 
     fn mk(conn: &rusqlite::Connection, name: &str, config: NodeConfig) -> Uuid {
         let n = Node::new(
@@ -825,7 +806,7 @@ mod ctx_patch_size_limit_tests {
     };
     use tower::ServiceExt;
     use uuid::Uuid;
-    use wheel_core::{CtxConfig, Node, NodeConfig, Position};
+    use wheel_board::{CtxConfig, Node, NodeConfig, Position};
 
     use crate::db::board;
 
@@ -852,7 +833,7 @@ mod ctx_patch_size_limit_tests {
         };
         let app = crate::api::router(state);
 
-        let oversized = "x".repeat(wheel_core::MAX_VALUE_BYTES + 1);
+        let oversized = "x".repeat(wheel_board::MAX_VALUE_BYTES + 1);
         let body = serde_json::json!({"config": {"markdown": oversized}});
         let req = Request::builder()
             .method("PATCH")
@@ -871,7 +852,7 @@ mod ctx_patch_size_limit_tests {
         let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
             .await
             .unwrap();
-        let err: wheel_core::ErrorBody = serde_json::from_slice(&bytes).unwrap();
+        let err: wheel_board::ErrorBody = serde_json::from_slice(&bytes).unwrap();
         assert!(
             err.error.message.contains("too long"),
             "the refusal must say why: {}",
@@ -889,7 +870,7 @@ mod ctx_patch_size_limit_tests {
         };
         let app = crate::api::router(state);
 
-        let at_limit = "x".repeat(wheel_core::MAX_VALUE_BYTES);
+        let at_limit = "x".repeat(wheel_board::MAX_VALUE_BYTES);
         let body = serde_json::json!({"config": {"markdown": at_limit}});
         let req = Request::builder()
             .method("PATCH")
@@ -919,7 +900,7 @@ mod ctx_patch_size_limit_tests {
 #[cfg(test)]
 mod redaction_tests {
     use super::*;
-    use wheel_core::{NodeConfig, Position, VaultConfig};
+    use wheel_board::{NodeConfig, Position, VaultConfig};
 
     fn vault_node(conn: &rusqlite::Connection, name: &str, keys: &[&str]) -> Uuid {
         let n = Node::new(
@@ -1056,7 +1037,7 @@ mod redaction_tests {
     /// arm for a non-admin caller, not only that the trait impl is correct in isolation
     /// (`wheel-core/tests/redaction.rs` already covers that half).
     fn tool_node(conn: &rusqlite::Connection, name: &str) -> Uuid {
-        use wheel_core::{
+        use wheel_board::{
             Fill, FillMode, ParamLocation, ToolConfig, ToolFormat, ToolKind, ToolMethod,
             ToolOperation, ToolParam, ToolSource,
         };
@@ -1168,7 +1149,7 @@ mod redaction_tests {
     /// would authenticate a webhook call.
     #[tokio::test]
     async fn a_guest_never_sees_an_endpoints_bearer_vault_ref() {
-        use wheel_core::{EndpointAuth, EndpointConfig, HttpMethod, ResponseMode};
+        use wheel_board::{EndpointAuth, EndpointConfig, HttpMethod, ResponseMode};
         let state = crate::api::test_state();
         let ep = {
             let n = Node::new(
@@ -1178,7 +1159,7 @@ mod redaction_tests {
                 NodeConfig::Endpoint(EndpointConfig {
                     method: HttpMethod::Post,
                     path: "/hook".into(),
-                    response_mode: wheel_core::ResponseMode::Ack,
+                    response_mode: wheel_board::ResponseMode::Ack,
                     auth: EndpointAuth::Bearer {
                         vault_ref: "creds/WEBHOOK_SECRET".into(),
                     },
@@ -1208,7 +1189,7 @@ mod redaction_tests {
     /// credential's shape from (`STRIPE_SECRET_KEY`), so the whole map goes, not just the values.
     #[tokio::test]
     async fn a_guest_never_sees_an_mcp_nodes_env() {
-        use wheel_core::{McpConfig, NodeConfig as NC};
+        use wheel_board::{McpConfig, NodeConfig as NC};
         let state = crate::api::test_state();
         let mcp = {
             let mut env = std::collections::BTreeMap::new();

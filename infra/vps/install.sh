@@ -160,7 +160,7 @@ if ! node_version="$(node --version 2>/dev/null)" || [ "${node_version%%.*}" != 
         apt-get install -y -q nodejs
     fi
 fi
-run npm install -g --no-fund --no-audit --loglevel=error pnpm@9.15.4 @anthropic-ai/claude-code @openai/codex
+run npm install -g --no-fund --no-audit --loglevel=error pnpm@9.15.4 @anthropic-ai/claude-code @openai/codex @agentclientprotocol/codex-acp@2.18.0 @agentclientprotocol/claude-agent-acp@0.120.1
 
 step "users and directories"
 id wheel >/dev/null 2>&1 || run useradd --system --home-dir /var/lib/wheel --no-create-home --shell /usr/sbin/nologin wheel

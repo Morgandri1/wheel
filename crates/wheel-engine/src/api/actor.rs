@@ -74,22 +74,13 @@ pub fn tier_from_headers(headers: &HeaderMap) -> ActorTier {
 /// is what pins them together.
 const ACTOR_ID: &str = "x-wheel-actor-id";
 
-/// Longest principal accepted, matching `wheel-api`'s `auth::principal::MAX_LEN`.
-const MAX_LEN: usize = 200;
-
 /// The same allowlist `wheel-api` enforces at its verification boundary.
 ///
-/// Excludes whitespace and control characters (log forging, header splitting) and `"`, `<`, `>`,
-/// `&`, `\` — the envelope writes this value into an XML-ish attribute, and a character that cannot
-/// be represented cannot close it.
-pub fn is_valid_principal(raw: &str) -> bool {
-    !raw.is_empty()
-        && raw.len() <= MAX_LEN
-        && raw.chars().all(|c| {
-            c.is_ascii_alphanumeric()
-                || matches!(c, '-' | '_' | '.' | ':' | '@' | '+' | '/' | '=' | '~')
-        })
-}
+/// The rule itself lives in the kernel (`wheel_kernel::principal::is_valid`)
+/// so the API's header check and the message store's `on_behalf_of` check are
+/// the same function rather than two copies that must be kept in step. This is
+/// a thin alias for callers that already import from here.
+pub use wheel_kernel::principal::is_valid as is_valid_principal;
 
 /// The actor a control-plane request names, if it names a usable one.
 ///
@@ -121,14 +112,14 @@ pub fn from_headers(headers: &HeaderMap) -> Option<String> {
 /// oversight; whether a guest should see the transcript stream AT ALL is a separate question about
 /// `policy.rs`'s tier table, not decided here.
 pub fn mask_message_for_tier(
-    mut message: wheel_core::Message,
+    mut message: wheel_board::Message,
     tier: ActorTier,
     caller: Option<&str>,
-) -> wheel_core::Message {
+) -> wheel_board::Message {
     if tier == ActorTier::Guest {
         if let Some(who) = &message.on_behalf_of {
             if caller != Some(who.as_str()) {
-                message.on_behalf_of = Some(wheel_core::mask_identifier(who));
+                message.on_behalf_of = Some(wheel_board::mask_identifier(who));
             }
         }
     }
@@ -176,8 +167,9 @@ mod tests {
     fn whitespace_and_oversize_are_discarded() {
         assert_eq!(from_headers(&headers("alice bob")), None);
         assert_eq!(from_headers(&headers("")), None);
-        assert_eq!(from_headers(&headers(&"a".repeat(MAX_LEN + 1))), None);
-        assert!(from_headers(&headers(&"a".repeat(MAX_LEN))).is_some());
+        let max = wheel_kernel::principal::MAX_LEN;
+        assert_eq!(from_headers(&headers(&"a".repeat(max + 1))), None);
+        assert!(from_headers(&headers(&"a".repeat(max))).is_some());
     }
 
     /// The charset must agree with `wheel-api`'s, or a principal the API considers legal would be
@@ -196,18 +188,18 @@ mod tests {
         }
     }
 
-    fn msg(on_behalf_of: Option<&str>) -> wheel_core::Message {
-        wheel_core::Message {
+    fn msg(on_behalf_of: Option<&str>) -> wheel_board::Message {
+        wheel_board::Message {
             id: uuid::Uuid::nil(),
-            from: wheel_core::MessageSender::User,
+            from: wheel_board::MessageSender::User,
             to: uuid::Uuid::nil(),
             body: "hello".into(),
             sha256: String::new(),
             bytes: 0,
-            state: wheel_core::MessageState::default(),
+            state: wheel_board::MessageState::default(),
             reply_to: None,
             on_behalf_of: on_behalf_of.map(str::to_string),
-            created_at: wheel_core::Timestamp::now(),
+            created_at: wheel_board::Timestamp::now(),
             delivered_at: None,
             consumed_at: None,
             last_error: None,

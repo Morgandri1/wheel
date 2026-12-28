@@ -43,7 +43,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::http::actor;
 use crate::routes::proxy::{self, require_engine_tier};
 use crate::state::AppState;
-use wheel_core::proxy_path;
+use wheel_board::proxy_path;
 
 /// The MCP revision this speaks. Clients send their own; we answer with ours.
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -199,7 +199,7 @@ async fn run(
                 body["await_secs"] = json!(args
                     .get("timeout_secs")
                     .and_then(Value::as_u64)
-                    .unwrap_or(wheel_core::DEFAULT_AWAIT_SECS));
+                    .unwrap_or(wheel_board::DEFAULT_AWAIT_SECS));
             }
             let sent = engine(
                 state,

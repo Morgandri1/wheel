@@ -15,7 +15,7 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
-use wheel_core::{
+use wheel_board::{
     Event, LogStream, Message, MessageReceipt, MessageSender, NodeType, Timestamp, WireDenial,
     WireType, MAX_AWAIT_SECS, MAX_MESSAGE_BODY,
 };
@@ -156,9 +156,9 @@ fn wire_views(me: &Caller, conn: &rusqlite::Connection) -> Vec<WireView> {
 /// Same wording as the preamble, so what an agent is told at startup and what
 /// `wheel connections` prints cannot disagree.
 fn semantics(outgoing: bool, peer: NodeType, ty: WireType) -> &'static str {
-    wheel_core::WireLine {
+    wheel_board::WireLine {
         outgoing,
-        peer: wheel_core::NodeName::new("x").expect("literal is a valid name"),
+        peer: wheel_board::NodeName::new("x").expect("literal is a valid name"),
         peer_type: peer,
         wire_type: ty,
     }
@@ -202,7 +202,7 @@ pub async fn ls(
             // row chose it.
             let keys: Vec<String> = keys
                 .iter()
-                .map(|k| wheel_core::escape_envelope_body(k))
+                .map(|k| wheel_board::escape_envelope_body(k))
                 .collect();
             Ok(Json(serde_json::json!({ "node": node.name, "keys": keys })))
         }
@@ -253,10 +253,10 @@ pub async fn read(
         // messages ever were, since a forged tag here is re-injected into
         // every reader's system prompt on every start/context-clear, not
         // live for one delivered turn.
-        wheel_core::NodeConfig::Ctx(c) => Ok(Json(serde_json::json!({
-            "node": node.name, "type": "ctx", "value": wheel_core::escape_envelope_body(&c.markdown)
+        wheel_board::NodeConfig::Ctx(c) => Ok(Json(serde_json::json!({
+            "node": node.name, "type": "ctx", "value": wheel_board::escape_envelope_body(&c.markdown)
         }))),
-        wheel_core::NodeConfig::Table(cfg) => {
+        wheel_board::NodeConfig::Table(cfg) => {
             let (_, row) = split_address(&q.addr);
             match row {
                 Some(key) => {
@@ -264,7 +264,7 @@ pub async fn read(
                         .map_err(storage_err)?
                         .ok_or_else(|| ApiError::not_found(format!("{}/{key}", node.name)))?;
                     let value =
-                        wheel_core::map_json_strings(&value, &wheel_core::escape_envelope_body);
+                        wheel_board::map_json_strings(&value, &wheel_board::escape_envelope_body);
                     Ok(Json(serde_json::json!({
                         "node": node.name, "type": "table", "row": key, "value": value
                     })))
@@ -275,7 +275,9 @@ pub async fn read(
                         .map_err(storage_err)?;
                     let rows: Vec<serde_json::Value> = rows
                         .iter()
-                        .map(|r| wheel_core::map_json_strings(r, &wheel_core::escape_envelope_body))
+                        .map(|r| {
+                            wheel_board::map_json_strings(r, &wheel_board::escape_envelope_body)
+                        })
                         .collect();
                     Ok(Json(serde_json::json!({
                         "node": node.name, "type": "table", "rows": rows,
@@ -327,7 +329,7 @@ pub async fn secret_get(
     // The refresh token stays with the engine: an agent holding it would be a
     // second refresher of a single-use token, and a place it can be stolen
     // from. Agents already receive the access token as CLAUDE_CODE_OAUTH_TOKEN.
-    if key == wheel_core::CLAUDE_OAUTH_SESSION {
+    if key == wheel_board::CLAUDE_OAUTH_SESSION {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "not_readable",
@@ -343,7 +345,7 @@ pub async fn secret_get(
     let node = me
         .require(&conn, name, WireType::Read)
         .map_err(|d| deny(&s, Some(&me), d))?;
-    if !matches!(node.config, wheel_core::NodeConfig::Vault(_)) {
+    if !matches!(node.config, wheel_board::NodeConfig::Vault(_)) {
         return Err(ApiError::invalid(format!("{} is not a vault", node.name)));
     }
 
@@ -368,7 +370,7 @@ pub async fn secret_keys(
     let node = me
         .require(&conn, &q.node, WireType::Read)
         .map_err(|d| deny(&s, Some(&me), d))?;
-    if !matches!(node.config, wheel_core::NodeConfig::Vault(_)) {
+    if !matches!(node.config, wheel_board::NodeConfig::Vault(_)) {
         return Err(ApiError::invalid(format!("{} is not a vault", node.name)));
     }
     let keys =
@@ -392,14 +394,14 @@ pub async fn write(
     let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
     let (name, _row) = split_address(&body.addr);
 
-    if body.value.len() > wheel_core::MAX_VALUE_BYTES {
+    if body.value.len() > wheel_board::MAX_VALUE_BYTES {
         return Err(ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             "too_large",
             format!(
                 "value is {} bytes; the limit is {}",
                 body.value.len(),
-                wheel_core::MAX_VALUE_BYTES
+                wheel_board::MAX_VALUE_BYTES
             ),
         ));
     }
@@ -411,7 +413,7 @@ pub async fn write(
     match node.node_type() {
         NodeType::Ctx => {
             let mut updated = node.clone();
-            updated.config = wheel_core::NodeConfig::Ctx(wheel_core::CtxConfig {
+            updated.config = wheel_board::NodeConfig::Ctx(wheel_board::CtxConfig {
                 markdown: body.value,
             });
             board::update(&conn, &updated)?;
@@ -444,9 +446,9 @@ pub async fn write(
 // --- tables ----------------------------------------------------------------
 
 /// The config of a node the caller has already been authorised to reach.
-fn table_config(node: &wheel_core::Node) -> ApiResult<&wheel_core::TableConfig> {
+fn table_config(node: &wheel_board::Node) -> ApiResult<&wheel_board::TableConfig> {
     match &node.config {
-        wheel_core::NodeConfig::Table(c) => Ok(c),
+        wheel_board::NodeConfig::Table(c) => Ok(c),
         other => Err(ApiError::invalid(format!(
             "{} is a {} node, not a table",
             node.name,
@@ -551,7 +553,7 @@ pub async fn query(
     // Same table content `read`/`ls` return, reached over the SQL escape hatch
     // instead: the same escaping applies (defect #2), or this would be the
     // one path left to read a table's content unescaped.
-    let rows = wheel_core::map_json_strings(&rows, &wheel_core::escape_envelope_body);
+    let rows = wheel_board::map_json_strings(&rows, &wheel_board::escape_envelope_body);
     Ok(Json(serde_json::json!({ "rows": rows })))
 }
 
@@ -564,7 +566,7 @@ pub struct MsgBody {
     #[serde(default)]
     pub reply_to: Option<uuid::Uuid>,
     /// Wait up to this many seconds for the turn that consumes the message,
-    /// and return how it ended. Clamped to [`wheel_core::MAX_AWAIT_SECS`].
+    /// and return how it ended. Clamped to [`wheel_board::MAX_AWAIT_SECS`].
     #[serde(default)]
     pub await_secs: Option<u64>,
     /// Send one `system` message back to me when that turn ends.
@@ -822,7 +824,7 @@ pub async fn inbox(
         // one) goes in a SEPARATE `value` field instead of mutating `body`.
         // MCP's generic `render()` picks up a top-level `value` on its own;
         // the CLI's `render_inbox` is updated to print it instead of `body`.
-        let value = wheel_core::wrap_tool_output(&m.body);
+        let value = wheel_board::wrap_tool_output(&m.body);
         return Ok(Json(serde_json::json!({ "message": m, "value": value })));
     }
 
@@ -838,7 +840,7 @@ pub async fn inbox(
         .iter()
         .map(|m| {
             let mut v = serde_json::to_value(m).unwrap_or_default();
-            v["value"] = serde_json::json!(wheel_core::wrap_tool_output(&m.body));
+            v["value"] = serde_json::json!(wheel_board::wrap_tool_output(&m.body));
             v
         })
         .collect();
@@ -911,7 +913,7 @@ pub async fn tool_ls(
         .require(&conn, &q.node, WireType::Read)
         .map_err(|d| deny(&s, Some(&me), d))?;
     let cfg = match &node.config {
-        wheel_core::NodeConfig::Tool(c) => c.clone(),
+        wheel_board::NodeConfig::Tool(c) => c.clone(),
         other => {
             return Err(ApiError::invalid(format!(
                 "{} is {} {} node, not a tool",
@@ -941,7 +943,7 @@ pub async fn tool_call(
             .require(&conn, &body.node, WireType::Read)
             .map_err(|d| deny(&s, Some(&me), d))?;
         let cfg = match &node.config {
-            wheel_core::NodeConfig::Tool(c) => c.clone(),
+            wheel_board::NodeConfig::Tool(c) => c.clone(),
             other => {
                 return Err(ApiError::invalid(format!(
                     "{} is {} {} node, not a tool",
@@ -1317,7 +1319,7 @@ pub(crate) mod await_tests {
     use super::*;
     use axum::http::HeaderValue;
     use std::sync::{Arc, Mutex};
-    use wheel_core::{AgentConfig, AgentStatus, Node, NodeConfig, Position};
+    use wheel_board::{AgentConfig, AgentStatus, Node, NodeConfig, Position};
 
     pub(crate) fn fake_state(name: &str) -> (AppState, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
@@ -1333,7 +1335,7 @@ pub(crate) mod await_tests {
             engine_secret: "0123456789abcdef".into(),
             vault_key: None,
             data_dir: dir.clone(),
-            listen: wheel_core::ListenAddr::parse("tcp://127.0.0.1:7999").unwrap(),
+            listen: wheel_board::ListenAddr::parse("tcp://127.0.0.1:7999").unwrap(),
             json_logs: false,
             tool_allow_hosts: Vec::new(),
             startup_deadline_secs: crate::config::DEFAULT_STARTUP_DEADLINE_SECS,
@@ -1349,6 +1351,7 @@ pub(crate) mod await_tests {
             events.clone(),
             Arc::new(crate::harness::fake::FakeClaude { config }),
         ));
+        let components = crate::api::test_components(&cfg, &db, supervisor.vault_key().cloned());
         (
             AppState {
                 cfg,
@@ -1359,6 +1362,7 @@ pub(crate) mod await_tests {
                 logins: Arc::default(),
                 builder: Arc::new(crate::builder::Builder::default()),
                 update: None,
+                components,
             },
             dir,
         )
@@ -1629,7 +1633,7 @@ pub(crate) mod await_tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !messages_to(&s, b)
             .iter()
-            .any(|m| m.state == wheel_core::MessageState::Delivered)
+            .any(|m| m.state == wheel_board::MessageState::Delivered)
         {
             assert!(std::time::Instant::now() < deadline, "never delivered");
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -1712,8 +1716,8 @@ pub(crate) mod await_tests {
             uuid::Uuid::new_v4(),
             "cron".parse().unwrap(),
             Position::default(),
-            NodeConfig::Script(wheel_core::ScriptConfig {
-                language: wheel_core::ScriptLanguage::Python,
+            NodeConfig::Script(wheel_board::ScriptConfig {
+                language: wheel_board::ScriptLanguage::Python,
                 source: "print('hi')".into(),
                 timeout_secs: None,
             }),
@@ -1744,7 +1748,7 @@ pub(crate) mod await_tests {
 mod usage_tests {
     use super::*;
     use axum::http::HeaderValue;
-    use wheel_core::{AgentConfig, Budget, Node, NodeConfig, Position};
+    use wheel_board::{AgentConfig, Budget, Node, NodeConfig, Position};
 
     fn agent_with_token(state: &AppState, config: AgentConfig) -> (uuid::Uuid, HeaderMap) {
         let node = Node::new(
@@ -1788,7 +1792,7 @@ mod usage_tests {
             let id = node.id;
             let conn = state.db.lock().unwrap();
             board::create(&conn, &node).unwrap();
-            board::add_wire(&conn, from, id, wheel_core::WireType::Send, None).unwrap();
+            board::add_wire(&conn, from, id, wheel_board::WireType::Send, None).unwrap();
             id
         };
 
@@ -1911,8 +1915,8 @@ mod usage_tests {
             uuid::Uuid::new_v4(),
             "script".parse().unwrap(),
             Position::default(),
-            NodeConfig::Script(wheel_core::ScriptConfig {
-                language: wheel_core::ScriptLanguage::Python,
+            NodeConfig::Script(wheel_board::ScriptConfig {
+                language: wheel_board::ScriptLanguage::Python,
                 source: "print('hi')".into(),
                 timeout_secs: None,
             }),
@@ -1938,9 +1942,9 @@ mod usage_tests {
     /// divide-by-zero `NaN` that `serde_json` would silently turn into `null`.
     #[test]
     fn a_zero_ceiling_reports_100_percent_rather_than_dividing_by_zero() {
-        let status = wheel_core::BudgetStatus::compute(
-            wheel_core::Spend { turns: 5, usd: 0.0 },
-            Some(wheel_core::Budget {
+        let status = wheel_board::BudgetStatus::compute(
+            wheel_board::Spend { turns: 5, usd: 0.0 },
+            Some(wheel_board::Budget {
                 max_turns: Some(0),
                 max_usd: None,
             }),
@@ -1961,19 +1965,19 @@ mod usage_tests {
         let state = crate::api::test_state();
         let (agent, token) = {
             let conn = state.db.lock().unwrap();
-            let worker = wheel_core::Node::new(
+            let worker = wheel_board::Node::new(
                 uuid::Uuid::new_v4(),
                 "worker".parse().unwrap(),
-                wheel_core::Position::default(),
-                wheel_core::NodeConfig::Agent(wheel_core::AgentConfig::default()),
+                wheel_board::Position::default(),
+                wheel_board::NodeConfig::Agent(wheel_board::AgentConfig::default()),
             );
             crate::db::board::create(&conn, &worker).unwrap();
             let agent = worker.id;
-            let vault = wheel_core::Node::new(
+            let vault = wheel_board::Node::new(
                 uuid::Uuid::new_v4(),
                 "anthropic".parse().unwrap(),
-                wheel_core::Position::default(),
-                wheel_core::NodeConfig::Vault(wheel_core::VaultConfig { keys: vec![] }),
+                wheel_board::Position::default(),
+                wheel_board::NodeConfig::Vault(wheel_board::VaultConfig { keys: vec![] }),
             );
             crate::db::board::create(&conn, &vault).unwrap();
             crate::db::board::add_wire(&conn, agent, vault.id, WireType::Read, None).unwrap();
@@ -1982,7 +1986,7 @@ mod usage_tests {
                 &conn,
                 vk,
                 vault.id,
-                wheel_core::CLAUDE_OAUTH_SESSION,
+                wheel_board::CLAUDE_OAUTH_SESSION,
                 r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-a","refreshToken":"sk-ant-ort01-secret"}}"#,
             )
             .unwrap();
@@ -2003,7 +2007,7 @@ mod usage_tests {
             State(state.clone()),
             headers.clone(),
             axum::extract::Query(AddrQuery {
-                addr: format!("anthropic/{}", wheel_core::CLAUDE_OAUTH_SESSION),
+                addr: format!("anthropic/{}", wheel_board::CLAUDE_OAUTH_SESSION),
                 limit: None,
                 offset: None,
             }),
@@ -2038,7 +2042,7 @@ mod update_tests {
     use crate::update::{EngineControl, RequestOutcome, Requester, UpdateHook};
     use axum::http::HeaderValue;
     use std::sync::{Arc, Mutex, Weak};
-    use wheel_core::{AgentConfig, Node, NodeConfig, Position, UpdateNotice};
+    use wheel_board::{AgentConfig, Node, NodeConfig, Position, UpdateNotice};
 
     struct FakeHook {
         outcome: RequestOutcome,
@@ -2187,8 +2191,8 @@ mod update_tests {
         let (_, h) = node_with_token(
             &state,
             "hook-script",
-            NodeConfig::Script(wheel_core::ScriptConfig {
-                language: wheel_core::ScriptLanguage::Python,
+            NodeConfig::Script(wheel_board::ScriptConfig {
+                language: wheel_board::ScriptLanguage::Python,
                 source: "print('hi')".into(),
                 timeout_secs: None,
             }),
@@ -2198,6 +2202,436 @@ mod update_tests {
         assert!(
             hook.asked.lock().unwrap().is_empty(),
             "nothing may be recorded"
+        );
+    }
+}
+
+/// The CLI PLANE, driven through the router.
+///
+/// Every route in this module answers the `wheel` binary, and every one of
+/// them was reachable only through the handler's inner functions — the
+/// router itself, its extractors and its status codes had no test. An agent
+/// talking to its board is the most-used surface in the product, and a
+/// handler that stopped returning the right SHAPE would have shipped green.
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+    use wheel_board::{AgentConfig, Node, NodeConfig, Position};
+
+    /// An agent on the board, with its token.
+    fn agent_with_token(state: &AppState) -> (uuid::Uuid, String) {
+        agent_named(state, "worker")
+    }
+
+    /// An agent on the board under a chosen name, with its token.
+    fn agent_named(state: &AppState, name: &str) -> (uuid::Uuid, String) {
+        let node = Node::new(
+            uuid::Uuid::new_v4(),
+            name.parse().unwrap(),
+            Position::default(),
+            NodeConfig::Agent(AgentConfig::default()),
+        );
+        let id = node.id;
+        let token = {
+            let conn = state.db.lock().unwrap();
+            board::create(&conn, &node).unwrap();
+            crate::db::tokens::mint(&conn, id).unwrap().plaintext
+        };
+        (id, token)
+    }
+
+    /// A ctx node on the board.
+    fn ctx_node(state: &AppState, name: &str, markdown: &str) -> uuid::Uuid {
+        let node = Node::new(
+            uuid::Uuid::new_v4(),
+            name.parse().unwrap(),
+            Position::default(),
+            NodeConfig::Ctx(wheel_board::CtxConfig {
+                markdown: markdown.into(),
+            }),
+        );
+        let id = node.id;
+        let conn = state.db.lock().unwrap();
+        board::create(&conn, &node).unwrap();
+        id
+    }
+
+    /// Wire the agent to a target with a wire of the given type.
+    fn wire(state: &AppState, from: uuid::Uuid, to: uuid::Uuid, ty: wheel_board::WireType) {
+        let conn = state.db.lock().unwrap();
+        board::add_wire(&conn, from, to, ty, None).unwrap();
+    }
+
+    /// Call the router with a node token and read the answer.
+    async fn cli(
+        state: &AppState,
+        method: &str,
+        uri: &str,
+        token: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(match body {
+                Some(v) => Body::from(v.to_string()),
+                None => Body::empty(),
+            })
+            .unwrap();
+        let response = super::super::router(state.clone())
+            .oneshot(request)
+            .await
+            .expect("the router answers");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 256 * 1024)
+            .await
+            .expect("body");
+        let json = if bytes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+        };
+        (status, json)
+    }
+
+    /// `whoami` names the caller: its name, its id, its type.
+    #[tokio::test]
+    async fn whoami_names_the_caller() {
+        let state = super::super::test_state();
+        let (id, token) = agent_with_token(&state);
+        let (status, json) = cli(&state, "GET", "/v1/cli/whoami", &token, None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["name"], "worker");
+        assert_eq!(json["id"], id.to_string());
+        assert_eq!(json["type"], "agent");
+        assert!(json["wires"].is_array(), "{json}");
+    }
+
+    /// `connections` lists the wires the caller has, and nothing else.
+    #[tokio::test]
+    async fn connections_lists_only_the_callers_wires() {
+        let state = super::super::test_state();
+        let (from, token) = agent_with_token(&state);
+        let peer = ctx_node(&state, "notes", "# hi");
+        let stranger = ctx_node(&state, "other", "# no");
+        wire(&state, from, peer, wheel_board::WireType::Read);
+
+        let (status, json) = cli(&state, "GET", "/v1/cli/connections", &token, None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let names: Vec<&str> = json["wires"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w["peer"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["notes"], "{json}");
+        assert!(
+            !names.contains(&"other"),
+            "a node with no wire is not a connection: {json}"
+        );
+        let _ = stranger;
+    }
+
+    /// A bare `ls` enumerates the keyspaces the caller can reach — the
+    /// discovery an agent needs to know what it may touch at all.
+    #[tokio::test]
+    async fn a_bare_ls_lists_the_reachable_keyspaces() {
+        let state = super::super::test_state();
+        let (from, token) = agent_with_token(&state);
+        let peer = ctx_node(&state, "notes", "# hi");
+        wire(&state, from, peer, wheel_board::WireType::Read);
+
+        let (status, json) = cli(&state, "GET", "/v1/cli/ls", &token, None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let entries = json["keyspaces"].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "{json}");
+        assert_eq!(entries[0]["name"], "notes");
+        assert_eq!(entries[0]["type"], "ctx");
+    }
+
+    /// Reading a ctx node the caller is wired to returns its content.
+    #[tokio::test]
+    async fn reading_a_ctx_node_the_caller_may_read_returns_its_content() {
+        let state = super::super::test_state();
+        let (from, token) = agent_with_token(&state);
+        let peer = ctx_node(&state, "notes", "# the notes");
+        wire(&state, from, peer, wheel_board::WireType::Read);
+
+        let (status, json) = cli(&state, "GET", "/v1/cli/read?addr=notes", &token, None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["node"], "notes");
+        assert_eq!(json["type"], "ctx");
+        assert!(
+            json["value"].as_str().unwrap().contains("the notes"),
+            "{json}"
+        );
+    }
+
+    /// Reading a node the caller has NO wire to is refused — 403, not an
+    /// empty answer. The wire is the whole authority.
+    #[tokio::test]
+    async fn reading_a_node_the_caller_may_not_read_is_refused() {
+        let state = super::super::test_state();
+        let (_from, token) = agent_with_token(&state);
+        let peer = ctx_node(&state, "notes", "# the notes");
+        // No wire.
+
+        let (status, json) = cli(&state, "GET", "/v1/cli/read?addr=notes", &token, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+        assert_eq!(json["error"]["code"], "wire_denied", "{json}");
+        let _ = peer;
+    }
+
+    /// A caller with no token at all is 401, and learns nothing about the
+    /// board.
+    #[tokio::test]
+    async fn a_caller_with_no_token_is_unauthorized() {
+        let state = super::super::test_state();
+        let (status, json) = cli(&state, "GET", "/v1/cli/whoami", "not-a-token", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{json}");
+        assert_eq!(json["error"]["code"], "unauthorized", "{json}");
+    }
+
+    /// A table node on the board.
+    ///
+    /// With one column: a table with none is refused by the storage layer,
+    /// and a route test that wanted to exercise the ROUTE would be stopped
+    /// by the storage layer's own rule instead.
+    fn table_node(state: &AppState, name: &str) -> (uuid::Uuid, wheel_board::NodeName) {
+        let cfg = wheel_board::TableConfig {
+            columns: vec![wheel_board::Column {
+                name: wheel_board::Ident::new("body").unwrap(),
+                column_type: wheel_board::ColumnType::Text,
+            }],
+        };
+        let node = Node::new(
+            uuid::Uuid::new_v4(),
+            name.parse().unwrap(),
+            Position::default(),
+            NodeConfig::Table(cfg.clone()),
+        );
+        let id = node.id;
+        let name = node.name.clone();
+        let conn = state.db.lock().unwrap();
+        board::create(&conn, &node).unwrap();
+        crate::db::tables::create(&conn, &name, &cfg).unwrap();
+        (id, name)
+    }
+
+    /// A vault node on the board.
+    fn vault_node(state: &AppState, name: &str) -> uuid::Uuid {
+        let node = Node::new(
+            uuid::Uuid::new_v4(),
+            name.parse().unwrap(),
+            Position::default(),
+            NodeConfig::Vault(wheel_board::VaultConfig { keys: vec![] }),
+        );
+        let id = node.id;
+        let conn = state.db.lock().unwrap();
+        board::create(&conn, &node).unwrap();
+        id
+    }
+
+    /// Writing to a table the caller may write stores the row, and the row
+    /// reads back.
+    #[tokio::test]
+    async fn writing_to_a_table_the_caller_may_write_stores_the_row() {
+        let state = super::super::test_state();
+        let (from, token) = agent_with_token(&state);
+        let (table_id, table_name) = table_node(&state, "notes");
+        wire(&state, from, table_id, wheel_board::WireType::Write);
+
+        let (status, json) = cli(
+            &state,
+            "POST",
+            "/v1/cli/write",
+            &token,
+            Some(serde_json::json!({
+                "addr": "notes/k1",
+                "value": "{\"body\":\"hello\"}"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+
+        let (status, json) = cli(&state, "GET", "/v1/cli/read?addr=notes/k1", &token, None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["row"], "k1", "{json}");
+        let _ = table_name;
+    }
+
+    /// Writing to a node the caller has no WRITE wire to is refused. A read
+    /// wire is not a write wire.
+    #[tokio::test]
+    async fn writing_to_a_node_the_caller_may_not_write_is_refused() {
+        let state = super::super::test_state();
+        let (from, token) = agent_with_token(&state);
+        let (table_id, _name) = table_node(&state, "notes");
+        wire(&state, from, table_id, wheel_board::WireType::Read);
+
+        let (status, json) = cli(
+            &state,
+            "POST",
+            "/v1/cli/write",
+            &token,
+            Some(serde_json::json!({ "addr": "notes/k1", "value": "hello" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+        assert_eq!(json["error"]["code"], "wire_denied", "{json}");
+    }
+
+    /// A value larger than the limit is refused with a 413 that names the
+    /// limit — not silently truncated.
+    #[tokio::test]
+    async fn a_value_over_the_limit_is_refused_and_names_the_limit() {
+        let state = super::super::test_state();
+        let (from, token) = agent_with_token(&state);
+        let (table_id, _name) = table_node(&state, "notes");
+        wire(&state, from, table_id, wheel_board::WireType::Write);
+
+        let big = "x".repeat(wheel_board::MAX_VALUE_BYTES + 1);
+        let (status, json) = cli(
+            &state,
+            "POST",
+            "/v1/cli/write",
+            &token,
+            Some(serde_json::json!({ "addr": "notes/k1", "value": big })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{json}");
+        assert!(
+            json["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&wheel_board::MAX_VALUE_BYTES.to_string()),
+            "{json}"
+        );
+    }
+
+    /// The secret-key list names the keys a vault holds, and the caller must
+    /// be wired to read it.
+    #[tokio::test]
+    async fn the_secret_key_list_names_the_keys_a_vault_holds() {
+        let state = super::super::test_state();
+        let (from, token) = agent_with_token(&state);
+        let vault = vault_node(&state, "keys");
+        wire(&state, from, vault, wheel_board::WireType::Read);
+
+        let (status, json) =
+            cli(&state, "GET", "/v1/cli/secret/keys?node=keys", &token, None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["node"], "keys", "{json}");
+        assert!(json["keys"].is_array(), "{json}");
+    }
+
+    /// The secret-key list refuses a node that is not a vault.
+    #[tokio::test]
+    async fn the_secret_key_list_refuses_a_node_that_is_not_a_vault() {
+        let state = super::super::test_state();
+        let (from, token) = agent_with_token(&state);
+        let peer = ctx_node(&state, "notes", "# hi");
+        wire(&state, from, peer, wheel_board::WireType::Read);
+
+        let (status, json) = cli(
+            &state,
+            "GET",
+            "/v1/cli/secret/keys?node=notes",
+            &token,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert!(
+            json["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("is not a vault"),
+            "{json}"
+        );
+    }
+
+    /// Sending a message to a peer the caller may write to queues it, and
+    /// the answer says how many bytes went.
+    ///
+    /// The target is an AGENT: the wire matrix allows `send` from an agent
+    /// to an agent and to nothing else, so a message aimed at a ctx node is
+    /// refused by the matrix, not by this route.
+    #[tokio::test]
+    async fn sending_a_message_to_a_peer_queues_it() {
+        let state = super::super::test_state();
+        let (from, token) = agent_with_token(&state);
+        let peer = agent_named(&state, "peer");
+        wire(&state, from, peer.0, wheel_board::WireType::Send);
+
+        let (status, json) = cli(
+            &state,
+            "POST",
+            "/v1/cli/msg",
+            &token,
+            Some(serde_json::json!({ "to": "peer", "body": "hello" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{json}");
+        assert!(json["id"].is_string(), "{json}");
+        assert_eq!(json["bytes"], 5, "{json}");
+        assert_eq!(json["state"], "queued", "{json}");
+        assert!(json["sha256"].is_string(), "{json}");
+    }
+
+    /// Sending to a node the caller may not write to is refused.
+    ///
+    /// The target is a ctx node, which the matrix lets an agent READ but not
+    /// SEND to — so the refusal is the route's, not the matrix's.
+    #[tokio::test]
+    async fn sending_to_a_node_the_caller_may_not_write_is_refused() {
+        let state = super::super::test_state();
+        let (from, token) = agent_with_token(&state);
+        let peer = ctx_node(&state, "notes", "# hi");
+        wire(&state, from, peer, wheel_board::WireType::Read);
+
+        let (status, json) = cli(
+            &state,
+            "POST",
+            "/v1/cli/msg",
+            &token,
+            Some(serde_json::json!({ "to": "notes", "body": "hello" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+        assert_eq!(json["error"]["code"], "wire_denied", "{json}");
+    }
+
+    /// The inbox lists the messages waiting for the caller.
+    ///
+    /// A message sent FROM this agent lands in the PEER's inbox, so the
+    /// sender's own inbox is empty — and an empty inbox is a list, not an
+    /// error.
+    #[tokio::test]
+    async fn the_inbox_lists_the_messages_waiting_for_the_caller() {
+        let state = super::super::test_state();
+        let (from, token) = agent_with_token(&state);
+        let peer = agent_named(&state, "peer");
+        wire(&state, from, peer.0, wheel_board::WireType::Send);
+        cli(
+            &state,
+            "POST",
+            "/v1/cli/msg",
+            &token,
+            Some(serde_json::json!({ "to": "peer", "body": "hello" })),
+        )
+        .await;
+
+        let (status, json) = cli(&state, "GET", "/v1/cli/inbox", &token, None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert!(
+            json["messages"].is_array(),
+            "an empty inbox is a list, not an error: {json}"
         );
     }
 }

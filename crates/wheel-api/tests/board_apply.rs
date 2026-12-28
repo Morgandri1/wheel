@@ -28,6 +28,7 @@ use wheel_api::state::{AppState, Inner};
 enum Engine {
     /// Everything succeeds.
     Accepts,
+    AcceptsCodex,
     /// Nodes succeed; wires are refused, so the apply lands partially.
     RefusesWires,
     /// Nodes and wires succeed, but every wire comes back flagged — the
@@ -59,6 +60,11 @@ async fn mock_engine(behaviour: Engine) -> String {
     };
     let app =
         Router::new()
+            .route("/v1/engine", get(|State(s): State<EngineState>| async move {
+                axum::Json(json!({"version":"test", "build":"test", "api_version":"v1",
+                    "harnesses": if matches!(s.behaviour, Engine::AcceptsCodex) { vec!["claude", "codex"] } else { vec!["claude"] },
+                    "profiles":["sandboxed"], "features":[]}))
+            }))
             .route(
                 "/v1/board",
                 get(|State(s): State<EngineState>| async move {
@@ -121,7 +127,7 @@ async fn mock_engine(behaviour: Engine) -> String {
                     |State(s): State<EngineState>,
                      axum::Json(body): axum::Json<serde_json::Value>| async move {
                         match s.behaviour {
-                            Engine::Accepts => {
+                            Engine::Accepts | Engine::AcceptsCodex => {
                                 let from = body["from"].as_str().unwrap_or_default().to_string();
                                 let mut nodes = s.nodes.lock().unwrap();
                                 for node in nodes.iter_mut() {
@@ -750,4 +756,21 @@ async fn an_improve_patches_only_the_field_it_changed() {
         &vec![json!("system_prompt")],
         "only the field that changed may be written: {body}"
     );
+}
+
+#[tokio::test]
+async fn a_codex_board_applies_when_the_target_engine_advertises_it() {
+    let app = app(Engine::AcceptsCodex).await;
+    let (token, id) = project(&app).await;
+    let (status, body) = apply(
+        &app,
+        &token,
+        &id,
+        json!({"board":{"nodes":[
+            {"name":"worker", "type":"agent", "config":{"harness":"codex", "system_prompt":"p"}}
+        ]}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["applied"], true);
 }

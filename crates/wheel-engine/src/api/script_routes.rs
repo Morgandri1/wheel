@@ -19,7 +19,7 @@ use axum::{
 };
 use serde::Deserialize;
 use uuid::Uuid;
-use wheel_core::{NodeConfig, NodeType, ScriptConfig, ScriptLanguage};
+use wheel_board::{NodeConfig, NodeType, ScriptConfig, ScriptLanguage};
 
 use super::{ApiError, ApiResult, AppState};
 use crate::db::board;
@@ -37,7 +37,7 @@ pub struct RunBody {
     pub args: Vec<String>,
 }
 
-fn require_script(s: &AppState, id: Uuid) -> ApiResult<(wheel_core::Node, ScriptConfig)> {
+fn require_script(s: &AppState, id: Uuid) -> ApiResult<(wheel_board::Node, ScriptConfig)> {
     let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
     let node = board::get(&conn, id)
         .map_err(|e| ApiError::internal(e.to_string()))?
@@ -311,10 +311,10 @@ mod tests {
     use crate::api::test_state;
 
     fn script_node(s: &AppState, language: ScriptLanguage, source: &str, timeout: u32) -> Uuid {
-        let node = wheel_core::Node::new(
+        let node = wheel_board::Node::new(
             Uuid::new_v4(),
             "s".parse().unwrap(),
-            wheel_core::Position::default(),
+            wheel_board::Position::default(),
             NodeConfig::Script(ScriptConfig {
                 language,
                 source: source.to_string(),
@@ -490,11 +490,11 @@ mod tests {
     #[tokio::test]
     async fn a_non_script_node_is_refused() {
         let s = test_state();
-        let node = wheel_core::Node::new(
+        let node = wheel_board::Node::new(
             Uuid::new_v4(),
             "c".parse().unwrap(),
-            wheel_core::Position::default(),
-            NodeConfig::Ctx(wheel_core::CtxConfig {
+            wheel_board::Position::default(),
+            NodeConfig::Ctx(wheel_board::CtxConfig {
                 markdown: String::new(),
             }),
         );

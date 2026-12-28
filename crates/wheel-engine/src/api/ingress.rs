@@ -33,7 +33,7 @@ use axum::{
     Json, Router,
 };
 use uuid::Uuid;
-use wheel_core::{ErrorBody, HttpMethod, MessageSender, NodeConfig, NodeType, WireType};
+use wheel_board::{ErrorBody, HttpMethod, MessageSender, NodeConfig, NodeType, WireType};
 
 use super::AppState;
 use crate::db::board;
@@ -44,7 +44,7 @@ use crate::db::board;
 /// — and buffering an unsigned 100 MB body to compute an HMAC over it would be
 /// a memory DoS that costs the sender nothing (ADVERSARY 031, "size before
 /// signature").
-const MAX_INGRESS_BODY: usize = wheel_core::MAX_MESSAGE_BODY;
+const MAX_INGRESS_BODY: usize = wheel_board::MAX_MESSAGE_BODY;
 
 /// Hits allowed per client per window.
 const RATE_LIMIT: u32 = 60;
@@ -195,8 +195,8 @@ fn err(code: &str, message: &str) -> ErrorBody {
 
 pub struct MatchedEndpoint {
     pub id: Uuid,
-    pub name: wheel_core::NodeName,
-    pub config: wheel_core::EndpointConfig,
+    pub name: wheel_board::NodeName,
+    pub config: wheel_board::EndpointConfig,
 }
 
 pub enum Matched {
@@ -250,7 +250,7 @@ fn authenticate(
     uri: &Uri,
     _raw: &[u8],
 ) -> bool {
-    use wheel_core::EndpointAuth;
+    use wheel_board::EndpointAuth;
     let vault_ref = match &matched.config.auth {
         EndpointAuth::None => return true,
         EndpointAuth::Bearer { vault_ref } => vault_ref,
@@ -683,7 +683,7 @@ mod tests {
     /// every `auth:bearer` endpoint on the board is permanently unusable.
     #[test]
     fn a_bearer_secret_actually_authenticates_a_real_wired_endpoint() {
-        use wheel_core::{
+        use wheel_board::{
             AgentConfig, EndpointAuth, EndpointConfig, HttpMethod, Node, Position, ResponseMode,
             VaultConfig,
         };
@@ -751,7 +751,7 @@ mod tests {
     /// rather than the same catch-all reached by six different paths.
     mod resolve_secret_reasons {
         use super::*;
-        use wheel_core::{EndpointConfig, HttpMethod, Node, Position, ResponseMode, VaultConfig};
+        use wheel_board::{EndpointConfig, HttpMethod, Node, Position, ResponseMode, VaultConfig};
 
         /// A fresh vault + endpoint pair, wired, with no value stored yet —
         /// the shared starting point every variant test edits from.
@@ -773,7 +773,7 @@ mod tests {
                     method: HttpMethod::Post,
                     path: "/hook".into(),
                     response_mode: ResponseMode::Ack,
-                    auth: wheel_core::EndpointAuth::Bearer {
+                    auth: wheel_board::EndpointAuth::Bearer {
                         vault_ref: "v/S".into(),
                     },
                 }),
@@ -798,7 +798,7 @@ mod tests {
             let state = crate::api::test_state();
             let (conn, _vault, mut matched) = wired(&state);
             *state.db.lock().unwrap() = conn;
-            matched.config.auth = wheel_core::EndpointAuth::Bearer {
+            matched.config.auth = wheel_board::EndpointAuth::Bearer {
                 vault_ref: "no-slash-here".into(),
             };
             assert_eq!(
@@ -827,7 +827,7 @@ mod tests {
                     method: HttpMethod::Post,
                     path: "/hook".into(),
                     response_mode: ResponseMode::Ack,
-                    auth: wheel_core::EndpointAuth::Bearer {
+                    auth: wheel_board::EndpointAuth::Bearer {
                         vault_ref: "v/S".into(),
                     },
                 }),
@@ -876,7 +876,7 @@ mod tests {
                 vault_key: None,
                 data_dir: std::env::temp_dir()
                     .join(format!("wheel-ingress-test-{}", Uuid::new_v4())),
-                listen: wheel_core::ListenAddr::parse("tcp://127.0.0.1:7999").unwrap(),
+                listen: wheel_board::ListenAddr::parse("tcp://127.0.0.1:7999").unwrap(),
                 json_logs: false,
                 tool_allow_hosts: Vec::new(),
                 startup_deadline_secs: crate::config::DEFAULT_STARTUP_DEADLINE_SECS,
@@ -901,7 +901,7 @@ mod tests {
                     method: HttpMethod::Post,
                     path: "/hook".into(),
                     response_mode: ResponseMode::Ack,
-                    auth: wheel_core::EndpointAuth::Bearer {
+                    auth: wheel_board::EndpointAuth::Bearer {
                         vault_ref: "v/S".into(),
                     },
                 }),
@@ -913,8 +913,11 @@ mod tests {
             let events = std::sync::Arc::new(crate::events::Bus::new());
             let supervisor =
                 crate::supervisor::Supervisor::new(cfg.clone(), db.clone(), events.clone());
+            let supervisor = std::sync::Arc::new(supervisor);
+            let components =
+                crate::api::test_components(&cfg, &db, supervisor.vault_key().cloned());
             let state = AppState {
-                supervisor: std::sync::Arc::new(supervisor),
+                supervisor,
                 cfg,
                 db,
                 events,
@@ -922,6 +925,7 @@ mod tests {
                 ingress_rate: std::sync::Arc::new(RateLimiter::default()),
                 builder: std::sync::Arc::new(crate::builder::Builder::default()),
                 update: None,
+                components,
             };
             let matched = MatchedEndpoint {
                 id: endpoint.id,
@@ -945,7 +949,7 @@ mod tests {
         /// returned to the caller.
         #[test]
         fn the_diagnostic_logging_flag_never_changes_whether_a_request_is_refused() {
-            use wheel_core::{
+            use wheel_board::{
                 AgentConfig, EndpointAuth, EndpointConfig, HttpMethod, Node, Position,
                 ResponseMode, VaultConfig,
             };
@@ -961,7 +965,7 @@ mod tests {
                     vault_key: Some(vault_key),
                     data_dir: std::env::temp_dir()
                         .join(format!("wheel-ingress-test-{}", Uuid::new_v4())),
-                    listen: wheel_core::ListenAddr::parse("tcp://127.0.0.1:7999").unwrap(),
+                    listen: wheel_board::ListenAddr::parse("tcp://127.0.0.1:7999").unwrap(),
                     json_logs: false,
                     tool_allow_hosts: Vec::new(),
                     startup_deadline_secs: crate::config::DEFAULT_STARTUP_DEADLINE_SECS,
@@ -1008,8 +1012,11 @@ mod tests {
                 let events = std::sync::Arc::new(crate::events::Bus::new());
                 let supervisor =
                     crate::supervisor::Supervisor::new(cfg.clone(), db.clone(), events.clone());
+                let supervisor = std::sync::Arc::new(supervisor);
+                let components =
+                    crate::api::test_components(&cfg, &db, supervisor.vault_key().cloned());
                 let state = AppState {
-                    supervisor: std::sync::Arc::new(supervisor),
+                    supervisor,
                     cfg,
                     db,
                     events,
@@ -1017,6 +1024,7 @@ mod tests {
                     ingress_rate: std::sync::Arc::new(RateLimiter::default()),
                     builder: std::sync::Arc::new(crate::builder::Builder::default()),
                     update: None,
+                    components,
                 };
                 let matched = MatchedEndpoint {
                     id: endpoint.id,
@@ -1101,7 +1109,7 @@ mod tests {
     /// authenticate through the real function, not just the helper.
     #[test]
     fn a_percent_encoded_query_token_authenticates_through_the_real_function() {
-        use wheel_core::{
+        use wheel_board::{
             AgentConfig, EndpointAuth, EndpointConfig, HttpMethod, Node, Position, ResponseMode,
             VaultConfig,
         };
@@ -1175,7 +1183,7 @@ mod tests {
     /// actually diverge.
     #[test]
     fn a_query_token_decoding_to_invalid_utf8_is_refused_not_panicked_or_lossily_matched() {
-        use wheel_core::{
+        use wheel_board::{
             AgentConfig, EndpointAuth, EndpointConfig, HttpMethod, Node, Position, ResponseMode,
             VaultConfig,
         };
@@ -1247,7 +1255,7 @@ mod tests {
     /// caller must never be able to wear it.
     #[test]
     fn a_hit_is_attributed_to_the_endpoint_and_never_to_the_user() {
-        let name = wheel_core::NodeName::new("tg").unwrap();
+        let name = wheel_board::NodeName::new("tg").unwrap();
         let sender = MessageSender::Node {
             id: Uuid::new_v4(),
             name,
@@ -1325,25 +1333,25 @@ mod tests {
     ///
     /// This does NOT exercise the real call site (QA's audit,
     /// reports/qa-audit-ingress-body-cap-blind-test-2026-09-12): `MAX_INGRESS_BODY`
-    /// is DEFINED as `wheel_core::MAX_MESSAGE_BODY`, so the two can never
+    /// is DEFINED as `wheel_board::MAX_MESSAGE_BODY`, so the two can never
     /// disagree and this cannot observe a regression at `to_bytes` below.
     /// `an_oversized_body_is_rejected_before_it_is_buffered` is the test that
     /// actually proves the cap holds.
     #[test]
     fn the_body_cap_is_the_message_limit() {
-        assert_eq!(MAX_INGRESS_BODY, wheel_core::MAX_MESSAGE_BODY);
+        assert_eq!(MAX_INGRESS_BODY, wheel_board::MAX_MESSAGE_BODY);
     }
 
     fn endpoint_node(state: &AppState, path: &str) -> uuid::Uuid {
-        let ep = wheel_core::Node::new(
+        let ep = wheel_board::Node::new(
             Uuid::new_v4(),
             "hook".parse().unwrap(),
-            wheel_core::Position::default(),
-            NodeConfig::Endpoint(wheel_core::EndpointConfig {
+            wheel_board::Position::default(),
+            NodeConfig::Endpoint(wheel_board::EndpointConfig {
                 method: HttpMethod::Post,
                 path: path.into(),
-                response_mode: wheel_core::ResponseMode::Ack,
-                auth: wheel_core::EndpointAuth::None,
+                response_mode: wheel_board::ResponseMode::Ack,
+                auth: wheel_board::EndpointAuth::None,
             }),
         );
         let conn = state.db.lock().unwrap();

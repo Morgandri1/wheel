@@ -224,9 +224,9 @@ pub async fn start_host(
     supervise::apply_defaults(&supervise::composed_env(data_dir, keys, &host_url));
 
     let (host_state, sandbox) = build_host_state(data_dir, update)?;
-    wheel_host::reconcile_on_boot(&host_state).await;
+    wheel_engine::host::reconcile_on_boot(&host_state).await;
     tokio::spawn(async move {
-        if let Err(e) = wheel_host::serve_on(host_listener, host_state).await {
+        if let Err(e) = wheel_engine::host::serve_on(host_listener, host_state).await {
             tracing::error!(error = %format_args!("{e:#}"), "the sandbox host stopped");
         }
     });
@@ -241,9 +241,12 @@ pub async fn start_host(
 fn build_host_state(
     data_dir: &std::path::Path,
     update: Option<Arc<dyn wheel_engine::update::UpdateHook>>,
-) -> Result<(wheel_host::HostState, Arc<embedded::EmbeddedSandbox>)> {
-    let cfg = wheel_host::config::Config::from_env().context("host configuration")?;
-    let store = Arc::new(wheel_host::store::Store::open(
+) -> Result<(
+    wheel_engine::host::HostState,
+    Arc<embedded::EmbeddedSandbox>,
+)> {
+    let cfg = wheel_engine::host::config::Config::from_env().context("host configuration")?;
+    let store = Arc::new(wheel_engine::host::store::Store::open(
         &data_dir.join("host.db").display().to_string(),
     )?);
     let sandbox = Arc::new(
@@ -253,7 +256,7 @@ fn build_host_state(
         )?
         .with_update(update),
     );
-    let state = wheel_host::HostState {
+    let state = wheel_engine::host::HostState {
         cfg,
         sandbox: sandbox.clone(),
         store,
@@ -261,8 +264,8 @@ fn build_host_state(
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("building the host http client")?,
-        auth_limiter: Arc::new(wheel_host::auth_limit::AuthLimiter::new(30)),
-        ready: wheel_host::Readiness::serving_from_start(),
+        auth_limiter: Arc::new(wheel_engine::host::auth_limit::AuthLimiter::new(30)),
+        ready: wheel_engine::host::Readiness::serving_from_start(),
     };
     Ok((state, sandbox))
 }

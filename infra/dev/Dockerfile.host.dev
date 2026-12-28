@@ -2,19 +2,21 @@
 # Licensed under the PolyForm Noncommercial License 1.0.0.
 # See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
-# Development image for wheel-host.
+# Development image for the sandbox host (the `wheel-host` binary).
 #
-# Temporary: SDK owns docker/Dockerfile.host, which will build the real image (engine + cli +
-# claude + codex + python + node) with wheel-host added on top. Until that exists this builds just
-# the supervisor so the local stack can run. Debug profile on purpose — dev iteration speed matters
-# more here than runtime performance.
+# The supervisor is no longer its own crate: it lives in `wheel-engine` as the
+# `host` module with its own thin binary (`src/host_main.rs`), so a host and an
+# engine cannot drift. This builds just that binary for the local stack; the
+# real image is docker/Dockerfile.host (engine + cli + host + the harnesses).
+# Debug profile on purpose — dev iteration speed matters more here than runtime
+# performance.
 FROM rust:1-slim-bookworm AS build
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock* ./
 COPY crates ./crates
-RUN cargo build -p wheel-host
+RUN cargo build -p wheel-engine --bin wheel-host
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \

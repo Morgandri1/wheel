@@ -12,6 +12,7 @@
       "restartPolicyMaxRetries": 10,
       "watchPatterns": [
         "crates/wheel-api/**",
+        "crates/wheel-board/**",
         "crates/wheel-core/**",
         "Cargo.toml",
         "Cargo.lock",
@@ -25,9 +26,11 @@
       "restartPolicyType": "ON_FAILURE",
       "restartPolicyMaxRetries": 10,
       "watchPatterns": [
-        "crates/wheel-host/**",
         "crates/wheel-engine/**",
+        "crates/wheel-kernel/**",
+        "crates/wheel-std-extensions/**",
         "crates/wheel-cli/**",
+        "crates/wheel-board/**",
         "crates/wheel-core/**",
         "Cargo.toml",
         "Cargo.lock",
