@@ -518,13 +518,14 @@ gate as any other implementation-sized change — not a judgment call PM should 
 succeeding cleanly alone. Every task above that targets a specific branch (10, 11, 13) should re-point at
 `dev` once this lands.
 
-**Status (2026-12-28): `sdk/dev-reconciled` at `6a7010e`**, 5 commits beyond the `731bb41` baseline —
-`client_ip.rs` fix (QA's mutation-test gap, placed per sdk-core's architecture review), the vault
-`classify_token` port (`b2448bc`), sdk-runtime's `ephemeral_context` PATCH-restart fix, and sdk-harness's ACP
-prompt-resume fix (closes task 17's core gap). Full workspace build+clippy+fmt+test passed clean before the
-last cherry-pick; final rerun with everything included is in progress, SDK to confirm. Once that's back,
-this branch (not pieces of it) goes to adversary + QA as one reconciliation review — the gate stated above,
-not yet waived for any individual commit in it.
+**Status (2026-12-28): `sdk/dev-reconciled` at `6a7010e`, final verification clean — routed to adversary +
+QA.** 5 commits beyond the `731bb41` baseline — `client_ip.rs` fix (QA's mutation-test gap, placed per
+sdk-core's architecture review), the vault `classify_token` port (`b2448bc`), sdk-runtime's
+`ephemeral_context` PATCH-restart fix, and sdk-harness's ACP prompt-resume fix (closes task 17's core gap).
+Final full rerun: build/clippy/fmt clean, `cargo test --workspace --no-fail-fast`: 1888 passed, 3 failed —
+all 3 already-known environmental failures (no docker socket in sandbox; sandbox process-tree reaping doesn't
+fully work here for two shutdown tests), reconfirmed identical across multiple branches this session, no
+regressions. PM routed the whole branch to adversary + QA as one reconciliation review per the gate above.
 
 **Infra note (2026-12-28):** GITHUB_TOKEN was genuinely dead this whole session; fixed by PM authenticating
 `gh` via its own device-flow OAuth (bypasses the dead env var for PM's session specifically). Operator then
