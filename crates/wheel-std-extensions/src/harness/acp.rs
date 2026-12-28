@@ -666,7 +666,14 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
-    async fn an_untrusted_or_absent_record_resumes_from_zero_and_says_so() {
+    async fn a_session_that_never_saved_a_cost_resumes_from_zero_quietly() {
+        let (cost, warnings) = resumed_turn("0.120.1", Some("{\"type\":\"user\"}\n")).await;
+        assert!((cost - 1.8).abs() < 1e-9, "{cost}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[tokio::test]
+    async fn an_untrusted_or_unreadable_record_resumes_from_zero_and_says_so() {
         for (version, transcript) in [
             ("0.120.1", None),
             (

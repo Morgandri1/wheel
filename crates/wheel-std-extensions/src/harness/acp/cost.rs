@@ -14,9 +14,11 @@
 //! ## Accepted residual
 //!
 //! The record is an internal format of the CLI, not a protocol. If it cannot be
-//! trusted (another adapter version, no transcript, no readable record) the
-//! baseline is zero and a warning is logged. A resume is never blocked. The
-//! worst case is the saved total being counted again.
+//! trusted (another adapter version, no transcript, an unreadable record) the
+//! baseline is zero and a warning is logged. A transcript with no record is the
+//! ordinary force-killed case: zero, and no warning. A resume is never blocked.
+//! The worst case is the saved total being counted again, silently if the CLI
+//! renames the record.
 //! The version check covers the CLI bundled with the adapter; one named by
 //! `CLAUDE_CODE_EXECUTABLE` is not checked.
 
@@ -75,10 +77,8 @@ pub(super) fn baseline(
     match last {
         Some(Some(total)) if total.is_finite() && total >= 0.0 => Ok(total),
         Some(_) => Err(in_path("the last saved-cost record is unreadable")),
-        // Also the ordinary case after a force-kill, where zero is right.
-        None => Err(in_path(
-            "no saved-cost record (expected if the process was killed)",
-        )),
+        // Nothing was ever saved, as when every process was killed.
+        None => Ok(0.0),
     }
 }
 
@@ -130,10 +130,14 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_or_malformed_record_is_an_explained_error() {
+    fn a_transcript_with_no_record_had_spent_nothing() {
+        assert_eq!(read(Some("{\"type\":\"user\"}\n")), Ok(0.0));
+    }
+
+    #[test]
+    fn a_missing_transcript_or_malformed_record_is_an_explained_error() {
         for transcript in [
             None,
-            Some("{\"type\":\"user\"}\n"),
             Some("{\"type\":\"cost-state\",\"totalCo"),
             Some("{\"type\":\"cost-state\",\"total\":1.0}\n"),
             Some("{\"type\":\"cost-state\",\"totalCostUSD\":-1}\n"),
