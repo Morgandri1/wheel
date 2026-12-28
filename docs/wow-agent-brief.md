@@ -959,4 +959,16 @@ coordinating to avoid duplicating the schema work.
 
 **Likely owner:** sdk-core + sdk-runtime, coordinating.
 
+## 22. `api_key_only` policy re-check only arms at turn-end — self-login undetected during first turn
+
+**Source:** sdk-runtime, found while testing the no-replay fix (stale "delivered" rows replaying after a
+crash, including the api-key-only mid-turn kill variant — that fix independently verified and landed on
+`sdk/dev-reconciled`). The `api_key_only` re-check only arms at turn-end, so during a child's first turn
+(however long it runs) a self-login goes undetected until that turn finishes.
+
+**Status (2026-12-28):** small fix (arm the check at spawn too, not just turn-end), assigned to sdk-runtime.
+Same non-live-incident severity tier as tasks 19-21, not urgent.
+
+**Likely owner:** sdk-runtime.
+
 <!-- Further tasks appended as the operator provides them. -->
