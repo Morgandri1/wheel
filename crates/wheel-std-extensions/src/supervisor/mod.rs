@@ -1516,6 +1516,7 @@ impl Supervisor {
         // a live process while the board says otherwise. `kill_on_drop(true)`
         // still reaps `r` when it drops, so the process does die either way;
         // what matters is that a failure here is heard.
+        self.abandon_turn(&r, INTERRUPTED_BY_POLICY);
         if let Err(e) = r.kill().await {
             tracing::warn!(
                 %agent,
@@ -1549,6 +1550,34 @@ impl Supervisor {
         true
     }
 
+    /// Settle the turn a child is about to be killed under. Call BEFORE the kill: the request
+    /// asking for it can come from that child (`wheel ctx clear`) and be dropped when it dies.
+    fn abandon_turn(&self, running: &Running, reason: &str) {
+        let Some(mid) = running.in_flight else { return };
+        let conn = self.db.lock().unwrap();
+        if let Err(e) = messages::mark_error(&conn, mid, reason) {
+            tracing::warn!(message_id = %mid, error = %e, "could not settle an abandoned turn");
+        }
+        publish_message(&self.events, &conn, mid);
+    }
+
+    /// No child survives its engine, so anything still `delivered` at boot will never be
+    /// settled by one. Consumed rather than requeued: the turn may already have had effects.
+    fn settle_stranded_turns(&self) {
+        let conn = self.db.lock().unwrap();
+        for node in board::list(&conn).unwrap_or_default() {
+            match messages::consume_all_delivered_as_interrupted(
+                &conn,
+                node.id,
+                INTERRUPTED_BY_CRASH,
+            ) {
+                Ok(0) => {}
+                Ok(n) => tracing::warn!(agent = %node.id, turns = n, "settled stranded turns"),
+                Err(e) => tracing::warn!(agent = %node.id, error = %e, "could not settle turns"),
+            }
+        }
+    }
+
     pub async fn stop(&self, agent: Uuid) -> Result<AgentStatus> {
         // Before the slot, so a start that is mid-renewal sees this even
         // though it holds nothing right now.
@@ -1556,6 +1585,7 @@ impl Supervisor {
         let slot = self.slot(agent).await;
         let mut guard = slot.lock().await;
         if let Some(mut r) = guard.take() {
+            self.abandon_turn(&r, INTERRUPTED_BY_STOP);
             // Same reasoning as `park`: kill_on_drop reaps it either way, but a
             // failure that nobody hears is a process the board thinks is gone.
             if let Err(e) = r.kill().await {
@@ -2282,6 +2312,7 @@ impl Supervisor {
             let slot = self.slot(agent).await;
             let mut guard = slot.lock().await;
             if let Some(mut r) = guard.take() {
+                self.abandon_turn(&r, INTERRUPTED_BY_CLEAR);
                 if let Err(e) = r.kill().await {
                     tracing::warn!(%agent, error = %e, "killing a cleared agent's process failed");
                 }
@@ -2334,6 +2365,7 @@ impl Supervisor {
     /// project exists to avoid. An agent that is never messaged therefore
     /// never spawns — that is the intended trade, not an oversight.
     pub async fn start_configured_agents(self: &Arc<Self>) {
+        self.settle_stranded_turns();
         // The resume timers died with the last process; their resume times
         // did not, because they are in agent_state.
         self.rearm_quota_timers();
