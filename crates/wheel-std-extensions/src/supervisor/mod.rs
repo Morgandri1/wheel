@@ -6452,6 +6452,32 @@ done
         }
     }
 
+    /// The re-check has to be running during a child's FIRST turn, which can be any length.
+    #[tokio::test]
+    async fn a_login_made_during_the_first_turn_is_caught_before_it_ends() {
+        let (sup, id, dir) = shim_supervisor_inner(
+            "policy-first-turn",
+            SLOW_TURN_HARNESS,
+            |cfg| cfg.idle_timeout_secs = Some(1),
+            wheel_kernel::config::DEFAULT_STARTUP_DEADLINE_SECS,
+            None,
+            wheel_kernel::config::HarnessAuthPolicy::ApiKeyOnly,
+        );
+        std::fs::write(dir.join("turn_secs"), "3600").unwrap();
+        deliver_one(&sup, id, "logs itself in").await;
+        std::fs::write(
+            dir.join("creds").join(id.to_string()).join(".credentials.json"),
+            r#"{"accessToken":"sk-ant-oat01-selfprovisioned"}"#,
+        )
+        .unwrap();
+
+        until("the re-check to stop the agent", || {
+            matches!(status_of(&sup, id), AgentStatus::Error)
+        })
+        .await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[tokio::test]
     async fn a_restart_says_so_on_the_turn_it_kills() {
         let (sup, id, dir) = shim_supervisor("restart-mid-turn", SLOW_TURN_HARNESS);
