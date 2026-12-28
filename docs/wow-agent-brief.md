@@ -1059,4 +1059,43 @@ individually confirmed, full diff read for unmigrated `stop()` call sites) — b
 top of #174's branch (same source, `sdk/dev-reconciled`, further along) rather than based on `main` directly,
 since #174 hasn't merged yet; merge #174 first, or retarget #175's base to `main` once it has.
 
+## 23. Per-project opt-in toolchain installs (rust/node/python/etc.), not baked-in-always
+
+**Operator's ask (2026-12-28), verbatim:** "When setting up a new project, operators should be able to select
+external dependencies to be installed (globally scoped) to the project's workspace. This would include
+rust/node/python/etc toolchains. In theory, this should make it easy for projects to be as barebones as
+possible, downloading only the dependencies they need, and taking up as little space as possible."
+
+**Context this came out of:** same session's ENOSPC/toolchain investigation (see task 14's disk-audit thread
+and `docs/ARCHITECTURE.md` §3's `TOOL_CACHES` design). Today, the image bakes a Rust toolchain into every
+project's container at a fixed path (`/opt/rust/rustup`, read-only, shared by every tenant automatically via
+the image layer, `RUSTUP_HOME` pointed at it) regardless of whether that project needs Rust at all — a
+Node/Python-only project still carries it. The operator's ask flips this: toolchains become an opt-in,
+per-project selection made at project setup, not a fixed always-present set baked into every image.
+
+**Goal:** at project creation (or some later settings surface), let the operator pick which toolchains
+(rust/node/python/...) this project actually needs; only those get installed, scoped to the project's own
+workspace (consistent with the "everything project-scoped unless it's a board node" principle the operator
+stated this same session) rather than the image baking in every possible toolchain for every project
+unconditionally.
+
+**Open design questions for whoever picks this up:**
+- Where does the toggle live — project creation flow only, or an ongoing settings page that can add/remove
+  toolchains after the fact (and if removable, what happens to in-flight builds/agents using one that's
+  pulled)?
+- "Globally scoped to the project's workspace" — confirms this is the project-scoped `.cargo`/`.rustup`-style
+  location (already partially wired per `TOOL_CACHES`, see memory on `RUSTUP_HOME` specifically being
+  excluded from that today), not per-agent-home. Installing one copy per selected toolchain per project is
+  the design point, not per-agent.
+- Does this replace the image-baked `/opt/rust` entirely (install on demand into the project volume instead),
+  or does the image keep a baked copy as a fast-path default while this adds the ability to opt OUT (skip
+  installing it, or install others like Python/Node instead)? These have very different implementations —
+  one is "stop baking it in, download per project," the other is "keep the fast path, add more options
+  alongside it."
+- Where does "node/python/etc." actually come from — same baked-image pattern as Rust (if so, find/confirm
+  their current baked paths) or something that genuinely isn't set up yet for those languages at all?
+
+**Likely owner:** sdk-runtime (owns the supervisor/`TOOL_CACHES` env wiring and the image/container setup);
+may need API/Web involvement for whatever the actual selection UI at project-creation turns out to be.
+
 <!-- Further tasks appended as the operator provides them. -->
