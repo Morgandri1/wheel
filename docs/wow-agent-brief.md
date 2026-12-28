@@ -337,6 +337,21 @@ merge of the two).
 **Likely owner:** SDK (branch is theirs; this is the recommended next priority per their own audit — "shipped
 but not safe to call done").
 
+**Status (2026-12-28): rebase DONE locally, pending adversary review.** Committed as
+`sdk/external-auth-rebased` (23 commits onto main — the 22 real auth commits + 1 extraction). Dropped the 5
+non-auth commits that rode the original branch's history (confirmed via task 14's divergence finding they
+forked from `dev`'s lineage, not main's, so they weren't "extra" content, just dev's own commits an
+old-main-based rebase needed to exclude). `sdk/multiplayer-identity` needed nothing cherry-picked — confirmed
+a strict subset. One real conflict (client_ip.rs crate location) plus one thing the terrain pass couldn't
+predict: a TrustedProxies collapse that was incidentally bundled inside one of the excluded commits
+(`b88612b`) — extracted into its own clearly-labeled commit rather than silently dropped or misattributed.
+`cargo test -p wheel-api -p wheel-board -p wheel-engine` + clippy + fmt all clean. `AuthMode::External`
+landed as a clean third enum variant, no surprises. Queued for a mutation-test re-run
+(`qa/tools/mutation_external_auth.py`, not wired into `make check`) before merge given this is
+security-sensitive code that moved crate location even though its logic didn't. Routed to adversary next
+(after the finding-062 hotfix) — they've already read the underlying auth logic once, so this is a
+verification-of-the-rebase pass, not a cold design review.
+
 ## 12. Adversarial review of the ACP/Codex harness (hardening pass)
 
 **Source:** same audit. The entire ACP/multi-harness pivot (Zed's Agent Client Protocol, not Anthropic's SDK
