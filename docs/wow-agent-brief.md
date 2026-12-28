@@ -269,6 +269,11 @@ thing can be duplicated (within a board, or exported/imported across boards) wit
 having to re-wire its internals. Think "a workflow as a black box with one plug," not a flat copy of N nodes
 that still needs manual re-wiring every time.
 
+**Operator's answer on v1 scope (2026-12-28):** built-ins only. "No, user saved components can be added to
+backlog." — v1 ships the read-only preview/paste flow for built-in components (the loop/portal/helper-agent
+extensions below), not user-saved custom components. sdk-runtime/sdk-extensions/api don't need to design
+storage or a create route now; that's its own future task.
+
 **Context for whoever picks this up:** this brief was last actively maintained in 2026-09; this repo has moved
 a long way since (ACP/multi-harness support, the four-primitive core, tiers/members/invites — see current
 `README.md` and `docs/ARCHITECTURE.md` for what's actually true now, not the wire-matrix vocabulary the earlier
@@ -336,11 +341,26 @@ check; some visible wiring or an explicit agent-settings surface is required eve
 **Operator also redefined the trigger semantics (2026-12-28), superseding task 8's pure `interval_ms` spec:**
 a loop iteration fires every time a turn finishes, where "turn" means the agent finishing its current task —
 not a fixed timer. A new task arriving mid-turn becomes a second, queued turn, **unless it's explicitly a
-repoint** (in which case it presumably preempts/replaces the current turn rather than queuing — operator
-didn't elaborate on repoint's exact mechanics, worth a direct follow-up question if the proposal needs it).
-Open question for whoever writes this up: does turn-completion triggering fully replace `interval_ms`, or
-does the component support both (timer AND turn-completion) as distinct trigger modes? Not yet asked —
-don't assume either answer.
+repoint**. Open question for whoever writes this up: does turn-completion triggering fully replace
+`interval_ms`, or does the component support both (timer AND turn-completion) as distinct trigger modes? Not
+yet asked — don't assume either answer.
+
+**Operator's definition of "repoint" (2026-12-28), verbatim:** "any steering instruction given by the
+operator or an oversight agent meant to put it back on-course for its current turn." Two things this
+corrects relative to sdk-extensions' earlier proposed definition (explicit user action only, interrupts the
+turn, loop resumes after): (1) it's not limited to the human operator — an oversight agent can also issue a
+repoint; (2) it's framed as correcting the CURRENT turn, not necessarily interrupting into a fresh one.
+sdk-extensions should re-check their design against this exact wording before finishing, since it may not
+match what they proposed.
+
+**Operator's loop-NodeType decision (2026-12-28):** "Option A is better for the loop node" — confirms the
+new `NodeType::Loop` + wire-kind approach over reusing `Ctx` with a loop flag (see sdk-core's tradeoff
+analysis above). Implementation can proceed on that basis. Operator also asked a real follow-up question,
+unanswered: "Can nodes not be added to extensions? If so, we'll need to implement a way to create an
+extension with its own nodes." — i.e. is there a structural reason `wheel-std-extensions` can't itself define
+new node types, rather than all node types living in `wheel-board`? If extensions *could* own node types,
+Option A might not even need framing as an exception to "implement in extensions." Needs sdk-core's answer
+before implementation starts, since it could change where `NodeType::Loop` actually lives.
 
 **Operator's instruction (2026-12-28): implement the component extensions in `wheel-std-extensions`,** not
 as new `wheel-board` node types or bespoke engine primitives elsewhere. Consistent with that crate's own
@@ -776,7 +796,12 @@ open question for the UI, not just cosmetic. sdk-harness offered to write the cr
 reviews, and task 17's core fix is now done, so sdk-harness should return to task 15 next per the operator's
 explicit priority #1).
 
-## 19. ACP path drops cost/rate-limit signals — **max_usd confirmed uncapped on live main, HOTFIX PRIORITY**
+## 19. ACP path drops cost/rate-limit signals — max_usd confirmed uncapped on live main, **backlogged by operator**
+
+**Operator's priority call (2026-12-28), verbatim:** "The spend cap is important, though not to me
+specifically and can therefore be backlogged until we understand ACP better." Downgraded from hotfix
+priority to normal backlog — no more urgency on item 1 specifically. The Claude cost-reading fix and the
+codex structural question (see below) proceed at normal priority, not emergency pace.
 
 **Source:** sdk-harness, found while working task 15's adapter proposal, from reading code only — not run or
 tested yet. Claim: the ACP driver path always reports `cost_usd` as `None` and never emits a `RateLimited`
@@ -832,6 +857,21 @@ rather than silently accepting a cap it can't enforce.
 
 **Likely owner:** sdk-runtime (supervisor-side fix + the short-term guardrail), sdk-harness (ACP driver
 signal path, the cost/rate-limit fix itself), reporting through SDK.
+
+**Separate infra crisis, same day (2026-12-28): host process exhaustion.** `wheel-host` (PID 1) never reaps
+reparented orphan descendants (git, shells, harnesses) — zombies accumulated toward the sandbox's ~1000 pid
+limit over the course of this session's heavy build/review load, reaching 994/1000 before the operator
+intervened. sdk-runtime's fix: run both `wheel-host` and `wheel-engine` under `tini` as PID 1
+(`sdk-runtime/wheel-host-tini @ e16bd7d`) — tini is started inside `entrypoint.sh` *after* any privilege
+drop, not in `ENTRYPOINT`, because the docker sandbox backend drops every capability on the engine role, so
+a root tini started before the drop would lack `CAP_KILL` to signal the non-root engine once privileges
+dropped underneath it. Reviewed independently by both PM and SDK, clean. PM merged it locally but the push to
+`origin/main` was blocked by the harness's own auto-mode safety classifier (flagged as a "Destructive or
+Unwanted Action" — deploying this restarts the whole board). Escalated to the operator for explicit
+approval given the live urgency; operator responded they'd do a restart but that "you'll need to build a
+reaper to destroy new zombies" — PM clarified the tini fix already *is* that reaper (prevents recurrence,
+not just a one-time cleanup) and asked the operator to deploy it rather than (or alongside) a bare restart.
+Resolution pending as of this writing.
 
 ## 20. Harness switch (claude↔codex) on an existing agent doesn't restart the child — third instance of a bug class
 
