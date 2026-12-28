@@ -419,6 +419,12 @@ export function engineApi(projectId: string) {
      * Vault values are write-only. There is deliberately no getter here — not a missing feature,
      * a guarantee: nothing downstream can render or cache a secret it has no way to fetch.
      */
+    deleteSecret: (nodeId: string, key: string) =>
+      request<void>(engine("vault", nodeId, key), {
+        ...p,
+        method: "DELETE",
+        expect: "void",
+      }),
     putSecret: (nodeId: string, key: string, value: string) =>
       request<void>(engine("vault", nodeId, key), {
         ...p,

@@ -56,3 +56,11 @@ describe("other ids", () => {
     expect(urlOf()).toBe(`/api/wheel/v1/projects/${ID}/engine/v1/vault/v1/ANTHROPIC_API_KEY`);
   });
 });
+
+
+it("deletes a vault key through the project proxy and accepts an empty 204", async () => {
+  fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+  await engineApi(ID).deleteSecret("v1", "GITHUB_TOKEN");
+  expect(urlOf()).toBe(`/api/wheel/v1/projects/${ID}/engine/v1/vault/v1/GITHUB_TOKEN`);
+  expect((fetchMock.mock.calls[0] as [string, RequestInit])[1].method).toBe("DELETE");
+});
