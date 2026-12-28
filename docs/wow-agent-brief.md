@@ -357,6 +357,16 @@ security-sensitive code that moved crate location even though its logic didn't. 
 (after the finding-062 hotfix) — they've already read the underlying auth logic once, so this is a
 verification-of-the-rebase pass, not a cold design review.
 
+**Independently confirmed, not a redo (2026-12-28):** SDK diffed PR #136 (`212ec18` on `dev`) against
+`origin/sdk/external-auth`'s tip — byte-identical, confirming `dev`'s current `external.rs`/`config.rs`/
+`client_ip.rs` content IS this same branch (squash-merged through dev's normal PR process, never touched
+since). Then diffed `sdk/external-auth-rebased` (onto main) against `dev`'s current state of those same
+files — also byte-identical, modulo the `wheel_core`→`wheel_board` rename `dev` never received. So the
+rebase and dev's already-reviewed content converge on the same code by two independent paths; task 11 isn't
+moot, it's doubly confirmed. Useful side effect for task 14: this rebased branch effectively doubles as the
+dev→main promotion for this one feature specifically, which may simplify things if Morgan wants to
+reconcile branch-by-branch rather than all at once.
+
 ## 12. Adversarial review of the ACP/Codex harness (hardening pass)
 
 **Source:** same audit. The entire ACP/multi-harness pivot (Zed's Agent Client Protocol, not Anthropic's SDK
