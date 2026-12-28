@@ -100,6 +100,11 @@ fn migrate(conn: &Connection) -> Result<()> {
         "messages",
         "limit_requeues INTEGER NOT NULL DEFAULT 0",
     )?;
+    add_column(
+        conn,
+        "messages",
+        "crash_requeues INTEGER NOT NULL DEFAULT 0",
+    )?;
     // 0 = not requested, 1 = requested, 2 = sent. See messages::claim_notification.
     add_column(conn, "messages", "notify INTEGER NOT NULL DEFAULT 0")?;
     add_column(conn, "messages", "result TEXT")?;
