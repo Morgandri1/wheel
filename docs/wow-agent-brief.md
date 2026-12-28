@@ -391,10 +391,11 @@ sdk-core's recommendation (SDK agrees): since the operator's own question implie
 generally, write it as its own short proposal with loop as the first user, before any loop-specific code
 lands — avoids migrating stored "loop" rows later if the generic mechanism arrives after a bespoke
 `NodeType::Loop` already shipped. Fallback if loop needs to ship sooner: `NodeType::Loop` now, with that
-future migration accepted as known debt. **Operator's call, relayed and awaiting answer:** generic
-extension-node mechanism first (cleaner, slower, benefits future extensions) vs. `NodeType::Loop` now with
-accepted migration debt later. sdk-extensions is holding the node-type-specific implementation piece until
-this is answered, proceeding on the repoint rework and everything else in parallel.
+future migration accepted as known debt. **Operator's decision (2026-12-28):** "Build the generic mechanism
+first, as implementing a loop node on top will be made easier through it." Generic extension-node mechanism
+ships first; loop is its first user, not a one-off `NodeType::Loop`. sdk-core should write the short
+proposal next; sdk-extensions' node-type-specific implementation piece stays held until that proposal lands
+and is reviewed, same as any other implementation-sized change.
 
 **Operator's instruction (2026-12-28): implement the component extensions in `wheel-std-extensions`,** not
 as new `wheel-board` node types or bespoke engine primitives elsewhere. Consistent with that crate's own
