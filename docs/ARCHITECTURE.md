@@ -534,6 +534,7 @@ Per-type `config`:
 | endpoint → script    | —                                           | —                                      | script invoked with the request; with `response_mode: script` its stdout is the HTTP response body |
 | script → agent       | —                                           | —                                      | `wheel msg` from inside the script (script runs with a token scoped to ITS wires) |
 | script → table/chest/vault/ctx | same as agent                     | same as agent                          | —                                                          |
+| extension → agent    | —                                           | —                                      | the only wire cell an extension node may use; a registered kind delivers into the wired agent's inbox, same as `endpoint`/`script` → agent — inert today since no kind is registered, so the engine refuses to create, reconfigure or wire an extension node at all |
 
 ctx, table, vault, chest, mcp have no other outgoing wires; tool's and endpoint's only outgoing `read` wire is → vault. Agents may **only** act on nodes they are wired to; the
 engine checks this on every CLI call using the per-process token — a node's wire set is its capability set.
