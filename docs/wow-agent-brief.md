@@ -711,4 +711,19 @@ discarding it, define the allowlist, expose via API, build the Web dropdown).
 to scope as a concrete implementation task now that both the protocol question and the adapter-verification
 question are answered — no longer blocked on investigation, just needs PM to size and assign it.
 
+**Refined scope (sdk-harness, 2026-12-28):** `config_options`' "model" select carries value + display name +
+current value on both `session/new` and `session/load`, both pinned adapters. Claude exposes 5 aliases
+(default/opus/fable/sonnet/haiku) — full ids like `claude-sonnet-5-6` also work but aren't listed, so the
+dropdown must still accept a stored full id, not just the 5 aliases. Codex exposes 13 raw ids
+(`gpt-5.5`…`gpt-6.3-astra`). Caveat: measured against a mock provider with dummy keys — no model-list GET was
+observed, so these look adapter-bundled rather than fetched live; a real account's list may differ. Real
+finding: **Wheel surfaces none of this today** — the driver keeps only `.session` from `start_session()`, no
+`DriverEvent` carries `config_options` at all, so plumbing this through is a 4-crate change (driver.rs/
+sdk-harness → supervisor/sdk-runtime → API route → Web dropdown), not a single-owner one. Sequencing
+wrinkle: the list only exists once a session has started, so "pick a model before first run" is a real
+open question for the UI, not just cosmetic. sdk-harness offered to write the cross-crate task breakdown —
+**queue that behind task 15's full proposal** (sdk-harness's own stated order was 17/18 investigation → 15 →
+reviews, and task 17's core fix is now done, so sdk-harness should return to task 15 next per the operator's
+explicit priority #1).
+
 <!-- Further tasks appended as the operator provides them. -->
