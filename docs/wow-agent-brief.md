@@ -915,9 +915,10 @@ Unwanted Action" — deploying this restarts the whole board). Escalated to the 
 approval given the live urgency; operator responded they'd do a restart but that "you'll need to build a
 reaper to destroy new zombies" — PM clarified the tini fix already *is* that reaper (prevents recurrence,
 not just a one-time cleanup) and asked the operator to deploy it rather than (or alongside) a bare restart.
-**Resolved (2026-12-28): operator approved, pushed to main as `9c649c5`.** Deploy/restart is on the
-operator's infra from here — still needs post-deploy confirmation that `/proc/1/comm` reads `tini` and that
-zombie accumulation actually stops, not just a one-time count drop from the restart itself.
+**CLOSED (2026-12-28): confirmed deployed and working.** First restart attempt was a bare restart on a
+pre-`9c649c5` image (no tini, zombies immediately started reaccumulating) — flagged to the operator to check
+Railway's build status directly. The real deploy landed after that: sdk-runtime confirmed `/proc/1/comm`
+reads `tini`, pids at 175/1000, zombies at 0. Crisis fully resolved.
 
 ## 20. Harness switch (claude↔codex) on an existing agent doesn't restart the child — third instance of a bug class
 
@@ -929,8 +930,10 @@ shipped this session: a config edit that doesn't trigger a respawn. Third place 
 up — worth a systemic look (is there one missing "config change should respawn" check that covers all three,
 rather than three separate patches) once the process-exhaustion issue (see infra note) is resolved.
 
-**Status:** logged for tracking, no action needed from PM right now — sdk-runtime picks it up after the
-process issue, task 15 proceeds independently on the design fixes already relayed.
+**Status (2026-12-28): proposal started.** Process-exhaustion issue resolved, sdk-runtime has begun the
+unified "config change should respawn" proposal (docs only, on `sdk/dev-reconciled @ 6a7010e`) meant to
+replace the three bespoke patches (`ephemeral_context`, task 17's model-on-resume, this harness-switch gap)
+with one mechanism.
 
 **Likely owner:** sdk-runtime.
 
