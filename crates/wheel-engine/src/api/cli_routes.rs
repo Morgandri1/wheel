@@ -1084,7 +1084,10 @@ pub async fn ctx_clear(
     }
     let status = s
         .supervisor
-        .clear_context(me.node.id)
+        .clear_context(
+            me.node.id,
+            wheel_std_extensions::supervisor::ClearReason::Agent,
+        )
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(Json(serde_json::json!({

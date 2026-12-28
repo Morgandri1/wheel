@@ -157,7 +157,7 @@ pub async fn clear(
     require_agent(&s, id)?;
     let status = s
         .supervisor
-        .clear_context(id)
+        .clear_context(id, wheel_std_extensions::supervisor::ClearReason::User)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "harness_error", e.to_string()))?;
     Ok(Json(status_body(&s, id, status)))

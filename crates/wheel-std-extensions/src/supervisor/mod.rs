@@ -175,6 +175,9 @@ struct Running {
     limit_seen: Option<quota::LimitSignal>,
     /// This spawn runs on the agent's `fallback_vault` credential.
     on_fallback: bool,
+    /// Its turn has ended and the ephemeral clear is about to discard it: it is written nothing
+    /// more. A message written now would be killed with it.
+    retiring: bool,
 }
 
 /// What the supervisor asks a running session to do.
@@ -215,6 +218,9 @@ pub const INTERRUPTED_BY_RESTART: &str = "interrupted: the agent was restarted";
 pub const INTERRUPTED_BY_CLEAR: &str = "interrupted: the agent's context was cleared";
 pub const INTERRUPTED_BY_POLICY: &str =
     "interrupted: the agent was stopped by the api-key-only policy";
+pub const INTERRUPTED_BY_OWN_CLEAR: &str = "interrupted: the agent cleared its own context";
+pub const INTERRUPTED_BY_EPHEMERAL_CLEAR: &str =
+    "interrupted: the agent's ephemeral context was cleared";
 pub const INTERRUPTED_BY_CRASH: &str = "interrupted: the engine exited during this turn";
 
 impl Running {
@@ -333,6 +339,16 @@ fn write_mcp_config(
 /// because the Workflow Builder reports the same gap and the Builder does not
 /// require the supervisor.
 pub use wheel_kernel::vault::{BAD_VAULT_KEY, NO_VAULT_KEY};
+
+/// Who is discarding an agent's context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearReason {
+    User,
+    /// The agent's own `wheel ctx clear`.
+    Agent,
+    /// `ephemeral_context` after a turn. Never interrupts one.
+    Ephemeral,
+}
 
 /// Who is stopping an agent. A turn in flight is consumed either way; the reason says why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1107,6 +1123,7 @@ impl Supervisor {
             credential_gen,
             limit_seen: None,
             on_fallback: use_fallback,
+            retiring: false,
         });
         drop(guard);
 
@@ -1736,8 +1753,8 @@ impl Supervisor {
         let Some(running) = guard.as_mut() else {
             return Ok(()); // stopped or parked: the queue drains on next start
         };
-        if running.in_flight.is_some() {
-            return Ok(()); // mid-turn
+        if running.in_flight.is_some() || running.retiring {
+            return Ok(()); // mid-turn, or about to be cleared
         }
         if self.closing.load(Ordering::SeqCst) {
             return Ok(()); // shutting down: what is queued waits for the next start
@@ -1918,6 +1935,8 @@ impl Supervisor {
                         turns,
                         cost_usd,
                     } => {
+                        // Read at the turn's end, so a toggle takes effect without a restart.
+                        let ephemeral = self.ephemeral_context(agent);
                         let mut g = slot.lock().await;
                         // F008: an agent controls its own stdout. A `result`
                         // whose session does not match the one we started is a
@@ -1936,6 +1955,10 @@ impl Supervisor {
                             continue;
                         }
                         let finished = g.as_mut().and_then(|r| r.in_flight.take());
+                        // Under the same lock that frees the child, so nothing slips in between.
+                        if let Some(r) = g.as_mut() {
+                            r.retiring = ephemeral;
+                        }
                         // A limit belongs to the turn it arrived in, never a later one.
                         let limit_seen = g.as_mut().and_then(|r| r.limit_seen.take());
                         let on_fallback = g.as_ref().is_some_and(|r| r.on_fallback);
@@ -1982,6 +2005,13 @@ impl Supervisor {
                             limit_seen.as_ref(),
                             needs_auth,
                         );
+
+                        // Neither of these clears the context, so the child stays in use.
+                        if matches!(end, quota::TurnEnd::Limited(_) | quota::TurnEnd::NeedsAuth) {
+                            if let Some(r) = slot.lock().await.as_mut() {
+                                r.retiring = false;
+                            }
+                        }
 
                         if let quota::TurnEnd::Limited(signal) = &end {
                             self.on_limit(
@@ -2058,8 +2088,9 @@ impl Supervisor {
                         // and rebuilt first, or the next queued message may be
                         // written now. This is the only place delivery
                         // resumes: one message per turn, never mid-turn.
-                        if self.ephemeral_context(agent) {
-                            if let Err(e) = self.clear_context(agent).await {
+                        if ephemeral {
+                            if let Err(e) = self.clear_context(agent, ClearReason::Ephemeral).await
+                            {
                                 tracing::warn!(agent = %agent, error = %e, "ephemeral restart failed");
                             }
                         } else if !is_error && self.credential_stale(gen.as_ref()) {
@@ -2327,12 +2358,28 @@ impl Supervisor {
     /// demand; both want the same thing, so they are the same code path. The
     /// session id is cleared BEFORE the restart, or the new child would
     /// `--resume` the context we are throwing away.
-    pub async fn clear_context(self: &Arc<Self>, agent: Uuid) -> Result<AgentStatus> {
+    pub async fn clear_context(
+        self: &Arc<Self>,
+        agent: Uuid,
+        reason: ClearReason,
+    ) -> Result<AgentStatus> {
         {
             let slot = self.slot(agent).await;
             let mut guard = slot.lock().await;
+            // A child that is not retiring replaced the one whose turn ended.
+            if reason == ClearReason::Ephemeral && guard.as_ref().is_some_and(|r| !r.retiring) {
+                let conn = self.db.lock().unwrap();
+                return Ok(board::agent_state(&conn, agent).unwrap_or_default().status);
+            }
             if let Some(mut r) = guard.take() {
-                self.abandon_turn(&r, INTERRUPTED_BY_CLEAR);
+                self.abandon_turn(
+                    &r,
+                    match reason {
+                        ClearReason::User => INTERRUPTED_BY_CLEAR,
+                        ClearReason::Agent => INTERRUPTED_BY_OWN_CLEAR,
+                        ClearReason::Ephemeral => INTERRUPTED_BY_EPHEMERAL_CLEAR,
+                    },
+                );
                 if let Err(e) = r.kill().await {
                     tracing::warn!(%agent, error = %e, "killing a cleared agent's process failed");
                 }
@@ -2341,6 +2388,11 @@ impl Supervisor {
         {
             let conn = self.db.lock().unwrap();
             clear_session(&conn, agent);
+            // A stop that landed after the turn ended stands.
+            let status = board::agent_state(&conn, agent).unwrap_or_default().status;
+            if reason == ClearReason::Ephemeral && status == AgentStatus::Stopped {
+                return Ok(status);
+            }
         }
         // PARKED, not a fresh start. This used to spawn a replacement child
         // immediately, and for an ephemeral agent that restart happens after
@@ -5783,19 +5835,24 @@ done
             c.ephemeral_context = true;
         });
 
-        enqueue(&sup, id, "first");
+        let first = send_user(&sup, id, "first");
         sup.start(id).await.unwrap();
         sup.deliver(id).await.unwrap();
-        enqueue(&sup, id, "queued behind the first turn");
+        let second = send_user(&sup, id, "queued behind the first turn");
 
         until(
             "both messages to be consumed without a new message arriving",
             || {
-                let conn = sup.db.lock().unwrap();
-                !messages::has_queued(&conn, id).unwrap_or(true)
+                [first, second]
+                    .iter()
+                    .all(|m| state_and_error(&sup, *m).0 == MessageState::Consumed)
             },
         )
         .await;
+        // The turn-end clear interrupted neither.
+        for mid in [first, second] {
+            assert_eq!(state_and_error(&sup, mid).1, None);
+        }
 
         sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
@@ -6417,15 +6474,24 @@ done
     #[tokio::test]
     async fn stop_and_clear_consume_the_turn_they_kill() {
         for (name, clear, reason) in [
-            ("stop-mid-turn", false, INTERRUPTED_BY_STOP),
-            ("clear-mid-turn", true, INTERRUPTED_BY_CLEAR),
+            ("stop-mid-turn", None, INTERRUPTED_BY_STOP),
+            (
+                "clear-mid-turn",
+                Some(ClearReason::User),
+                INTERRUPTED_BY_CLEAR,
+            ),
+            (
+                "own-clear-mid-turn",
+                Some(ClearReason::Agent),
+                INTERRUPTED_BY_OWN_CLEAR,
+            ),
         ] {
             let (sup, id, dir) = shim_supervisor(name, SLOW_TURN_HARNESS);
             std::fs::write(dir.join("turn_secs"), "3600").unwrap();
             let mid = deliver_one(&sup, id, "never finishes").await;
 
-            if clear {
-                sup.clear_context(id).await.unwrap();
+            if let Some(why) = clear {
+                sup.clear_context(id, why).await.unwrap();
             } else {
                 sup.stop(id, StopReason::User).await.unwrap();
             }
@@ -6436,6 +6502,64 @@ done
             );
             std::fs::remove_dir_all(&dir).ok();
         }
+    }
+
+    #[tokio::test]
+    async fn an_ephemeral_clear_never_interrupts_a_turn() {
+        let (sup, id, dir) = shim_supervisor("ephemeral-no-interrupt", SLOW_TURN_HARNESS);
+        std::fs::write(dir.join("turn_secs"), "3600").unwrap();
+        let mid = deliver_one(&sup, id, "still running").await;
+
+        sup.clear_context(id, ClearReason::Ephemeral).await.unwrap();
+
+        assert_eq!(state_and_error(&sup, mid), (MessageState::Delivered, None));
+        assert!(sup.slot(id).await.lock().await.is_some());
+        sup.stop(id, StopReason::User).await.unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_retiring_child_is_written_nothing() {
+        let (sup, id, dir) = shim_supervisor("retiring", SLOW_TURN_HARNESS);
+        sup.start(id).await.unwrap();
+        sup.slot(id).await.lock().await.as_mut().unwrap().retiring = true;
+        let mid = send_user(&sup, id, "for the next context");
+
+        sup.pump_queue(id).await.unwrap();
+
+        assert_eq!(state_and_error(&sup, mid), (MessageState::Queued, None));
+        sup.stop(id, StopReason::User).await.unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn an_ephemeral_clear_does_not_undo_a_stop() {
+        let (sup, id, dir) = shim_supervisor("ephemeral-after-stop", SLOW_TURN_HARNESS);
+        sup.start(id).await.unwrap();
+        sup.stop(id, StopReason::User).await.unwrap();
+
+        let status = sup.clear_context(id, ClearReason::Ephemeral).await.unwrap();
+
+        assert_eq!(status, AgentStatus::Stopped);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn clearing_an_idle_agent_parks_it_and_rewrites_no_message() {
+        let (sup, id, dir) = shim_supervisor("idle-clear", SLOW_TURN_HARNESS);
+        std::fs::write(dir.join("turn_secs"), "0").unwrap();
+        let mid = deliver_one(&sup, id, "done before the clear").await;
+        until("the turn to finish", || {
+            state_and_error(&sup, mid).0 == MessageState::Consumed
+        })
+        .await;
+
+        let status = sup.clear_context(id, ClearReason::User).await.unwrap();
+
+        assert_eq!(status, AgentStatus::Parked);
+        assert_eq!(state_and_error(&sup, mid), (MessageState::Consumed, None));
+        assert!(sup.slot(id).await.lock().await.is_none());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The re-check has to be running during a child's FIRST turn, which can be any length.
