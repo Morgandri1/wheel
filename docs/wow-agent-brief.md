@@ -370,7 +370,7 @@ MCP/CLI node-creation path). Four notes to fold in during/before phase 1, none b
 
 Proposal cleared to proceed; these four fold into implementation, not a revision cycle.
 
-## 10. Close redteam finding 062 — guest tier can read full agent transcripts
+## 10. Close redteam finding 062 — guest tier can read full agent transcripts — **CLOSED, merged to main**
 
 **Source:** SDK's 2026-12-28 audit of current main against this doc's stale §6 milestones. Finding 062
 (opened 2026-09-18, against the tiers/membership system from PR #70) is still open as of the last commit
@@ -420,6 +420,16 @@ Log events and masks Message events per-tier on the websocket). Test coverage fo
 metadata survival, prompter/admin full access, and websocket per-tier framing all checked against real code.
 PM re-confirming QA's sign-off is still current against this exact commit (not just an earlier pass) before
 pulling and pushing — both gates required, same as task 14.
+
+**MERGED (2026-12-28): `48748e1` on `main`.** QA reconfirmed independently: re-ran `wheel-engine`'s full
+suite fresh (333/333, all finding-062 tests — redaction, log pagination, inbox, events stream — passing
+unchanged), and confirmed the API-side proxy test unchanged by reading since host load (same process-
+exhaustion issue as task 19/infra note) prevented a fresh `wheel-api` compile. PM independently verified via
+`git ls-remote` across workspaces that `api/finding-062-hotfix-main` itself was unchanged at `21b153d` — the
+"269fd3f" commit QA initially flagged as new was a different, unrelated branch
+(`api/not-proxied-verification`) that happened to be checked out in API's workspace, not a new commit on the
+hotfix branch. Merged cleanly (no conflicts — main's 18 extra commits since the merge-base were all
+`docs/wow-agent-brief.md` edits) and pushed directly to `origin/main`. Finding closed, no longer live.
 
 ## 11. Rebase `sdk/external-auth` onto the post-ACP crate graph, close issue #132
 
