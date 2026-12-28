@@ -290,18 +290,18 @@ incomplete, not just undocumented.
 **Goal:** close the finding — scope guest transcript reads the same way `on_behalf_of` masking already works
 for guests elsewhere in the tiers system (PR #70 and its 09-18 follow-up are the reference implementation).
 
-**Status (2026-12-28): LIKELY DONE, on `dev` not `main` — verifying.** Adversary's first pass (checking the
-"already shipped" premise against `origin/main` only) came back negative; the resolution is that `main` and
-`origin/dev` have diverged in both directions (see task 14), and the fix is real but landed on `dev`:
-0ccfaff "engine: a guest reads only the message bodies they sent (finding 062) (#164)", plus follow-ups
-f97f921/9aab5a6 on `origin/sdk/finding-062-guest-bodies` (not yet merged into dev). `dev`'s docs/PROTOCOL.md
-has the full "Who may read message bodies (finding 062)" section: 403 on `?stream=transcript` for guests,
-transcript rows omitted, the `log` websocket event dropped (not edited) for that stream, message bodies
-replaced with `[hidden: prompter tier or above]`. Adversary is verifying the actual code (not just the doc)
-before closing. API's branch (22d6798, built against `main`) should be re-evaluated once that's confirmed —
-it may be redundant with, or need rebasing onto, `dev`'s version rather than `main`'s.
+**Status (2026-12-28): CLOSED.** The engine-side fix landed on `dev`, not `main` (`0ccfaff`, PR #164) — main
+and dev have diverged (task 14), which is why this looked open when checked against main alone. Adversary
+independently verified the actual code on `dev` (not just docs): `actor.rs::may_read_bodies` (tier ≥
+Prompter), `mask_message_for_tier`, and an explicit 403 on the `log` route for `stream=transcript`, both with
+real end-to-end test coverage (traced the test harness itself, not just that a test exists). API's
+policy.rs comment + proxy-path regression test (originally written against `main`, where the claim didn't
+hold) reviewed and confirmed sound once understood as documenting `dev`'s behavior — committed locally as
+`redteam/close-finding-062` (adversary, `0b8ee15`) and API's branch, both held pending the token. Separately:
+`origin/sdk/finding-062-guest-bodies` has two unmerged follow-up commits (f97f921/9aab5a6) on top of the
+0ccfaff fix — API is checking with SDK whether those are still needed or superseded.
 
-**Likely owner:** API (owns membership/tiers per the ownership table).
+**Likely owner:** API (owns membership/tiers per the ownership table). Closed by API + adversary.
 
 ## 11. Rebase `sdk/external-auth` onto the post-ACP crate graph, close issue #132
 
