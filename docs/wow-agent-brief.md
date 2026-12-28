@@ -640,6 +640,14 @@ pass over two intermediate "not yet compiled"/"WIP" commit messages in the ACP c
 re-deriving the compile step. **Still waiting on QA's independent sign-off** (actually running the suite, not
 trusting the report) before this merges — same gate as finding-062, adversary clearance alone isn't enough.
 
+**Branch has moved well past this review's commit (2026-12-28):** `sdk/dev-reconciled` is now at `777f030`
+(was `6a7010e` when adversary/QA's review above started) — tasks 17/18 config_options plumbing, 19 (ACP
+cost/rate-limit), 20 (config-respawn unification, in progress), 21 (crash-requeue cap), 22 (api_key_only
+arm-at-spawn, in progress) have all landed or are landing on top. QA's deferred fresh build (blocked earlier
+by the process-exhaustion crisis, now resolved) needs to target the *current* tip, not `6a7010e` — the
+original review's findings don't cover everything that's since landed. PM should get an updated adversary
+pass on the delta too before merge, not just QA's build confirmation on the old commit.
+
 **Infra note (2026-12-28):** GITHUB_TOKEN was genuinely dead this whole session; fixed by PM authenticating
 `gh` via its own device-flow OAuth (bypasses the dead env var for PM's session specifically). Operator then
 clarified only PM should ever push — matches the existing "PM is the only merger" rule. Better still: every
@@ -840,7 +848,7 @@ open question for the UI, not just cosmetic. sdk-harness offered to write the cr
 reviews, and task 17's core fix is now done, so sdk-harness should return to task 15 next per the operator's
 explicit priority #1).
 
-## 19. ACP path drops cost/rate-limit signals — max_usd confirmed uncapped on live main, **backlogged by operator**
+## 19. ACP path drops cost/rate-limit signals — **CLOSED, landed on sdk/dev-reconciled**
 
 **Operator's priority call (2026-12-28), verbatim:** "The spend cap is important, though not to me
 specifically and can therefore be backlogged until we understand ACP better." Downgraded from hotfix
@@ -901,6 +909,14 @@ rather than silently accepting a cap it can't enforce.
 
 **Likely owner:** sdk-runtime (supervisor-side fix + the short-term guardrail), sdk-harness (ACP driver
 signal path, the cost/rate-limit fix itself), reporting through SDK.
+
+**CLOSED (2026-12-28): landed on `sdk/dev-reconciled` (`17fa66a..777f030`), independently verified.**
+sdk-harness's driver-only fix reads Claude's own saved cost checkpoint from the session transcript and
+subtracts it before counting new spend (fixes the resume-overcounting bug caught before it landed earlier),
+version-gated against the pinned adapter with a graceful fallback — silent when no record ever existed (the
+expected case), warns only on genuine failure (unreadable record, version mismatch, report below the saved
+figure). Also lands codex rate-limit detection via its `-32003` `errorKind`. 254/254 tests passed,
+clippy/fmt clean.
 
 **Separate infra crisis, same day (2026-12-28): host process exhaustion.** `wheel-host` (PID 1) never reaps
 reparented orphan descendants (git, shells, harnesses) — zombies accumulated toward the sandbox's ~1000 pid
