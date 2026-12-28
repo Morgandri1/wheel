@@ -1816,14 +1816,6 @@ impl Supervisor {
         });
         let db = self.db.clone();
         let bus = self.events.clone();
-        let ephemeral = {
-            let conn = db.lock().unwrap();
-            board::get(&conn, agent)
-                .ok()
-                .flatten()
-                .and_then(|n| n.config.as_agent().map(|a| a.ephemeral_context))
-                .unwrap_or(false)
-        };
         tokio::spawn(async move {
             while let Some(event) = event_rx.recv().await {
                 // Old events must never settle a replacement process's slot.
@@ -2029,7 +2021,7 @@ impl Supervisor {
                         // and rebuilt first, or the next queued message may be
                         // written now. This is the only place delivery
                         // resumes: one message per turn, never mid-turn.
-                        if ephemeral {
+                        if self.ephemeral_context(agent) {
                             if let Err(e) = self.clear_context(agent).await {
                                 tracing::warn!(agent = %agent, error = %e, "ephemeral restart failed");
                             }
@@ -2260,6 +2252,16 @@ impl Supervisor {
             }
             publish_state(&self.events, &conn, agent);
         }
+    }
+
+    /// Read at turn end, not at spawn: a config PATCH does not restart the child.
+    fn ephemeral_context(&self, agent: Uuid) -> bool {
+        let conn = self.db.lock().unwrap();
+        board::get(&conn, agent)
+            .ok()
+            .flatten()
+            .and_then(|n| n.config.as_agent().map(|a| a.ephemeral_context))
+            .unwrap_or(false)
     }
 
     /// Discard an agent's context and rebuild it: a NEW harness session with
@@ -6040,6 +6042,69 @@ done
             1,
             "a non-ephemeral agent must keep one process across turns"
         );
+        sup.stop(id).await.unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn set_ephemeral(sup: &Supervisor, id: Uuid, on: bool) {
+        let conn = sup.db.lock().unwrap();
+        let mut node = board::get(&conn, id).unwrap().unwrap();
+        match &mut node.config {
+            wheel_board::NodeConfig::Agent(c) => c.ephemeral_context = on,
+            other => panic!("not an agent: {other:?}"),
+        }
+        board::update(&conn, &node).unwrap();
+    }
+
+    fn consumed(sup: &Supervisor) -> i64 {
+        let conn = sup.db.lock().unwrap();
+        conn.query_row(
+            "SELECT count(*) FROM messages WHERE state = 'consumed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// The turn is marked consumed just before the clear decision, so give the
+    /// event loop time to act on it.
+    async fn turn_settled(sup: &Supervisor, turns: i64) {
+        until("the turn to be consumed", || consumed(sup) == turns).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+
+    #[tokio::test]
+    async fn enabling_ephemeral_context_on_a_live_agent_clears_after_the_next_turn() {
+        let (sup, id, dir) = shim_supervisor("toggle-on", ECHO_HARNESS);
+
+        enqueue(&sup, id, "first");
+        sup.start(id).await.unwrap();
+        sup.deliver(id).await.unwrap();
+        turn_settled(&sup, 1).await;
+
+        set_ephemeral(&sup, id, true);
+        enqueue(&sup, id, "second");
+        sup.deliver(id).await.unwrap();
+        turn_settled(&sup, 2).await;
+
+        assert_eq!(status_of(&sup, id), AgentStatus::Parked);
+        sup.stop(id).await.unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn disabling_ephemeral_context_on_a_live_agent_keeps_the_next_turns_context() {
+        let (sup, id, dir) = shim_supervisor_cfg("toggle-off", ECHO_HARNESS, |c| {
+            c.ephemeral_context = true;
+        });
+
+        sup.start(id).await.unwrap();
+        set_ephemeral(&sup, id, false);
+        enqueue(&sup, id, "first");
+        sup.deliver(id).await.unwrap();
+        turn_settled(&sup, 1).await;
+
+        assert_eq!(status_of(&sup, id), AgentStatus::Idle);
         sup.stop(id).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
