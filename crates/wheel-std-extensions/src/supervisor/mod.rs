@@ -1129,6 +1129,8 @@ impl Supervisor {
 
         self.clone().watch_for_a_wedged_start(agent, run_id);
 
+        self.arm_policy_recheck(agent, run_id);
+
         Ok(AgentStatus::Starting)
     }
 
@@ -1428,61 +1430,45 @@ impl Supervisor {
                 _ => return,
             }
         };
-        let recheck_auth =
-            self.cfg.harness_auth == wheel_kernel::config::HarnessAuthPolicy::ApiKeyOnly;
-        if secs == 0 && !recheck_auth {
+        if secs == 0 {
             return;
         }
         let me = Arc::clone(self);
         tokio::spawn(async move {
-            // The compliance re-check's own cadence, capped independently of
-            // the configured idle timeout -- otherwise `idle_timeout_secs: 0`
-            // ("never park") or a long one would leave the mid-flow window
-            // open for as long as the process happens to stay busy, which is
-            // the exact gap the ruling closes.
-            let cap = if recheck_auth {
-                HARNESS_AUTH_RECHECK_SECS
-            } else {
-                u64::MAX
-            };
-            let mut wait = if secs == 0 {
-                cap
-            } else {
-                (secs as u64).min(cap)
-            };
+            let mut wait = secs as u64;
             // Loops rather than recurses, and re-waits whatever `park` reports
             // is left — so a stale timer from an earlier turn corrects itself
             // instead of parking an agent that was active moments ago.
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(wait.max(1))).await;
-
-                if recheck_auth && me.kill_if_oauth_shaped(agent).await {
-                    // Policy violation: killed. The next start re-runs the
-                    // identical check at spawn and refuses the credential, so
-                    // there is nothing further for this timer to do.
-                    break;
-                }
-
                 match me.park(agent).await {
                     Some(left) => wait = left.max(1),
-                    None if recheck_auth => {
-                        // `park` declined -- busy, messages queued, or it
-                        // already parked. Only the first two mean there is
-                        // still a process to keep re-checking; once parked
-                        // (or stopped) there is nothing left to watch.
-                        let still_running = {
-                            let conn = me.db.lock().unwrap();
-                            matches!(
-                                board::agent_state(&conn, agent).unwrap_or_default().status,
-                                AgentStatus::Running | AgentStatus::Idle | AgentStatus::Starting
-                            )
-                        };
-                        if !still_running {
-                            break;
-                        }
-                        wait = cap;
-                    }
                     None => break,
+                }
+            }
+        });
+    }
+
+    /// The `api-key-only` re-check for one child, from its spawn until it is gone. Its own loop,
+    /// capped independently of the idle timeout: a turn can run for any length, and an agent
+    /// that never parks must still be re-checked.
+    fn arm_policy_recheck(self: &Arc<Self>, agent: Uuid, run_id: Uuid) {
+        if self.cfg.harness_auth != wheel_kernel::config::HarnessAuthPolicy::ApiKeyOnly {
+            return;
+        }
+        let idle = Self::idle_timeout_for(&self.db.lock().unwrap(), agent);
+        let wait = match idle {
+            0 => HARNESS_AUTH_RECHECK_SECS,
+            secs => secs.min(HARNESS_AUTH_RECHECK_SECS),
+        };
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(wait.max(1))).await;
+                let slot = me.slot(agent).await;
+                let current = slot.lock().await.as_ref().map(|r| r.run_id);
+                if current != Some(run_id) || me.kill_if_oauth_shaped(agent).await {
+                    break;
                 }
             }
         });
@@ -6466,7 +6452,9 @@ done
         std::fs::write(dir.join("turn_secs"), "3600").unwrap();
         deliver_one(&sup, id, "logs itself in").await;
         std::fs::write(
-            dir.join("creds").join(id.to_string()).join(".credentials.json"),
+            dir.join("creds")
+                .join(id.to_string())
+                .join(".credentials.json"),
             r#"{"accessToken":"sk-ant-oat01-selfprovisioned"}"#,
         )
         .unwrap();
