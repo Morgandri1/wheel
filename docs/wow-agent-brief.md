@@ -307,13 +307,18 @@ again until that's answered. Separately: `origin/sdk/finding-062-guest-bodies` h
 
 **Operator confirmed (2026-12-28): `main` is what's live in production.** This is now a LIVE, currently
 exploitable exposure for any guest-tier user, not a backlog item — upgraded to hotfix priority, ahead of
-task 14's full reconciliation. API is checking whether their dev-targeted fix (`cc1a621`, branch
-`api/finding-062-policy-doc-and-test-dev`) can be adapted directly onto current `main` as a standalone
-hotfix PR rather than waiting for the full dev→main merge (plausible — SDK found wheel-api was "almost
-untouched" by the crate restructure when scoping task 11). Ship whichever lands first: the hotfix or the
-reconciliation.
+task 14's full reconciliation. API's half (policy.rs comment + proxy regression test, `08a2bce` on
+`api/finding-062-hotfix-main`) ports onto main cleanly — but API correctly flagged that this only proves the
+proxy forwards the right information, not that anything is actually enforced. The real enforcement
+(`may_read_bodies`/`mask_message_for_tier`/403-on-`stream=transcript`) lives in wheel-engine, which took the
+brunt of the ACP pivot's diff (`agent_routes.rs` 760 lines changed, `actor.rs` 132, `events_route.rs` 283
+between the fork point and now — likely dominated by the pivot, not 062's own logic, but needs SDK's read to
+know for sure). API is getting SDK a real port estimate on that piece specifically. **Do not merge API's half
+alone** — hold it ready to land alongside SDK's engine-side port, not ahead of it; adversary is holding review
+until both halves are ready together.
 
-**Likely owner:** API (owns membership/tiers per the ownership table), adversary for the finding file itself.
+**Likely owner:** API (owns membership/tiers per the ownership table) for the proxy half, SDK for the
+engine-side port, adversary for final review and the finding file itself.
 
 ## 11. Rebase `sdk/external-auth` onto the post-ACP crate graph, close issue #132
 
