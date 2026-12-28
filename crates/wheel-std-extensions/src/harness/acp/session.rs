@@ -218,10 +218,9 @@ impl AcpSession {
                         // Both go on a load too: codex-acp 2.18.0 drops the
                         // stored system prompt when a load switches the model
                         // without repeating it.
-                        let mut request =
-                            LoadSessionRequest::new(id.to_string(), cwd.clone())
-                                .mcp_servers(mcp_servers.clone())
-                                .config_options(config_options);
+                        let mut request = LoadSessionRequest::new(id.to_string(), cwd.clone())
+                            .mcp_servers(mcp_servers.clone())
+                            .config_options(config_options);
                         if let Some(prompt) = system_prompt {
                             request = request.system_prompt(prompt);
                         }

@@ -488,7 +488,10 @@ for line in sys.stdin:
 
     fn assert_carries_prompt_and_model(params: &serde_json::Value) {
         assert_eq!(params["systemPrompt"]["mode"], "append");
-        assert_eq!(params["systemPrompt"]["content"][0]["text"], "board preamble");
+        assert_eq!(
+            params["systemPrompt"]["content"][0]["text"],
+            "board preamble"
+        );
         assert_eq!(params["configOptions"][0]["configId"], "model");
         assert_eq!(params["configOptions"][0]["value"], "chosen-model");
     }
