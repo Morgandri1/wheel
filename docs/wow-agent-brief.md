@@ -408,11 +408,14 @@ a strict subset. One real conflict (client_ip.rs crate location) plus one thing 
 predict: a TrustedProxies collapse that was incidentally bundled inside one of the excluded commits
 (`b88612b`) — extracted into its own clearly-labeled commit rather than silently dropped or misattributed.
 `cargo test -p wheel-api -p wheel-board -p wheel-engine` + clippy + fmt all clean. `AuthMode::External`
-landed as a clean third enum variant, no surprises. Queued for a mutation-test re-run
-(`qa/tools/mutation_external_auth.py`, not wired into `make check`) before merge given this is
-security-sensitive code that moved crate location even though its logic didn't. Routed to adversary next
-(after the finding-062 hotfix) — they've already read the underlying auth logic once, so this is a
-verification-of-the-rebase pass, not a cold design review.
+landed as a clean third enum variant, no surprises. Routed to adversary next (after the finding-062 hotfix)
+— they've already read the underlying auth logic once, so this is a verification-of-the-rebase pass, not a
+cold design review.
+
+**Mutation re-run result (2026-12-28):** 13/14 mutants died. The 1 patch-miss (proxy-trusted-wildcard) is a
+stale mutation-script file path, not a real gap — SDK confirmed the real check moved to
+`wheel-board/src/client_ip.rs` during the rebase's client_ip collapse, still covered, control test passes.
+Flagged for QA to update the mutant's anchor path, not edited directly by SDK.
 
 **Independently confirmed, not a redo (2026-12-28):** SDK diffed PR #136 (`212ec18` on `dev`) against
 `origin/sdk/external-auth`'s tip — byte-identical, confirming `dev`'s current `external.rs`/`config.rs`/
