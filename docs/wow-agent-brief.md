@@ -7,6 +7,13 @@ here is started until the board is broadened; this is a staged backlog, PM-curat
 Working rules still apply (`docs/WHEEL-ON-WHEEL.md`): work in `$WHEEL_WORKSPACE`, one branch per task, PR with CI
 green, PM merges, every implementation passes adversarial review + QA at ≥90% coverage.
 
+**Branch workflow update (2026-12-28, per the operator, see task 14):** `main` is production/deployed.
+`dev` is where the team's reviewed work actually lands going forward — PM fast-forwards `dev` to match
+`main` once PR #174 (the dev/main reconciliation) merges, closing today's divergence for good. From then on:
+develop against `dev`, PM still merges reviewed branches there, but promoting `dev` → `main` goes through a
+PR to the operator, who merges it themselves — this is the standing flow for anything that would otherwise
+hit the harness's auto-mode push-to-main block, not a one-off workaround.
+
 ## 1. Portals — inter-workflow communication — **RETIRED, folded into task 9 (2026-12-28)**
 
 **Operator's 2026-12-28 instruction:** fold this pre-gap feature proposal into task 9 as a component
@@ -687,6 +694,14 @@ commit to a named branch (`pm/dev-main-reconciliation`) instead of main, opened
 sidesteps PM's blocked push path entirely. This may become the default flow for large/production-affecting
 merges going forward rather than an ad-hoc workaround each time; PM asked the operator whether to set that
 up as policy.
+
+**Operator's answer, new standing workflow (2026-12-28):** "once 174 merges, yes, fast forward dev -> main
+so that you and your team can work on dev, and submit PRs to me to merge into main." Once PR #174 merges,
+PM fast-forwards `origin/dev` to match `origin/main` (closing the divergence for real, not just reconciling
+the content once). **Going forward: the team develops on `dev`, not `main` directly; PRs go to the operator,
+who merges into `main` themselves** — this is now the standing flow for anything that would otherwise hit
+the auto-mode push-to-main block, not a one-off workaround. `main` stays production/deployed; `dev` is where
+in-progress work lives until a PR promotes it.
 
 **Infra note (2026-12-28):** GITHUB_TOKEN was genuinely dead this whole session; fixed by PM authenticating
 `gh` via its own device-flow OAuth (bypasses the dead env var for PM's session specifically). Operator then
