@@ -569,6 +569,28 @@ export interface ExtensionConfig {
   version: number;
 }
 
+export type Apply = "restart" | "live";
+
+export type Flag = never;
+
+export type Scope = "host" | "project";
+
+export type Stage = "off" | "beta" | "on";
+
+/**
+ * A flag as reported to clients.
+ */
+
+export interface FlagState {
+  apply: Apply;
+  enabled: boolean;
+  introduced_in: string;
+  name: Flag;
+  scope: Scope;
+  stage: Stage;
+  summary: string;
+}
+
 /**
  * Which sandbox implementation the host is running.
  *
