@@ -12,6 +12,15 @@
 //! [`Extensions`] registry inverts that: an implementation is *registered*, and
 //! a caller looks one up by name (or takes the default) through a trait object.
 //!
+//! ## Adding an extension
+//!
+//! An extension is a crate compiled into the binary. It exports a
+//! [`Registration`] function, which the host runs through
+//! [`Extensions::install`] under the extension's name, and the host then calls
+//! [`Extensions::freeze`] before it serves. A name can be taken only once: a
+//! second registration is an error naming both registrants, and it stays on the
+//! registry, so ignoring the returned error cannot make startup succeed.
+//!
 //! ## Compile-time, not `dlopen`
 //!
 //! Registrations happen in code at boot (`Extensions::builder().agent(...)`)
@@ -22,6 +31,7 @@
 //! consumed.
 
 use std::collections::BTreeMap;
+use std::ops::Deref;
 use std::sync::Arc;
 
 use crate::{
@@ -30,6 +40,42 @@ use crate::{
     program::Program,
     socket::{SocketDialer, SocketListener},
 };
+
+/// How an extension plugs itself in.
+pub type Registration = fn(&mut Extensions) -> Result<(), RegistryError>;
+
+/// The registrant of what [`Extensions::new`] puts there.
+const BUILT_IN: &str = "wheel-core";
+
+/// The registrant of anything registered outside [`Extensions::install`].
+const DIRECT: &str = "a direct registration";
+
+/// Why a registry cannot be served. Each message is one line, fit for a
+/// startup failure.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RegistryError {
+    #[error("{kind} {name:?} is registered by both {first} and {second}")]
+    Duplicate {
+        kind: &'static str,
+        name: String,
+        first: String,
+        second: String,
+    },
+    /// An extension's own reason for not registering.
+    #[error("{registrant} failed to register: {reason}")]
+    Failed { registrant: String, reason: String },
+}
+
+impl RegistryError {
+    /// For a [`Registration`] that cannot go ahead. [`Extensions::install`]
+    /// fills in who it was.
+    pub fn failed(reason: impl Into<String>) -> Self {
+        RegistryError::Failed {
+            registrant: DIRECT.to_string(),
+            reason: reason.into(),
+        }
+    }
+}
 
 /// Every extension the engine knows about.
 ///
@@ -46,6 +92,12 @@ pub struct Extensions {
     default_agent: Option<String>,
     /// The same for programs.
     default_program: Option<String>,
+    /// Who registered each `(kind, name)`.
+    owners: BTreeMap<(&'static str, String), String>,
+    /// Whose registrations are being made now; `None` outside `install`.
+    registrant: Option<String>,
+    /// The first thing that went wrong. [`Extensions::freeze`] returns it.
+    failure: Option<RegistryError>,
 }
 
 impl Extensions {
@@ -55,6 +107,8 @@ impl Extensions {
     /// without them is a build that never mentions them.
     pub fn new() -> Self {
         let mut ex = Self::default();
+        let key = ("codec", "vec".to_string());
+        ex.owners.insert(key, BUILT_IN.to_string());
         ex.codecs
             .insert("vec".into(), Arc::new(VecCodec) as Arc<dyn PacketCodec>);
         ex
@@ -66,56 +120,141 @@ impl Extensions {
 
     // --- registration ------------------------------------------------------
 
-    /// Register an agent under `name`. First registration of a name wins, so a
-    /// deployment's own implementation is not silently overwritten by a bundled
-    /// one registered later; the builder's call order controls this.
-    pub fn register_agent(&mut self, name: impl Into<String>, agent: Arc<dyn Agent>) -> &mut Self {
+    /// Run an extension's registration under its name, which is what a clash
+    /// reports. Fails on the extension's own error, and also on a clash it met
+    /// and ignored.
+    pub fn install(
+        &mut self,
+        registrant: impl Into<String>,
+        register: Registration,
+    ) -> Result<(), RegistryError> {
+        let registrant = registrant.into();
+        let outer = self.registrant.replace(registrant.clone());
+        let result = register(self);
+        self.registrant = outer;
+        if let Err(mut error) = result {
+            if let RegistryError::Failed {
+                registrant: who, ..
+            } = &mut error
+            {
+                *who = registrant;
+            }
+            self.failure.get_or_insert(error);
+        }
+        match &self.failure {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
+    /// Take `name` for this kind, or say who already has it.
+    fn claim(&mut self, kind: &'static str, name: &str) -> Result<(), RegistryError> {
+        let registrant = self.registrant.as_deref().unwrap_or(DIRECT).to_string();
+        let key = (kind, name.to_string());
+        if let Some(first) = self.owners.get(&key) {
+            let error = RegistryError::Duplicate {
+                kind,
+                name: name.to_string(),
+                first: first.clone(),
+                second: registrant,
+            };
+            self.failure.get_or_insert(error.clone());
+            return Err(error);
+        }
+        self.owners.insert(key, registrant);
+        Ok(())
+    }
+
+    /// Register an agent source under `name`. The first agent registered is the
+    /// default. A name already taken is an error and changes nothing, as it is
+    /// for every other kind.
+    pub fn register_agent(
+        &mut self,
+        name: impl Into<String>,
+        agent: Arc<dyn Agent>,
+    ) -> Result<&mut Self, RegistryError> {
         let name = name.into();
+        self.claim("agent", &name)?;
         if self.default_agent.is_none() {
             self.default_agent = Some(name.clone());
         }
-        self.agents.entry(name).or_insert(agent);
-        self
+        self.agents.insert(name, agent);
+        Ok(self)
     }
 
     pub fn register_program(
         &mut self,
         name: impl Into<String>,
         program: Arc<dyn Program>,
-    ) -> &mut Self {
+    ) -> Result<&mut Self, RegistryError> {
         let name = name.into();
+        self.claim("program", &name)?;
         if self.default_program.is_none() {
             self.default_program = Some(name.clone());
         }
-        self.programs.entry(name).or_insert(program);
-        self
+        self.programs.insert(name, program);
+        Ok(self)
     }
 
     pub fn register_codec(
         &mut self,
         name: impl Into<String>,
         codec: Arc<dyn PacketCodec>,
-    ) -> &mut Self {
-        self.codecs.entry(name.into()).or_insert(codec);
-        self
+    ) -> Result<&mut Self, RegistryError> {
+        let name = name.into();
+        self.claim("codec", &name)?;
+        self.codecs.insert(name, codec);
+        Ok(self)
     }
 
     pub fn register_listener(
         &mut self,
         name: impl Into<String>,
         listener: Arc<dyn SocketListener>,
-    ) -> &mut Self {
-        self.listeners.entry(name.into()).or_insert(listener);
-        self
+    ) -> Result<&mut Self, RegistryError> {
+        let name = name.into();
+        self.claim("listener", &name)?;
+        self.listeners.insert(name, listener);
+        Ok(self)
     }
 
     pub fn register_dialer(
         &mut self,
         name: impl Into<String>,
         dialer: Arc<dyn SocketDialer>,
-    ) -> &mut Self {
-        self.dialers.entry(name.into()).or_insert(dialer);
-        self
+    ) -> Result<&mut Self, RegistryError> {
+        let name = name.into();
+        self.claim("dialer", &name)?;
+        self.dialers.insert(name, dialer);
+        Ok(self)
+    }
+
+    /// Close the registry for serving. Fails if any registration did.
+    ///
+    /// The result has every lookup and no way to register:
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use wheel_core::{packet::VecCodec, Extensions};
+    ///
+    /// let mut open = Extensions::new();
+    /// open.register_codec("mine", Arc::new(VecCodec)).unwrap();
+    /// let frozen = open.freeze().unwrap();
+    /// assert!(frozen.codec("mine").is_some());
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use std::sync::Arc;
+    /// use wheel_core::{packet::VecCodec, Extensions};
+    ///
+    /// let mut frozen = Extensions::new().freeze().unwrap();
+    /// frozen.register_codec("mine", Arc::new(VecCodec)).unwrap();
+    /// ```
+    pub fn freeze(self) -> Result<FrozenExtensions, RegistryError> {
+        match self.failure {
+            Some(error) => Err(error),
+            None => Ok(FrozenExtensions(Arc::new(self))),
+        }
     }
 
     // --- lookup ------------------------------------------------------------
@@ -205,34 +344,49 @@ impl std::fmt::Debug for Extensions {
     }
 }
 
-/// Fluent registration, so boot reads as a list of what a build carries.
+/// A registry that is being served: every lookup of [`Extensions`], and no
+/// registration. Cloning shares it.
+#[derive(Clone, Debug)]
+pub struct FrozenExtensions(Arc<Extensions>);
+
+impl Deref for FrozenExtensions {
+    type Target = Extensions;
+
+    fn deref(&self) -> &Extensions {
+        &self.0
+    }
+}
+
+/// Fluent registration, so boot reads as a list of what a build carries. A
+/// clash is kept for [`Extensions::freeze`] to report.
 pub struct ExtensionsBuilder {
     ext: Extensions,
 }
 
 impl ExtensionsBuilder {
     pub fn agent(mut self, name: impl Into<String>, agent: Arc<dyn Agent>) -> Self {
-        self.ext.register_agent(name, agent);
+        // Recorded in `failure`; `freeze` returns it.
+        let _ = self.ext.register_agent(name, agent);
         self
     }
 
     pub fn program(mut self, name: impl Into<String>, program: Arc<dyn Program>) -> Self {
-        self.ext.register_program(name, program);
+        let _ = self.ext.register_program(name, program);
         self
     }
 
     pub fn codec(mut self, name: impl Into<String>, codec: Arc<dyn PacketCodec>) -> Self {
-        self.ext.register_codec(name, codec);
+        let _ = self.ext.register_codec(name, codec);
         self
     }
 
     pub fn listener(mut self, name: impl Into<String>, listener: Arc<dyn SocketListener>) -> Self {
-        self.ext.register_listener(name, listener);
+        let _ = self.ext.register_listener(name, listener);
         self
     }
 
     pub fn dialer(mut self, name: impl Into<String>, dialer: Arc<dyn SocketDialer>) -> Self {
-        self.ext.register_dialer(name, dialer);
+        let _ = self.ext.register_dialer(name, dialer);
         self
     }
 
@@ -322,15 +476,24 @@ mod tests {
         );
     }
 
-    /// First registration of a name wins, so a bundled default cannot clobber a
-    /// deployment's own implementation registered under the same name.
+    /// A second registration never replaces the first, and a builder, which
+    /// has no way to return it, keeps it for `freeze`.
     #[test]
-    fn registering_the_same_name_twice_keeps_the_first() {
+    fn a_builder_clash_keeps_the_first_and_refuses_to_freeze() {
         let ex = Extensions::builder()
             .agent("a", mock("first"))
             .agent("a", mock("second"))
             .build();
         assert_eq!(ex.agent("a").unwrap().source().kind, "first");
+        assert_eq!(
+            ex.freeze().unwrap_err(),
+            RegistryError::Duplicate {
+                kind: "agent",
+                name: "a".into(),
+                first: DIRECT.into(),
+                second: DIRECT.into(),
+            }
+        );
     }
 
     #[test]
@@ -474,16 +637,15 @@ mod tests {
 
     #[test]
     fn a_custom_codec_can_replace_the_identity_one_under_its_own_name() {
-        use crate::packet::JsonCodec;
         let ex = Extensions::builder()
-            .codec("json", Arc::new(JsonCodec))
+            .codec("custom", Arc::new(VecCodec))
             .build();
-        assert!(ex.codec("json").is_some());
+        assert!(ex.codec("custom").is_some());
         assert!(
             ex.codec("vec").is_some(),
             "the identity codec is always present"
         );
-        assert!(ex.codec_names().contains(&"json".to_string()));
+        assert!(ex.codec_names().contains(&"custom".to_string()));
     }
 
     /// A listener is registered and looked up by name, and its address is
@@ -575,11 +737,10 @@ mod tests {
         );
     }
 
-    /// A deployment registers a listener under a name it already uses. First
-    /// registration wins, so a deployment's own implementation is not
-    /// silently replaced — the same rule the other registrations follow.
+    /// A listener name is taken once, like every other: the second is refused
+    /// and the first stays.
     #[test]
-    fn the_first_registration_of_a_name_wins() {
+    fn a_second_listener_of_a_name_is_refused() {
         struct MockListener;
         impl crate::socket::SocketListener for MockListener {
             fn kind(&self) -> &str {
@@ -602,8 +763,16 @@ mod tests {
         }
 
         let mut ex = Extensions::new();
-        ex.register_listener("mock", Arc::new(MockListener));
-        ex.register_listener("mock", Arc::new(MockListener));
+        ex.register_listener("mock", Arc::new(MockListener))
+            .unwrap();
+        let again = ex.register_listener("mock", Arc::new(MockListener));
+        assert!(matches!(
+            again,
+            Err(RegistryError::Duplicate {
+                kind: "listener",
+                ..
+            })
+        ));
         assert_eq!(ex.listener("mock").unwrap().kind(), "first");
     }
 
@@ -650,5 +819,169 @@ mod tests {
         let ex = Extensions::new();
         assert!(ex.agent_for_source_kind("openai").is_none());
         assert!(ex.default_agent().is_none());
+    }
+
+    fn two_codecs(ex: &mut Extensions) -> Result<(), RegistryError> {
+        ex.register_codec("mine", Arc::new(VecCodec))?;
+        ex.register_codec("yours", Arc::new(VecCodec))?;
+        Ok(())
+    }
+
+    fn takes_mine(ex: &mut Extensions) -> Result<(), RegistryError> {
+        ex.register_codec("mine", Arc::new(VecCodec))?;
+        Ok(())
+    }
+
+    /// An extension that drops the error it was given.
+    fn ignores_its_clash(ex: &mut Extensions) -> Result<(), RegistryError> {
+        let _ = ex.register_codec("mine", Arc::new(VecCodec));
+        Ok(())
+    }
+
+    fn gives_up(_: &mut Extensions) -> Result<(), RegistryError> {
+        Err(RegistryError::failed("no runtime found"))
+    }
+
+    fn clash(first: &str, second: &str) -> RegistryError {
+        RegistryError::Duplicate {
+            kind: "codec",
+            name: "mine".into(),
+            first: first.into(),
+            second: second.into(),
+        }
+    }
+
+    #[test]
+    fn a_clash_between_extensions_names_both() {
+        let mut ex = Extensions::new();
+        ex.install("alpha", two_codecs).unwrap();
+        let error = ex.install("beta", takes_mine).unwrap_err();
+        assert_eq!(error, clash("alpha", "beta"));
+        assert_eq!(
+            error.to_string(),
+            "codec \"mine\" is registered by both alpha and beta"
+        );
+        assert_eq!(ex.freeze().unwrap_err(), clash("alpha", "beta"));
+    }
+
+    #[test]
+    fn a_built_in_name_cannot_be_taken() {
+        let mut ex = Extensions::new();
+        let error = ex
+            .register_codec("vec", Arc::new(VecCodec))
+            .err()
+            .expect("taken");
+        assert_eq!(
+            error.to_string(),
+            "codec \"vec\" is registered by both wheel-core and a direct registration"
+        );
+    }
+
+    #[test]
+    fn ignoring_a_clash_does_not_get_past_install_or_freeze() {
+        let mut ex = Extensions::new();
+        ex.install("alpha", takes_mine).unwrap();
+        assert_eq!(
+            ex.install("beta", ignores_its_clash).unwrap_err(),
+            clash("alpha", "beta")
+        );
+        assert!(ex.freeze().is_err());
+    }
+
+    #[test]
+    fn a_failed_registration_names_the_extension_and_stays_failed() {
+        let mut ex = Extensions::new();
+        let error = ex.install("acme", gives_up).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "acme failed to register: no runtime found"
+        );
+        // A later, sound extension does not clear it.
+        assert_eq!(ex.install("alpha", takes_mine).unwrap_err(), error);
+        assert_eq!(ex.freeze().unwrap_err(), error);
+    }
+
+    /// Every kind refuses a second registration of a name, and the same name
+    /// in another kind is a different thing.
+    #[test]
+    fn every_kind_refuses_a_duplicate_name_of_its_own() {
+        let mut ex = Extensions::new();
+        let program = || {
+            Arc::new(MockProgram {
+                language: "python".into(),
+            })
+        };
+        ex.register_agent("x", mock("openai")).unwrap();
+        ex.register_program("x", program()).unwrap();
+        ex.register_codec("x", Arc::new(VecCodec)).unwrap();
+        ex.register_listener("x", Arc::new(StubSocket)).unwrap();
+        ex.register_dialer("x", Arc::new(StubSocket)).unwrap();
+
+        let kind_of = |result: Result<&mut Extensions, RegistryError>| match result {
+            Err(RegistryError::Duplicate { kind, .. }) => kind,
+            other => panic!("expected a duplicate, got {:?}", other.map(|_| ())),
+        };
+        assert_eq!(kind_of(ex.register_agent("x", mock("openai"))), "agent");
+        assert_eq!(kind_of(ex.register_program("x", program())), "program");
+        assert_eq!(kind_of(ex.register_codec("x", Arc::new(VecCodec))), "codec");
+        assert_eq!(
+            kind_of(ex.register_listener("x", Arc::new(StubSocket))),
+            "listener"
+        );
+        assert_eq!(
+            kind_of(ex.register_dialer("x", Arc::new(StubSocket))),
+            "dialer"
+        );
+    }
+
+    #[test]
+    fn a_frozen_registry_is_shared_and_still_answers() {
+        let mut ex = Extensions::new();
+        ex.install("alpha", two_codecs).unwrap();
+        let frozen = ex.freeze().unwrap();
+        let clone = frozen.clone();
+        assert_eq!(clone.codec_names(), ["mine", "vec", "yours"]);
+        assert!(Arc::ptr_eq(&frozen.0, &clone.0));
+        assert!(format!("{frozen:?}").contains("yours"));
+    }
+
+    /// A listener and dialer that do nothing, for the tests of names.
+    struct StubSocket;
+
+    impl crate::socket::SocketListener for StubSocket {
+        fn kind(&self) -> &str {
+            "stub"
+        }
+        fn local_addr(&self) -> crate::Address {
+            crate::Address::new("stub", "0")
+        }
+        fn accept(
+            &mut self,
+        ) -> BoxFuture<'_, Result<Option<Box<dyn crate::socket::Socket>>, crate::socket::SocketError>>
+        {
+            Box::pin(async { Ok(None) })
+        }
+        fn close(&mut self) -> BoxFuture<'_, Result<(), crate::socket::SocketError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    impl crate::socket::SocketDialer for StubSocket {
+        fn kind(&self) -> &str {
+            "stub"
+        }
+        fn dial<'a>(
+            &'a self,
+            to: &'a crate::Address,
+        ) -> BoxFuture<'a, Result<Box<dyn crate::socket::Socket>, crate::socket::SocketError>>
+        {
+            Box::pin(async move {
+                Err(crate::socket::SocketError::Unreachable {
+                    kind: "stub".into(),
+                    address: to.clone(),
+                    reason: "a stub".into(),
+                })
+            })
+        }
     }
 }

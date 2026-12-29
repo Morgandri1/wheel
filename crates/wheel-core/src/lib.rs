@@ -65,7 +65,7 @@ pub use agent::{
 pub use digest::{sha256, sha256_hex};
 pub use packet::{Address, AddressKind, CodecError, EncodedPacket, Packet, PacketCodec};
 pub use program::{Program, ProgramError, ProgramInput, ProgramOutcome, ProgramSource};
-pub use registry::Extensions;
+pub use registry::{Extensions, FrozenExtensions, Registration, RegistryError};
 pub use socket::{Socket, SocketDialer, SocketError, SocketKind, SocketListener};
 pub use timestamp::Timestamp;
 
