@@ -951,8 +951,10 @@ impl Lane {
         if let Some((flags, dropped)) =
             updater.flags_after_rollback(&current_flags(), HostFlags::readable_part)
         {
+            for name in &dropped {
+                tracing::warn!("ignoring {name:?} in {ENV_FLAGS}: this build does not have it");
+            }
             tracing::error!(
-                ?dropped,
                 using = %flags,
                 "this build cannot read all of {ENV_FLAGS}, which was set for the build it replaced"
             );
