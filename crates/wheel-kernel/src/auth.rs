@@ -291,10 +291,21 @@ pub struct Identity {
 ///
 /// Kept as the CLI's own map rather than a struct of the fields we know, so a
 /// field the CLI adds is carried rather than silently dropped on a round trip.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct OauthSession {
     oauth: serde_json::Map<String, serde_json::Value>,
     account: Identity,
+}
+
+/// Field names only: the map holds both tokens.
+impl std::fmt::Debug for OauthSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OauthSession")
+            .field("fields", &self.oauth.keys().collect::<Vec<_>>())
+            .field("expires_at", &self.expires_at())
+            .field("account", &self.account)
+            .finish()
+    }
 }
 
 impl OauthSession {

@@ -76,12 +76,26 @@ fn name_schema<F: FlagKey>(all: &[F]) -> Schema {
 }
 
 flag_enum! {
-    /// The flags this build carries. Empty until a change needs one.
-    pub enum Flag {}
+    /// The flags this build carries.
+    pub enum Flag {
+        /// Harness auth goes through an engine proxy that holds the credential
+        /// (task 31 M2).
+        ProviderProxy => "provider_proxy",
+    }
 }
 
 /// Every live flag.
-pub const REGISTRY: &[FlagDef] = &[];
+pub const REGISTRY: &[FlagDef] = &[FlagDef {
+    flag: Flag::ProviderProxy,
+    introduced_in: Version::new(0, 1, 0),
+    stage: Stage::Off,
+    default_on_in: None,
+    owner: "sdk-runtime",
+    scope: Scope::Host,
+    apply: Apply::Restart,
+    gates_features: &[],
+    summary: "Agents reach their AI provider through the engine, which holds the credential",
+}];
 
 /// Names of removed flags, kept for at least one major version so that an old
 /// `WHEEL_FLAGS` still starts.
@@ -724,6 +738,10 @@ mod tests {
         }
     }
 
+    flag_enum! {
+        enum Nothing {}
+    }
+
     #[test]
     fn the_schema_lists_the_names_and_is_never_when_there_are_none() {
         let schema = |s: Schema| serde_json::to_value(s).unwrap();
@@ -735,7 +753,7 @@ mod tests {
             })
         );
         assert_eq!(
-            schema(name_schema::<Flag>(Flag::ALL)),
+            schema(name_schema(Nothing::ALL)),
             serde_json::json!({ "not": {}, "tsType": "never" })
         );
         assert_eq!(Fixture::schema_name(), "Fixture");
@@ -839,7 +857,6 @@ mod tests {
         assert_eq!(got.warnings.len(), 1);
         assert_eq!(decode_resolved(none, "").unwrap(), got.flags);
         assert!(decode_resolved(none, "+gone_flag").is_err());
-        assert_eq!(with_flags(&[]), got.flags);
         assert!(got.flags.states(none).is_empty());
     }
 

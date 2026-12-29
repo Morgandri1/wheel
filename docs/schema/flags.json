@@ -55,8 +55,10 @@
       ]
     },
     "Flag": {
-      "not": {},
-      "tsType": "never"
+      "type": "string",
+      "enum": [
+        "provider_proxy"
+      ]
     },
     "Scope": {
       "oneOf": [

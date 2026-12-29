@@ -75,6 +75,35 @@ impl VaultKey {
             cipher: Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&bytes)),
         })
     }
+
+    /// Encrypt `value`, bound to `aad`: `(ciphertext, nonce)`.
+    pub(crate) fn seal(&self, aad: &str, value: &str) -> Result<(Vec<u8>, Vec<u8>)> {
+        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+        let payload = Payload {
+            msg: value.as_bytes(),
+            aad: aad.as_bytes(),
+        };
+        let ciphertext = self
+            .cipher
+            .encrypt(&nonce, payload)
+            .map_err(|_| anyhow::anyhow!("could not encrypt the value"))?;
+        Ok((ciphertext, nonce.to_vec()))
+    }
+
+    pub(crate) fn open(&self, aad: &str, ciphertext: &[u8], nonce: &[u8]) -> Result<String> {
+        anyhow::ensure!(nonce.len() == 12, "a stored nonce is the wrong length");
+        let payload = Payload {
+            msg: ciphertext,
+            aad: aad.as_bytes(),
+        };
+        let plain = self
+            .cipher
+            .decrypt(Nonce::from_slice(nonce), payload)
+            .map_err(|_| {
+                anyhow::anyhow!("could not decrypt: wrong key, or the value was tampered with")
+            })?;
+        String::from_utf8(plain).context("a stored secret was not valid utf-8")
+    }
 }
 
 /// Associated data binding a ciphertext to the exact row it belongs in, so a
@@ -295,7 +324,7 @@ pub fn agents_reading(conn: &Connection, vault: Uuid) -> Result<Vec<Uuid>> {
 /// Vaults an agent may read, by (id, name), ordered by name so the ambiguity
 /// an operator is shown is the same one every time rather than depending on
 /// wire insertion order.
-fn wired_vaults(conn: &Connection, agent: Uuid) -> Result<Vec<(Uuid, String)>> {
+pub(crate) fn wired_vaults(conn: &Connection, agent: Uuid) -> Result<Vec<(Uuid, String)>> {
     let Some(node) = board::get(conn, agent)? else {
         return Ok(Vec::new());
     };
@@ -491,7 +520,7 @@ pub fn env_for_agent(
 /// session JSON, refresh token included) instead of the access token under
 /// `CLAUDE_CODE_OAUTH_TOKEN`, which every vault-authenticated spawn on that
 /// path silently failed to log in with (QA, tracing the refresh.rs hangs).
-fn env_pair(key: &str, value: String) -> Result<(String, String)> {
+pub(crate) fn env_pair(key: &str, value: String) -> Result<(String, String)> {
     if key == wheel_board::CLAUDE_OAUTH_SESSION {
         // The access token only. The refresh token stays with the engine: a
         // child that held it would be a second refresher racing the first

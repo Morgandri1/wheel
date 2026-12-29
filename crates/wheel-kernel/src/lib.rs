@@ -21,6 +21,7 @@
 //! | [`tools`] | imported HTTP tool specs and their agent view |
 //! | [`mcp`] | the MCP stdio server's request handling |
 //! | [`spawn`] | the one way a child process is started (F015) |
+//! | [`provider`] | the credentials the engine uses on an agent's behalf |
 //! | [`principal`] | the one validator for a Wheel principal string |
 //! | [`peercred`] | the unix-socket peer-credential guard |
 //!
@@ -39,6 +40,7 @@ pub mod mcp;
 pub mod oauth;
 pub mod peercred;
 pub mod principal;
+pub mod provider;
 pub mod spawn;
 pub mod tools;
 pub mod update;

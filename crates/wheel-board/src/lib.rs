@@ -42,7 +42,7 @@ pub mod wire;
 /// The two canonical scalars live in `wheel-core` now — the lowest crate owns
 /// what every layer must agree on byte-for-byte. Re-exported so a caller that
 /// already depends on `wheel-board` does not also have to name `wheel-core`.
-pub use wheel_core::{sha256, sha256_hex, Timestamp};
+pub use wheel_core::{sha256, sha256_hex, SecretValue, Timestamp};
 
 pub use engine::EngineInfo;
 pub use event::{Event, LogLine, LogStream, WireDenial, LAGGED_HINT};

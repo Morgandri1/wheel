@@ -104,6 +104,16 @@ CREATE TABLE IF NOT EXISTS vault_values (
     PRIMARY KEY (node_id, key)
 ) STRICT;
 
+-- A node's own provider login, held by the engine so the node's files never do.
+CREATE TABLE IF NOT EXISTS native_logins (
+    node_id    TEXT PRIMARY KEY NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    kind       TEXT NOT NULL,            -- api_key | oauth_token | session
+    ciphertext BLOB NOT NULL,
+    nonce      BLOB NOT NULL,
+    expires_at TEXT,
+    updated_at TEXT NOT NULL
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS chest_index (
     node_id     TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
     key         TEXT NOT NULL,
