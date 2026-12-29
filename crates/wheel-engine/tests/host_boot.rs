@@ -132,6 +132,32 @@ fn boot_closes_a_database_an_earlier_host_left_readable() {
 }
 
 #[cfg(unix)]
+#[test]
+fn boot_stops_tenants_listing_the_directories_their_own_sit_in() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("wheel-host-boot-{}", uuid::Uuid::new_v4()));
+    let data = root.join("data");
+    let run = root.join("run");
+    let shared = [data.clone(), data.join("projects"), run.clone()];
+    let mut config = cfg(Backend::Process, data.to_str().unwrap());
+    config.run_dir = run.to_str().unwrap().into();
+
+    // First boot, then a boot over directories an earlier host left listable.
+    for left_open in [false, true] {
+        if left_open {
+            for dir in &shared {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        wheel_engine::host::build_state(config.clone()).expect("state assembles");
+        for dir in &shared {
+            assert_eq!(mode_of(dir), 0o711, "{}", dir.display());
+        }
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn a_first_boot_creates_the_database_closed() {
     // A umask that would leave new files readable, so it is the host that closes them.

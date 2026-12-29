@@ -137,22 +137,34 @@ pub fn build_sandbox(
     })
 }
 
-/// Make the data directory passable but not listable: each tenant's own tree is beneath it, so
-/// their processes must get through, and nothing else in it is theirs.
-fn prepare_data_dir(dir: &str) -> anyhow::Result<()> {
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {dir}"))?;
+/// Set the modes of the host's shared directories, existing ones included.
+///
+/// Each tenant's own tree is beneath them, so their processes must get through, and nothing else in
+/// them is theirs: listing `projects` or the run directory names every project on the host.
+fn prepare_dirs(cfg: &config::Config) -> anyhow::Result<()> {
+    make_passable_dir(cfg.data_dir.as_ref())?;
+    if cfg.backend == config::Backend::Process {
+        make_passable_dir(&std::path::Path::new(&cfg.data_dir).join("projects"))?;
+        make_passable_dir(cfg.run_dir.as_ref())?;
+    }
+    Ok(())
+}
+
+/// Create `dir` if need be, and leave it passable but not listable whatever the umask.
+fn make_passable_dir(dir: &std::path::Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o711))
-            .with_context(|| format!("restricting {dir}"))?;
+            .with_context(|| format!("restricting {}", dir.display()))?;
     }
     Ok(())
 }
 
 /// Assemble the running state: sandbox backend, durable store, and an http client for the proxy.
 pub fn build_state(cfg: config::Config) -> anyhow::Result<HostState> {
-    prepare_data_dir(&cfg.data_dir)?;
+    prepare_dirs(&cfg)?;
     let store = Arc::new(store::Store::open(&format!("{}/host.db", cfg.data_dir))?);
     let sandbox = build_sandbox(&cfg, store.clone())?;
     Ok(HostState {

@@ -192,8 +192,17 @@ impl ProcessSandbox {
 /// that can change ownership can hand its files to another uid.
 #[cfg(unix)]
 fn make_owned_dir(path: &std::path::Path, uid: u32, gid: u32, mode: u32) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::create_dir_all(path).with_context(|| format!("creating {}", path.display()))?;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    // Born with its mode, so it is never open in between; set again for a directory that exists.
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(mode)
+        .create(path)
+        .with_context(|| format!("creating {}", path.display()))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
         .with_context(|| format!("setting mode on {}", path.display()))?;
 
@@ -676,6 +685,26 @@ mod tests {
         let cfg = Config::for_tests(&dir.display().to_string());
         let store = Arc::new(Store::open(&dir.join("host.db").display().to_string()).unwrap());
         ProcessSandbox::new(cfg, store)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_directory_is_private_whether_it_is_new_or_was_left_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode_of = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        // SAFETY: neither call takes arguments or can fail.
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        let root = tempdir();
+
+        let fresh = root.join("projects").join("fresh");
+        make_owned_dir(&fresh, uid, gid, 0o700).unwrap();
+        assert_eq!(mode_of(&fresh), 0o700);
+
+        let left_open = root.join("projects").join("left-open");
+        std::fs::create_dir_all(&left_open).unwrap();
+        std::fs::set_permissions(&left_open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        make_owned_dir(&left_open, uid, gid, 0o700).unwrap();
+        assert_eq!(mode_of(&left_open), 0o700);
     }
 
     /// The bug this pins: the vault key reached the host and stopped there, so every vault write in
