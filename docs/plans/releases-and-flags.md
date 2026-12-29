@@ -303,6 +303,14 @@ turned off can be undone by an older "on" push, while the API reports success (Q
   - `n == g` with different contents: 409 `generation_conflict`, logged as an error, since it should be impossible;
   - `n < g`: 409 `stale_generation {"current": g}`, and change nothing.
 
+- **Reads (host bearer, as now).** The API needs the host's contents, not just its generations, so it can show both
+  values of a diverged layer and offer "keep the host's settings":
+  - `GET /host/v1/flags` → `{"generation": g, "settings": {…}, "env_locked": {…}, "projects": {"<project id>":
+    {"generation": g, "settings": {…}}, …}}`: the host-wide layer, the env lock, and every per-project flags layer
+    the host holds;
+  - `GET /host/v1/projects/:id/flags` → `{"generation": g, "settings": {…}}`, or 404 if no record exists.
+
+  A layer the host has never received reads as `generation: 0` with empty settings. The first real push is ≥ 1.
   A push without a generation is 400. There is no unversioned path. Generations are integers from 1 to 2^53 (safe
   in JSON). The host rejects anything outside that range with 400, so a buggy API cannot wedge a layer at i64::MAX.
   The API advances its counter with a checked add.
