@@ -147,7 +147,8 @@ async fn provision_creates_private_dirs_and_is_idempotent() {
     s.provision(&id, &secrets())
         .await
         .expect("provision is called on every PUT; must be a no-op");
-    assert!(s.scratch_dir(&id).is_dir(), "no scratch directory was made");
+    let uid = store.get(&id).await.unwrap().unwrap().uid_base.unwrap();
+    assert!(s.scratch_dir(uid).is_dir(), "no scratch directory was made");
 
     for dir in [s.project_dir(&id), s.tmp_dir(&id), s.run_dir(&id)] {
         assert!(dir.is_dir(), "{} was not created", dir.display());
@@ -169,8 +170,8 @@ async fn provision_secures_the_scratch_dirs_or_refuses() {
     let (s, store, _d, _r) = sandbox();
     let id = Uuid::new_v4();
     store.upsert(&id, "s", "v").await.unwrap();
-    let dir = s.scratch_dir(&id);
-    let parent = dir.parent().unwrap();
+    let any = s.scratch_dir(0);
+    let parent = any.parent().unwrap();
     let set_mode = |p: &std::path::Path, mode| {
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
     };
@@ -184,6 +185,7 @@ async fn provision_secures_the_scratch_dirs_or_refuses() {
     s.provision(&id, &secrets()).await.expect("provision");
 
     let uid = store.get(&id).await.unwrap().unwrap().uid_base.unwrap();
+    let dir = s.scratch_dir(uid);
     assert_eq!(owner_and_mode(parent), (0, 0o711));
     assert_eq!(owner_and_mode(&dir), (uid, 0o700));
 

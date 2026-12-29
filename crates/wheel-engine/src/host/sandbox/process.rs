@@ -150,6 +150,7 @@ impl ProcessSandbox {
         id: &Uuid,
         secrets: &Secrets,
         socket: &Path,
+        uid: u32,
     ) -> Vec<(&'static str, String)> {
         vec![
             ("WHEEL_ROLE", "engine".to_string()),
@@ -167,7 +168,7 @@ impl ProcessSandbox {
             ("WHEEL_LISTEN", format!("unix://{}", socket.display())),
             (
                 crate::supervisor::ENV_HOST_SCRATCH,
-                self.scratch_dir(id).display().to_string(),
+                self.scratch_dir(uid).display().to_string(),
             ),
             ("WHEEL_LOG", "json".to_string()),
             ("TMPDIR", self.tmp_dir(id).display().to_string()),
@@ -190,8 +191,9 @@ impl ProcessSandbox {
         self.project_dir(id).join("tmp")
     }
 
-    pub fn scratch_dir(&self, id: &Uuid) -> PathBuf {
-        PathBuf::from(&self.cfg.scratch_dir).join(id.to_string())
+    /// Named for the project's base uid, which is short and is never given to another project.
+    pub fn scratch_dir(&self, uid: u32) -> PathBuf {
+        PathBuf::from(&self.cfg.scratch_dir).join(uid.to_string())
     }
 
     pub fn run_dir(&self, id: &Uuid) -> PathBuf {
@@ -460,7 +462,7 @@ impl Sandbox for ProcessSandbox {
         {
             // SAFETY: geteuid takes no arguments and cannot fail.
             prepare_scratch_parent(self.cfg.scratch_dir.as_ref(), unsafe { libc::geteuid() })?;
-            prepare_scratch_dir(&self.scratch_dir(id), uid, gid)?;
+            prepare_scratch_dir(&self.scratch_dir(uid), uid, gid)?;
         }
         Ok(())
     }
@@ -487,7 +489,7 @@ impl Sandbox for ProcessSandbox {
         let limits = Rlimits::from(&self.cfg);
         let mut cmd = tokio::process::Command::new("wheel-engine");
         cmd.env_clear().kill_on_drop(false);
-        for (k, v) in self.engine_env(id, secrets, &socket) {
+        for (k, v) in self.engine_env(id, secrets, &socket, uid) {
             cmd.env(k, v);
         }
 
@@ -571,12 +573,14 @@ impl Sandbox for ProcessSandbox {
     async fn destroy(&self, id: &Uuid) -> Result<()> {
         self.stop(id).await?;
         // Does not follow symlinks, so a tenant cannot aim this at anything else.
-        let scratch = self.scratch_dir(id);
-        match std::fs::remove_dir_all(&scratch) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(e).with_context(|| format!("removing {}", scratch.display()))
+        if let Some(uid) = self.store.get(id).await?.and_then(|r| r.uid_base) {
+            let scratch = self.scratch_dir(uid);
+            match std::fs::remove_dir_all(&scratch) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(e).with_context(|| format!("removing {}", scratch.display()))
+                }
+                _ => {}
             }
-            _ => {}
         }
         // The uid allocation deliberately survives in the store: see `Store::allocate_uid`, a
         // recycled uid would inherit any file this project left behind.
@@ -889,16 +893,18 @@ mod tests {
             engine_secret: "engine-secret-at-least-16-chars".into(),
             vault_key: "dmF1bHQta2V5".into(),
         };
-        let env = sb.engine_env(&id, &secrets, std::path::Path::new("/run/x.sock"));
+        sb.store.upsert(&id, "s", "v").await.unwrap();
+        let uid = sb.uid_for(&id).await.unwrap();
+        let env = sb.engine_env(&id, &secrets, std::path::Path::new("/run/x.sock"), uid);
         let told = env
             .iter()
             .find(|(k, _)| *k == crate::supervisor::ENV_HOST_SCRATCH)
             .map(|(_, v)| v.clone());
-        assert_eq!(told, Some(sb.scratch_dir(&id).display().to_string()));
+        assert_eq!(told, Some(sb.scratch_dir(uid).display().to_string()));
 
-        std::fs::create_dir_all(sb.scratch_dir(&id).join("cargo-target")).unwrap();
+        std::fs::create_dir_all(sb.scratch_dir(uid).join("cargo-target")).unwrap();
         sb.destroy(&id).await.expect("destroy");
-        assert!(!sb.scratch_dir(&id).exists());
+        assert!(!sb.scratch_dir(uid).exists());
     }
 
     /// The bug this pins: the vault key reached the host and stopped there, so every vault write in
@@ -914,7 +920,12 @@ mod tests {
             vault_key: "dmF1bHQta2V5LTMyLWJ5dGVzLWV4YWN0bHkhIQ==".into(),
         };
         let env: HashMap<_, _> = sb
-            .engine_env(&id, &secrets, std::path::Path::new("/run/wheel/x.sock"))
+            .engine_env(
+                &id,
+                &secrets,
+                std::path::Path::new("/run/wheel/x.sock"),
+                20_000,
+            )
             .into_iter()
             .collect();
 
@@ -995,7 +1006,12 @@ mod tests {
         };
 
         let allowed_env: std::collections::HashMap<_, _> = sb
-            .engine_env(&allowed, &secrets, std::path::Path::new("/run/x.sock"))
+            .engine_env(
+                &allowed,
+                &secrets,
+                std::path::Path::new("/run/x.sock"),
+                20_000,
+            )
             .into_iter()
             .collect();
         assert_eq!(
@@ -1004,7 +1020,12 @@ mod tests {
         );
 
         let other_env: std::collections::HashMap<_, _> = sb
-            .engine_env(&other, &secrets, std::path::Path::new("/run/x.sock"))
+            .engine_env(
+                &other,
+                &secrets,
+                std::path::Path::new("/run/x.sock"),
+                20_000,
+            )
             .into_iter()
             .collect();
         assert_eq!(
