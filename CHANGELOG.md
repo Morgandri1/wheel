@@ -29,6 +29,9 @@ path, exploit or affected configuration. The release PR adds the detail when it 
 ### Security
 - Hardened how the host allocates and cleans per-project resources.
 
+### Removed
+- The unused OpenAI-compatible agent adapter (`adapters-http`), unused wheel-core features (`http`, `process`, `net`) and unused types (`AgentMessage`, `AddressKind`, `JsonCodec`).
+
 ## [0.1.0]
 
 Everything before release tagging began. There is no tag for 0.1.0; v0.2.0 is the first tag.
