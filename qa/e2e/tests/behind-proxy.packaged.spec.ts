@@ -9,7 +9,7 @@ import https from "node:https";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, request as playwrightRequest, type Page } from "@playwright/test";
 import { T } from "../testids";
 
 /**
@@ -420,6 +420,39 @@ for (const scheme of ["http", "https"] as const) {
       expect((await (await nav).allHeaders())["cookie"] ?? "", "the next navigation did not send the session cookie").toContain(cookieName);
       expect(new URL(back!.url()).pathname, "a fresh session was bounced away from /app").toBe("/app");
       expect(seen.filter((u) => new URL(u).origin !== proxy.origin), "the browser left the public origin").toEqual([]);
+    });
+
+    test("E2E-proxy-board-read: the proxied session authorises a board read, and no session reads nothing", async ({ page }) => {
+      // The badge and the URL prove a session is recognised; this proves it carries authority on
+      // the data plane, through the same /api/wheel path the board uses, and that the forwarded-
+      // header regime is neither an auth break (the owner reads nothing) nor a bypass (anyone does).
+      await page.goto(proxy.origin + "/sign-up", { waitUntil: "domcontentloaded" });
+      const email = `behind-proxy-board-${scheme}-${Date.now()}@example.test`;
+      await page.getByTestId(T.emailInput).fill(email);
+      await page.getByTestId(T.passwordInput).fill("correct-horse-battery");
+      await page.getByTestId(T.authSubmit).click({ noWaitAfter: true });
+      await expect(page.getByTestId(T.sessionBadge)).toContainText(email, { timeout: 20_000 });
+
+      const list = await page.request.get(proxy.origin + "/api/wheel/v1/projects");
+      expect(list.status(), "listing projects with the session").toBe(200);
+      const projects = (await list.json()) as { id: string }[];
+      expect(projects.length, "the seeded project should be visible to its owner").toBeGreaterThan(0);
+      const id = projects[0]!.id;
+      const boardPath = `/api/wheel/v1/projects/${id}/engine/v1/board`;
+
+      const board = await page.request.get(proxy.origin + boardPath, { headers: { "x-project-id": id } });
+      expect(board.status(), "the owner's board read through the proxy").toBe(200);
+      const nodes = ((await board.json()) as { nodes?: unknown[] }).nodes;
+      expect(Array.isArray(nodes) && nodes.length > 0, "the board read returned no nodes").toBe(true);
+
+      const anon = await playwrightRequest.newContext({ ignoreHTTPSErrors: true });
+      try {
+        const denied = await anon.get(proxy.origin + boardPath, { headers: { "x-project-id": id } });
+        expect([401, 404], `a board read with no session answered ${denied.status()}`).toContain(denied.status());
+        expect(await denied.text(), "a refused board read leaked nodes").not.toContain('"nodes"');
+      } finally {
+        await anon.dispose();
+      }
     });
 
     test("E2E-proxy-signin-next: signing in through the real form returns to the deep link, on the public origin", async ({ page }) => {
