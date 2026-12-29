@@ -125,14 +125,12 @@ so Rust's own exec-error pipe still works.
 - *No child may reach:* `D/wheel.db*`; `D/creds/<other node>/`; `D/creds/builder/`; `D/run/<other node>/`; `D/oauth-staging/<id>/`
   (a live login store during sign-in); `D/run/builder/<uuid>/` (builder child only).
 - *The child's own only:* `D/creds/<node>/` (read/write, because the harness refreshes credentials and writes transcripts) and `D/run/<node>/` (read-only).
-- *Shared by every agent; **accepted limit**, recommended:* `D/ws/**`, `D/repos/*` (bare clone store), `D/chest`, `D/scripts`, `TMPDIR`
-  and the tool caches. A value lands here only if an agent that holds it writes it there. That's the agent disclosing what it was
+- *Shared by every agent; **accepted limit**, recommended:* `D/ws/**`, `D/repos/*` (bare clone store), `D/chest`, `D/scripts`, `TMPDIR`,
+  and the shared tool caches of agents **without** a vault wire. A value lands here only if an agent that holds it writes it there. That's the agent disclosing what it was
   given, the same as messaging it to a sibling, not an engine leak. "Only through a wire" covers what the engine hands out, not what an
   agent chooses to share.
-- *Open, for adversary to rule:* `D/.cargo/credentials.toml`. `cargo login` writes it into the shared `CARGO_HOME` **by default**, so
-  an agent logging in with a vault value leaves it for unwired siblings by accident, not by choice. Options: deny `credentials.toml`
-  by allowlisting `CARGO_HOME`'s subdirs (`registry/`, `git/`, `bin/`) instead of the dir; or per-node `CARGO_HOME` with a shared
-  download cache. The same question applies to any tool cache that stores auth (unchecked).
+- *Resolved by M1:* `D/.cargo/credentials.toml`. `cargo login` writes into `CARGO_HOME`, and a vault-wired agent's `CARGO_HOME`
+  is its own (M1 ruling), so a vault value used for `cargo login` never lands in the shared cache.
 - *Host level:* `/data/host.db*` holds every project's engine secret and vault key. It was found world-readable on prod (2026-12-29),
   and a hotfix is in flight separately from this plan.
 
