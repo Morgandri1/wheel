@@ -431,11 +431,10 @@ async fn booting_the_host_kills_only_strays_and_sweeps_only_unheld_scratch() {
     let data = std::path::PathBuf::from(scratch());
     let run = std::path::PathBuf::from(short_run_dir());
     let mut config = cfg(data.to_str().unwrap(), run.to_str().unwrap());
-    // Two blocks ending at 65536, so the reserved uid falls in the dropped project's.
+    // The kept block, then the one holding nobody, which allocation skips, then the dropped one.
+    // So the reserved uid is below the watermark and in no project's block.
     config.uid_range_start = 65_536 - 2 * config.uid_stride;
-    // Past what `UID_RANGE_END` accepts: no project may hold nobody, and this fixture needs a
-    // dropped block that does, to see the sweep spare it. A `Config` built directly is not checked.
-    config.uid_range_end = 65_536;
+    config.uid_range_end = 65_536 + config.uid_stride;
     let scratch_root = std::path::PathBuf::from(&config.scratch_dir);
     let mut left = Leftovers {
         children: Vec::new(),
@@ -457,7 +456,7 @@ async fn booting_the_host_kills_only_strays_and_sweeps_only_unheld_scratch() {
         store.delete(&dropped).await.unwrap();
         (kept_base, dropped_base)
     };
-    assert!((dropped_base..dropped_base + config.uid_stride).contains(&65_534));
+    assert!((kept_base + config.uid_stride..dropped_base).contains(&65_534));
     assert!(
         dropped_base + config.uid_stride <= config.uid_range_end,
         "the dropped block passes the end of the range, so its scratch would be ignored"
