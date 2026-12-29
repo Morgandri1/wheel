@@ -124,9 +124,9 @@ unix path, and a `host:port` are all the same kind of thing; the kinds Wheel
 itself uses are `node`, `socket`, `tcp`, `udp`, `unix`, `stdio`, `memory`,
 and a deployment may invent more. `EncodedPacket` is the wire form (bytes +
 addresses + carried digest, with `is_intact()` to refuse corruption), and a
-`PacketCodec` turns a decoded `Packet` into one and back. The two codecs in
-`wheel-core` (`JsonCodec`, `VecCodec`) are both the identity encoding — the
-names document intent; `vec` is the one every registry carries by default.
+`PacketCodec` turns a decoded `Packet` into one and back. The codec in
+`wheel-core` (`VecCodec`, the identity encoding) is the one every registry
+carries by default.
 
 ### Program
 
@@ -274,9 +274,8 @@ Bundled *implementations* live in `wheel-std-extensions`, never in
 `wheel-core`, because implementations pull dependencies and Cargo unifies
 features workspace-wide: an HTTP client behind a `wheel-core` feature would
 leak into every crate that merely names a `Packet` (it did, into
-`wheel-cli`, which must never link one). `wheel-core`'s `http`/`process`/`net`
-features are kept as empty markers so `features = ["full"]` still means what
-it meant; the real gates are the `adapters-*` features above.
+`wheel-cli`, which must never link one). The gates are
+the `adapters-*` features above.
 
 **Writing your own extension** needs nothing from `wheel-std-extensions`: it
 is a crate that implements one or more of the four traits against

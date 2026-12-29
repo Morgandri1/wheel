@@ -43,7 +43,7 @@ registration is produced, not how it is consumed.
 ```
 wheel-core    (traits + registry)     ← the four primitives
    |            default = []           → the 4 traits + the identity codec
-   |            full                 → derived + http + process + net
+   |            full                 → derived
 wheel-board   (pure data, no I/O)     ← the board's canonical shapes
 wheel-kernel  (infrastructure)        ← config, sqlite, vault, auth, events, caps, tools, mcp
 wheel-std-extensions (the extensions Wheel ships with)
