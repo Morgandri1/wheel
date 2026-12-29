@@ -11,7 +11,13 @@ import type { McpNode } from "@/lib/schema";
 vi.mock("@/components/ui/toast", () => ({ toast: vi.fn(), toastError: vi.fn() }));
 afterEach(cleanup);
 
-const node = { id: "mcp", config: { transport: "stdio", command: "echo", env: { LOG_LEVEL: "debug" } } } as McpNode;
+const node: McpNode = {
+  id: "mcp",
+  name: "tools",
+  type: "mcp",
+  position: { x: 0, y: 0 },
+  config: { transport: "stdio", command: "echo", env: { LOG_LEVEL: "debug" } },
+};
 
 /** MCP env reaches the agent and its AI provider, and /v1/board returns it: it is never a secret. */
 describe("the MCP environment field", () => {
