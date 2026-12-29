@@ -187,22 +187,22 @@ fn boot_closes_tenant_directories_an_earlier_host_left_open() {
 
 #[cfg(unix)]
 #[test]
-fn boot_refuses_a_stray_copy_of_the_database_that_others_can_read() {
+fn boot_closes_a_stray_copy_of_the_database_that_others_can_read() {
     use std::os::unix::fs::PermissionsExt;
     let dir = std::env::temp_dir().join(format!("wheel-host-boot-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    let boot =
-        || wheel_engine::host::build_state(cfg(Backend::External, dir.to_str().unwrap())).map(drop);
-    for name in ["host.db.bak", "host.db-old", "host.db.migrating"] {
-        let copy = dir.join(name);
-        std::fs::write(&copy, "").unwrap();
-        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let copies = ["host.db.bak", "host.db-old", "host.db.migrating"].map(|name| dir.join(name));
+    for copy in &copies {
+        std::fs::write(copy, "kept").unwrap();
+        std::fs::set_permissions(copy, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
 
-        let error = format!("{:#}", boot().expect_err(name));
-        assert!(error.contains(copy.to_str().unwrap()), "{error}");
+    wheel_engine::host::build_state(cfg(Backend::External, dir.to_str().unwrap()))
+        .expect("a stray copy must not stop the host");
 
-        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
-        boot().expect("a private copy is no exposure");
+    for copy in &copies {
+        assert_eq!(mode_of(copy), 0o600, "{}", copy.display());
+        assert_eq!(std::fs::read_to_string(copy).unwrap(), "kept");
     }
     std::fs::remove_dir_all(&dir).ok();
 }

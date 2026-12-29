@@ -55,6 +55,27 @@ fn make_private(path: &str, chmod: Chmod) -> Result<()> {
         chmod(std::path::Path::new(&file), 0o600)
             .map_err(|e| anyhow::anyhow!("refusing to start: cannot restrict {file}: {e}"))?;
     }
+    close_copies(path, chmod)
+}
+
+/// Close stray copies too: a backup left beside the database must not keep every project down.
+/// Only regular files, since a chmod through a symlink would land on whatever it points at.
+#[cfg(unix)]
+fn close_copies(path: &str, chmod: Chmod) -> Result<()> {
+    for (file, mode) in exposed_copies(path)? {
+        let kind =
+            std::fs::symlink_metadata(&file).with_context(|| format!("inspecting {file}"))?;
+        if !kind.is_file() {
+            continue;
+        }
+        tracing::warn!(
+            file,
+            mode = format!("{mode:o}"),
+            "closing a copy of the database left open"
+        );
+        chmod(std::path::Path::new(&file), 0o600)
+            .map_err(|e| anyhow::anyhow!("refusing to start: cannot restrict {file}: {e}"))?;
+    }
     Ok(())
 }
 
@@ -89,7 +110,7 @@ fn refuse_if_exposed(path: &str) -> Result<()> {
 }
 
 /// Anything else beside the database that is named after it, such as a backup, and open to group or
-/// other. The host did not make these, so it names them and leaves them to whoever did.
+/// other.
 #[cfg(unix)]
 fn exposed_copies(path: &str) -> Result<Vec<(String, u32)>> {
     use std::os::unix::fs::PermissionsExt;
@@ -802,6 +823,41 @@ mod private_file_tests {
 
         assert!(error.contains("refusing to start"), "{error}");
         assert!(error.contains(&path), "{error}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn opening_refuses_a_copy_whose_mode_did_not_take() {
+        let dir = std::env::temp_dir().join(format!("wheel-host-copy-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("host.db").display().to_string();
+        let copy = format!("{path}.bak");
+        std::fs::write(&copy, "").unwrap();
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let error = Store::open_with(&path, |_, _| Ok(()))
+            .err()
+            .expect("opened beside a copy tenants can read")
+            .to_string();
+
+        assert!(error.contains(&copy), "{error}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_symlinked_copy_is_refused_and_its_target_left_alone() {
+        let dir = std::env::temp_dir().join(format!("wheel-host-link-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("host.db").display().to_string();
+        let target = dir.join("elsewhere");
+        std::fs::write(&target, "").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&target, format!("{path}.bak")).unwrap();
+
+        assert!(Store::open(&path).is_err());
+
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644, "chmod followed the link");
         std::fs::remove_dir_all(&dir).ok();
     }
 
