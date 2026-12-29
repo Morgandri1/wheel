@@ -45,11 +45,9 @@ pub mod harness;
 #[cfg(feature = "supervisor")]
 pub mod supervisor;
 
-/// The bundled adapter implementations: an OpenAI-compatible agent, a command
-/// program, and sockets for memory, TCP, UDP and unix. One feature each, so a
+/// The bundled adapter implementations: a command program and sockets for memory, TCP, UDP and unix. One feature each, so a
 /// deployment that needs none of them compiles none of them.
 #[cfg(any(
-    feature = "adapters-http",
     feature = "adapters-process",
     feature = "adapters-net"
 ))]

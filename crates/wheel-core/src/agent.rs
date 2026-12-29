@@ -2,7 +2,7 @@
 // Licensed under the PolyForm Noncommercial License 1.0.0.
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
-//! Agents: an agnostic handle on any OpenAI-compatible source.
+//! Agents: an agnostic handle on any agent source.
 //!
 //! Today "an agent" in Wheel is a Claude/Codex *child process*. That is one
 //! [`AgentSource`] among many. This module makes the concept agnostic: an
@@ -31,7 +31,7 @@ use serde_json::Value;
 
 use crate::{Address, BoxFuture};
 
-/// Where an [`Agent`] gets its intelligence: some OpenAI-compatible source.
+/// Where an [`Agent`] gets its intelligence.
 ///
 /// Agnostic by construction — a base URL, a model name and a credential. A
 /// source that is not HTTP (a CLI child, an in-process mock) is described by
@@ -206,7 +206,7 @@ pub struct AgentReply {
     pub usage: Usage,
 }
 
-/// An agnostic handle on an OpenAI-compatible source.
+/// An agnostic handle on an agent source.
 ///
 /// Object-safe: the engine holds `Arc<dyn Agent>` and a deployment swaps the
 /// implementation wholesale. Only [`open`](Agent::open) and [`source`](Agent::source)
