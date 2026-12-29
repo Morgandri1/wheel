@@ -43,6 +43,7 @@ const FEATURES: &[&str] = &[
 
 pub async fn engine_info(State(s): State<AppState>) -> Json<EngineInfo> {
     Json(EngineInfo {
+        node_kinds: Vec::new(),
         version: env!("CARGO_PKG_VERSION").into(),
         build: super::build_id().into(),
         api_version: "v1".into(),
@@ -204,6 +205,7 @@ mod tests {
                 "build",
                 "features",
                 "harnesses",
+                "node_kinds",
                 "profiles",
                 "version"
             ]

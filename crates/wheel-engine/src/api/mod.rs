@@ -126,6 +126,7 @@ impl From<db::board::BoardError> for ApiError {
         use db::board::BoardError as B;
         match e {
             B::NotFound(m) => ApiError::not_found(m),
+            e @ B::UnregisteredKind(_) => ApiError::invalid(e.to_string()),
             B::NameTaken(n) => ApiError::new(
                 StatusCode::CONFLICT,
                 "name_taken",

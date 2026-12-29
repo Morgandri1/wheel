@@ -277,3 +277,18 @@ fn an_empty_vault_has_nothing_to_hide() {
     assert!(!empty.has_redactable_credentials());
     assert_eq!(json(&empty.redact_credentials()), json(&empty));
 }
+
+#[test]
+fn an_extension_nodes_settings_are_emptied_and_its_kind_kept() {
+    let config: wheel_board::NodeConfig = serde_json::from_value(serde_json::json!({
+        "type": "extension",
+        "config": {"extension": "wheel.std", "kind": "loop", "version": 1,
+                   "settings": {"prompt": "private"}}
+    }))
+    .unwrap();
+
+    assert!(config.has_redactable_credentials());
+    let shown = serde_json::to_value(config.redact_credentials()).unwrap();
+    assert_eq!(shown["config"]["settings"], serde_json::json!({}));
+    assert_eq!(shown["config"]["kind"], "loop");
+}

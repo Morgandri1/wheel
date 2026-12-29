@@ -1,0 +1,115 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "NodeKindSpec",
+  "description": "What an engine advertises about a registered kind.",
+  "type": "object",
+  "required": [
+    "display_name",
+    "extension",
+    "kind",
+    "settings_schema",
+    "version"
+  ],
+  "properties": {
+    "actions": {
+      "default": [],
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "display_name": {
+      "type": "string"
+    },
+    "extension": {
+      "$ref": "#/definitions/ExtensionId"
+    },
+    "kind": {
+      "$ref": "#/definitions/KindId"
+    },
+    "settings_schema": {
+      "description": "JSON Schema for `settings`, for building a form. The engine's own validation is the authority."
+    },
+    "version": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0.0
+    },
+    "wires": {
+      "description": "A subset of the cells the wire matrix allows from an `extension` node.",
+      "default": [],
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/KindWire"
+      }
+    }
+  },
+  "definitions": {
+    "ExtensionId": {
+      "description": "Which extension provides a kind, e.g. `wheel.std`.",
+      "type": "string"
+    },
+    "KindId": {
+      "description": "A node kind within an extension, e.g. `loop`.",
+      "type": "string"
+    },
+    "KindWire": {
+      "description": "A wire cell a kind uses, from its own node to a node of type `to`.",
+      "type": "object",
+      "required": [
+        "to",
+        "type"
+      ],
+      "properties": {
+        "to": {
+          "$ref": "#/definitions/NodeType"
+        },
+        "type": {
+          "$ref": "#/definitions/WireType"
+        }
+      }
+    },
+    "NodeType": {
+      "description": "The eight node types.",
+      "type": "string",
+      "enum": [
+        "agent",
+        "ctx",
+        "table",
+        "endpoint",
+        "script",
+        "mcp",
+        "vault",
+        "chest",
+        "tool",
+        "extension"
+      ]
+    },
+    "WireType": {
+      "description": "What a wire permits. Wires are directional and stored on the *source* node.",
+      "oneOf": [
+        {
+          "description": "Read the target's data (`wheel read`, `table query`, `chest get|ls`, `secret get`, `run <script>`, MCP attachment).",
+          "type": "string",
+          "enum": [
+            "read"
+          ]
+        },
+        {
+          "description": "Mutate the target's data. For `table` and `chest`, write **implies** read — see [`WireType::satisfies`].",
+          "type": "string",
+          "enum": [
+            "write"
+          ]
+        },
+        {
+          "description": "Deliver a message to the target (agent→agent, endpoint→agent, script→agent) or, for `ctx`→`agent`, inject context into its prompt.",
+          "type": "string",
+          "enum": [
+            "send"
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -1809,7 +1809,10 @@ mod tests {
         until("the agent to be running", || rig.answered(first)).await;
         assert!(rig.sup.live_agents().await.contains(&agent));
 
-        rig.sup.stop(agent).await.unwrap();
+        rig.sup
+            .stop(agent, crate::supervisor::StopReason::User)
+            .await
+            .unwrap();
         // Settled, not sampled: a slot being reaped reads as live on purpose
         // (a process in transition is not an absent one), so this waits for
         // the reaping to finish rather than racing it.
@@ -1977,7 +1980,10 @@ mod tests {
         // Long enough to be inside the renewal, which holds no slot.
         tokio::time::sleep(Duration::from_millis(600)).await;
 
-        rig.sup.stop(agent).await.unwrap();
+        rig.sup
+            .stop(agent, crate::supervisor::StopReason::User)
+            .await
+            .unwrap();
         let started = starting.await.unwrap().unwrap();
 
         assert_eq!(
