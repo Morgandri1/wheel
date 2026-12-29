@@ -38,7 +38,7 @@ driver still has exactly that lifecycle. Taking each concern from the task brief
 | **Data volume** | Driver-private (`/data/projects/<id>` 0700, `wheel-p-<id>-data`) | A sparse ext4 block image per project. Not virtio-fs/9p: Firecracker lacks virtio-fs, and a shared-fs host daemon is both extra attack surface and a risk to sqlite WAL. Destroy = delete the file; backup = stop (or freeze) and copy. It also gives a real disk quota | Fits. `provision`/`destroy` already own it; the host's disk-floor check (`mod.rs:405`) still applies |
 | **rlimits / cgroups** | Driver-private (process: setrlimit after the drop, `process.rs:291`) | VMM vCPU/RAM caps plus a host cgroup around the VMM; rlimits don't cross the boundary and the guest sets its own pids limit. Each VMM runs under its own unprivileged uid from `store::allocate_uid` | Fits. Limits are a driver concern. The *values* come from one `ResourceLimits` struct in host config, shared by every driver, so a project's limits don't change when its driver does |
 | **F007 per-node uid** | **Not built, and no longer a goal** (Morgan, 2026-12-29: "per-node isolation isn't the goal … Vaults are the only things that need true per-node isolation"). Only per-*project* uids exist (process driver); every child runs as its engine's uid (`api/script_routes.rs:128`, `docker.rs:307`) | The guest kernel owns in-guest uids, so the driver allocates none for them | Fits. What replaces F007 is **vault isolation** (§3 "Goal"), enforced in the engine's spawn path, so it holds identically under every driver |
-| **Secrets delivery** | `Secrets` passed to `provision`/`start`; env for process (`process.rs:133`) and docker (`docker.rs:231`). Docker also **persists** it in the container config on disk | A one-shot push over vsock at boot into the engine's env/tmpfs. Never the rootfs, the kernel cmdline, or Firecracker MMDS (any guest process, agents included, can read MMDS, so the vault key would be exposed). No memory snapshots written to disk | Fits. A rule every driver states and tests: **no secret on any argv or in any at-rest driver artifact** (VMM cmdline, runsc spec, container create body, disk image) |
+| **Secrets delivery** | `Secrets` passed to `provision`/`start`; env for process (`process.rs:133`) and docker (`docker.rs:231`). Docker also **persists** it in the container config on disk | A one-shot push over vsock at boot to the engine by exec env or a pipe fd, with nothing left on tmpfs (§6.5 S2). Never the rootfs, the kernel cmdline, or Firecracker MMDS (any guest process, agents included, can read MMDS, so the vault key would be exposed). No memory snapshots written to disk | Fits. A rule every driver states and tests: **no secret on any argv or in any at-rest driver artifact** (VMM cmdline, runsc spec, container create body, disk image) |
 | **Isolation reporting** | Missing. Nothing says what a driver actually enforced | — | **Change 2:** `fn isolation(&self) -> IsolationReport` lists the layers in force (`uid`, `landlock(abi)`, `seccomp`, `cgroup`, `gvisor`, `vm`). The host logs it at boot, bearer-gated host routes return the detail (the unauthenticated `/healthz` returns only `{ok, meets_minimum}`, R7), and boot **refuses** when the configured minimum isn't met. No silent downgrade (same rule as #141's "no fallback to embedded") |
 | **Shutdown of all** | `EmbeddedSandbox` has its own `shutdown_all` | Docker and VM drivers may let tenants outlive the host | **Change 3:** add an optional `async fn shutdown_all(&self)` with a no-op default, as #141's M1 already proposes. One definition, not two |
 | **Re-adoption** | Engines outlive a host restart. Docker lists its own containers (`list_project_containers`), but outside the trait | A VM driver has to re-adopt or kill its VMMs on boot | **Change 4:** `async fn list(&self) -> Vec<(Uuid, Status)>`, so reconcile-on-boot and orphan GC become generic. **Adversary D:** it identifies engines by host-held facts only: `host.db` rows, and for process mode a pidfd + `/proc/<pid>` uid == the project uid + exe == the engine binary path. **Never** a pid file or marker inside the tenant's data dir; otherwise a tenant can name another tenant's (or the host's) process and reconcile adopts or kills it. Conformance test: "a forged pid file in the data dir is ignored" |
@@ -77,6 +77,7 @@ including vaults it has no wire to, by these paths:
 | P4 | read a sibling's token file and call `wheel secret get` **as** that sibling (a wire bypass through the engine) | V2: a child reads only its own token file and config dir. **So sibling tokens stay in scope**, because they are a vault path |
 | P5 | read a sibling's credential files: `D/creds/<node>/` is its HOME and `CLAUDE_CONFIG_DIR`/`CODEX_HOME`, holding `.credentials.json`, `auth.json`, `wheel-token`, `.auth-<uuid>` temp files and harness transcripts (which can echo vault values). `CODEX_AUTH_JSON` delivery is **not built**; codex `auth.json` comes from API login today | V2: own `creds/<node>/` RW, own `run/<node>/` RO, nothing else under `creds/` or `run/` |
 | P6 | make a sibling dump core and read the dump | `RLIMIT_CORE=0` for the engine (V1) and every child |
+| P7 | plant code in a writable **workspace** shared with a vault-wired agent (git hooks, build scripts, package scripts); it then runs inside the holder's domain with its env | **Accepted residual** (PM, 2026-12-29): shared workspaces are a deliberate operator feature. Guidance: don't give vault-holding agents writable workspaces shared with agents not trusted with that vault. Implicit toolchain caches are **not** part of this residual: M1 (§3, V2) enforces them |
 
 **E1, defence in depth for P1:** the host stops passing `WHEEL_VAULT_KEY` and `WHEEL_ENGINE_SECRET` in the engine's environment.
 It hands them over on an inherited pipe fd that the engine reads once and closes. `/proc/<pid>/environ` shows the exec-time environment,
@@ -179,11 +180,17 @@ It reports them on its bearer-gated health/status route. The host's `isolation()
     `/data/projects/<id>`, its `/run/wheel/<id>` and its tmp dir.
   - *Child domain, nested under the engine's, always its own layer even when the rules are identical:*
     - read-only: the image paths;
-    - read/write: its own config dir, its own and shared workspaces, its own tmp dir, and the project `CARGO_HOME`;
+    - read/write: its own config dir, its own and shared workspaces, its own tmp dir, and build caches per M1 below;
+    - **M1, build caches (PM ruling, 2026-12-29).** `RUSTUP_HOME` and any toolchain install dir (including task 23's per-project
+      installs) are **read-only** to children; only the engine/host installs toolchains. A non-vault agent shares the project
+      `CARGO_HOME` and pnpm store read/write. A **vault-wired agent**, decided at each spawn from its current wires, gets its **own**
+      `CARGO_HOME`, pnpm store and every other build/cache/bin path the engine sets project-wide (target dir, sccache, `PATH` dirs).
+      Tests: a `rustc-wrapper` planted in the project `CARGO_HOME/config.toml` does not run in a vault-wired agent's `cargo build`;
+      a child write under `RUSTUP_HOME` gets `EACCES`;
     - read-only: **its own** run dir, `<data_dir>/run/<node>` (`prompt.txt`, token, `mcp.json`; `supervisor/mod.rs:946-964`,
       wheel-kernel `config.rs:240`). Without it no harness can start. Never another node's run dir;
     - a script child: read-only on **its own** script file, even though `scripts/` as a whole is excluded;
-    - devices: `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/tty`, `/dev/pts` and `/dev/fd`;
+    - devices: `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/tty` and `/dev/pts`. Not `/dev/fd`: a Landlock rule binds to the inode resolved when it is added, so `/dev/fd` would resolve to the engine's own `/proc/<pid>/fd`. A child reaches its own fds through the `/proc` rule below;
     - `/proc` read-only. Tools need `/proc/self`. Another process's `environ`/`mem` stays closed by V1 (engine) and V3 (siblings),
       because those are ptrace-mode checks, not filesystem rules;
     - `/tmp` read/write, for compatibility. Each child's `TMPDIR` points at its own tmp dir, so well-behaved tools stay private. Making
@@ -314,7 +321,7 @@ QEMU is not proposed.
 - **Secrets (adversary E):**
   - **Host-initiated** push to a vsock listener owned by guest init. The listener exists only before the engine and any agent start,
     then closes. A guest-initiated pull, or a listener that outlives boot, could be dialled by agent code in the guest.
-  - In the guest, secrets reach **the engine only** (env/tmpfs 0700), never the kernel cmdline, the rootfs, MMDS or a snapshot.
+  - In the guest, secrets reach **the engine only** (exec env or a pipe fd; nothing left on tmpfs, §6.5 S2), never the kernel cmdline, the rootfs, MMDS or a snapshot.
   - V1–V3 apply in-guest as well. The guest has no per-node uids either.
 - **The host never mounts a tenant's data image (adversary F).** Backup = copy the file; restore = attach it to a VM. Mounting a
   tenant-crafted ext4 with the host kernel is a known escape class.
@@ -327,7 +334,7 @@ QEMU is not proposed.
 - **Lifecycle:**
   - `stop` = graceful guest shutdown over vsock, then kill the VMM.
   - `destroy` = remove the jail and the data image.
-  - `list` = jailed VMMs found by their jail directories (re-adopt or kill).
+  - `list` keys on `host.db` + pidfd + the VMM uid, never on files in the jail root (§6.5 T2d); re-adopt or kill.
   - Spec drift (kernel, rootfs or limits hash changed) = recreate on the next start.
 
 ### 6.3 Tests (Morgan's ruling: CI without KVM; real VMs behind a flag)
