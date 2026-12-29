@@ -24,6 +24,7 @@
 //!
 //! Pure: no I/O, no clock. The proxy in `super` owns the socket.
 
+use crate::host::sandbox::docker::ENGINE_USER;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -324,16 +325,24 @@ impl Policy {
     fn container_body(&self, id: &Uuid, body: &[u8]) -> Result<Vec<u8>, Denied> {
         let v = json_object(body)?;
         let obj = v.as_object().expect("json_object returns an object");
-        only_keys(obj, &["Image", "Env", "Labels", "HostConfig"], "container")?;
+        only_keys(
+            obj,
+            &["Image", "User", "Env", "Labels", "HostConfig"],
+            "container",
+        )?;
 
         if str_field(obj, "Image")? != self.image {
             return deny("image is not the configured engine image");
+        }
+        if str_field(obj, "User")? != ENGINE_USER {
+            return deny("User is not the engine's unprivileged user");
         }
         let labels = labels(obj.get("Labels"), id, true)?;
         let env = self.env(id, obj.get("Env"))?;
         let host_config = self.host_config(id, obj.get("HostConfig"))?;
         Ok(json!({
             "Image": self.image,
+            "User": ENGINE_USER,
             "Env": env,
             "Labels": labels,
             "HostConfig": host_config,
@@ -647,6 +656,7 @@ mod tests {
     fn golden() -> Value {
         json!({
             "Image": "wheel-engine:test",
+            "User": "10001:10001",
             "Env": [
                 format!("WHEEL_PROJECT_ID={}", id()),
                 "WHEEL_ENGINE_SECRET=engine-secret",
@@ -695,6 +705,15 @@ mod tests {
     fn every_way_to_ask_for_a_less_hardened_container_is_refused() {
         type Edit = fn(&mut Value);
         let cases: Vec<(&str, Edit, &str)> = vec![
+            (
+                "no user",
+                |b| {
+                    b.as_object_mut().unwrap().remove("User");
+                },
+                "User",
+            ),
+            ("root user", |b| b["User"] = json!("0:0"), "User is not"),
+            ("another user", |b| b["User"] = json!("1000:1000"), "User"),
             (
                 "privileged",
                 |b| b["HostConfig"]["Privileged"] = json!(true),
@@ -923,7 +942,11 @@ mod tests {
                 |b| b["Entrypoint"] = json!(["sh"]),
                 "\"Entrypoint\"",
             ),
-            ("a user", |b| b["User"] = json!("root"), "\"User\""),
+            (
+                "a root user by name",
+                |b| b["User"] = json!("root"),
+                "User is not",
+            ),
             (
                 "a working directory",
                 |b| b["WorkingDir"] = json!("/"),
