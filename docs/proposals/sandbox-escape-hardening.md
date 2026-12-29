@@ -3,8 +3,13 @@
 > **Ported 2026-12-29 from #86 onto `sdk/dev-reconciled` (76bbd48).** Only items 1-2 below ship in this
 > change (`no-new-privileges` + `cap_drop: ALL` on every VPS service, `NET_BIND_SERVICE` back on caddy).
 > Re-verified against this base rather than carried over: `docker/Dockerfile.wheeld` is still `USER 10001`
-> with no `setcap` and no `sudo`/setuid binaries; wheeld constructs only `EmbeddedSandbox` or, opt-in, the
-> docker arm's `DockerSandbox` (the daemon does the work; wheeld needs no capability for either); the only
+> (set before an exec-form tini `ENTRYPOINT`, so there is no root start-up phase for `cap_drop` to break)
+> with no `setcap` and adds no `sudo`. The base image (`debian:bookworm-slim`) DOES ship the standard
+> setuid-root binaries (`su`, `passwd`, `mount`, ...); `no-new-privileges`, which this change sets, is the
+> control that stops them handing a capability back. wheeld constructs only `EmbeddedSandbox` or, opt-in, the
+> docker arm's `DockerSandbox` (the daemon does the work; wheeld needs no capability for either — but the
+> docker socket that arm needs is root on the host regardless of `cap_drop`, so this hardening does not cover
+> a deployment that mounts it); the only
 > setuid/setgid code (`crates/wheel-engine/src/host/sandbox/process.rs`) is the Railway host's and is never
 > reachable from wheeld. **Still outstanding:** (a) the live `rehearse.sh` run item 2 asks for — still not
 > run against a real Docker daemon (none in the sandbox that ported this), and it is what would catch

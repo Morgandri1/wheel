@@ -54,10 +54,13 @@ services:
     # design here; see docs/proposals/script-execution-scope.md and crates/wheeld/src/embedded.rs
     # for why that is a stated, accepted boundary rather than an oversight). The opt-in docker arm
     # (WHEEL_SANDBOX=docker) needs none either: the daemon creates the containers, wheeld only
-    # talks to its socket. The setuid path (host/sandbox/process.rs) is the Railway host's, which
-    # wheeld never constructs. Nothing in this container's process tree needs a Linux capability,
-    # so none is granted — this closes the regain path (a setuid binary) rather than changing
-    # anything wheeld does today.
+    # talks to its socket — BUT that socket is root on the host whatever this service's cap_drop
+    # says, so mounting it for the arm is not covered by this hardening at all. The setuid path
+    # (host/sandbox/process.rs) is the Railway host's, which wheeld never constructs. Nothing in
+    # this container's process tree needs a Linux capability, so none is granted. The base image
+    # (debian:bookworm-slim) still ships the standard setuid-root set (su, passwd, mount, ...);
+    # no-new-privileges below is what stops them handing a capability back. Neither line changes
+    # anything wheeld does today: as a non-root uid its effective set is already empty.
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
     environment:
