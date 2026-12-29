@@ -25,6 +25,9 @@ path, exploit or affected configuration. The release PR adds the detail when it 
 ### Fixed
 - An agent's `TMPDIR` is now short enough for unix sockets (ssh-agent, gpg-agent, tmux, test runners) to bind under it.
 
+### Security
+- Hardened how the host allocates and cleans per-project resources.
+
 ## [0.1.0]
 
 Everything before release tagging began. There is no tag for 0.1.0; v0.2.0 is the first tag.
