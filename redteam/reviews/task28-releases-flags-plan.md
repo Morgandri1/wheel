@@ -36,3 +36,12 @@ Reviewer: adversary. Branch: `sdk/releases-flags-plan`.
   token) and an author cannot approve their own PR. The fix is the token split: give agents their own non-admin bot
   identity, then require 1 approval from Morgan. The same split is what gives the admin-only tag rule its meaning,
   because the agents currently hold an admin token. PM is raising it with Morgan.
+
+## 14bb5f9 (sdk's response to both reviews): almost clear, 3 small fixes
+- Cleared: §2.3 RETIRED list and docker_proxy value validation, §2.4 owner tier and audit row, §2.5 wording,
+  §2.7 inert node and wire-check denial, §4.1 every spawn path, §4.3 isolation baseline (V1–V6 unflagged).
+- Open: §3.1 still lists "auth flow" as flaggable, which contradicts §4.3.
+- Open: §2.3 rollback records the EXACT last-start env in the state store, which writes wheeld's secrets to disk.
+  Record only `WHEEL_FLAGS` and the binary SHA.
+- Open: §1.3 says no rulesets exist. Both exist (see above), but admin-only does not constrain agents until the token
+  split, so F7's reachable-from-main check and tag→SHA pinning are required.
