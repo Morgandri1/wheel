@@ -32,11 +32,10 @@ The Railway deployment runs exactly one project, Morgan's own (`6906cadb…`). E
 agents could already reach its engine secret and vault key through the engine environ (task 26, P1). **On this deployment there was no
 cross-tenant exposure, and rotation is cancelled.** The defect stays S1-class for any multi-tenant deployment, and the hotfix is unchanged.
 
-Open discrepancy, observed by adversary (metadata only): `/data/projects` also holds `84fb2214-efad-4fbf-81ea-4fa64736e40d`, a 0700 dir owned by
-uid 24160 and last modified 2026-09-10, which has no `/run/wheel` entry (not running). If no live project has that id, it's leftover data
-from a deleted project that `destroy` (or reconcile) did not remove, and its `host.db` row may or may not still hold its secrets. Morgan
-should confirm which; the "one project" premise holds only if that row is gone or the project is his. A leftover tenant data dir is a
-separate defect worth its own finding if confirmed.
+Resolved discrepancy (metadata only): `/data/projects` also holds `84fb2214-efad-4fbf-81ea-4fa64736e40d` (0700, uid 24160, last
+modified 2026-09-10, not running). Morgan confirmed on 2026-12-29 that it is his own old project (template experiments), not another
+tenant and not leftover data from a delete. The single-owner premise holds; 068 and the dir-mode items stay latent hard gates before a
+real second tenant.
 
 ## For future multi-tenant deployments
 If this ever ships on a host shared by different owners, treat a world-readable `host.db` as disclosure of every project's
