@@ -86,7 +86,7 @@ fn vault_with(conn: &Connection, name: &str, keys: &[&str]) -> Uuid {
     id
 }
 
-/// A vault row written before names were reserved: `put` refuses them now.
+/// A vault row written before names were reserved, under a `read` wire.
 fn legacy_key(conn: &Connection, vault: Uuid, key: &str) {
     conn.execute(
         "INSERT INTO vault_values (node_id, key, ciphertext, nonce, updated_at)
@@ -290,12 +290,12 @@ fn two_sources_for_one_variable_are_refused_at_the_wire_and_the_put() {
 fn a_reserved_name_is_refused_on_the_way_in_and_skipped_if_already_there() {
     let c = mem();
     let secrets = vault_with(&c, "secrets", &["DB"]);
+    let a = agent(&c, "a");
+    read(&c, a, secrets).unwrap();
     let put = vault::check_put(&c, secrets, "HTTPS_PROXY").unwrap();
     assert!(matches!(put, Err(PutRefusal::Reserved { .. })), "{put:?}");
     assert!(vault::put(&c, &vk(), secrets, "PATH", "x").is_err());
 
-    let a = agent(&c, "a");
-    read(&c, a, secrets).unwrap();
     legacy_key(&c, secrets, "http_proxy");
     let got = vault::spawn_env(&c, &vk(), a, None, false).unwrap();
     assert_eq!(got.vars, pairs(&[("DB", "value-of-DB")]));
@@ -305,6 +305,26 @@ fn a_reserved_name_is_refused_on_the_way_in_and_skipped_if_already_there() {
     read(&c, a, secrets).unwrap();
     assert!(why(read(&c, agent(&c, "b"), secrets)).contains("http_proxy"));
     inject(&c, agent(&c, "d"), secrets, &[("DB", None)]).unwrap();
+}
+
+/// A reserved key name is only a problem where it would be exported as is.
+#[test]
+fn a_reserved_key_is_storable_until_something_reads_the_whole_vault() {
+    let c = mem();
+    let v = vault_with(&c, "v", &["DB"]);
+    let (a, s, t) = (agent(&c, "a"), script(&c, "s"), tool(&c, "t", &[]));
+    read(&c, t, v).unwrap();
+    inject(&c, a, v, &[("DB", None)]).unwrap();
+
+    for key in ["SSH_PRIVATE_KEY", "GIT_TOKEN", "NODE_AUTH_TOKEN"] {
+        assert!(vault::check_put(&c, v, key).unwrap().is_ok(), "{key}");
+        vault::put(&c, &vk(), v, key, "stored").unwrap();
+    }
+    assert!(why(inject(&c, a, v, &[("GIT_TOKEN", None)])).contains("GIT_TOKEN"));
+    inject(&c, a, v, &[("GIT_TOKEN", Some("FORGE_TOKEN"))]).unwrap();
+    assert_eq!(env(&c, a), pairs(&[("FORGE_TOKEN", "stored")]));
+    assert!(read(&c, s, v).is_err());
+    assert!(set_wire_inject(&c, a, v, WireType::Read, Some(None)).is_err());
 }
 
 /// §6 4 and 4b: authentication is what arrives, not what is in the vault.

@@ -101,7 +101,7 @@ pub fn put_with_expiry(
     value: &str,
     expires_at: Option<wheel_board::Timestamp>,
 ) -> Result<()> {
-    if let Some(why) = wheel_board::reserved_env_name(slot(key)) {
+    if let Some(why) = reserved_for_readers(conn, node, key)? {
         bail!("{key} cannot be stored: the name is reserved, {why}");
     }
     let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
@@ -440,11 +440,29 @@ fn competing(
     Ok(None)
 }
 
-/// Why `key` may not be stored in `vault`: its name is reserved, or a node
-/// reading this vault would get one variable from two places. The control
+/// Why `key` is refused as a name, if anything would export it under that
+/// name: only a `read` wire does. A tool gets no environment, and an `inject`
+/// wire has its names judged when it is drawn.
+fn reserved_for_readers(conn: &Connection, vault: Uuid, key: &str) -> Result<Option<&'static str>> {
+    let Some(why) = wheel_board::reserved_env_name(slot(key)) else {
+        return Ok(None);
+    };
+    for (node, ty) in board::wires_to(conn, vault)? {
+        let exports = board::get(conn, node)?
+            .is_some_and(|n| matches!(n.node_type(), NodeType::Agent | NodeType::Script));
+        if exports && board::wire_mode(conn, node, vault, ty)? == Some(None) {
+            return Ok(Some(why));
+        }
+    }
+    Ok(None)
+}
+
+/// Why `key` may not be stored in `vault`: a `read` wire would export a
+/// reserved name, or a node reading this vault would get one variable from two
+/// places. The control
 /// plane refuses a PUT on either (the second is a 409).
 pub fn check_put(conn: &Connection, vault: Uuid, key: &str) -> Result<Result<(), PutRefusal>> {
-    if let Some(why) = wheel_board::reserved_env_name(slot(key)) {
+    if let Some(why) = reserved_for_readers(conn, vault, key)? {
         return Ok(Err(PutRefusal::Reserved {
             key: key.to_string(),
             why,

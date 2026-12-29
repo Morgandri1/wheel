@@ -622,7 +622,7 @@ pub fn set_wire_inject(
 }
 
 /// The wire `from -> to`: `None` if there is none, else its mode.
-fn wire_mode(
+pub(crate) fn wire_mode(
     conn: &Connection,
     from: Uuid,
     to: Uuid,
