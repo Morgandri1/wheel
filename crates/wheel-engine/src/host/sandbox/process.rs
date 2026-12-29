@@ -194,8 +194,7 @@ impl ProcessSandbox {
 fn make_owned_dir(path: &std::path::Path, uid: u32, gid: u32, mode: u32) -> Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
+        crate::host::create_passable(parent)?;
     }
     // Born with its mode, so it is never open in between; set again for a directory that exists.
     std::fs::DirBuilder::new()
@@ -226,6 +225,21 @@ fn make_owned_dir(path: &std::path::Path, uid: u32, gid: u32, mode: u32) -> Resu
         return Err(err).with_context(|| format!("chown {} to {uid}:{gid}", path.display()));
     }
     Ok(())
+}
+
+/// What a spawned engine, and so every agent under it, creates files with. The host's own tighter
+/// umask stays the host's: one project's agents share a uid, so a tighter one gains them nothing.
+const TENANT_UMASK: u32 = 0o022;
+
+fn restore_tenant_umask(cmd: &mut tokio::process::Command) {
+    #[cfg(unix)]
+    // SAFETY: the closure runs between fork and exec and makes one async-signal-safe call.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::umask(TENANT_UMASK as libc::mode_t);
+            Ok(())
+        });
+    }
 }
 
 /// Everything the child does between fork and exec.
@@ -407,6 +421,7 @@ impl Sandbox for ProcessSandbox {
             cmd.env(k, v);
         }
 
+        restore_tenant_umask(&mut cmd);
         #[cfg(unix)]
         {
             // `tokio::process::Command` exposes `pre_exec` directly on unix.
@@ -699,12 +714,30 @@ mod tests {
         let fresh = root.join("projects").join("fresh");
         make_owned_dir(&fresh, uid, gid, 0o700).unwrap();
         assert_eq!(mode_of(&fresh), 0o700);
+        assert_eq!(mode_of(&root.join("projects")), 0o711);
 
         let left_open = root.join("projects").join("left-open");
         std::fs::create_dir_all(&left_open).unwrap();
         std::fs::set_permissions(&left_open, std::fs::Permissions::from_mode(0o755)).unwrap();
         make_owned_dir(&left_open, uid, gid, 0o700).unwrap();
         assert_eq!(mode_of(&left_open), 0o700);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_spawned_engine_does_not_inherit_the_hosts_umask() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "umask"]);
+        // SAFETY: one async-signal-safe call, standing in for the host's umask in this child only.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::umask(0o077);
+                Ok(())
+            });
+        }
+        restore_tenant_umask(&mut cmd);
+        let out = cmd.output().await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0022");
     }
 
     /// The bug this pins: the vault key reached the host and stopped there, so every vault write in

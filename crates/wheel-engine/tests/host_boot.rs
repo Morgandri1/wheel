@@ -158,6 +158,56 @@ fn boot_stops_tenants_listing_the_directories_their_own_sit_in() {
 }
 
 #[cfg(unix)]
+#[test]
+fn boot_closes_tenant_directories_an_earlier_host_left_open() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("wheel-host-boot-{}", uuid::Uuid::new_v4()));
+    let data = root.join("data");
+    let run = root.join("run");
+    let mut config = cfg(Backend::Process, data.to_str().unwrap());
+    config.run_dir = run.to_str().unwrap().into();
+
+    let left_open = [
+        (data.join("projects").join("listable"), 0o755),
+        (data.join("projects").join("passable"), 0o711),
+        (run.join("listable"), 0o755),
+    ];
+    for (dir, mode) in &left_open {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(*mode)).unwrap();
+    }
+
+    wheel_engine::host::build_state(config).expect("state assembles");
+
+    for (dir, _) in &left_open {
+        assert_eq!(mode_of(dir), 0o700, "{}", dir.display());
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn boot_refuses_a_stray_copy_of_the_database_that_others_can_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("wheel-host-boot-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let boot =
+        || wheel_engine::host::build_state(cfg(Backend::External, dir.to_str().unwrap())).map(drop);
+    for name in ["host.db.bak", "host.db-old", "host.db.migrating"] {
+        let copy = dir.join(name);
+        std::fs::write(&copy, "").unwrap();
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let error = format!("{:#}", boot().expect_err(name));
+        assert!(error.contains(copy.to_str().unwrap()), "{error}");
+
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
+        boot().expect("a private copy is no exposure");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn a_first_boot_creates_the_database_closed() {
     // A umask that would leave new files readable, so it is the host that closes them.

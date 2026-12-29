@@ -137,29 +137,237 @@ pub fn build_sandbox(
     })
 }
 
+/// Everything the host creates from here on is its own until a mode says otherwise. Call before
+/// anything is created. Spawned engines are given
+/// the usual umask back.
+pub fn close_new_files() {
+    #[cfg(unix)]
+    // SAFETY: `umask` only swaps this process's file-creation mask; it cannot fail.
+    unsafe {
+        libc::umask(0o077);
+    }
+}
+
 /// Set the modes of the host's shared directories, existing ones included.
 ///
 /// Each tenant's own tree is beneath them, so their processes must get through, and nothing else in
 /// them is theirs: listing `projects` or the run directory names every project on the host.
 fn prepare_dirs(cfg: &config::Config) -> anyhow::Result<()> {
-    make_passable_dir(cfg.data_dir.as_ref())?;
+    prepare_dirs_with(cfg, chmod)
+}
+
+/// How the host sets a mode. A parameter so a test can stand in a filesystem that ignores it.
+pub(crate) type Chmod = fn(&std::path::Path, u32) -> std::io::Result<()>;
+
+pub(crate) fn chmod(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+    Ok(())
+}
+
+fn prepare_dirs_with(cfg: &config::Config, chmod: Chmod) -> anyhow::Result<()> {
+    let data = std::path::PathBuf::from(&cfg.data_dir);
+    let mut shared = vec![data.clone()];
     if cfg.backend == config::Backend::Process {
-        make_passable_dir(&std::path::Path::new(&cfg.data_dir).join("projects"))?;
-        make_passable_dir(cfg.run_dir.as_ref())?;
+        shared.push(data.join("projects"));
+        shared.push(cfg.run_dir.clone().into());
+    }
+    for dir in shared {
+        create_passable_with(&dir, chmod)?;
+        set_passable(&dir, chmod)?;
+        refuse_if_listable(&dir)?;
+    }
+    if cfg.backend == config::Backend::Process {
+        close_tenant_dirs(&data.join("projects"), chmod)?;
+        close_tenant_dirs(cfg.run_dir.as_ref(), chmod)?;
     }
     Ok(())
 }
 
-/// Create `dir` if need be, and leave it passable but not listable whatever the umask.
-fn make_passable_dir(dir: &std::path::Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+/// Every tenant directory already on disk, not only the ones this host goes on to create: an older
+/// host may have left one open. Fixed rather than refused, because refusing would keep every
+/// project down over a mode the host can safely repair.
+fn close_tenant_dirs(parent: &std::path::Path, chmod: Chmod) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o711))
-            .with_context(|| format!("restricting {}", dir.display()))?;
+        let listing = || format!("listing {}", parent.display());
+        for entry in std::fs::read_dir(parent).with_context(listing)? {
+            let entry = entry.with_context(listing)?;
+            // Does not follow a symlink, so one cannot redirect the chmod.
+            if !entry.file_type().with_context(listing)?.is_dir() {
+                continue;
+            }
+            let dir = entry.path();
+            let mode = entry
+                .metadata()
+                .with_context(|| format!("inspecting {}", dir.display()))?
+                .permissions()
+                .mode()
+                & 0o777;
+            if mode != 0o700 {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    mode = format!("{mode:o}"),
+                    "closing a tenant directory left open"
+                );
+            }
+            chmod(&dir, 0o700).with_context(|| format!("restricting {}", dir.display()))?;
+            refuse_unless_private(&dir)?;
+        }
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn refuse_unless_private(dir: &std::path::Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(dir)
+        .with_context(|| format!("inspecting {}", dir.display()))?
+        .permissions()
+        .mode()
+        & 0o777;
+    anyhow::ensure!(
+        mode == 0o700,
+        "refusing to start: {} is mode {mode:o}, not 700",
+        dir.display()
+    );
+    Ok(())
+}
+
+/// Create `dir` and any missing parents as passable, leaving those that exist as they are.
+pub(crate) fn create_passable(dir: &std::path::Path) -> anyhow::Result<()> {
+    create_passable_with(dir, chmod)
+}
+
+fn create_passable_with(dir: &std::path::Path, chmod: Chmod) -> anyhow::Result<()> {
+    let missing: Vec<_> = dir
+        .ancestors()
+        .take_while(|p| !p.as_os_str().is_empty() && !p.exists())
+        .collect();
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    missing
+        .into_iter()
+        .try_for_each(|dir| set_passable(dir, chmod))
+}
+
+/// Passable but not listable, whatever the umask.
+fn set_passable(dir: &std::path::Path, chmod: Chmod) -> anyhow::Result<()> {
+    chmod(dir, 0o711).with_context(|| format!("setting mode on {}", dir.display()))
+}
+
+/// Refuse to run over a shared directory tenants can list: a filesystem may ignore a chmod.
+fn refuse_if_listable(dir: &std::path::Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir)
+            .with_context(|| format!("inspecting {}", dir.display()))?
+            .permissions()
+            .mode()
+            & 0o777;
+        anyhow::ensure!(
+            mode & 0o066 == 0,
+            "refusing to start: {} is mode {mode:o}, open beyond the host",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod shared_dir_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode_of(path: &std::path::Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn set_mode(path: &std::path::Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn a_listable_shared_directory_is_refused_and_named() {
+        let dir = std::env::temp_dir().join(format!("wheel-host-dirs-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for mode in [0o755, 0o751, 0o715, 0o731] {
+            set_mode(&dir, mode);
+            let error = refuse_if_listable(&dir).unwrap_err().to_string();
+            assert!(error.contains(dir.to_str().unwrap()), "{error}");
+        }
+        set_mode(&dir, 0o711);
+        refuse_if_listable(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_tenant_directory_that_is_not_private_is_refused_and_named() {
+        let dir = std::env::temp_dir().join(format!("wheel-host-dirs-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for mode in [0o755, 0o711, 0o710, 0o701] {
+            set_mode(&dir, mode);
+            let error = refuse_unless_private(&dir).unwrap_err().to_string();
+            assert!(error.contains(dir.to_str().unwrap()), "{error}");
+        }
+        set_mode(&dir, 0o700);
+        refuse_unless_private(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn ignored(_: &std::path::Path, _: u32) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    #[test]
+    fn boot_refuses_a_directory_whose_mode_did_not_take() {
+        let data = std::env::temp_dir().join(format!("wheel-host-dirs-{}", Uuid::new_v4()));
+        let projects = data.join("projects");
+        let tenant = projects.join("tenant");
+        let run = data.join("run");
+        for dir in [&tenant, &run] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let mut cfg = config::Config::for_tests(data.to_str().unwrap());
+        cfg.backend = config::Backend::Process;
+        cfg.run_dir = run.display().to_string();
+        let refusal = || prepare_dirs_with(&cfg, ignored).unwrap_err().to_string();
+
+        for dir in [&data, &projects, &run] {
+            set_mode(dir, 0o711);
+        }
+        set_mode(&tenant, 0o755);
+        assert!(refusal().contains("not 700"), "{}", refusal());
+
+        set_mode(&tenant, 0o700);
+        set_mode(&projects, 0o755);
+        assert!(
+            refusal().contains(projects.to_str().unwrap()),
+            "{}",
+            refusal()
+        );
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    #[test]
+    fn missing_parents_are_created_passable_and_existing_ones_left_alone() {
+        let root = std::env::temp_dir().join(format!("wheel-host-dirs-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        set_mode(&root, 0o700);
+
+        create_passable(&root.join("a").join("b")).unwrap();
+
+        assert_eq!(mode_of(&root.join("a")), 0o711);
+        assert_eq!(mode_of(&root.join("a").join("b")), 0o711);
+        assert_eq!(mode_of(&root), 0o700, "an existing directory was changed");
+        std::fs::remove_dir_all(&root).ok();
+    }
 }
 
 /// Assemble the running state: sandbox backend, durable store, and an http client for the proxy.
