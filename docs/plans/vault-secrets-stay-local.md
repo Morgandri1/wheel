@@ -20,9 +20,37 @@ So:
 - Dropped: the provider proxy, the git proxy, the outbound filter, per-harness scrubbers, the Codex capture run and
   the dependency on task 26 V1–V3.
 
+Morgan's intended setup: "this allows users to only point inference credentials at their agents while restricting
+other secrets/vaults to be injected other places, like tools, where the secret never enters transcript at all."
+- An agent gets `inject` on an inference-credential vault only.
+- Every other secret goes to a non-agent consumer through `inject`: a tool node, a script or an MCP server.
+- The UI makes that the obvious path (§5).
+
 ## 2. Model
 
-An agent → vault or script → vault `read` wire gains a **mode**:
+### 2.1 Who can take a vault wire
+
+| From | Wire to a vault today | `read` mode | `inject` mode |
+|---|---|---|---|
+| agent | `read` | env + `secret get` (today) | selected keys as env vars; no `secret get` |
+| script | `read` | env + `secret get` (today) | selected keys in the script's process env; no `secret get` |
+| tool | `read` (vault fills) | fills may reference any key (today) | fills may reference only the selected keys; nothing reaches a process env, because the engine makes the request |
+| mcp | none | not offered | **new matrix cell** `mcp → vault (read)`, `inject` only: selected keys in the MCP server's process env |
+
+- The `mcp → vault` cell is a contract change; PM owns the matrix line.
+- It takes effect when MCP nodes are attached to harnesses, which is not built yet. Until then the wire can be drawn,
+  and the inspector says "used once MCP servers are attached".
+- **Honest limits, stated in the UI:**
+  - A **tool** keeps the value inside the engine. It reaches a transcript only if the upstream echoes it, and the
+    executor already masks fill values in responses.
+  - A **script** runs as its own engine-spawned process. Its value reaches the calling agent only if the script
+    prints it.
+  - An **MCP server** runs under the agent's harness, so the agent can read that process's environment. Injecting
+    into MCP limits what the server sees; it does not hide the value from the agent.
+
+### 2.2 Modes
+
+A vault wire from an agent, script or tool gains a **mode** (an mcp → vault wire is always `inject`):
 
 | Mode | `wheel secret get` / MCP `secret_get` | Env at spawn |
 |---|---|---|
@@ -32,8 +60,11 @@ An agent → vault or script → vault `read` wire gains a **mode**:
 - Schema: `Wire` gains `inject: Option<Vec<InjectKey>>`, where `InjectKey = { key, env?: String }`.
   - `None` means `read` mode.
   - `Some(list)` means `inject` mode. An empty list is valid and injects nothing.
-  - It is valid only on agent/script → vault `read` wires and is rejected anywhere else, with a named reason, on
-    create, update and apply.
+  - It is valid only on agent/script/tool/mcp → vault `read` wires and is rejected anywhere else, with a named
+    reason, on create, update and apply.
+  - An mcp → vault wire without `inject` is refused.
+  - On a tool wire, `env` names are refused, since there is no env. The list only limits which keys fills may name,
+    and a fill naming an unselected key is refused when the tool is saved or imported.
 - **Env var names.** A chosen name must match `^[A-Z_][A-Z0-9_]*$`. It may not be one the engine sets or that
   changes how a process loads code:
   - `PATH`, `HOME`, `USER`, `SHELL`, `TMPDIR`;
@@ -70,6 +101,14 @@ An agent → vault or script → vault `read` wire gains a **mode**:
 
 ## 5. UI (web)
 
+- When a vault wire is drawn **to an agent**, the inspector defaults the choice to `inject` and suggests the
+  inference-credential keys it recognises (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `CODEX_API_KEY`,
+  `CODEX_AUTH_JSON`).
+  - `read` is one click away, with its wording below.
+  - The engine default for API/apply stays `read`, so existing callers are unchanged.
+- For other keys on an agent wire, the inspector suggests "give this secret to a tool or script instead".
+- When a vault wire is drawn to a **tool, script or MCP** node, the inspector opens on the key picker.
+
 The wire inspector has a mode switch, with plain wording:
 - **Read**: "this agent can read every value in this vault (`wheel secret get`), and all of them are in its
   environment".
@@ -92,6 +131,9 @@ agent inspector shows each injected env var with its vault and key.
 5. Migration: existing wires come out `read`. Export, import and apply round-trip the field.
 6. Grant: from an `inject` wire, the result is never wider than the grantor's.
 7. A script on an `inject` wire gets only the selected keys, and `secret get` is refused.
+7a. A tool on an `inject` wire resolves fills only from the selected keys. A fill naming another key is refused at
+    save/import. An `env` name on a tool wire is refused.
+7b. `mcp → vault` is accepted only with `inject`. Its keys reach the MCP process env once MCP attachment exists.
 8. Redaction: a value from either mode never appears on `/v1/board`, in logs or in transcripts.
 
 ## 7. Milestones and owners
@@ -100,7 +142,8 @@ agent inspector shows each injected env var with its vault and key.
 |---|---|---|
 | I1 | Schema (`Wire.inject`, validation, env-name rules), migration, kernel env selection, effective-name ambiguity and auth detection, grant rule | sdk-core |
 | I2 | Spawn env (agents, scripts, builder), `secret get` / MCP refusal, control-plane route | sdk-runtime (builder: sdk-extensions) |
-| I3 | Wire inspector mode switch and key picker, agent inspector env list | web |
+| I1b | Matrix cell `mcp → vault (read)`; tool-fill check against selected keys | sdk-core |
+| I3 | Wire inspector mode switch and key picker (agent default: inject with inference keys), agent inspector env list | web |
 | I4 | Apply/import carry the field; nothing else unless review finds something | api |
 
 No flags: `read` is today's behaviour and `inject` is opt-in per wire.
