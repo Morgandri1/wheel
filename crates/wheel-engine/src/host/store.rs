@@ -861,6 +861,53 @@ mod private_file_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Checking the mode afterwards cannot tell this from create-then-chmod, which leaves a window
+    /// for a tenant to open the file and keep it open. inotify can: any later chmod is an event.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_database_is_created_private_rather_than_narrowed_afterwards() {
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!("wheel-host-born-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let watched = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+        // SAFETY: no pointers; the descriptor is checked and then owned by `events`.
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: `fd` is open and nothing else owns it.
+        let mut events = unsafe { std::fs::File::from_raw_fd(fd) };
+        // SAFETY: `watched` is a NUL-terminated path that outlives the call.
+        let watch = unsafe {
+            libc::inotify_add_watch(fd, watched.as_ptr(), libc::IN_CREATE | libc::IN_ATTRIB)
+        };
+        assert!(watch >= 0, "{}", std::io::Error::last_os_error());
+
+        make_private(
+            &dir.join("host.db").display().to_string(),
+            super::super::chmod,
+        )
+        .unwrap();
+
+        let mut buffer = [0u8; 4096];
+        let read = events.read(&mut buffer).expect("events");
+        let mut seen = 0u32;
+        let mut at = 0;
+        while at < read {
+            let field =
+                |i: usize| u32::from_ne_bytes(buffer[at + i..at + i + 4].try_into().unwrap());
+            seen |= field(4);
+            at += std::mem::size_of::<libc::inotify_event>() + field(12) as usize;
+        }
+        assert_ne!(seen & libc::IN_CREATE, 0, "the watch saw nothing");
+        assert_eq!(
+            seen & libc::IN_ATTRIB,
+            0,
+            "the mode was changed after creation"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn a_file_left_open_to_others_is_refused_and_named() {
         let dir = std::env::temp_dir().join(format!("wheel-host-exposed-{}", Uuid::new_v4()));
