@@ -148,6 +148,10 @@ impl From<db::board::BoardError> for ApiError {
             // already has a node claiming this identity (here, the (method,
             // path) an endpoint answers rather than a name).
             B::DuplicatePath(m) => ApiError::new(StatusCode::CONFLICT, "duplicate_path", m),
+            e @ B::WireExists => ApiError::new(StatusCode::CONFLICT, "wire_exists", e.to_string()),
+            e @ B::WireNotFound => {
+                ApiError::new(StatusCode::NOT_FOUND, "wire_not_found", e.to_string())
+            }
         }
     }
 }

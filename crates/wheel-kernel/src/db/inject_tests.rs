@@ -111,7 +111,11 @@ fn inject(
     vault: Uuid,
     keys: &[(&str, Option<&str>)],
 ) -> Result<Option<String>, BoardError> {
-    set_wire(conn, from, vault, WireType::Read, Some(Some(pick(keys))))
+    let keys = pick(keys);
+    match wire_mode(conn, from, vault, WireType::Read)? {
+        None => create_wire(conn, from, vault, WireType::Read, Some(keys)),
+        Some(_) => set_wire_inject(conn, from, vault, WireType::Read, Some(Some(keys))),
+    }
 }
 
 fn read(conn: &Connection, from: Uuid, vault: Uuid) -> Result<Option<String>, BoardError> {
@@ -212,7 +216,7 @@ fn validation_refuses_the_wrong_wire_and_the_wrong_name() {
         }),
     );
     let a = agent(&c, "a");
-    let off = set_wire(&c, a, notes, WireType::Read, Some(Some(Vec::new())));
+    let off = create_wire(&c, a, notes, WireType::Read, Some(Vec::new()));
     assert!(why(off).contains("vault"));
 
     for name in [
@@ -422,10 +426,11 @@ fn omission_keeps_the_mode_and_only_null_reads() {
     inject(&c, a, v, &[("DB", None)]).unwrap();
     let selected = Some(Some(pick(&[("DB", None)])));
 
-    set_wire(&c, a, v, WireType::Read, None).unwrap();
+    set_wire_inject(&c, a, v, WireType::Read, None).unwrap();
+    create_wire(&c, a, v, WireType::Read, None).unwrap();
     add_wire(&c, a, v, WireType::Read, None).unwrap();
     assert_eq!(mode(&c, a, v), selected);
-    set_wire(&c, a, v, WireType::Read, Some(None)).unwrap();
+    set_wire_inject(&c, a, v, WireType::Read, Some(None)).unwrap();
     assert_eq!(mode(&c, a, v), Some(None));
 
     let parse = |body: &str| -> InjectChange {
@@ -484,7 +489,8 @@ fn narrowing_and_removal_cascade_to_granted_wires() {
     let v = vault_with(&c, "v", &["DB", "STRIPE"]);
     let (boss, mid, leaf) = (agent(&c, "boss"), agent(&c, "mid"), agent(&c, "leaf"));
     let setup = || {
-        set_wire(&c, boss, v, WireType::Read, Some(None)).unwrap();
+        create_wire(&c, boss, v, WireType::Read, None).unwrap();
+        set_wire_inject(&c, boss, v, WireType::Read, Some(None)).unwrap();
         grant_vault_wire(&c, boss, mid, v, None).unwrap();
         grant_vault_wire(&c, mid, leaf, v, None).unwrap();
     };
@@ -533,7 +539,7 @@ fn a_tool_fill_must_name_a_selected_key() {
     moved.position = Position::default();
     update(&c, &moved).unwrap();
 
-    set_wire(&c, t, v, WireType::Read, Some(None)).unwrap();
+    set_wire_inject(&c, t, v, WireType::Read, Some(None)).unwrap();
     vault::check_key_selected(&c, t, v, "DB").unwrap();
     remove_wire(&c, t, v, WireType::Read).unwrap();
     assert!(vault::check_key_selected(&c, t, v, "DB").is_err());
@@ -548,7 +554,52 @@ fn an_mcp_vault_wire_is_inject_only() {
     assert!(why(read(&c, m, v)).contains("inject"));
     assert_eq!(mode(&c, m, v), None);
     inject(&c, m, v, &[("DB", None)]).unwrap();
-    assert!(why(set_wire(&c, m, v, WireType::Read, Some(None))).contains("inject"));
+    assert!(why(set_wire_inject(&c, m, v, WireType::Read, Some(None))).contains("inject"));
     read(&c, m, v).unwrap();
     assert_eq!(names(&c, m), ["DB"]);
+}
+
+/// Plan §4: a create never changes a mode, and a change never creates.
+#[test]
+fn create_and_change_are_separate() {
+    let c = mem();
+    let v = vault_with(&c, "v", &["DB"]);
+    let a = agent(&c, "a");
+    let selection = || Some(pick(&[("DB", None)]));
+    let change = |to| set_wire_inject(&c, a, v, WireType::Read, to);
+
+    for to in [None, Some(None), Some(selection())] {
+        assert!(matches!(change(to), Err(BoardError::WireNotFound)));
+    }
+    assert_eq!(mode(&c, a, v), None);
+
+    create_wire(&c, a, v, WireType::Read, None).unwrap();
+    let again = create_wire(&c, a, v, WireType::Read, selection());
+    assert!(matches!(again, Err(BoardError::WireExists)), "{again:?}");
+    assert_eq!(mode(&c, a, v), Some(None));
+
+    change(Some(selection())).unwrap();
+    change(None).unwrap();
+    create_wire(&c, a, v, WireType::Read, None).unwrap();
+    assert_eq!(mode(&c, a, v), Some(selection()));
+}
+
+/// A change whose cascade cannot be written changes nothing.
+#[test]
+fn a_change_and_its_cascade_land_together_or_not_at_all() {
+    let c = mem();
+    let v = vault_with(&c, "v", &["DB"]);
+    let (boss, mid) = (agent(&c, "boss"), agent(&c, "mid"));
+    create_wire(&c, boss, v, WireType::Read, None).unwrap();
+    grant_vault_wire(&c, boss, mid, v, None).unwrap();
+    c.execute_batch(&format!(
+        "CREATE TRIGGER stuck BEFORE UPDATE ON wires WHEN OLD.from_id = '{mid}'
+         BEGIN SELECT RAISE(ABORT, 'stuck'); END"
+    ))
+    .unwrap();
+
+    let narrowed = inject(&c, boss, v, &[("DB", None)]);
+    assert!(narrowed.is_err());
+    assert_eq!(mode(&c, boss, v), Some(None));
+    assert_eq!(mode(&c, mid, v), Some(None));
 }

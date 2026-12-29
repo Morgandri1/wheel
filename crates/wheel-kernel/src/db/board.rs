@@ -48,6 +48,13 @@ pub enum BoardError {
     /// (ADVERSARY, investigating the live Bearer-auth incident).
     #[error("{0}")]
     DuplicatePath(String),
+    /// A create named a mode for a wire that is already there.
+    #[error("that wire already exists; change its mode instead")]
+    WireExists,
+    /// A change named a wire that is not there, so that a delete followed by a
+    /// late save cannot bring it back.
+    #[error("no such wire")]
+    WireNotFound,
 }
 
 fn row_to_node(row: &rusqlite::Row<'_>) -> rusqlite::Result<Node> {
@@ -570,24 +577,48 @@ pub fn add_wire(
             grant_vault_wire(conn, grantor, from, to, None)?;
             Ok(None)
         }
-        _ => write_wire(conn, from, to, ty, None, granted_by),
+        _ => atomically(conn, || write_wire(conn, from, to, ty, None, granted_by)),
     }
 }
 
-/// Create a wire, or change an existing vault wire's mode: the control plane's
-/// route and board apply. `inject` left out changes nothing on an existing
-/// wire, so only an explicit `null` can make it `read`.
+/// `POST /v1/wires`: create a wire, in `inject` mode if a selection is given
+/// and `read` mode otherwise.
 ///
-/// Narrowing a wire narrows every wire granted from it, in the same
-/// transaction.
-pub fn set_wire(
+/// Without a selection, an existing wire is left as it is. With one it is
+/// refused ([`BoardError::WireExists`]): a create never changes a mode.
+pub fn create_wire(
     conn: &Connection,
     from: Uuid,
     to: Uuid,
     ty: WireType,
-    inject: InjectChange,
+    inject: Option<Vec<InjectKey>>,
 ) -> Result<Option<String>, BoardError> {
-    write_wire(conn, from, to, ty, inject, None)
+    atomically(conn, || {
+        if inject.is_some() && wire_mode(conn, from, to, ty)?.is_some() {
+            return Err(BoardError::WireExists);
+        }
+        write_wire(conn, from, to, ty, inject.map(Some), None)
+    })
+}
+
+/// `PATCH /v1/wires`: change an existing wire's mode. Absent changes nothing
+/// and only an explicit `null` makes it `read`. Never creates one.
+///
+/// Narrowing a wire narrows every wire granted from it, in the same
+/// transaction.
+pub fn set_wire_inject(
+    conn: &Connection,
+    from: Uuid,
+    to: Uuid,
+    ty: WireType,
+    change: InjectChange,
+) -> Result<Option<String>, BoardError> {
+    atomically(conn, || {
+        if wire_mode(conn, from, to, ty)?.is_none() {
+            return Err(BoardError::WireNotFound);
+        }
+        write_wire(conn, from, to, ty, change, None)
+    })
 }
 
 /// The wire `from -> to`: `None` if there is none, else its mode.
@@ -721,30 +752,27 @@ fn write_wire(
             .flatten()
     });
 
-    atomically(conn, || {
-        // Idempotent: re-creating an existing wire is a no-op, not an error.
-        if existing.is_none() {
-            conn.execute(
-                "INSERT INTO wires (from_id,to_id,type,granted_by,created_at,inject)
+    // Idempotent: re-creating an existing wire is a no-op, not an error.
+    if existing.is_none() {
+        conn.execute(
+            "INSERT INTO wires (from_id,to_id,type,granted_by,created_at,inject)
                  VALUES (?1,?2,?3,?4,?5,?6)",
-                params![
-                    from.to_string(),
-                    to.to_string(),
-                    ty.as_str(),
-                    granted_by.map(|g| g.to_string()),
-                    Timestamp::now().to_rfc3339(),
-                    store_mode(mode.as_deref())
-                ],
-            )
-            .map_err(|e| BoardError::NotFound(e.to_string()))?;
-        } else if !unchanged {
-            update_mode(conn, from, to, mode.as_deref())?;
-            if vault_read {
-                clamp_grants(conn, from, to)?;
-            }
+            params![
+                from.to_string(),
+                to.to_string(),
+                ty.as_str(),
+                granted_by.map(|g| g.to_string()),
+                Timestamp::now().to_rfc3339(),
+                store_mode(mode.as_deref())
+            ],
+        )
+        .map_err(|e| BoardError::NotFound(e.to_string()))?;
+    } else if !unchanged {
+        update_mode(conn, from, to, mode.as_deref())?;
+        if vault_read {
+            clamp_grants(conn, from, to)?;
         }
-        Ok(())
-    })?;
+    }
     Ok(warning)
 }
 
@@ -820,14 +848,16 @@ pub fn grant_vault_wire(
     if wire_mode(conn, grantee, vault, WireType::Read)?.is_some() {
         return Ok(());
     }
-    write_wire(
-        conn,
-        grantee,
-        vault,
-        WireType::Read,
-        Some(mode),
-        Some(grantor),
-    )?;
+    atomically(conn, || {
+        write_wire(
+            conn,
+            grantee,
+            vault,
+            WireType::Read,
+            Some(mode),
+            Some(grantor),
+        )
+    })?;
     Ok(())
 }
 
