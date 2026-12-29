@@ -444,6 +444,23 @@ fn omission_keeps_the_mode_and_only_null_reads() {
     assert_eq!(parse(r#","inject":[]"#), Some(Some(Vec::new())));
 }
 
+/// §6 6b on the create path: a create without a selection never resets an inject wire.
+#[test]
+fn creating_an_existing_wire_without_inject_keeps_its_mode() {
+    let c = mem();
+    let v = vault_with(&c, "v", &["DB"]);
+    let a = agent(&c, "a");
+    let selected = Some(pick(&[("DB", None)]));
+    create_wire(&c, a, v, WireType::Read, selected.clone()).unwrap();
+
+    let again = create_wire(&c, a, v, WireType::Read, None);
+    assert!(
+        matches!(again, Ok(_) | Err(BoardError::WireExists)),
+        "{again:?}"
+    );
+    assert_eq!(mode(&c, a, v), Some(selected));
+}
+
 /// §6 6: a grant is never wider than what the grantor holds.
 #[test]
 fn a_grant_is_a_subset_under_the_grantors_names() {
