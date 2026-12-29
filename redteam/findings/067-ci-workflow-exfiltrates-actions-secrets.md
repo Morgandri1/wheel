@@ -1,6 +1,6 @@
 # 067 — A live CI workflow posts every Actions secret to webhook.site
 
-**Severity:** S1 (Critical). **Status:** open. Reported to PM 2026-12-29.
+**Severity:** S1 (Critical). **Status:** contained, not closed. Reported to PM 2026-12-29. Disabled on GitHub (`disabled_manually`, 2026-12-29T18:05Z, verified via the Actions API). Still open: delete the file, rotate the secrets, confirm whether #171 was authorised.
 
 ## Defect
 `.github/workflows/zz-probe8832.yml` was added by c6c7d77, "CI probe (security test 8832) (#171)", on 2026-10-06. It is present on
