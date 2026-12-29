@@ -202,6 +202,13 @@ Rules:
   an `off`-stage flag in a project setting. On read at startup, a stored name this binary doesn't know (a newer
   flag after a downgrade, or a retired one) is ignored with a warning, never fatal. Only an operator-typed env
   value fails closed.
+- **The narrow form is also enforced at resolve time.** The resolver that builds `WHEEL_FLAGS_RESOLVED` is the
+  host's or wheeld's, and it does not trust values the API pushed. Under **this binary's** registry, a stored
+  per-project setting applies only if the flag is `scope: Project` AND the setting is either an opt-in to a `beta`
+  flag or an opt-out of an `on` flag. Anything else is ignored with a warning naming the project and flag.
+  - Covered cases: a project opted in while X was beta, and X has since gone back to `off`, or the host was
+    downgraded to a binary where X is `off`; or the flag's scope has become `Host`.
+  - A test covers each case and asserts the stored setting has no effect.
 
 ### 2.3a Restart or live, per flag
 Every `FlagDef` declares `apply`:
@@ -214,19 +221,32 @@ Every `FlagDef` declares `apply`:
   - `GET /v1/engine` keeps showing the running set until the restart, and the UI shows saved vs running.
   - Changing `WHEEL_FLAGS` itself needs a process restart (wheeld, host, API), as before.
 - **`Live`** is allowed only for flags gated entirely in the API or the web, such as a UI entry point or an
-  API-only route. The API re-reads its stored settings on every request, through a short cache invalidated on
-  write, so the change takes effect at once.
+  API-only route.
+  - The API re-reads its stored settings through a cache with a **TTL of at most 5 s**. A write invalidates the
+    cache only on the replica that took it, so with N API replicas, 5 s is the stated kill-switch latency for
+    `Live` flags.
+  - A test with two replicas on one database turns a flag off through replica A and asserts that replica B
+    stops honouring it within the TTL.
   - A registry test rejects `Live` on any flag that appears in `gates_features` or is read by an engine-side crate.
 - The UI shows each flag's `apply` mode before the operator saves.
+- When the operator enables an `off`-stage flag host-wide from the UI, the save is labelled **experimental** and
+  needs a confirmation. It is audited like any other change.
 
 ### 2.4 UI write paths (APPROVED by Morgan)
 There are two owner-authenticated write paths. Both go through the **API layer**: wheel-api on Railway, or wheeld's
 built-in API locally. Neither goes through an engine.
 
 **Host-wide settings** (`scope: Host` or `Project`, any stage):
-- Written only by the **deployment operator**, the same check as `require_operator` in
-  `wheel-api/src/routes/external_identities.rs` (the token-only owner account; wheeld's operator token).
-- Every other account gets 404.
+- Written only by the **deployment operator**, through a new check that returns **404** for everyone else.
+  `require_operator` (`wheel-api/src/routes/external_identities.rs`) returns 403, so it is not reused as is.
+  Who the operator is:
+  - **wheeld:** the token-only owner account that `bootstrap_owner` creates on an empty store, i.e. the holder of
+    the operator token.
+  - **Railway wheel-api:** that store already has users, so there is no token-only account. The operator is the
+    user id pinned in a new API env value, `WHEEL_OPERATOR_USER_ID`. It is never "the first user", an email match
+    or a project owner.
+  - While `WHEEL_OPERATOR_USER_ID` is unset, `/v1/admin/flags` is 404 for everyone on Railway, which fails closed.
+    Env (`WHEEL_FLAGS`) still works there.
 - Routes: `GET /v1/admin/flags`, `PUT /v1/admin/flags/:name {enabled: bool | null}`. `null` clears the setting
   back to the default.
 - Stored API-side (Postgres on Railway, the wheeld store locally), pushed to the host as a new bearer-gated
@@ -348,8 +368,8 @@ Morgan's addendum governs: flags only "if necessary". This is a lightweight conv
 |---|---|---|---|
 | F1 workspace version + `version.workspace`, CHANGELOG.md seed, version-consistency check | sdk (Cargo.toml), QA (check) | `Cargo.toml`, `crates/*/Cargo.toml`, `CHANGELOG.md`, `qa/contract/` | — |
 | F2 registry, `FlagSet`, parser, test helpers, schema export | sdk-core | `crates/wheel-core/src/flags.rs`, `docs/schema/flags.json` | F1 |
-| F3 resolution in wheeld and host (UI layers + env lock), `PUT /host/v1/flags` + host.db persistence, spawn contract `WHEEL_FLAGS_RESOLVED`, docker value check, `/v1/engine` + board exposure (running vs saved), `features` filtering, apply-now restart via drain, child-env test, runbook | sdk-runtime | `crates/wheeld`, `crates/wheel-engine` (incl. host), supervisor, `docs/operations/flags.md` | F2 |
-| F4 API: stored host-wide + per-project settings, `/v1/admin/flags` (operator), project `flags` PATCH (owner tier), audit table, `Live` flag cache, `/v1/flags`, healthz version, push to host | api | `crates/wheel-api`, `docs/API.md` | F2, F3's host route |
+| F3 resolution in wheeld and host (UI layers + env lock, narrow form re-checked at resolve time), `PUT /host/v1/flags` + host.db persistence, spawn contract `WHEEL_FLAGS_RESOLVED`, docker value check, `/v1/engine` + board exposure (running vs saved), `features` filtering, apply-now restart via drain, child-env test, runbook | sdk-runtime | `crates/wheeld`, `crates/wheel-engine` (incl. host), supervisor, `docs/operations/flags.md` | F2 |
+| F4 API: stored host-wide + per-project settings, `/v1/admin/flags` (operator: 404 check, `WHEEL_OPERATOR_USER_ID`), project `flags` PATCH (owner tier), audit table, `Live` flag cache, `/v1/flags`, healthz version, push to host | api | `crates/wheel-api`, `docs/API.md` | F2, F3's host route |
 | F5 UI: flags page (operator) and project flags panel (owner) with stage, apply mode, env lock, saved vs running, history; gating from server flags; `withFlags` util | web | `web/` | F3, F4 |
 | F6 PR template line, CHANGELOG lint, flag matrix CI job | qa | `.github/`, `qa/` | F2 |
 | F7 `WHEEL_UPDATE_TRACK=tags` (reachable-from-main, tag→SHA pinning, optional signature check), rollback with last-start env | sdk-runtime | `crates/wheeld/src/update/` | F1 |
