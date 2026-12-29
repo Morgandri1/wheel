@@ -1,6 +1,7 @@
 # Task 31: vault secrets never reach the AI provider
 
-Owner of this plan: sdk. Status: draft for adversary review. No code until it clears. QA writes the VAULT-* tests
+Owner of this plan: sdk. Status: adversary cleared M0 and M1 on 5c1c47e. R1–R5 from that review are folded in below and
+must be cleared before M2–M4. No M2–M4 code until then. QA writes the VAULT-* tests
 (§8). Base: `main` 9da695c.
 
 ## 1. Goal
@@ -51,6 +52,20 @@ subprocesses: they are the same domain by design.
 - Same-uid reach also covers `/proc/<harness>/mem` (the harness is dumpable at its own uid). The answer is the same:
   there is nothing real in its memory to find, because the credential lives only in the engine.
 
+**Load-bearing dependency: task 26 V1–V3** (`docs/plans/sandbox-drivers.md`). Every child in a project shares one uid.
+"Nothing real in the harness" protects a value only if the engine and the agent's siblings are out of reach too:
+- **V1**, engine non-dumpable plus `RLIMIT_CORE=0`. After this plan the engine holds every provider credential, the
+  OAuth refresh tokens and the vault key. `/proc/<engine>/environ`, `mem` and `fd` must be EACCES to every child.
+- **V2**, the per-child filesystem allowlist. It excludes `wheel.db*`, other nodes' `creds/` and `run/`, and secret
+  material.
+- **V3**, one nested Landlock layer per child. Without it, agent B (no Anthropic or GitHub wire) reads A's environ,
+  takes A's proxy token and node token, and drives A's provider and git proxies. No value leaks, but deny-by-default
+  wires break.
+
+So **M2 and M3 do not ship, or leave `off`, on any driver where V1–V3 are not proven** by task 26's gate job. Without
+them the proxy token is a project-wide capability, and this section's argument does not hold. Their tests are listed
+in §8 as preconditions.
+
 ## 4. Exposure is an explicit, per-wire opt-in
 
 - An agent → vault (or script → vault) `read` wire gains `expose: bool`, default **false**.
@@ -62,10 +77,13 @@ subprocesses: they are the same domain by design.
     keys.
   - The API audits every change of `expose`.
 - Harness credential keys (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `CODEX_API_KEY`, `CODEX_AUTH_JSON`) are
-  **never** exported once §5.1 lands, `expose` or not. They only feed the proxy. `GITHUB_TOKEN`/`GH_TOKEN` likewise
-  once §5.2 lands.
+  **never exported for an agent running behind the provider proxy**, `expose` or not. They only feed the proxy.
+  - While `provider_proxy` is off for that agent, they must still be exported, or harness auth breaks. The UI then
+    shows the agent as "**credential exposed**".
+  - `GITHUB_TOKEN`/`GH_TOKEN` follow the same rule with `git_proxy`.
 - An MCP config whose `env` resolves a vault key needs an exposed wire to that vault. The MCP server is a
-  grandchild in the agent's domain, so a value in its env is a value the agent holds.
+  grandchild in the agent's domain, so a value in its env is a value the agent holds. A brokered key referenced in
+  MCP env refuses the agent's start with a named reason.
 - **Contract change:** §3's agent → vault row ("keys exported as env vars at spawn + `wheel secret get`") becomes
   "brokered use; export and `secret get` only on an exposed wire". PM owns that edit.
 - **Migration:**
@@ -74,6 +92,12 @@ subprocesses: they are the same domain by design.
   - New wires default to false.
   - This board: `GITHUB_TOKEN` stays reachable through the migrated exposed wire until §5.2 is verified on the board
     itself. Then the operator un-exposes it.
+  - **Values exported before this change are already disclosed.** They may sit in harness session history under
+    `creds/<node>/` (secrets read from env, tool output, `secret get` results), and `--resume` re-sends that history
+    to the provider on every turn. The upgrade notes and the banner say so:
+    - rotate every vault value that was env-exported before un-exposing its wire;
+    - affected agents start a fresh session (`clear`). Otherwise the §6 filter blocking a resumed turn is the expected
+      signal, not a fault.
 - **Schema:** `Wire` gains `expose` (agent/script → vault only; rejected elsewhere). The board apply path, web types
   and wheel.toml export carry it.
 
@@ -81,23 +105,31 @@ subprocesses: they are the same domain by design.
 
 ### 5.1 Provider proxy (harness auth)
 
-- **Shape.** Per agent, the engine serves a provider endpoint on loopback (a random port, a per-agent path secret).
-  The harness gets `ANTHROPIC_BASE_URL` (claude) or the codex provider `base_url`, plus a placeholder credential.
+- **Shape.** Per agent, the engine serves a provider endpoint bound to **127.0.0.1 only**, on a random port. The
+  harness gets `ANTHROPIC_BASE_URL` (claude) or the codex provider `base_url`, plus a placeholder credential.
+  - **The placeholder is the capability.** It is a per-agent random token of at least 128 bits, delivered where the
+    real credential would be (API key, OAuth bearer, codex key or bearer). There is no secret in the URL path: a path
+    ends up in access logs, harness error messages and the transcript.
+  - On the process backend loopback is shared by every tenant on the host, so the token is the only barrier. The
+    proxy compares it in constant time, never logs it, and rate-limits bad tokens.
+  - Where the client supports a unix socket (gh's `http_unix_socket`), the proxy listens on a socket in the node's
+    run dir instead, which V2 makes private.
 - **Egress coverage.** M0 captures ALL egress of the real CLIs with only a placeholder set. OAuth credentials may hit
   hosts the base URL does not cover: token refresh, account and profile calls, telemetry. Each such host is either
   routed through the proxy, disabled by the CLI's own settings, or shown to fail harmlessly with a placeholder. The
   plan does not proceed on an unexplained endpoint.
 - **Forwarding.** The proxy:
-  - checks the path secret;
+  - checks the placeholder token;
   - strips the placeholder and injects the real credential in the header form the provider expects (API key,
     OAuth bearer and its beta header, codex API key or ChatGPT token);
   - forwards over TLS to the **pinned provider host for that credential only**;
-  - streams the response back unchanged.
+  - streams model output back unchanged, after the response rule below.
 - **Scope.** It forwards only the provider's model/API paths the harness uses (an allowlist set by the M0 spike).
   Anything else gets 403. A credential is never sent to another host, so an Anthropic token never reaches OpenAI and
   vice versa.
-- **No reflection.** The proxy never echoes request headers. It strips the real credential, and its §6 encodings,
-  from upstream responses and error bodies.
+- **No reflection.** The proxy never forwards hop headers or any header that echoes the request. It masks the
+  injected credential (one known value, so this is cheap), and its §6 encodings, in response headers and bodies,
+  4xx/5xx bodies included.
 - **Who holds credentials.** The engine holds them, in its db, encrypted like vault values. Never in the node creds
   dir.
   - Vault-delivered credentials are read at request time.
@@ -111,10 +143,13 @@ subprocesses: they are the same domain by design.
 
 ### 5.2 git and GitHub
 
-- **git.** git is pointed at an engine HTTP proxy with `url."http://127.0.0.1:<port>/<secret>/github.com/".insteadOf
-  "https://github.com/"` (in the node's git config, not a file the agent can usefully change: the proxy keys on the
-  path secret and the node token, not on what git sends). The proxy injects `Authorization` for the configured host
-  and forwards over TLS. The askpass helper and `GITHUB_TOKEN` in env go away.
+- **git.** git is pointed at an engine HTTP proxy on 127.0.0.1 with `url."http://127.0.0.1:<port>/github.com/".insteadOf
+  "https://github.com/"` in the node's git config. The capability is the same per-agent placeholder token as §5.1:
+  git sends it as basic auth, via a helper that returns only that placeholder, which is safe to hand to git. The proxy
+  verifies it in constant time, swaps in the real `Authorization` for the configured host, and forwards over TLS.
+  The askpass helper and `GITHUB_TOKEN` in env go away.
+- The git proxy follows §5.1's response rule: no echoed headers, and the credential masked in responses. On a
+  cross-host redirect it strips `Authorization`, as the §3d executor does.
 - **gh.** gh speaks HTTPS to `api.github.com`. Options, to be decided by the M0 spike:
   - gh's `http_unix_socket` setting pointing at an engine socket that injects the token;
   - a GitHub `tool` node (OpenAPI import) for the PR operations agents use;
@@ -132,7 +167,9 @@ a tool node or an exposed wire.
 ## 6. Backstop: outbound filter
 
 - **Where.** The provider proxy (§5.1) sees every byte that goes to the provider. It is exactly Morgan's boundary.
-  It scans each request body for every vault value reachable by that agent's project, in these forms:
+  It scans each request body for every **brokered** vault value reachable by that agent's project. Exposed values are
+  allowed to leave by definition; scanning them would block this board's exposed `GITHUB_TOKEN` on the first `git`
+  output. Values shorter than 8 bytes are not scanned, and the UI marks them "too short to protect". The forms are:
   - raw;
   - base64 (standard and URL-safe, with any offset alignment of the three possible paddings);
   - hex;
@@ -140,8 +177,12 @@ a tool node or an exposed wire.
   - URL-encoded;
   - with whitespace removed.
 - **On a match.** The request is **not sent**. The turn fails with "blocked: request contained a vault value", the
-  event is audited (key name, never the value), and the agent goes to `error`.
-- The same scan runs on what the engine writes to the harness stdin and on MCP and tool results it returns.
+  event is audited (key name, never the value), the UI raises an alarm, and the agent goes to `error`, which needs an
+  operator restart. Only failing the turn would let an adversarial agent retry with the next encoding until one
+  passed; stopping it makes the first attempt the signal.
+- The same scan runs on what the engine writes to the harness stdin and on MCP results it returns.
+- Tool results are different: an innocent target may reflect a filled value. There the executor **masks** (§2) and
+  does not block. Blocking stays on the provider-bound request.
 - **Limits, stated plainly.** Splitting a value across turns, or any encoding not listed, defeats it. It is a
   backstop for accidents and the obvious cases, not the control. The control is §4 and §5: the agent never holds the
   value.
@@ -153,13 +194,15 @@ a tool node or an exposed wire.
   reach its provider). They are flagged:
   - `provider_proxy`;
   - `git_proxy`;
-  - each `apply: Restart`, stages off → beta → on.
+  - each `apply: Restart`, stages off → beta → on;
+  - each **host scope only**, so a project cannot opt itself out of the downgrade audit.
 - §4's default and the §6 filter are **not** flagged.
 - Task 28 says never flag security controls. Here the flag gates a new delivery mechanism, and turning it off
   returns to today's shipped behaviour, not to something weaker. Once a flag reaches `on`:
   - turning it off is an audited operator action, shown on the admin page as a security downgrade;
   - the flag is removed on the normal two-minor schedule, as early as possible.
-- Adversary: rule on this reading.
+- Adversary ruled this reading acceptable (review of 5c1c47e): off means today's shipped behaviour, not a weakened
+  control.
 
 ## 8. Tests (QA owns the VAULT-* IDs; these are the required behaviours)
 
@@ -184,24 +227,35 @@ a tool node or an exposed wire.
 7. **Filter.** Each §6 form is blocked and audited by key name.
 8. **OAuth refresh.** The engine refreshes an expiring token while turns continue. The harness never holds the
    refresh token.
+9. **Resumed history.** A resumed session whose history contains a now-brokered value is blocked by the filter and
+   not sent.
+10. **Placeholder token.** A wrong or another agent's token gets 401 and is rate-limited. The token never appears in
+    proxy logs or error output.
+11. **git redirect.** A cross-host redirect from the git proxy's upstream carries no `Authorization`.
+12. **MCP env.** A brokered key referenced in MCP env refuses the agent start with a named reason.
+13. **Short values and exposed values.** A value under 8 bytes is not scanned and is labelled in the UI. An exposed
+    value does not trigger the filter.
+14. **Preconditions (task 26).** V1: `/proc/<engine>/environ`, `mem`, `fd` are EACCES to children. V2: no child
+    reads `wheel.db*` or another node's `creds/`/`run/`. V3: a child cannot read a sibling's `/proc/<pid>/environ`.
+    M2/M3 do not reach `beta` on a driver where these fail.
 
 ## 9. Milestones and owners
 
 | M | Work | Owner | Depends on |
 |---|---|---|---|
-| M0 | **Spikes against the real CLIs, not fakes** (≤ 1 day). Does claude-agent-acp work through `ANTHROPIC_BASE_URL` with a placeholder, for both API-key and OAuth bearer (which headers)? Is there a local token check or self-refresh that breaks? The same for codex (provider `base_url`, API key and ChatGPT login). Does gh's `http_unix_socket` work? Report the path allowlists. | sdk-harness | — |
+| M0 | **Spikes against the real CLIs, not fakes** (≤ 1 day). Capture ALL egress with only a placeholder set (OAuth refresh, profile/account, telemetry, statsig, update checks); any host besides the model API either works without the credential or is listed as an M2 blocker. Does claude-agent-acp work through `ANTHROPIC_BASE_URL` with a placeholder, for both API-key and OAuth bearer (which headers)? Is there a local token check or self-refresh that breaks? The same for codex (provider `base_url`, API key and ChatGPT login). Does gh's `http_unix_socket` work? Report the path allowlists. | sdk-harness | — |
 | M1 | `expose` on wires: schema, validation, migration, refusals in `secret get`/env export/MCP, audit | sdk-core (board/schema), sdk-runtime (engine), web (badge, banner), api (audit) | — |
-| M2 | Provider proxy + engine-held credentials + OAuth token move + proxy usage accounting | sdk-runtime (proxy), sdk-harness (driver env), sdk-core (kernel oauth storage) | M0 |
-| M3 | git proxy, plus gh per the M0 result | sdk-runtime | M0 |
+| M2 | Provider proxy + engine-held credentials + OAuth token move + proxy usage accounting | sdk-runtime (proxy), sdk-harness (driver env), sdk-core (kernel oauth storage) | M0; task 26 V1–V3 proven on the driver |
+| M3 | git proxy, plus gh per the M0 result | sdk-runtime | M0; task 26 V1–V3 proven on the driver |
 | M4 | Outbound filter on the proxy and the stdin/MCP paths | sdk-runtime | M2 |
 | M5 | This board: un-expose `GITHUB_TOKEN` once M3 is verified here | operator, with PM | M3 |
 
 Priority (PM): after the current range, alongside F3/F4. M0 and M1 can start immediately and in parallel.
 
-## 10. Open questions for adversary
+## 10. Adversary rulings (review of 5c1c47e)
 
-- Is loopback TCP with a per-agent path secret enough for the proxy, given that a same-uid process can read the
-  secret? (My answer: yes, because it only yields that agent's own model turns.) Or should it be a unix socket in the
-  agent's run dir?
-- Should a request the filter blocks stop the agent (`error`), or only fail the turn?
-- Is the §7 flag reading acceptable under task 28's "never flag security controls"?
+- **Proxy transport:** loopback is acceptable, because claude's fetch-based SDK cannot use a unix socket. The secret is
+  the placeholder token, not a URL path; bind 127.0.0.1; unix socket where the client supports one (§5.1).
+- **Filter block:** fail the turn and set the agent to `error`, with an operator restart, an audit by key name and a
+  UI alarm. Scan brokered values only, with an 8-byte minimum (§6).
+- **Flags:** the §7 reading is acceptable; the flags are host scope only.
