@@ -53,6 +53,8 @@ fn cfg(db_url: &str, mode: AuthMode) -> Config {
         external: None,
         ws_max_bridges_per_project: 16,
         ws_max_lifetime_secs: 3600,
+        operator_user_id: None,
+        flags_env: Default::default(),
     }
 }
 

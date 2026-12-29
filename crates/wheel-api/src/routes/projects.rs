@@ -295,7 +295,7 @@ pub(crate) async fn destroy_project(state: &AppState, project_id: Uuid) -> ApiRe
 }
 
 /// Decrypt this project's engine secrets, in the encoding the engine spawn contract requires.
-async fn load_secrets(state: &AppState, id: &Uuid) -> ApiResult<EngineSecrets> {
+pub(crate) async fn load_secrets(state: &AppState, id: &Uuid) -> ApiResult<EngineSecrets> {
     let row: (Vec<u8>, Vec<u8>) = crate::db_fetch_one!(
         &state.db,
         "SELECT engine_secret_enc, vault_key_enc FROM project_secrets WHERE project_id = $1",

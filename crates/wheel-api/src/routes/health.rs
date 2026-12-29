@@ -10,6 +10,13 @@ use serde_json::json;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// The commit this binary was built from: the image passes `WHEEL_BUILD_SHA`, a plain cargo
+/// build does not and says so.
+pub const BUILD: &str = match option_env!("WHEEL_BUILD_SHA") {
+    Some(sha) => sha,
+    None => "unknown",
+};
+
 /// Unauthenticated liveness probe, plus the one fact a client must agree with us about.
 ///
 /// `auth_mode` is here so a client/server mismatch is something a machine checks rather than
@@ -18,6 +25,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// verifier that is not running — and no test on either side can see it alone, because each half is
 /// correct. It is a deploy-time disagreement, so it needs a fact both halves can read.
 ///
+/// `version` and `build` are the other two (plan §2.5): a deploy check needs to know what is
+/// running. Flag states are not here; they are operational detail behind `GET /v1/flags`.
+///
 /// THE MODE AND NOTHING FURTHER. Not the issuer, not the JWKS URL, not key material. Publishing the
 /// mode gives away nothing that `POST /v1/auth/login` answering 401 rather than 404 does not
 /// already reveal — that argument covers the mode exactly, so it is all the mode gets to cover.
@@ -25,6 +35,8 @@ pub async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(json!({
         "status": "ok",
         "auth_mode": state.cfg.auth_mode.as_str(),
+        "version": wheel_core::flags::Version::current().to_string(),
+        "build": BUILD,
     }))
 }
 

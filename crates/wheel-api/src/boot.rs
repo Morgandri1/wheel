@@ -106,7 +106,10 @@ pub async fn build_state(cfg: Config, db: Db, http: reqwest::Client) -> AppState
     let membership = crate::membership::MembershipEvents::new();
     crate::membership::spawn_listener(&db, membership.clone());
 
-    AppState::new(Inner {
+    for warning in &cfg.flags_env.warnings {
+        tracing::warn!(warning = %warning, "WHEEL_FLAGS");
+    }
+    let state = AppState::new(Inner {
         cfg,
         db,
         jwks,
@@ -118,7 +121,22 @@ pub async fn build_state(cfg: Config, db: Db, http: reqwest::Client) -> AppState
         bridges: crate::http::bridges::BridgeCounter::new(),
         auth_limiter: crate::http::authlimit::AuthLimiter::new(10, 50),
         engine_base_override: None,
-    })
+    });
+    start_flags(&state).await;
+    state
+}
+
+/// Read the host-wide flag layer once, so `Restart` flags gated here are fixed for this process's
+/// life; log the resolved set in one line; and push whatever an earlier write left pending.
+async fn start_flags(state: &AppState) {
+    match state.flags().startup_host(&state.db).await {
+        Ok(host) => tracing::info!(flags = %state.flags().startup_line(&host), "flags resolved"),
+        Err(e) => {
+            tracing::warn!(error = ?e, "could not read stored flag settings; registry defaults until first read")
+        }
+    }
+    let state = state.clone();
+    tokio::spawn(async move { crate::flags::sync_all(&state).await });
 }
 
 /// Reclaim expired rate-limit windows and spent websocket tickets.

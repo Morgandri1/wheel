@@ -129,6 +129,15 @@ pub struct Config {
     /// Defence in depth: it bounds how long a missed revocation can persist even if both the
     /// notification and the periodic re-check fail.
     pub ws_max_lifetime_secs: u64,
+
+    // Feature flags (docs/plans/releases-and-flags.md)
+    /// `WHEEL_OPERATOR_USER_ID`: the one user id that may change host-wide flags, compared to the
+    /// authenticated id as an exact string and never parsed (a jwks id is not a uuid). `None` when
+    /// unset or empty, which means nobody — not "the first user".
+    pub operator_user_id: Option<String>,
+    /// `WHEEL_FLAGS`, parsed against this binary's registry at startup. The locked layer: a flag it
+    /// names cannot be changed through the UI.
+    pub flags_env: wheel_core::flags::EnvFlags,
 }
 
 /// How a deployer's identity system proves who a caller is.
@@ -739,6 +748,8 @@ impl Config {
             host_connect_timeout_secs: parse_or("HOST_CONNECT_TIMEOUT_SECS", 3u64)?,
             ws_max_bridges_per_project: parse_or("WS_MAX_BRIDGES_PER_PROJECT", 16usize)?,
             ws_max_lifetime_secs: parse_or("WS_MAX_LIFETIME_SECS", 3600u64)?,
+            operator_user_id: operator_user_id(std::env::var("WHEEL_OPERATOR_USER_ID").ok()),
+            flags_env: flags_env(std::env::var("WHEEL_FLAGS").ok().as_deref())?,
         };
 
         if cfg.host_secret.expose().is_empty() {
@@ -796,6 +807,8 @@ impl Config {
             host_connect_timeout_secs: 3,
             ws_max_bridges_per_project: 16,
             ws_max_lifetime_secs: 3600,
+            operator_user_id: None,
+            flags_env: Default::default(),
         }
     }
 
@@ -909,8 +922,24 @@ impl std::fmt::Debug for Config {
             .field("database_url", &"<redacted>")
             .field("max_projects_per_user", &self.max_projects_per_user)
             .field("ingress_rate_per_min", &self.ingress_rate_per_min)
+            .field("operator_user_id", &self.operator_user_id)
+            .field("flags_env", &self.flags_env.overrides)
             .finish()
     }
+}
+
+/// `WHEEL_OPERATOR_USER_ID`, kept exactly as written. Only an empty or all-blank value is read as
+/// unset; anything else is compared byte for byte, so a stray space fails closed rather than being
+/// trimmed into a match.
+fn operator_user_id(raw: Option<String>) -> Option<String> {
+    raw.filter(|v| !v.trim().is_empty())
+}
+
+/// `WHEEL_FLAGS` against this binary's registry. Fails closed: a malformed, repeated or unknown
+/// name refuses to boot rather than leaving a mistyped kill switch silently unapplied.
+fn flags_env(raw: Option<&str>) -> Result<wheel_core::flags::EnvFlags> {
+    use wheel_core::flags::{parse_env, REGISTRY, RETIRED};
+    parse_env(REGISTRY, RETIRED, raw.unwrap_or("")).map_err(|e| anyhow::anyhow!("WHEEL_FLAGS: {e}"))
 }
 
 #[cfg(test)]
@@ -1019,5 +1048,32 @@ mod tests {
         ext.audiences = vec!["https://api.wheel.example".into()];
         ext.cross_check(&cfg)
             .expect("a proper audience was refused");
+    }
+}
+
+#[cfg(test)]
+mod flag_env_tests {
+    use super::{flags_env, operator_user_id};
+
+    #[test]
+    fn an_empty_operator_id_names_nobody_and_a_set_one_is_kept_verbatim() {
+        assert_eq!(operator_user_id(None), None);
+        assert_eq!(operator_user_id(Some(String::new())), None);
+        assert_eq!(operator_user_id(Some("   ".into())), None);
+        assert_eq!(
+            operator_user_id(Some("user_2Abc ".into())),
+            Some("user_2Abc ".into()),
+            "never trimmed or parsed: the match is exact"
+        );
+    }
+
+    #[test]
+    fn wheel_flags_fails_closed_on_any_name_this_binary_does_not_know() {
+        assert!(flags_env(None).unwrap().overrides.is_empty());
+        assert!(flags_env(Some("")).unwrap().overrides.is_empty());
+        for bad in ["+no_such_flag", "garbage", "+", ",,-x"] {
+            let e = flags_env(Some(bad)).expect_err(bad).to_string();
+            assert!(e.starts_with("WHEEL_FLAGS:"), "{bad}: {e}");
+        }
     }
 }

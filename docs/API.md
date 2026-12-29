@@ -710,7 +710,11 @@ rather than by whichever PR happens to touch it first.
 ## Routes
 
 ### `GET /healthz`
-Unauthenticated. `200 {"status":"ok","auth_mode":"local"|"jwks"|"external"}`.
+Unauthenticated. `200 {"status":"ok","auth_mode":"local"|"jwks"|"external","version":"X.Y.Z","build":"<sha>"|"unknown"}`.
+
+`version` is the workspace version; `build` is the `WHEEL_BUILD_SHA` the image was built with (`unknown`
+for a plain cargo build). They are there so a deploy check can see what is running. Flag states are
+not: they are behind `GET /v1/flags`.
 
 `auth_mode` is the mode this API is actually running, and it is published so a client can assert it
 agrees. If the web build ships `clerk` while the API runs `local`, the user gets a login widget whose
@@ -721,7 +725,7 @@ this against `NEXT_PUBLIC_AUTH_MODE` and goes red on a mismatch.
 **The mode and nothing further.** Not the issuer, not the JWKS URL, not key material. Publishing the
 mode reveals nothing that `POST /v1/auth/login` answering `401` rather than `404` does not already
 reveal, and that argument covers the mode exactly. `tests/healthz_auth_mode.rs` holds the response to
-those two keys, so a future field cannot be added to an unauthenticated probe by accident.
+exactly these four keys, so a future field cannot be added to an unauthenticated probe by accident.
 
 ### `GET /v1/host/healthz`
 
@@ -981,6 +985,133 @@ Failure cases:
 Counting happens only after the project is known to exist, so traffic aimed at random UUIDs cannot
 make us write unbounded counter rows.
 
+## Feature flags
+
+The design is `docs/plans/releases-and-flags.md` §2.3–§2.5. Resolution, in order, later wins: the
+registry default (from the flag's stage), the **host-wide** setting, the **per-project** setting, then
+`WHEEL_FLAGS` from the process env. A flag named in `WHEEL_FLAGS` is **env-locked**: the routes below
+show it and refuse to change it.
+
+The API stores both UI layers, audits every change, and pushes each layer to the host as a full
+replace (`PUT /host/v1/flags`, and `flags` on `PUT /host/v1/projects/{id}`). The host re-checks names,
+the narrow form and the host-off cap when it resolves, so the validation here is there to tell a user
+no; it is not the security boundary. If a push fails, the write still stands: the response says
+`"pushed": false`, the layer is marked pending, and the API retries it after the next write and at
+every boot until the host has it.
+
+No engine route, `/v1/cli/*`, the `wheel` CLI or MCP reads or writes flag state. The engine proxy
+(`/v1/projects/{id}/engine/*`) is bounded to that project's engine prefix on the host, so it cannot
+reach `/host/v1/flags` (`tests/flags.rs` tries the traversal spellings).
+
+### Who may write
+
+Every flag write route answers **404**, never 403, to anyone who may not use it: unauthenticated,
+a node or otherwise unrecognised credential, a non-member, and every tier below the one required.
+The check runs before the body is read.
+
+- **Host-wide routes: the deployment operator only.** The operator is
+  - the user whose id equals `WHEEL_OPERATOR_USER_ID`, compared as an **exact string**. It is never
+    parsed, trimmed or case-folded, because `jwks` and `external` subjects are not UUIDs. Unset or
+    empty names nobody, so on a deployment that has not set it the host-wide routes are 404 for
+    everyone and `WHEEL_FLAGS` is the only lever; **or**
+  - a **token-only** account. Only `api_token::bootstrap_owner` creates one, and only on a store
+    with no users at all, which in practice means wheeld's first boot. That account is the holder of
+    wheeld's operator token. A store that already has users (Railway) never gets one, and
+    `POST /v1/auth/users` and signup create password accounts only, so this arm cannot be reached
+    there by anyone.
+
+  It is never "the first user", an email match, or a project owner.
+- **Per-project routes: project admin** (`Tier::Admin`: the owner, or a member granted admin).
+  Prompters and guests get 404.
+
+### Write body
+
+`PUT /v1/admin/flags/{name}` and `PUT /v1/projects/{id}/flags/{name}` take
+
+```json
+{"enabled": true | false | null, "confirm_experimental": false}
+```
+
+`enabled` is required; `null` clears the setting back to the layer below. Unknown fields are refused.
+`confirm_experimental` is for the host-wide route only (`400` on the project route).
+
+Response `200`:
+
+```json
+{"flag": "<name>", "enabled": true, "previous": null, "apply": "restart" | "live", "pushed": true}
+```
+
+A write that changes nothing writes no audit row. Every change writes one audit row
+`{ts, actor, scope, project_id, flag, from, to, apply}` and one `flag setting changed` log line.
+`apply: "restart"` means the change is **pending** until the affected engines restart (the
+apply-now routes below); `"live"` means it takes effect without a restart (API- and web-gated flags
+only).
+
+### Errors
+
+| Status | `error.code` | When |
+|---|---|---|
+| 404 | `not_found` | Not the operator / below project admin / no such project. |
+| 400 | `bad_request` | Unknown flag name. On the project route: a flag that is not `scope: project`, or a setting outside the **narrow form** (only an opt-in to a `beta` flag or an opt-out of an `on` flag; never an `off` flag), or `confirm_experimental` present. |
+| 409 | `env_locked` | The flag is fixed by `WHEEL_FLAGS` (this API's, or the host's when it can be asked). |
+| 409 | `experimental_unconfirmed` | Host-wide `enabled: true` on an `off`-stage flag without `"confirm_experimental": true`. |
+| 409 | `disabled_by_operator` | A project opt-in while the host-wide setting is an explicit `false`. |
+| 422 | — | Missing `enabled`, a non-boolean value, or an unknown field (axum's plain-text rejection; malformed JSON is a plain-text 400). |
+| 502 | `bad_gateway` | Apply-now only: the host refused or was unreachable. |
+
+### `GET /v1/admin/flags` (operator)
+
+```json
+{"pending_push": false,
+ "flags": [{"name": "trial", "stage": "off"|"beta"|"on", "scope": "host"|"project",
+            "apply": "restart"|"live", "owner": "sdk-runtime", "introduced_in": "0.4.0",
+            "summary": "…", "saved": true|false|null, "effective": true, "running": true|null,
+            "env_locked": false, "history": [AuditEntry, …]}]}
+```
+
+- `saved`: the stored host-wide setting (`null` = unset).
+- `effective`: default, then `saved`, then this API's `WHEEL_FLAGS`.
+- `running`: what this API process honours now, for API and web flags; `null` for engine-side flags,
+  whose running set each engine reports on `GET /v1/engine` and the board.
+- `history`: the 20 most recent host-wide changes to that flag, newest first. An `AuditEntry` is
+  `{ts, actor, scope, project_id, flag, from, to, apply}`, with `from`/`to` `null` for "unset".
+- `pending_push`: the host-wide layer has a change the host has not acknowledged yet.
+
+### `PUT /v1/admin/flags/{name}` (operator)
+Body, response and errors above.
+
+### `POST /v1/admin/flags/apply` (operator)
+Body optional: `{"project_id": "<uuid>"}` restarts that project's engine; no body (or no
+`project_id`) is a rolling restart of every engine. The host drains first, so no turn is cut off.
+`200 {"applied": true}`; `502` if the host could not do it.
+
+### `GET /v1/projects/{id}/flags` (project admin)
+The `scope: project` flags only:
+
+```json
+{"pending_push": false,
+ "flags": [{"name": "trial", "stage": "beta", "apply": "restart", "summary": "…",
+            "saved": true|false|null, "host_effective": false,
+            "disabled_by_operator": false, "env_locked": false, "history": [AuditEntry, …]}]}
+```
+
+`host_effective` is the value before this project's setting; `disabled_by_operator` is true when the
+host-wide setting is an explicit off, which caps any opt-in.
+
+### `PUT /v1/projects/{id}/flags/{name}` (project admin)
+Body, response and errors above. `PATCH /v1/projects/{id}` does not take flags.
+
+### `POST /v1/projects/{id}/flags/apply` (project admin)
+Restarts this project's engine, drained. `200 {"applied": true}`.
+
+### `GET /v1/flags` (any signed-in user)
+`200 {"flags": [FlagState, …]}` — the API- and web-gated flags (owner `api` or `web`) as this API
+honours them, at the host-wide level. `FlagState` is wheel-core's
+`{name, stage, enabled, introduced_in, scope, apply, summary}`. A `live` flag is read through a
+cache of at most **5 s**: the replica that took a write is current at once, every other replica within
+5 s, which is the kill-switch latency for `live` flags. A `restart` flag has the value this process
+started with. Web gates on this answer, never on a build variable.
+
 ## What bounds a live WebSocket
 
 The events socket is long-lived by design, which is exactly why an established bridge needs bounds
@@ -1040,6 +1171,8 @@ route, not to smooth traffic. A sliding window in Redis is the upgrade path.
 | `HOST_CONNECT_TIMEOUT_SECS` | no | `3` | How long to wait for a TCP connection to the host before calling it unreachable. Separate from `PROXY_TIMEOUT_SECS` on purpose — see below. |
 | `WS_MAX_BRIDGES_PER_PROJECT` | no | `16` | Live WebSocket bridges one project may hold **on this replica**. Per replica, not global: with N replicas the effective ceiling is N times this. It is a blast-radius bound, not a quota (ADVERSARY 011). |
 | `WS_MAX_LIFETIME_SECS` | no | `3600` | Absolute lifetime of a bridge; the client then takes a new ws-ticket. |
+| `WHEEL_FLAGS` | no | empty | Comma-separated `+name` / `-name`; locks those flags (see [Feature flags](#feature-flags)). A name this binary does not know, a malformed entry or a repeat **refuses to boot**; a retired name is a startup warning. The resolved set is logged in one line at startup. |
+| `WHEEL_OPERATOR_USER_ID` | no | unset | The user id of the deployment operator, compared as an exact string. Unset or empty: nobody, so `/v1/admin/flags` is 404 for everyone. |
 
 ### `AUTH_MODE=external` — the external verifier's variables
 

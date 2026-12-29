@@ -10,6 +10,7 @@ pub mod config;
 pub mod crypto;
 pub mod db;
 pub mod error;
+pub mod flags;
 pub mod http;
 pub mod membership;
 pub mod models;
@@ -17,7 +18,7 @@ pub mod orchestrator;
 pub mod routes;
 pub mod state;
 
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::Router;
 use state::AppState;
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
@@ -103,6 +104,21 @@ pub fn build_router(state: AppState, allowed_origins: &[String]) -> Router {
                 .layer(axum::Extension(routes::mcp::AllowedOrigins(
                     std::sync::Arc::new(allowed_origins.to_vec()),
                 ))),
+        )
+        // Feature flags (docs/plans/releases-and-flags.md §2.4–§2.5). Every write route here
+        // answers 404 to anyone who may not write it.
+        .route("/v1/flags", get(routes::flags::served))
+        .route("/v1/admin/flags", get(routes::flags::admin_list))
+        .route("/v1/admin/flags/apply", post(routes::flags::admin_apply))
+        .route("/v1/admin/flags/{name}", put(routes::flags::admin_set))
+        .route("/v1/projects/{id}/flags", get(routes::flags::project_list))
+        .route(
+            "/v1/projects/{id}/flags/apply",
+            post(routes::flags::project_apply),
+        )
+        .route(
+            "/v1/projects/{id}/flags/{name}",
+            put(routes::flags::project_set),
         )
         .route("/v1/projects", post(routes::projects::create))
         .route("/v1/projects", get(routes::projects::list))

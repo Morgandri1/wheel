@@ -13,7 +13,12 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 #[derive(Clone)]
-pub struct AppState(Arc<Inner>);
+pub struct AppState {
+    inner: Arc<Inner>,
+    /// Beside `Inner` rather than in it: every test harness builds an `Inner` literal, and the
+    /// flags runtime has a default that needs nothing from them.
+    flags: Arc<crate::flags::Flags>,
+}
 
 pub struct Inner {
     pub cfg: Config,
@@ -39,13 +44,27 @@ pub struct Inner {
 impl std::ops::Deref for AppState {
     type Target = Inner;
     fn deref(&self) -> &Inner {
-        &self.0
+        &self.inner
     }
 }
 
 impl AppState {
+    /// This binary's flag registry, with the `WHEEL_FLAGS` the config parsed.
     pub fn new(inner: Inner) -> Self {
-        AppState(Arc::new(inner))
+        let flags = crate::flags::Flags::production(&inner.cfg);
+        Self::with_flags(inner, flags)
+    }
+
+    /// A specific flags runtime: a fixture registry, or a shorter `Live` TTL, in tests.
+    pub fn with_flags(inner: Inner, flags: crate::flags::Flags) -> Self {
+        AppState {
+            inner: Arc::new(inner),
+            flags: Arc::new(flags),
+        }
+    }
+
+    pub fn flags(&self) -> &crate::flags::Flags {
+        &self.flags
     }
 
     /// Base URL for proxying to a project's engine, via the host.
