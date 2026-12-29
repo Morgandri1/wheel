@@ -1,7 +1,8 @@
 # 068 — `/tmp/wheel-scratch` is owned by whichever tenant spawned first
 
 **Severity:** High in a multi-tenant deployment (cross-tenant code execution). Latent today, because Morgan ruled the deployment
-single-project. **Status:** open. Reported by sdk-runtime (metadata) and confirmed by adversary from source, 2026-12-29.
+single-project. **Status:** fix CLEARED at sdk-runtime 30e04b6 (host-owned 0711 parent, host-created 0700 per-project dir, engine re-check, per-agent
+TMPDIR); not yet on `main`. Hard gate before a second tenant. Reported by sdk-runtime (metadata) and confirmed by adversary from source, 2026-12-29.
 
 ## Defect
 `supervisor/mod.rs:590` `scratch_root()` = `/tmp/wheel-scratch/<project_id>`. The engine creates it with `create_dir_all` under its own

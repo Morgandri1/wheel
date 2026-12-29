@@ -2,7 +2,10 @@
 
 - **Severity:** S1-class defect (critical on any multi-tenant host). On the current single-project deployment, no cross-tenant exposure occurred (see "Deployment context").
 - **Owner:** sdk-runtime (`crates/wheel-engine/src/host/store.rs`, `host/mod.rs`, `host/sandbox/process.rs`); host deployment (Morgan) for the live mitigation.
-- **Status:** OPEN (2026-12-29). Live mitigation (chmod) requested from Morgan via PM. Code hotfix assigned off `origin/main` `6d4ba0e`.
+- **Status:** FIXED on `main` (2026-12-29): #183, merge 888af0e (sdk-runtime 3319222 + V1). host.db, -wal, -shm and -journal are 0600 from creation,
+  re-chmodded at every open, and boot refuses if they are exposed; `/data` is 0711. Follow-up (cleared at 90425b9, rebase pending): `/data/projects`
+  and `/run/wheel` 0711, existing tenant dirs fixed to 0700, host umask 077, and stray `host.db*` copies handled. Single-project deployment,
+  so no rotation (Morgan).
 - **Reported by:** sdk (spotted by sdk-runtime's file inventory). Independently confirmed by adversary and PM.
 
 ## Evidence
