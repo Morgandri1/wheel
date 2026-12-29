@@ -1211,6 +1211,12 @@ per project); nothing above the host knows which driver is in use, as today.
 4. per-driver test strategy that QA can run in CI (KVM is rarely available on hosted runners).
 Adversary reviews the plan before any driver code merges (§0b rule 2).
 
+**Operator ruling after the prod probe (2026-12-29), verbatim:** "VM isolation being an optional component is
+the whole point. Build it, then i'll test it locally." The probe showed Railway can't run KVM or gVisor, so prod
+keeps the hardened `process` driver, and the VM drivers are built anyway as **optional, opt-in drivers** for
+KVM-capable hosts (self-hosted or a future host move). Morgan tests them locally. A missing `/dev/kvm` must make
+the driver refuse clearly at startup, never fall back silently.
+
 **Owner:** SDK leads the design (cross-crate); sdk-runtime owns the host/sandbox code; api coordinates
 deployment/infra. **Related, lower priority:** #67 (native systemd `wheeld` as the production deployment), a
 nice-to-have per the same ruling; #173 (canvas zip-ties and saved layout), low priority but useful because
