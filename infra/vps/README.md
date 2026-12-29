@@ -99,6 +99,15 @@ root, including deleting and recreating `/opt/wheel/bin` and `/opt/wheel/web` on
 two paths are independent; giving them independent directories keeps it that way even if you ever
 try both on the same box.
 
+**The checkout must be world-readable (`o+r`).** `compose.yml` bind-mounts `preflight.sh`,
+`verify-signup-gate.sh` and `Caddyfile` from it, and nothing that reads them can override their
+mode: preflight and caddy run as root with every capability dropped (no `CAP_DAC_OVERRIDE`), and
+verify-signup-gate runs as a non-root user. Clone with the usual `umask 022`. Under `umask 077` the
+stack fails inside the containers with "permission denied" on `/preflight.sh` or the Caddyfile —
+not a mount error — so `deploy.sh` refuses up front instead, naming the file. To repair a checkout
+in place: `chmod o+r infra/vps/{preflight.sh,verify-signup-gate.sh,Caddyfile}`. A later
+`git pull` under a tight umask can reintroduce it; `deploy.sh` checks on every run.
+
 Leave `WHEEL_DOMAIN` unset for now if you don't have one yet — that's tunnel mode, the default,
 and section 3 covers it. If **another Wheel deployment is already running on this box** (an older
 dev stack, a previous install), read [Replacing an existing deployment](#replacing-an-existing-deployment-stop-legacy)
@@ -441,8 +450,10 @@ wheeld's user (the auto-update proposal's T7). Enable it knowingly.
 ## Rehearsing on a laptop
 
 `infra/vps/rehearse.sh` brings this exact `compose.yml` up on your machine in TLS mode, behind
-Caddy with a certificate from Caddy's own CA instead of Let's Encrypt. It then checks, each check
-as its own process with its own exit code:
+Caddy with a certificate from Caddy's own CA instead of Let's Encrypt. Run it as the deploy user,
+with that user's real umask: it extracts the checkout under the umask in effect (and prints it),
+so a `022` laptop cannot reproduce a `077` server's unreadable bind mounts (see "The checkout must
+be world-readable" above). It then checks, each check as its own process with its own exit code:
 
 - the web app is served, with the security headers;
 - signup is refused, at the edge and by wheeld itself;
