@@ -192,4 +192,44 @@ mod tests {
         let msg = e.to_string();
         assert!(msg.contains("unix") && msg.contains("gone"), "{msg}");
     }
+
+    /// The dialer's error path is what a caller sees when the address cannot
+    /// be reached, so the shape of that error is part of the contract.
+    #[tokio::test]
+    async fn a_dial_that_cannot_reach_its_target_says_which_address() {
+        struct MockDialer;
+
+        impl SocketDialer for MockDialer {
+            fn kind(&self) -> &str {
+                "tcp"
+            }
+
+            fn dial<'a>(
+                &'a self,
+                to: &'a crate::Address,
+            ) -> crate::BoxFuture<'a, Result<Box<dyn Socket>, SocketError>> {
+                Box::pin(async move {
+                    Err(SocketError::Unreachable {
+                        kind: "tcp".into(),
+                        address: to.clone(),
+                        reason: "nothing is listening".into(),
+                    })
+                })
+            }
+        }
+
+        let target = crate::Address::new("tcp", "127.0.0.1:1");
+        let Err(err) = MockDialer.dial(&target).await else {
+            panic!("the mock dialer reaches nothing, so it must fail");
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("127.0.0.1:1"),
+            "the address must be named: {msg}"
+        );
+        assert!(
+            msg.contains("nothing is listening"),
+            "the reason too: {msg}"
+        );
+    }
 }
