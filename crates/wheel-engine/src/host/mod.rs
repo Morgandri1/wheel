@@ -487,8 +487,8 @@ async fn spawn_secrets(
     engine_secret: String,
     vault_key: String,
 ) -> anyhow::Result<Secrets> {
-    let host = state.store.flag_settings(None).await?;
-    let project = state.store.flag_settings(Some(id)).await?;
+    let host = state.store.flag_layer(None).await?.settings;
+    let project = state.store.flag_layer(Some(id)).await?.settings;
     let resolved = state.flags.resolve(&host, &project);
     tracing::info!(
         project = %id,
@@ -619,9 +619,6 @@ pub async fn healthz(State(state): State<HostState>) -> Json<serde_json::Value> 
 pub struct PutProject {
     engine_secret: String,
     vault_key: String,
-    /// The per-project UI layer, replaced whole when present.
-    #[serde(default)]
-    flags: Option<serde_json::Value>,
 }
 
 fn bad_flags(message: String) -> Response {
@@ -638,10 +635,6 @@ pub async fn put_project(
     Path(id): Path<Uuid>,
     Json(body): Json<PutProject>,
 ) -> Response {
-    let settings = match body.flags.as_ref().map(flags::parse_settings).transpose() {
-        Ok(s) => s,
-        Err(message) => return bad_flags(message),
-    };
     // Canonicalise once, here, and store that. The engine decodes the vault key with the standard
     // base64 alphabet; storing whatever spelling arrived means a host restart reconciles every
     // engine with a key it cannot use, and the API's own fix-up would only reach projects that get
@@ -653,11 +646,6 @@ pub async fn put_project(
         .await
     {
         return internal(e, "storing project record");
-    }
-    if let Some(settings) = settings {
-        if let Err(e) = state.store.set_flag_settings(Some(&id), &settings).await {
-            return internal(e, "storing flag settings");
-        }
     }
     let secrets = match spawn_secrets(&state, &id, body.engine_secret, vault_key).await {
         Ok(s) => s,
@@ -776,30 +764,102 @@ pub async fn delete_project(State(state): State<HostState>, Path(id): Path<Uuid>
     }
 }
 
+fn flag_error(status: StatusCode, code: &str, message: &str, current: Option<u64>) -> Response {
+    let mut error = json!({"code": code, "message": message});
+    if let Some(current) = current {
+        error["current"] = json!(current);
+    }
+    (status, Json(json!({ "error": error }))).into_response()
+}
+
+fn no_project() -> Response {
+    flag_error(StatusCode::NOT_FOUND, "not_found", "No such project.", None)
+}
+
 pub async fn get_flags(State(state): State<HostState>) -> Response {
-    match state.store.flag_settings(None).await {
-        Ok(settings) => (
+    match state.store.flag_layers().await {
+        Ok((host, projects)) => (
             StatusCode::OK,
-            Json(json!({"settings": settings, "env_locked": state.flags.env_locked()})),
+            Json(json!({
+                "generation": host.generation,
+                "settings": host.settings,
+                "env_locked": state.flags.env_locked(),
+                "projects": projects,
+            })),
         )
             .into_response(),
         Err(e) => internal(e, "reading flag settings"),
     }
 }
 
+pub async fn get_project_flags(State(state): State<HostState>, Path(id): Path<Uuid>) -> Response {
+    match state.store.get(&id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return no_project(),
+        Err(e) => return internal(e, "reading project record"),
+    }
+    match state.store.flag_layer(Some(&id)).await {
+        Ok(layer) => (StatusCode::OK, Json(layer)).into_response(),
+        Err(e) => internal(e, "reading flag settings"),
+    }
+}
+
+/// A layer pushed by the API. Both members are checked by hand, so that anything wrong is a 400.
 #[derive(Deserialize)]
-pub struct PutFlags {
-    settings: serde_json::Value,
+pub struct PushFlags {
+    #[serde(default)]
+    generation: Option<serde_json::Value>,
+    #[serde(default)]
+    settings: Option<serde_json::Value>,
 }
 
 /// Replace the host-wide UI layer. Running engines keep their set until `apply`.
-pub async fn put_flags(State(state): State<HostState>, Json(body): Json<PutFlags>) -> Response {
-    let settings = match flags::parse_settings(&body.settings) {
-        Ok(s) => s,
+pub async fn put_flags(State(state): State<HostState>, Json(body): Json<PushFlags>) -> Response {
+    push_flags(&state, None, body).await
+}
+
+/// Replace an existing project's UI layer, and nothing else of its record.
+pub async fn put_project_flags(
+    State(state): State<HostState>,
+    Path(id): Path<Uuid>,
+    Json(body): Json<PushFlags>,
+) -> Response {
+    push_flags(&state, Some(&id), body).await
+}
+
+async fn push_flags(state: &HostState, project: Option<&Uuid>, body: PushFlags) -> Response {
+    let parsed = flags::parse_generation(body.generation.as_ref()).and_then(|generation| {
+        let settings = body.settings.unwrap_or_default();
+        Ok((generation, flags::parse_settings(&settings)?))
+    });
+    let (generation, settings) = match parsed {
+        Ok(p) => p,
         Err(message) => return bad_flags(message),
     };
-    match state.store.set_flag_settings(None, &settings).await {
-        Ok(()) => (StatusCode::OK, Json(json!({"ok": true}))).into_response(),
+    match state.store.push_flags(project, generation, &settings).await {
+        Ok(flags::Push::Accepted) => {
+            (StatusCode::OK, Json(json!({ "generation": generation }))).into_response()
+        }
+        Ok(flags::Push::Stale { current }) => flag_error(
+            StatusCode::CONFLICT,
+            "stale_generation",
+            "A newer push of these settings is already stored.",
+            Some(current),
+        ),
+        Ok(flags::Push::Conflict { current }) => {
+            tracing::error!(
+                ?project,
+                generation,
+                "two different flag pushes carry one generation; keeping the first"
+            );
+            flag_error(
+                StatusCode::CONFLICT,
+                "generation_conflict",
+                "Different settings are stored under this generation.",
+                Some(current),
+            )
+        }
+        Ok(flags::Push::NoProject) => no_project(),
         Err(e) => internal(e, "storing flag settings"),
     }
 }
@@ -985,6 +1045,10 @@ pub fn build_router(state: HostState) -> Router {
         .route("/host/v1/healthz", get(healthz))
         .route("/host/v1/flags", get(get_flags).put(put_flags))
         .route("/host/v1/flags/apply", axum::routing::post(apply_flags))
+        .route(
+            "/host/v1/projects/{id}/flags",
+            get(get_project_flags).put(put_project_flags),
+        )
         .route(
             "/host/v1/projects/{id}",
             put(put_project).get(get_project).delete(delete_project),

@@ -14,7 +14,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 use wheel_core::flags::{Apply, FlagDef, FlagKey, Scope, Stage, Version};
 use wheel_engine::host::config::{Backend, Config};
-use wheel_engine::host::flags::HostFlags;
+use wheel_engine::host::flags::{HostFlags, Push};
 use wheel_engine::host::sandbox::{Sandbox, Secrets, Status};
 use wheel_engine::host::{build_router, reconcile_on_boot, store::Store, HostState, Readiness};
 
@@ -206,14 +206,24 @@ impl Host {
         )
     }
 
-    async fn put_project(&self, id: Uuid, flags: Option<Value>) -> StatusCode {
-        let mut body = json!({"engine_secret": "engine-secret-0123456789", "vault_key": "a2V5"});
-        if let Some(f) = flags {
-            body["flags"] = f;
-        }
-        self.call("PUT", &format!("/host/v1/projects/{id}"), Some(body))
-            .await
-            .0
+    async fn put_project(&self, id: Uuid) {
+        let body = json!({"engine_secret": "engine-secret-0123456789", "vault_key": "a2V5"});
+        let (status, _) = self
+            .call("PUT", &format!("/host/v1/projects/{id}"), Some(body))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    async fn push(&self, uri: &str, generation: u64, settings: Value) -> (StatusCode, Value) {
+        let body = json!({"generation": generation, "settings": settings});
+        self.call("PUT", uri, Some(body)).await
+    }
+
+    async fn accepted(&self, uri: &str, generation: u64, settings: Value) {
+        assert_eq!(
+            self.push(uri, generation, settings).await,
+            (StatusCode::OK, json!({ "generation": generation }))
+        );
     }
 
     async fn start(&self, id: Uuid) {
@@ -239,14 +249,19 @@ impl Host {
     }
 }
 
+const HOST: &str = "/host/v1/flags";
+
+fn layer_of(id: Uuid) -> String {
+    format!("/host/v1/projects/{id}/flags")
+}
+
 #[tokio::test]
 async fn an_engine_starts_with_the_layers_resolved_in_order() {
     let host = host("-old_one,+gone_one", Recorder::default());
     let id = Uuid::new_v4();
-    assert_eq!(
-        host.put_project(id, Some(json!({"fresh_one": true}))).await,
-        StatusCode::OK
-    );
+    host.put_project(id).await;
+    host.accepted(&layer_of(id), 1, json!({"fresh_one": true}))
+        .await;
     host.start(id).await;
     assert_eq!(
         host.sandbox.of("start"),
@@ -254,52 +269,133 @@ async fn an_engine_starts_with_the_layers_resolved_in_order() {
     );
 
     // The host layer turning it off caps the project's opt-in.
-    let (status, _) = host
-        .call(
-            "PUT",
-            "/host/v1/flags",
-            Some(json!({"settings": {"fresh_one": false, "from_a_newer_api": true}})),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK);
+    host.accepted(
+        HOST,
+        2,
+        json!({"fresh_one": false, "from_a_newer_api": true}),
+    )
+    .await;
     host.start(id).await;
     assert_eq!(host.sandbox.of("start")[1].1, "-fresh_one,-old_one");
 
-    let (_, body) = host.call("GET", "/host/v1/flags", None).await;
+    let (_, body) = host.call("GET", HOST, None).await;
+    let mut projects = serde_json::Map::new();
+    projects.insert(
+        id.to_string(),
+        json!({"generation": 1, "settings": {"fresh_one": true}}),
+    );
     assert_eq!(
         body,
         json!({
+            "generation": 2,
             "settings": {"fresh_one": false, "from_a_newer_api": true},
             "env_locked": {"old_one": false},
+            "projects": projects,
         })
     );
 }
 
 #[tokio::test]
-async fn each_write_replaces_its_layer_whole() {
+async fn a_layer_never_pushed_reads_as_generation_zero() {
     let host = host("", Recorder::default());
     let id = Uuid::new_v4();
-    let settings = |v: Value| Some(json!({ "settings": v }));
-    host.call("PUT", "/host/v1/flags", settings(json!({"old_one": false})))
-        .await;
-    host.call("PUT", "/host/v1/flags", settings(json!({})))
-        .await;
-    host.put_project(id, Some(json!({"fresh_one": true}))).await;
-    // No `flags` member leaves the project's layer as it was.
-    host.put_project(id, None).await;
-    host.start(id).await;
-    host.put_project(id, Some(json!({}))).await;
-    host.start(id).await;
-
-    let started: Vec<String> = host.sandbox.of("start").into_iter().map(|s| s.1).collect();
-    assert_eq!(started, ["+fresh_one,+old_one", "-fresh_one,+old_one"]);
+    let empty = json!({"generation": 0, "settings": {}});
+    let (_, body) = host.call("GET", HOST, None).await;
+    assert_eq!(
+        body,
+        json!({"generation": 0, "settings": {}, "env_locked": {}, "projects": {}})
+    );
+    let (status, _) = host.call("GET", &layer_of(id), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    host.put_project(id).await;
+    assert_eq!(
+        host.call("GET", &layer_of(id), None).await,
+        (StatusCode::OK, empty)
+    );
 }
 
+/// Plan §2.4a tests 1 to 3, for each kind of layer.
 #[tokio::test]
-async fn settings_of_the_wrong_shape_are_refused_and_nothing_is_stored() {
+async fn a_push_that_lands_late_never_overwrites_a_newer_one() {
     let host = host("", Recorder::default());
     let id = Uuid::new_v4();
-    for bad in [
+    host.put_project(id).await;
+    for uri in [HOST.to_string(), layer_of(id)] {
+        // Set then clear, arriving in either order: the later generation wins.
+        host.accepted(&uri, 2, json!({})).await;
+        let (status, body) = host.push(&uri, 1, json!({"old_one": false})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "stale_generation");
+        assert_eq!(body["error"]["current"], 2);
+
+        // Clear then set.
+        host.accepted(&uri, 4, json!({"old_one": false, "newer": true}))
+            .await;
+        assert_eq!(host.push(&uri, 3, json!({})).await.0, StatusCode::CONFLICT);
+
+        // A retry, whatever order the object's members arrive in.
+        host.accepted(&uri, 4, json!({"newer": true, "old_one": false}))
+            .await;
+        let (status, body) = host.push(&uri, 4, json!({"old_one": false})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "generation_conflict");
+        assert_eq!(body["error"]["current"], 4);
+
+        let (_, body) = host.call("GET", &uri, None).await;
+        assert_eq!(body["generation"], 4);
+        assert_eq!(body["settings"], json!({"newer": true, "old_one": false}));
+    }
+}
+
+/// Plan §2.4a test 5.
+#[tokio::test]
+async fn generations_outlive_the_host_process() {
+    let host = host("", Recorder::default());
+    host.accepted(HOST, 5, json!({"old_one": false})).await;
+    let reopened = Store::open(host.dir.join("host.db").to_str().unwrap()).unwrap();
+    let pushed = reopened.push_flags(None, 4, &Default::default()).await;
+    assert_eq!(pushed.unwrap(), Push::Stale { current: 5 });
+}
+
+/// Plan §2.4a test 6.
+#[tokio::test]
+async fn a_late_push_after_a_delete_recreates_nothing() {
+    let host = host("", Recorder::default());
+    let id = Uuid::new_v4();
+    host.put_project(id).await;
+    host.accepted(&layer_of(id), 1, json!({"old_one": false}))
+        .await;
+    let (status, _) = host
+        .call("DELETE", &format!("/host/v1/projects/{id}"), None)
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, body) = host.push(&layer_of(id), 2, json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "not_found");
+    assert!(host.state.store.get(&id).await.unwrap().is_none());
+    let (_, body) = host.call("GET", HOST, None).await;
+    assert_eq!(body["projects"], json!({}));
+}
+
+/// Plan §2.4a test 8, and the shape of what is pushed.
+#[tokio::test]
+async fn a_push_of_the_wrong_shape_is_refused_and_nothing_is_stored() {
+    let host = host("", Recorder::default());
+    let id = Uuid::new_v4();
+    host.put_project(id).await;
+    let good = json!({"old_one": true});
+    let mut bodies = vec![json!({"settings": good}), json!({"generation": 1})];
+    for generation in [
+        json!(0),
+        json!(-1),
+        json!(1.5),
+        json!("1"),
+        json!((1u64 << 53) + 1),
+    ] {
+        bodies.push(json!({"generation": generation, "settings": good}));
+    }
+    for settings in [
         json!([]),
         json!("old_one"),
         json!({"old_one": "true"}),
@@ -310,25 +406,34 @@ async fn settings_of_the_wrong_shape_are_refused_and_nothing_is_stored() {
         json!({"newer_a,-newer_b": true}),
         json!({"+old_one": true}),
     ] {
-        let (status, body) = host
-            .call("PUT", "/host/v1/flags", Some(json!({ "settings": bad })))
-            .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
-        assert_eq!(body["error"]["code"], "bad_flags", "{bad}");
-        assert_eq!(
-            host.put_project(id, Some(bad.clone())).await,
-            StatusCode::BAD_REQUEST,
-            "{bad}"
-        );
+        bodies.push(json!({"generation": 1, "settings": settings}));
     }
-    assert!(host.state.store.get(&id).await.unwrap().is_none());
-    assert!(host
-        .state
-        .store
-        .flag_settings(None)
-        .await
-        .unwrap()
-        .is_empty());
+    for uri in [HOST.to_string(), layer_of(id)] {
+        for body in &bodies {
+            let (status, answer) = host.call("PUT", &uri, Some(body.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} {body}");
+            assert_eq!(answer["error"]["code"], "bad_flags", "{uri} {body}");
+        }
+        let (_, body) = host.call("GET", &uri, None).await;
+        assert_eq!(body["generation"], 0);
+    }
+    host.accepted(HOST, 1 << 53, good).await;
+}
+
+/// The create-or-update route carries secrets, so flag pushes have their own.
+#[tokio::test]
+async fn creating_a_project_does_not_write_its_flags() {
+    let host = host("", Recorder::default());
+    let id = Uuid::new_v4();
+    let body = json!({
+        "engine_secret": "engine-secret-0123456789",
+        "vault_key": "a2V5",
+        "flags": {"old_one": false},
+    });
+    host.call("PUT", &format!("/host/v1/projects/{id}"), Some(body))
+        .await;
+    let (_, body) = host.call("GET", &layer_of(id), None).await;
+    assert_eq!(body, json!({"generation": 0, "settings": {}}));
 }
 
 #[tokio::test]
@@ -336,16 +441,11 @@ async fn saving_does_not_restart_and_apply_does_for_running_projects_only() {
     let host = host("", Recorder::default());
     let (running, other, stopped) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
     for id in [running, other, stopped] {
-        host.put_project(id, None).await;
+        host.put_project(id).await;
     }
     host.start(running).await;
     host.start(other).await;
-    host.call(
-        "PUT",
-        "/host/v1/flags",
-        Some(json!({"settings": {"old_one": false}})),
-    )
-    .await;
+    host.accepted(HOST, 1, json!({"old_one": false})).await;
     assert!(host.sandbox.of("restart").is_empty());
 
     let (status, body) = host
@@ -401,7 +501,7 @@ async fn a_failed_restart_is_reported_as_failed() {
         },
     );
     let id = Uuid::new_v4();
-    host.put_project(id, None).await;
+    host.put_project(id).await;
     host.start(id).await;
     host.call("POST", "/host/v1/flags/apply", Some(json!({})))
         .await;
@@ -412,9 +512,10 @@ async fn a_failed_restart_is_reported_as_failed() {
 async fn restart_and_reconcile_resolve_again() {
     let host = host("", Recorder::default());
     let id = Uuid::new_v4();
-    host.put_project(id, None).await;
+    host.put_project(id).await;
     host.start(id).await;
-    host.put_project(id, Some(json!({"old_one": false}))).await;
+    host.accepted(&layer_of(id), 1, json!({"old_one": false}))
+        .await;
     let (status, _) = host
         .call("POST", &format!("/host/v1/projects/{id}/restart"), None)
         .await;
@@ -449,7 +550,7 @@ fn a_host_does_not_start_on_a_flag_value_it_cannot_read() {
 async fn settings_that_cannot_be_read_fail_the_request_rather_than_start_without_them() {
     let host = host("", Recorder::default());
     let id = Uuid::new_v4();
-    host.put_project(id, None).await;
+    host.put_project(id).await;
     host.start(id).await;
     rusqlite::Connection::open(host.dir.join("host.db"))
         .unwrap()
@@ -461,9 +562,10 @@ async fn settings_that_cannot_be_read_fail_the_request_rather_than_start_without
         ("GET", "/host/v1/flags".to_string(), None),
         (
             "PUT",
-            "/host/v1/flags".to_string(),
-            Some(json!({"settings": {}})),
+            HOST.to_string(),
+            Some(json!({"generation": 1, "settings": {}})),
         ),
+        ("GET", format!("{project}/flags"), None),
         ("POST", format!("{project}/start"), None),
         ("POST", format!("{project}/restart"), None),
     ] {
@@ -471,12 +573,9 @@ async fn settings_that_cannot_be_read_fail_the_request_rather_than_start_without
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{method} {uri}");
         assert_eq!(body["error"]["code"], "internal", "{method} {uri}");
     }
-    for flags in [None, Some(json!({}))] {
-        assert_eq!(
-            host.put_project(id, flags).await,
-            StatusCode::INTERNAL_SERVER_ERROR
-        );
-    }
+    let body = json!({"engine_secret": "engine-secret-0123456789", "vault_key": "a2V5"});
+    let (status, _) = host.call("PUT", &project, Some(body)).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     reconcile_on_boot(&host.state).await;
     host.call("POST", "/host/v1/flags/apply", Some(json!({})))
         .await;

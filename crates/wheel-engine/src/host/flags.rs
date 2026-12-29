@@ -19,6 +19,29 @@ pub const ENV_FLAGS: &str = "WHEEL_FLAGS";
 /// One stored UI layer: flag name to setting.
 pub type Settings = BTreeMap<String, bool>;
 
+/// The highest generation: the last integer JSON carries exactly.
+pub const MAX_GENERATION: u64 = 1 << 53;
+
+/// A layer as last pushed. One never pushed is generation 0 and empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Layer {
+    pub generation: u64,
+    pub settings: Settings,
+}
+
+/// What a push did (plan §2.4a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Push {
+    /// Stored, or a retry of what is already stored.
+    Accepted,
+    /// The same generation with other contents, which a single counter cannot produce.
+    Conflict { current: u64 },
+    /// Older than what is stored.
+    Stale { current: u64 },
+    /// No record for that project; nothing was created.
+    NoProject,
+}
+
 /// What one engine is started with.
 pub struct Resolved {
     /// The `WHEEL_FLAGS_RESOLVED` value.
@@ -167,6 +190,14 @@ fn well_formed(name: &str) -> bool {
             parse_env::<wheel_core::flags::Flag>(&[], &[], &format!("+{name}")),
             Err(FlagError::Malformed(_))
         )
+}
+
+/// A push's `generation` member.
+pub fn parse_generation(value: Option<&Value>) -> Result<u64, String> {
+    value
+        .and_then(Value::as_u64)
+        .filter(|g| (1..=MAX_GENERATION).contains(g))
+        .ok_or_else(|| format!("generation must be an integer from 1 to {MAX_GENERATION}"))
 }
 
 /// A `{"<name>": bool}` body member. Unknown names are kept: the API may be newer than the host.

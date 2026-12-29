@@ -9,8 +9,10 @@
 //! if it restarts, the only record that project X should be running is here.
 
 use super::Chmod;
+use super::flags::{Layer, Push, Settings};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 pub struct Store {
@@ -143,6 +145,29 @@ fn exposed_copies(path: &str) -> Result<Vec<(String, u32)>> {
     Ok(found)
 }
 
+/// An empty project id is the host-wide layer.
+fn scope_of(project: Option<&Uuid>) -> String {
+    project.map(Uuid::to_string).unwrap_or_default()
+}
+
+fn read_layer(c: &Connection, scope: &str) -> Result<Layer> {
+    let generation: Option<i64> = c
+        .query_row(
+            "SELECT generation FROM flag_layers WHERE project_id = ?1",
+            rusqlite::params![scope],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let mut stmt = c.prepare("SELECT name, enabled FROM flag_settings WHERE project_id = ?1")?;
+    let settings = stmt
+        .query_map(rusqlite::params![scope], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Layer {
+        generation: generation.unwrap_or(0) as u64,
+        settings,
+    })
+}
+
 impl Store {
     pub fn open(path: &str) -> Result<Self> {
         Self::open_with(path, super::chmod)
@@ -182,6 +207,11 @@ impl Store {
                name       TEXT NOT NULL,
                enabled    INTEGER NOT NULL,
                PRIMARY KEY (project_id, name)
+             );
+             -- The generation of each layer pushed, so an older push arriving late is refused.
+             CREATE TABLE IF NOT EXISTS flag_layers (
+               project_id TEXT PRIMARY KEY,
+               generation INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS uid_watermark (
                id       INTEGER PRIMARY KEY CHECK (id = 1),
@@ -300,32 +330,70 @@ impl Store {
             "DELETE FROM projects WHERE id = ?1",
             rusqlite::params![id.to_string()],
         )?;
-        c.execute(
-            "DELETE FROM flag_settings WHERE project_id = ?1",
-            rusqlite::params![id.to_string()],
-        )?;
+        for table in ["flag_settings", "flag_layers"] {
+            c.execute(
+                &format!("DELETE FROM {table} WHERE project_id = ?1"),
+                rusqlite::params![id.to_string()],
+            )?;
+        }
         Ok(())
     }
 
-    /// One UI layer of flag settings: a project's, or the host-wide one for `None`.
-    pub async fn flag_settings(&self, project: Option<&Uuid>) -> Result<super::flags::Settings> {
-        let scope = project.map(Uuid::to_string).unwrap_or_default();
+    /// One layer of UI flag settings: a project's, or the host-wide one for `None`.
+    pub async fn flag_layer(&self, project: Option<&Uuid>) -> Result<Layer> {
         let c = self.conn.lock().await;
-        let mut stmt =
-            c.prepare("SELECT name, enabled FROM flag_settings WHERE project_id = ?1")?;
-        let rows = stmt.query_map(rusqlite::params![scope], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        read_layer(&c, &scope_of(project))
     }
 
-    /// Replace one layer whole.
-    pub async fn set_flag_settings(
+    /// The host-wide layer and every project layer the host holds, as of one moment.
+    pub async fn flag_layers(&self) -> Result<(Layer, BTreeMap<String, Layer>)> {
+        let c = self.conn.lock().await;
+        let mut stmt = c.prepare("SELECT project_id FROM flag_layers WHERE project_id != ''")?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut projects = BTreeMap::new();
+        for id in ids {
+            let layer = read_layer(&c, &id)?;
+            projects.insert(id, layer);
+        }
+        Ok((read_layer(&c, "")?, projects))
+    }
+
+    /// Replace one layer whole, if `generation` is newer than what is stored.
+    pub async fn push_flags(
         &self,
         project: Option<&Uuid>,
-        settings: &super::flags::Settings,
-    ) -> Result<()> {
-        let scope = project.map(Uuid::to_string).unwrap_or_default();
+        generation: u64,
+        settings: &Settings,
+    ) -> Result<Push> {
+        let scope = scope_of(project);
         let c = self.conn.lock().await;
         let tx = c.unchecked_transaction()?;
+        if project.is_some() {
+            let known = tx
+                .query_row(
+                    "SELECT 1 FROM projects WHERE id = ?1",
+                    rusqlite::params![scope],
+                    |_| Ok(()),
+                )
+                .optional()?;
+            if known.is_none() {
+                return Ok(Push::NoProject);
+            }
+        }
+        let stored = read_layer(&tx, &scope)?;
+        let current = stored.generation;
+        if generation < current {
+            return Ok(Push::Stale { current });
+        }
+        if generation == current {
+            return Ok(if stored.settings == *settings {
+                Push::Accepted
+            } else {
+                Push::Conflict { current }
+            });
+        }
         tx.execute(
             "DELETE FROM flag_settings WHERE project_id = ?1",
             rusqlite::params![scope],
@@ -336,8 +404,13 @@ impl Store {
                 rusqlite::params![scope, name, enabled],
             )?;
         }
+        tx.execute(
+            "INSERT INTO flag_layers (project_id, generation) VALUES (?1, ?2)
+             ON CONFLICT(project_id) DO UPDATE SET generation = ?2",
+            rusqlite::params![scope, generation as i64],
+        )?;
         tx.commit()?;
-        Ok(())
+        Ok(Push::Accepted)
     }
 
     /// Projects that were running when we last knew — the set to restore on boot.
