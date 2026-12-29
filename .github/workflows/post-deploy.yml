@@ -1,0 +1,39 @@
+name: post-deploy healthcheck
+
+# Asks the deployed services from outside, after a production deploy has finished. A deploy that
+# reports success is not evidence that anything serves; see qa/tools/deploy_healthcheck.py.
+#
+# Vercel and Railway both report their deploys to GitHub as deployments, so this runs on the
+# deployment_status they post. It targets the PRODUCTION web domain, never the per-deployment URL
+# in the event: those sit behind Vercel's SSO and would answer a redirect to its login page.
+on:
+  deployment_status:
+  workflow_dispatch:
+
+concurrency:
+  group: post-deploy-${{ github.event.deployment.environment || 'manual' }}
+  cancel-in-progress: true
+
+jobs:
+  healthcheck:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.deployment_status.state == 'success' &&
+       (github.event.deployment.environment == 'Production' ||
+        github.event.deployment.environment == 'wheel / production'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      WHEEL_DEPLOY_WEB: ${{ vars.WHEEL_DEPLOY_WEB || 'https://wheel-2708.vercel.app' }}
+      WHEEL_DEPLOY_API: ${{ vars.WHEEL_DEPLOY_API }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # A deploy is reported ready a little before the production domain is pointed at it, so one
+      # failure is retried once after a pause rather than read as a regression.
+      - name: ask the deployed services
+        run: |
+          python3 qa/tools/deploy_healthcheck.py && exit 0
+          echo "retrying once in 60s, in case the production domain had not moved yet"
+          sleep 60
+          python3 qa/tools/deploy_healthcheck.py
