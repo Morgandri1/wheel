@@ -1039,6 +1039,7 @@ Exceeding a limit never truncates a *message* (§3c#11).
 | `WHEEL_LISTEN` | `tcp://0.0.0.0:7000` or `unix:///run/wheel/<id>/engine.sock` |
 | `WHEEL_LOG` | `json` for structured logs |
 | `WHEEL_ROLE` | `engine` (default) or `host` — one image ships both |
+| `WHEEL_FLAGS_RESOLVED` | the resolved runtime flag set (§7b); the engine exits on anything but its exact canonical form |
 
 Guarantees the engine makes to the host:
 
@@ -1072,6 +1073,60 @@ end its own turn early, skip accounting, or desynchronise the delivery loop. Two
   delivered — never from usage numbers reported by the child.
 
 ---
+
+## 7b. Runtime flags
+
+Design: `docs/plans/releases-and-flags.md` §2. Registry: `wheel_core::flags`, schema `docs/schema/flags.json`.
+
+### Host API (host bearer, like every `/host/v1` route)
+
+| Route | Answer |
+|---|---|
+| `GET /host/v1/flags` | `200 {"generation": n, "settings": {name: bool}, "env_locked": {name: bool}, "projects": {"<id>": {"generation": n, "settings": {…}}}}`. `projects` lists only the project layers the host holds |
+| `GET /host/v1/projects/:id/flags` | `200 {"generation": n, "settings": {…}}`, or `404 not_found` when the host has no record of the project |
+| `PUT /host/v1/flags` | body `{"generation": n, "settings": {name: bool}}`: replaces the host-wide UI layer, under the generation rules below |
+| `PUT /host/v1/projects/:id/flags` | the same, for one project's layer. With no project record: `404 not_found`, and nothing is created |
+| `POST /host/v1/flags/apply` | body `{}` or `{"project_id": id}`, answers `202 {"queued": [id]}`. It restarts running engines one at a time with the existing drain; a stopped project is not started. An unknown `project_id` gets `404`. `GET /host/v1/projects/:id` then carries `"flags_apply": "queued"\|"restarting"\|"done"\|"skipped"\|"failed"`, held in memory only |
+| `PUT /host/v1/projects/:id` | a `flags` member is refused with `400 bad_flags`. Flags go only to the dedicated route |
+| `GET /healthz` (no auth) | `{"ok": true, "version": …, "build": …}` |
+
+A layer that has never been pushed reads as `generation: 0` with empty settings.
+
+**Generation rules.** `n` is an integer from 1 to 2^53 inclusive. Compared with the stored generation `g` of that
+layer:
+- `n > g`: the settings are stored and the host answers `200 {"generation": n}`;
+- `n == g` with the same settings, compared as maps: a no-op, answering `200 {"generation": n}`;
+- `n == g` with different settings: `409 generation_conflict`;
+- `n < g`: `409 stale_generation`.
+
+Both 409s carry `error.current = g`. A missing or invalid generation or settings member gets `400 bad_flags`, and
+nothing is stored. Well-formed unknown flag names are stored, and ignored when flags are resolved. Generation and
+settings are compared and replaced in one host.db transaction. A per-project lifecycle lock serialises put, start,
+stop, restart, delete, the boot restore and each apply.
+
+Errors use `{"error": {"code": …, "message": …, "current"?: g}}`. The host's older routes still answer a bare
+`{"error": "not_found"}` on 404.
+
+Stored settings change no running engine until an apply or the project's next start. `WHEEL_FLAGS` in the host's
+or wheeld's own environment overrides both stored layers. A malformed, repeated or unknown name there stops the
+process at startup.
+
+### Spawn contract
+
+`WHEEL_FLAGS_RESOLVED` lists every registry flag exactly once, as `+name` or `-name`, sorted by name and joined with
+commas. It is empty while the registry is empty, and unset means empty.
+- The host sets it on every engine start in both backends.
+- The docker backend also labels the container `wheel.flags` and recreates it when the value differs. A docker
+  start with pending flags therefore restarts the engine.
+- The engine exits on anything other than that exact form.
+- It is never passed to an agent's children.
+
+### Engine exposure
+
+- `GET /v1/engine`: `flags: [{name, stage, enabled, introduced_in, scope, apply, summary}]` is the running set.
+  `features` omits every capability id gated by a flag that is off.
+- `GET /v1/board`: `project.flags` is the same list.
+- Flags with `apply: "live"` belong to the API and web, and always read `enabled: false` in the engine.
 
 ## 8. Test images
 
