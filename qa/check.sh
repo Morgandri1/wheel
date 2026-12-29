@@ -228,6 +228,11 @@ step "qa:suite-isolation" "$PY" qa/contract/suite_isolation.py
 # A broken workflow file means CI never runs, which reads as "no red" not "no verdict".
 step "qa:ci-lint"      "$PY" qa/contract/ci_workflow_lint.py
 
+# No workflow may hand the secrets context to a script (zz-probe8832 did, on every PR). A PR runs
+# its OWN workflow files, so this has to run on the PR's tree, which `make check` does.
+step "qa:secrets-guard-selftest" "$PY" qa/contract/workflow_secrets_guard.py --selftest
+step "qa:secrets-guard" "$PY" qa/contract/workflow_secrets_guard.py
+
 # Every data-testid the E2E suite selects must exist in web/src. Playwright can
 # only report this by launching a browser and failing 30s in; the same drift is
 # detectable statically in under a second, so it is caught here instead.
