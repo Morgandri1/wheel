@@ -846,7 +846,7 @@ async fn the_owner_sets_project_flags_in_the_narrow_form_only() {
         .host
         .last("PUT", &format!("/host/v1/projects/{p}"))
         .unwrap();
-    assert_eq!(pushed["flags"], json!({"trial": true}), "{pushed}");
+    assert_eq!(pushed["flags"], json!({"trial": true}));
     assert!(
         pushed["engine_secret"].is_string(),
         "the full project record is replaced"
@@ -1555,7 +1555,7 @@ async fn a_flag_push_carries_the_projects_real_capabilities() {
         .host
         .last("PUT", &format!("/host/v1/projects/{p}"))
         .unwrap();
-    assert_eq!(record["capabilities"], json!({"http": true}), "{record}");
+    assert_eq!(record["capabilities"], json!({"http": true}));
     assert_eq!(record["flags"], json!({"trial": true}));
 }
 

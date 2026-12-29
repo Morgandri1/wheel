@@ -126,3 +126,30 @@ impl Orchestrator for NoopOrchestrator {
         Ok(ProjectStatus::Running)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A runtime with no host (tests, and anything built on `NoopOrchestrator`) accepts every flag
+    /// call and has no host-side lock to report, so writes on it stand and never wait on a push.
+    #[tokio::test]
+    async fn without_a_host_flag_calls_succeed_and_report_no_host_state() {
+        let noop = NoopOrchestrator;
+        let id = Uuid::new_v4();
+        let secrets = EngineSecrets {
+            engine_secret: crate::crypto::Secret::new("e"),
+            vault_key: crate::crypto::Secret::new("v"),
+        };
+        let layer = BTreeMap::from([("trial".to_string(), true)]);
+        noop.put_host_flags(&layer).await.unwrap();
+        noop.put_project_flags(&id, &secrets, &Default::default(), &layer)
+            .await
+            .unwrap();
+        assert!(noop.host_flags().await.unwrap().is_none());
+        noop.apply_flags(None).await.unwrap();
+        noop.apply_flags(Some(&id)).await.unwrap();
+        noop.provision(&id, &secrets).await.unwrap();
+        assert_eq!(noop.status(&id).await.unwrap(), ProjectStatus::Running);
+    }
+}
