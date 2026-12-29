@@ -803,6 +803,7 @@ creates cannot overshoot them:
 | `PROJECT_CREATES_PER_HOUR` | `10` | creations by one account in the last hour | `429 project_create_rate_limited` |
 | `PROJECT_CREATES_PER_DAY` | `50` | creations by one account in the last 24 hours | `429 project_create_rate_limited` |
 | `PROJECT_CREATES_PER_HOUR_GLOBAL` | `500` | creations by every account on this host in the last hour | `429 host_create_rate_limited` |
+| `PROJECT_CREATES_PER_HOUR_NEW` | `2` | creations in the last hour by an account whose first creation is under 24 hours old (the lower of this and `PROJECT_CREATES_PER_HOUR` applies) | `429 project_create_rate_limited` |
 
 - A `429` carries `Retry-After`: the seconds until the creation that filled the window leaves it.
 - `0` (or a non-number) for any `PROJECT_CREATES_*` refuses to boot. There is no "unlimited".
@@ -811,9 +812,19 @@ creates cannot overshoot them:
   everyone else out for up to an hour. Each refusal by it is therefore logged at `error`
   ("HOST creation limit reached") and counted for the operator in `GET /v1/admin/limits`. Its
   message says "host creation limit", so a user can tell it apart from their own.
+- The new-account limit keeps a batch of freshly minted accounts from holding the host-wide limit:
+  at the defaults, 50 new accounts an hour add at most 100 creations, a fifth of it. An account's
+  age is the time of its first project creation (any auth mode, including external identities
+  where Wheel does not see account creation); an account that has never created one is new.
+  Existing owners are dated from their oldest live project when this ships. A refused new account's
+  `Retry-After` is the sooner of the hourly window freeing and the account turning a day old.
+  A new account's creations count toward the per-day and host-wide limits like any other.
+- **Weakness:** this raises the cost of the lever, it does not remove it. Accounts can be aged in
+  advance (create one project each, wait a day), after which each has the normal limit. The
+  host-limit alarm above is the backstop that catches the saturation itself.
 
 ### `GET /v1/admin/limits` (operator)
-`200` → `{limits: {per_account_hour, per_account_day, host_hour}, host_creates_last_hour,
+`200` → `{limits: {per_account_hour, per_account_day, host_hour, new_account_hour}, host_creates_last_hour,
 host_limit_refusals: {count, first_at, last_at} | null}`. `host_limit_refusals` counts every
 refusal by the host-wide limit since the store was created. `404` to anyone but the operator (as
 for `/v1/admin/flags`), and for any other method.

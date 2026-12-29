@@ -160,12 +160,90 @@ async fn delete(app: &Router, token: &str, id: &str) {
     assert!(r.status.is_success(), "delete: {} {}", r.status, r.body);
 }
 
+/// Limits with no separate new-account limit (it equals the hourly one), so a test about another
+/// limit is not cut short by the account being new.
 fn limits(per_account_hour: u32, per_account_day: u32, host_hour: u32) -> CreateLimits {
     CreateLimits {
         per_account_hour,
         per_account_day,
         host_hour,
+        new_account_hour: per_account_hour,
     }
+}
+
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Dates an account's first creation, as if it had happened `ago_ms` ago.
+async fn first_created(url: &str, owner: &str, ago_ms: i64) {
+    let db = Db::connect(url).await.expect("connect");
+    let at = chrono::Utc::now().timestamp_millis() - ago_ms;
+    wheel_api::db_execute!(
+        &db,
+        "INSERT INTO account_first_creates (owner_id, first_ms) VALUES ($1, $2)",
+        owner,
+        at
+    )
+    .expect("seed the first creation");
+}
+
+/// A batch of freshly minted accounts must not be able to pin the host-wide limit, so an account
+/// gets the lower new-account hourly limit for its first day.
+#[tokio::test]
+async fn a_new_account_is_refused_its_third_create_in_the_hour() {
+    let url = store();
+    let app = app(cfg(&url, CreateLimits::DEFAULT, 20, None)).await;
+    let (token, id) = signup(&app, "fresh").await;
+    for n in 0..2 {
+        let r = create(&app, &token, &format!("new-{n}")).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    }
+    let r = create(&app, &token, "new-2").await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    assert_eq!(r.body["error"]["code"], "project_create_rate_limited");
+    let wait = r.retry_after.expect("a Retry-After header");
+    assert!((3500..=3600).contains(&wait), "retry after {wait}s");
+
+    let db = Db::connect(&url).await.expect("connect");
+    let first: i64 = wheel_api::db_scalar!(
+        &db,
+        "SELECT first_ms FROM account_first_creates WHERE owner_id = $1",
+        id.as_str()
+    )
+    .expect("the first creation is dated, so the account ages");
+    let age = chrono::Utc::now().timestamp_millis() - first;
+    assert!((0..60_000).contains(&age), "dated {age} ms ago");
+}
+
+#[tokio::test]
+async fn an_account_first_created_a_day_ago_gets_the_normal_limit() {
+    let url = store();
+    let app = app(cfg(&url, CreateLimits::DEFAULT, 20, None)).await;
+    let (token, id) = signup(&app, "settled").await;
+    first_created(&url, &id, DAY_MS + 1_000).await;
+    for n in 0..10 {
+        let r = create(&app, &token, &format!("old-{n}")).await;
+        assert_eq!(r.status, StatusCode::CREATED, "create {n}: {}", r.body);
+    }
+    let r = create(&app, &token, "old-10").await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+}
+
+/// Two minutes short of a day the account is still new; the refusal says to come back when it
+/// stops being new, which is sooner than the hourly window.
+#[tokio::test]
+async fn an_account_just_short_of_a_day_is_still_new_until_it_turns_one_day_old() {
+    let url = store();
+    let app = app(cfg(&url, CreateLimits::DEFAULT, 20, None)).await;
+    let (token, id) = signup(&app, "almost").await;
+    first_created(&url, &id, DAY_MS - 120_000).await;
+    for n in 0..2 {
+        let r = create(&app, &token, &format!("edge-{n}")).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    }
+    let r = create(&app, &token, "edge-2").await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    let wait = r.retry_after.expect("a Retry-After header");
+    assert!((1..=120).contains(&wait), "retry after {wait}s");
 }
 
 #[tokio::test]
@@ -328,7 +406,7 @@ async fn the_host_limit_spans_accounts_and_is_shown_to_the_operator() {
     assert_eq!(view.status, StatusCode::OK, "{}", view.body);
     assert_eq!(
         view.body["limits"],
-        json!({"per_account_hour": 10, "per_account_day": 50, "host_hour": 2})
+        json!({"per_account_hour": 10, "per_account_day": 50, "host_hour": 2, "new_account_hour": 10})
     );
     assert_eq!(view.body["host_creates_last_hour"], 2);
     assert_eq!(

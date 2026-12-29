@@ -41,6 +41,21 @@ pub enum Refused {
     Host { retry_after_secs: u64 },
 }
 
+/// Whether an account whose first creation was at `first_ms` (`None`: it has never created one) is
+/// still new at `now`, and so under the new-account hourly limit. New for exactly its first day.
+pub fn is_new_account(first_ms: Option<i64>, now: i64) -> bool {
+    first_ms.is_none_or(|first| now - first < DAY_MS)
+}
+
+/// The hourly limit that applies to an account, new or established.
+pub fn hourly_limit(limits: &CreateLimits, new: bool) -> u32 {
+    if new {
+        limits.new_account_hour.min(limits.per_account_hour)
+    } else {
+        limits.per_account_hour
+    }
+}
+
 /// When the oldest creation that still counts against a full window leaves it. `nth_oldest` is the
 /// creation whose expiry brings the count back under the limit.
 pub(crate) fn retry_after(nth_oldest: i64, window_ms: i64, now: i64) -> u64 {
@@ -64,12 +79,21 @@ macro_rules! check_in_tx {
             .bind($owner)
             .fetch_one(&mut *$tx)
             .await?;
+        let first: Option<i64> =
+            sqlx::query_scalar("SELECT first_ms FROM account_first_creates WHERE owner_id = $1")
+                .bind($owner)
+                .fetch_optional(&mut *$tx)
+                .await?;
+        let new = $crate::create_limits::is_new_account(first, $now);
         let mut refused: Option<$crate::create_limits::Refused> = None;
         if live >= $max_live {
             refused = Some($crate::create_limits::Refused::Live);
         }
         for (window, limit) in [
-            ($crate::create_limits::HOUR_MS, $limits.per_account_hour),
+            (
+                $crate::create_limits::HOUR_MS,
+                $crate::create_limits::hourly_limit(&$limits, new),
+            ),
             ($crate::create_limits::DAY_MS, $limits.per_account_day),
         ] {
             if refused.is_some() {
@@ -86,8 +110,16 @@ macro_rules! check_in_tx {
             .fetch_optional(&mut *$tx)
             .await?;
             if let Some(at) = freeing {
+                let mut wait = $crate::create_limits::retry_after(at, window, $now);
+                if let (true, Some(first)) = (new, first) {
+                    wait = wait.min($crate::create_limits::retry_after(
+                        first,
+                        $crate::create_limits::DAY_MS,
+                        $now,
+                    ));
+                }
                 refused = Some($crate::create_limits::Refused::Account {
-                    retry_after_secs: $crate::create_limits::retry_after(at, window, $now),
+                    retry_after_secs: wait,
                 });
             }
         }
@@ -116,6 +148,14 @@ macro_rules! check_in_tx {
                 .bind($now)
                 .execute(&mut *$tx)
                 .await?;
+            sqlx::query(
+                "INSERT INTO account_first_creates (owner_id, first_ms) VALUES ($1, $2) \
+                 ON CONFLICT (owner_id) DO NOTHING",
+            )
+            .bind($owner)
+            .bind($now)
+            .execute(&mut *$tx)
+            .await?;
         }
         refused
     }};
@@ -184,6 +224,7 @@ pub struct Limits {
     pub per_account_hour: u32,
     pub per_account_day: u32,
     pub host_hour: u32,
+    pub new_account_hour: u32,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -222,6 +263,7 @@ pub async fn usage(db: &Db, limits: CreateLimits) -> ApiResult<Usage> {
             per_account_hour: limits.per_account_hour,
             per_account_day: limits.per_account_day,
             host_hour: limits.host_hour,
+            new_account_hour: limits.new_account_hour,
         },
         host_creates_last_hour: recent,
         host_limit_refusals: alert.map(|a| Refusals {
@@ -234,7 +276,29 @@ pub async fn usage(db: &Db, limits: CreateLimits) -> ApiResult<Usage> {
 
 #[cfg(test)]
 mod tests {
-    use super::retry_after;
+    use super::{hourly_limit, is_new_account, retry_after, DAY_MS};
+    use crate::config::CreateLimits;
+
+    #[test]
+    fn an_account_is_new_for_exactly_its_first_day() {
+        assert!(is_new_account(None, 0));
+        assert!(is_new_account(Some(1_000), 1_000));
+        assert!(is_new_account(Some(1_000), 1_000 + DAY_MS - 1));
+        assert!(!is_new_account(Some(1_000), 1_000 + DAY_MS));
+        assert!(!is_new_account(Some(1_000), 1_000 + 2 * DAY_MS));
+    }
+
+    #[test]
+    fn a_new_account_gets_the_lower_of_the_two_hourly_limits() {
+        let limits = CreateLimits::DEFAULT;
+        assert_eq!(hourly_limit(&limits, true), 2);
+        assert_eq!(hourly_limit(&limits, false), 10);
+        let generous = CreateLimits {
+            new_account_hour: 50,
+            ..CreateLimits::DEFAULT
+        };
+        assert_eq!(hourly_limit(&generous, true), 10);
+    }
 
     #[test]
     fn retry_after_rounds_up_and_is_never_zero() {

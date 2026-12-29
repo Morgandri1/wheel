@@ -135,7 +135,12 @@ fn cfg(db_url: &str) -> Config {
         engine_port: 7000,
         public_base_url: "https://api.wheel.test".into(),
         max_projects_per_user: 20,
-        project_creates: wheel_api::config::CreateLimits::DEFAULT,
+        // These tests make several projects per fresh account and are not about the new-account
+        // limit (tests/create_limits.rs is), so it is set to the ordinary hourly one.
+        project_creates: wheel_api::config::CreateLimits {
+            new_account_hour: wheel_api::config::CreateLimits::DEFAULT.per_account_hour,
+            ..wheel_api::config::CreateLimits::DEFAULT
+        },
         ingress_rate_per_min: 10_000,
         ingress_body_limit_bytes: 5 * 1024 * 1024,
         proxy_timeout_secs: 30,
