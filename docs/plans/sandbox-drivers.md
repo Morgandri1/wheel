@@ -359,7 +359,8 @@ QEMU is not proposed.
 - **Secrets (adversary E):**
   - **Host-initiated** push to a vsock listener owned by guest init. The listener exists only before the engine and any agent start,
     then closes. A guest-initiated pull, or a listener that outlives boot, could be dialled by agent code in the guest.
-  - In the guest, secrets reach **the engine only** (env/tmpfs 0700), never the kernel cmdline, the rootfs, MMDS or a snapshot.
+  - In the guest, secrets reach **the engine only**, by exec env or a pipe fd. The receiver leaves **no file** behind: it unlinks
+    anything it wrote before the exec, then exits (S2). Never the kernel cmdline, the rootfs, MMDS or a snapshot.
   - V1–V3 apply in-guest as well. The guest has no per-node uids either.
 - **The host never mounts a tenant's data image (adversary F).** Backup = copy the file; restore = attach it to a VM. Mounting a
   tenant-crafted ext4 with the host kernel is a known escape class.
@@ -372,7 +373,8 @@ QEMU is not proposed.
 - **Lifecycle:**
   - `stop` = graceful guest shutdown over vsock, then kill the VMM.
   - `destroy` = remove the jail and the data image.
-  - `list` = jailed VMMs found by their jail directories (re-adopt or kill).
+  - `list` = VMMs identified by `host.db` + pidfd + the VMM uid (D, T2d). **Never** by jail directories, which the VMM uid can write.
+    Re-adopt or kill.
   - Spec drift (kernel, rootfs or limits hash changed) = recreate on the next start.
 
 ### 6.3 Tests (Morgan's ruling: CI without KVM; real VMs behind a flag)
