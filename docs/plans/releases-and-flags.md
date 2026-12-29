@@ -268,7 +268,7 @@ built-in API locally. Neither goes through an engine.
   through a dedicated route, `PUT /v1/projects/:id/flags/:name {enabled: bool | null}`. It mirrors the admin route,
   writes one audit row per call, and its extractor returns 404 below the admin tier.
   `PATCH /v1/projects/:id` is not used for flags: it keeps its existing tier-before-body 403 contract.
-- Stored with the project record (API side → host `PUT /host/v1/projects/:id` → host.db, or the wheeld store).
+- Stored with the project record (API side → host `PUT /host/v1/projects/:id/flags`, §2.4a → host.db, or the wheeld store).
   Never in the project's own `wheel.db`.
 
 **Both paths:**
