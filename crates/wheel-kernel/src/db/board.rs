@@ -464,17 +464,13 @@ pub fn expose_events_since(conn: &Connection, id: i64) -> Result<ExposeEvents> {
     })
 }
 
-/// The `(from, to)` of wires the upgrade exposed that are still as it left
-/// them, for the board's notice. One since removed, unexposed or set again by
-/// someone is left out.
+/// The `(from, to)` of wires the upgrade exposed that are still exposed, for
+/// the board's notice. One since removed or unexposed is left out.
 pub fn exposed_by_upgrade(conn: &Connection) -> Result<Vec<(Uuid, Uuid)>> {
     let mut stmt = conn.prepare(
         "SELECT m.from_id, m.to_id FROM expose_events m
          JOIN wires w ON w.from_id = m.from_id AND w.to_id = m.to_id
          WHERE m.reason = 'migrated' AND w.type = 'read' AND w.expose = 1
-           AND NOT EXISTS (SELECT 1 FROM expose_events c
-                           WHERE c.from_id = m.from_id AND c.to_id = m.to_id
-                             AND c.reason = 'changed')
          ORDER BY m.from_id, m.to_id",
     )?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
@@ -1984,10 +1980,13 @@ mod expose_tests {
         assert!(!exposed(&conn, late, vault));
         assert_eq!(expose_events_since(&conn, 0).unwrap().events, events);
 
-        // What someone has since touched, or removed, is not listed. Its
-        // history stays, even when the node is gone.
+        // Only what is exposed now is listed: not an unexposed wire, nor a
+        // removed one. The history stays, even when the node is gone.
         set_wire_expose(&conn, agent, vault, WireType::Read, false, "op", None).unwrap();
+        assert_eq!(exposed_by_upgrade(&conn).unwrap(), [(script, vault)]);
         set_wire_expose(&conn, agent, vault, WireType::Read, true, "op", None).unwrap();
+        assert_eq!(exposed_by_upgrade(&conn).unwrap().len(), 2);
+        set_wire_expose(&conn, agent, vault, WireType::Read, false, "op", None).unwrap();
         conn.execute(
             "DELETE FROM nodes WHERE id = ?1",
             params![script.to_string()],
@@ -2002,10 +2001,11 @@ mod expose_tests {
                 .collect::<Vec<_>>(),
             [
                 (agent, false, ExposeReason::Changed),
-                (agent, true, ExposeReason::Changed)
+                (agent, true, ExposeReason::Changed),
+                (agent, false, ExposeReason::Changed)
             ]
         );
-        assert_eq!(expose_events_since(&conn, 0).unwrap().events.len(), 4);
+        assert_eq!(expose_events_since(&conn, 0).unwrap().events.len(), 5);
 
         drop(conn);
         std::fs::remove_dir_all(&dir).ok();
