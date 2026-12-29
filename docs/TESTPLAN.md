@@ -1268,6 +1268,7 @@ question is not "does it run" but "what can it reach".
 | ID | Criterion |
 |---|---|
 | `BACK-docker` | Full suite passes with `SANDBOX_BACKEND=docker`. |
+| `CI-secrets-guard` | `make check` fails if any `.github/workflows/*` file uses the whole `secrets` context (`toJSON(secrets)`, `${{ secrets }}`, a computed key), interpolates a `secrets.X` into a `run:` script instead of `env:`, or has a `run:` script contact a request-capture host (webhook.site, requestbin, pipedream, ngrok, interactsh/oast, …). A self-test runs the rules against the real zz-probe8832 file. |
 | `BACK-process` | **The entire suite re-runs unchanged with `SANDBOX_BACKEND=process`** and passes. The suite is parameterised on this from day one, so M3 is a CI matrix flip, not a rewrite. *(M3)* |
 | `BACK-parity` | Any behaviour that legitimately differs between backends is documented and asserted as a difference, not quietly tolerated. *(M3)* |
 | `PERF-200-nodes` | A board of 200 nodes loads and renders; `GET /v1/board` stays within a documented budget. *(M3)* |
