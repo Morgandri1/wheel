@@ -167,12 +167,15 @@ to its own wires. V1–V4 close exactly that, for scripts the same as for agents
   `pre_exec`, under the script profile, which excludes `wheel.db*`, token and vault files, and other nodes' dirs) **and** the engine is
   non-dumpable (V1), **and** the script child cannot load code from a writable home (adversary R3b on task 30, which applies to
   today's built-in python/node as well as to extension languages):
-  - its `HOME` is set by the runner to a fresh per-run directory outside every profile's write set, never the shared project uid's
-    passwd home (which the agent profile may write);
+  - its `HOME` is set by the runner to a fresh per-run directory outside every profile's write set except that run's own script
+    child, never the shared project uid's passwd home (which the agent profile may write);
   - `PYTHONNOUSERSITE=1` is set, so no user site-packages or `usercustomize` load;
   - no writable `NODE_PATH`, and no `~/.node_modules` or `~/.node_libraries` reachable from that `HOME`;
-  - test: a `usercustomize.py` and a `~/.node_modules/x` planted in the agent profile's writable home are not loaded by a python
-    or node script run.
+  - the script's directory and every ancestor up to `/`, including `/data/projects/<id>` itself, are outside every profile's write
+    set. node resolves `node_modules` and `package.json` `"type"` from every ancestor, and python3 puts the script's directory first
+    on `sys.path` (task 30 R3a);
+  - tests: a `usercustomize.py` and a `~/.node_modules/x` planted in the agent profile's writable home are not loaded by a python
+    or node script run; a `node_modules/x` or an `x.py` planted in a writable ancestor of the script's directory is not loaded.
 
   It is reported per spawn.
 - **Shape kept:** unproven ⇒ refuse. The existing fail-closed structure and its tests stay; only the predicate changes.
