@@ -1226,6 +1226,41 @@ mod tests {
         assert!(error.to_string().contains("survived SIGKILL"), "{error}");
     }
 
+    /// `start` itself, not only the sweep: a second engine must never go up beside a survivor.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn start_fails_and_spawns_nothing_when_a_leftover_survives() {
+        // SAFETY: neither call takes arguments or can fail.
+        let (me, group) = unsafe { (libc::getuid(), libc::getgid()) };
+        // The sweep refuses uid 0, so root picks another; anyone else can only own their own.
+        let uid = if me == 0 {
+            20_000
+        } else {
+            assert_eq!(me, group, "needs root, or a user whose uid is its gid");
+            me
+        };
+        let proc = fake_proc(&[(&(i32::MAX - 1).to_string(), &status_for(uid))]);
+        let mut sb = reaper(proc, uid);
+        // Short enough for a unix socket path wherever TMPDIR is.
+        let run = format!("/tmp/wr-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        sb.cfg.run_dir = run.clone();
+        let id = Uuid::new_v4();
+        sb.store.upsert(&id, "s", "v").await.unwrap();
+        let secrets = Secrets {
+            engine_secret: "engine-secret-at-least-16-chars".into(),
+            vault_key: "dmF1bHQta2V5".into(),
+        };
+
+        let error = sb.start(&id, &secrets).await.unwrap_err();
+
+        assert!(
+            format!("{error:#}").contains("survived SIGKILL"),
+            "{error:#}"
+        );
+        assert!(sb.children.lock().await.is_empty(), "an engine was spawned");
+        std::fs::remove_dir_all(run).ok();
+    }
+
     #[test]
     fn a_zombie_is_not_waited_for_but_a_live_thread_group_is() {
         let range = 20_000..20_001;
