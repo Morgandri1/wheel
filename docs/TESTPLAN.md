@@ -15,7 +15,7 @@ its ID here.
 **Areas:** `NODE` data model · `WM` wire matrix · `TOOL` tool nodes (§3d) · `MSG` message delivery · `INJ` injection &
 ephemeral context · `ENG` engine control plane · `CLI` the `wheel` binary · `API` public API ·
 `ING` ingress · `SEC` isolation & secrets · `COMMS` §3c comms hardening · `E2E` browser ·
-`PERF` soak · `BACK` sandbox backends.
+`PERF` soak · `BACK` sandbox backends · `VAULT` vault wire modes (task 31).
 
 **Severity** (used in `BUG:` reports): **S1** data loss / security / privilege escalation ·
 **S2** spec violation · **S3** wrong but has a workaround · **S4** polish.
@@ -884,6 +884,88 @@ the calling agent must never see (fill precedence).
 | `SEC-mcp-scope` | An MCP node is attached only to agents wired to it; MCP env/config never leaks to other agents. | **S1** |
 | `SEC-engine-secret` | `WHEEL_ENGINE_SECRET` is never present in any agent's env, any log, or any API response. | **S1** |
 | `SEC-ports-closed` | The container publishes no ports; the engine is reachable only on the docker network. | **S1** |
+
+---
+
+## 9b. VAULT — vault wires are `read` or `inject` (task 31)
+
+Source: `docs/plans/vault-secrets-stay-local.md` (sdk, 11e655b; plan §6 items 1–8). This replaces the broker/proxy
+rows written against the withdrawn plan. The goal is **least privilege per wire**, not secrecy from the AI provider:
+anything in an agent's environment is readable by the agent and its provider, and no row here claims otherwise.
+Status `todo`; the milestone column names the plan milestone (I1–I4).
+
+**How these are run.** A fresh random canary per test, written through `PUT /v1/vault/:id/:key`, never placed in a
+board config. Child env is read from the child itself (a fake-harness turn that runs `env -0` and returns it),
+not from engine state, so a test sees what the process actually got. Every "absent" row has a `/scanner-bites`
+sub-check: the same read finds the canary in a child that is supposed to have it.
+
+### Modes at spawn (plan §2.2, §6 items 1, 2, 7)
+
+| ID | Criterion | Sev | M |
+|---|---|---|---|
+| `VAULT-read-as-today` | A `read` wire (no `inject` field) exports every key of the vault under its own name and `wheel secret get` works for every key: byte-identical to pre-task-31 behaviour. | S2 | I2 |
+| `VAULT-inject-exact-env` | An `inject` wire puts exactly the selected keys into the child env, each under its own or its chosen name, with the value byte-exact (no trimming; embedded newlines kept). No other key of that vault, under any name, is present. | **S1** | I2 |
+| `VAULT-inject-empty` | `inject: []` is valid and injects nothing from that vault. | S2 | I2 |
+| `VAULT-inject-secret-get` | On an `inject` wire, `wheel secret get` and MCP `secret_get` exit **3** with "vault <v> is wired as inject: …", for selected and unselected keys alike, and print no part of a value. | **S1** | I2 |
+| `VAULT-inject-secret-list` | `wheel secret list` on an `inject` wire lists only the selected key names; on a `read` wire, every key name. Never a value. | S2 | I2 |
+| `VAULT-inject-missing-key` | A selected key the vault does not hold is skipped at spawn: the spawn succeeds, the name is absent from the env, and the inspector marks it "not in the vault". | S2 | I2/I3 |
+| `VAULT-inject-unrepresentable` | A value that cannot be an env var (contains NUL) on an `inject` or `read` wire is refused at `PUT` or skipped at spawn with a named reason. It never truncates silently. | S2 | I2 |
+| `VAULT-inject-resume` | After idle parking, a resumed agent gets the same injected env as a fresh start (the "complete credential environment on resume" invariant), including renamed keys. | **S1** | I2 |
+| `VAULT-inject-change-live` | Any change to a node's effective vault env (mode or selection change, a cascaded grant clamp, a grantor's deletion, a vault key delete, a `PUT` that rotates a key the node receives) makes `secret get`/`list`, tool fills and workspace `vault_ref` follow the new state AT ONCE. The in-flight turn completes (no mid-turn kill), then the agent is parked: its harness AND its MCP server processes end, and the next turn resumes the same session with the new env in both. Until then the inspector shows "applies after the current turn" with `stop` next to it. After a rotation, no child process holds the old value once the turn ends. | **S1** | I2/I3 |
+| `VAULT-script-inject` | A script on an `inject` wire gets only the selected keys in its process env at each run, and `wheel secret get` with the script's own token is refused. | **S1** | I2 |
+
+### Validation and names (plan §2.2, §6 items 3, 3b, 3c, 6a, 6b, 6d)
+
+| ID | Criterion | Sev | M |
+|---|---|---|---|
+| `VAULT-inject-only-vault-wires` | `inject` on any wire that is not agent/script/tool/mcp → vault `read` is refused with a named reason on create, update and apply. Asserted engine-side **and** API-side. | S2 | I1 |
+| `VAULT-inject-name-charset` | A chosen env name not matching `^[A-Z_][A-Z0-9_]*$` is refused (lowercase, leading digit, `=`, space, empty, unicode). | S2 | I1 |
+| `VAULT-inject-name-reserved` | Every reserved name (`PATH`, `HOME`, `USER`, `SHELL`, `TMPDIR`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `CARGO_HOME`, `RUSTUP_HOME`, `IS_SANDBOX`, `BASH_ENV`, `ENV`) and every reserved prefix (`WHEEL_`, `LD_`, `DYLD_`, `NODE_` except `NODE_EXTRA_CA_CERTS`, `PYTHON`, `GIT_`, `SSH_`) is refused as an inject name, one sub-ID each. `NODE_EXTRA_CA_CERTS` is accepted. | **S1** | I1 |
+| `VAULT-read-key-reserved` | A vault key with a reserved name is refused at vault `PUT` (409) while an agent, script or MCP server holds a `read` wire to that vault, and is STORED when none does (a tool-only vault, or one injected under a safe name such as `GIT_TOKEN`). Adding a `read` wire to a vault that already holds such a key skips it at spawn and names it in the inspector. Engine-set variables always win over vault variables at spawn. | **S1** | I1/I2 |
+| `VAULT-engine-names-superset` | The reserved list is a superset of every env name the supervisor and kernel set on a child, derived from the spawn code (a child's actual env minus vault-provided names), not from a copy of the list. A new name the supervisor sets fails this test until it is reserved. | **S1** | I1 |
+| `VAULT-inject-one-name` | Two wires that would put the same env name into one node are refused at create/update with 409 naming both vaults and the name. A collision that arises later (a key added to a `read` vault) refuses the start with that reason. | **S1** | I1 |
+| `VAULT-inject-omission` | Re-POSTing or applying an existing `inject` wire without the field leaves it `inject`; an explicit `null` makes it `read`. | **S1** | I1/I4 |
+| `VAULT-inject-cli-refused` | A `/v1/cli/*` request body carrying `inject` gets 400: agents cannot set or change a wire's mode by any CLI or MCP route. | **S1** | I2 |
+
+### Credentials (plan §6 items 4, 4b, 6c)
+
+| ID | Criterion | Sev | M |
+|---|---|---|---|
+| `VAULT-inject-auth` | A key injected under the name `CLAUDE_CODE_OAUTH_TOKEN` (or another recognised credential name) counts as authentication (`GET auth` → `mode:"env"`). A raw key with a credential name that is NOT selected does not. | S2 | I1 |
+| `VAULT-inject-auth-collision` | An injected credential name that collides with another vault's credential is refused (409 at wire time, start refused if it arises later), by effective name. | **S1** | I1 |
+| `VAULT-fallback-inject` | A fallback vault over an `inject` wire supplies only the selected keys under their effective names. A selected but missing credential reads as not authenticated. | **S1** | I1/I2 |
+| `VAULT-oauth-session-inject` | A `CLAUDE_OAUTH_SESSION` key injected under any name yields only the access token, never the refresh token. | **S1** | I2 |
+
+### Grants and other routes (plan §4, §6 items 6, 6d)
+
+| ID | Criterion | Sev | M |
+|---|---|---|---|
+| `VAULT-grant-never-wider` | A grant from an `inject` wire yields an `inject` wire with a subset of the grantor's keys and names. A request for `read`, an extra key or a different name is refused. A grant from a `read` wire may yield `read`. | **S1** | I1 |
+| `VAULT-grant-clamp` | Narrowing a grantor's wire clamps or removes the wires granted from it in the same transaction; no granted wire is ever wider than its grantor's current wire. | **S1** | I1 |
+| `VAULT-inject-all-routes` | `place`, `wheel.toml` import, board apply and the builder produce no wire stronger than a direct create by the same caller would (each route tried with a widening request). | **S1** | I1/I4 |
+| `VAULT-migrate-read` | Existing wires come out of the upgrade as `read`. Export, import and apply round-trip `inject` exactly, including chosen names. | S2 | I1/I4 |
+| `VAULT-rollback-floor` | The wheeld update/rollback driver refuses a target below the first inject-aware release while any project has an `inject` wire, before it stops the running engine. It is allowed with no inject wire, and allowed to a target at or above the floor. An undeterminable target version counts as below the floor. The refusal names both versions and, per project, the wires by node name and never by value. | **S1** | I2 |
+| `VAULT-rollback-floor-failclosed` | An unreadable project db counts as having an `inject` wire, so the rollback is refused. | **S1** | I2 |
+| `VAULT-rollback-override` | Only an explicit flag on the rollback command overrides the floor. It prints the affected wires and records an event with the actor. No env var or config default makes it implicit (each is tried, and each stays refused). | S2 | I2 |
+
+### Tools, scripts and MCP (plan §2.1, §6 items 7a, 7a2, 7b, 7c)
+
+| ID | Criterion | Sev | M |
+|---|---|---|---|
+| `VAULT-tool-inject-fills` | A tool on an `inject` wire resolves fills only from the selected keys. A fill naming another key is refused at save and import, and an `env` name on a tool wire is refused. | **S1** | I1b |
+| `VAULT-tool-inject-narrowed` | Narrowing a tool's inject list after save makes the next call naming a dropped key fail, naming the key. A workspace `vault_ref` naming an unselected key fails the start. | **S1** | I1b |
+| `VAULT-tool-echo` | A tool with a vault fill, against an upstream that echoes the request (headers and body) and against one that quotes its auth in a 401 body, returns no form of the value to the agent (the executor masks fill values). | **S1** | — |
+| `VAULT-script-laundering` | An agent that cannot read a value runs a script that can, and the script prints it to stdout, stderr and its exit message (and, via endpoint → script, the HTTP response). The agent receives no listed form of the value. A caller that can read the value receives it unmasked. A script that only USES the value works for both. | **S1** | I2 |
+| `VAULT-mcp-inject-only` | `mcp → vault (read)` is accepted only with `inject`; without it, it is refused. Once MCP attachment exists, the selected keys reach the MCP process env and nothing else does. | S2 | I1b |
+
+### Scope, redaction, UI (plan §3, §4b, §5, §6 item 8)
+
+| ID | Criterion | Sev | M |
+|---|---|---|---|
+| `VAULT-scope-stated` | The inspector states whether `inject` is per node or per project on the running driver, and the statement is true: on a driver without task 26 V3, a sibling agent CAN read another agent's injected env via `/proc/<pid>/environ` and the inspector says "per project"; where V3 holds, it cannot, and the inspector says "per node". | **S1** | I3 |
+| `VAULT-redaction` | A value delivered by either mode, including under a chosen env name, never appears on `/v1/board`, in logs, in the events WS or in transcripts. | **S1** | I2 |
+| `VAULT-ui-default-inject` | Drawing a vault wire creates it already in its intended state (Playwright): agent → vault as `inject` with the recognised inference keys the vault holds (possibly `[]`); script/mcp → vault as `inject: []`; tool → vault as `inject` with the keys its fills already name. The wire is never briefly live as `read`. | **S1** | I3 |
+| `VAULT-ui-mode-wording` | The mode switch shows the plan's Read and Inject wording, including "Anything in its environment can be read by the agent and its AI provider". The agent inspector lists each injected env var with its vault and key. | S2 | I3 |
 
 ---
 
