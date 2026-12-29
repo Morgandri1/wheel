@@ -151,8 +151,14 @@ A vault wire from an agent, script or tool gains a **mode** (an mcp → vault wi
   - only an explicit `null` switches it to `read`.
 
   A re-POST, an apply or an older client that omits the field can't turn an `inject` wire into `read`.
-- The mode and key list are set through the normal wire create/update route on the control plane, and by board
-  apply and `wheel.toml` import, which carry the field.
+- The mode and key list are set through the control plane, and by board apply and `wheel.toml` import, which carry
+  the field.
+  - `POST /v1/wires {from,to,type,inject?}` creates a wire, in `inject` mode if the field is present, otherwise
+    `read`. A `POST` with `inject` for a wire that already exists gets 409 `wire_exists` and changes nothing.
+  - `PATCH /v1/wires {from,to,type,inject}` changes an existing wire's mode. An absent field means no change, and
+    an explicit `null` means `read`. It gets 404 `wire_not_found` if the wire is gone, so a delete followed by a
+    late save can't re-create it.
+  - Both run validation and the cascade in one transaction.
   - Agents cannot change it: no CLI or MCP route sets it, and a `wheel grant` creates a `read`-mode wire only from a
     `read`-mode wire.
   - Granting from an `inject` wire creates an `inject` wire with a subset of the grantor's keys under the grantor's
