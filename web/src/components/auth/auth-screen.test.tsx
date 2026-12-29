@@ -11,6 +11,11 @@ vi.mock("next/navigation", () => ({
   useRouter: () => ({ replace: vi.fn(), push: vi.fn() }),
   useSearchParams: () => searchParams.current,
 }));
+vi.mock("next/link", () => ({
+  default: ({ replace, ...props }: { replace?: boolean } & React.AnchorHTMLAttributes<HTMLAnchorElement>) => (
+    <a {...props} data-replace={replace ? "true" : undefined} />
+  ),
+}));
 
 /**
  * The sign-in form is the one place in the app where a user types a secret, so the only thing
@@ -51,6 +56,11 @@ describe("the sign-in/sign-up toggle carries `next` along", () => {
     await renderScreen("sign-up", "local", "?next=%2Fapp%2Finvite%2Fwi_abc");
     const href = screen.getByTestId("link-auth-switch").getAttribute("href");
     expect(href).toBe("/sign-in?next=%2Fapp%2Finvite%2Fwi_abc");
+  });
+
+  it("replaces the history entry, so Back never returns to a screen holding an invite token", async () => {
+    await renderScreen("sign-in", "local", "?next=%2Fapp%2Finvite%2Fwi_abc");
+    expect(screen.getByTestId("link-auth-switch").getAttribute("data-replace")).toBe("true");
   });
 
   it("carries no query string at all when there was nothing to carry", async () => {

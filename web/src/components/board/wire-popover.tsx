@@ -16,18 +16,24 @@ import type { WireType } from "@/lib/schema";
  */
 export function WirePopover({
   pending,
+  options: given,
   error,
   onPick,
   onCancel,
 }: {
   pending: PendingWire;
+  /**
+   * The types to offer, when the source node narrows the matrix (an extension node offers only
+   * the cells its kind declares). Defaults to the matrix's answer for the two types.
+   */
+  options?: WireType[];
   /** An engine refusal for this wire. Shown here rather than in a toast — see below. */
   error?: { code: string; message: string } | null;
   onPick: (type: WireType) => void;
   onCancel: () => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
-  const options = allowedWireTypes(pending.fromType, pending.toType);
+  const options = given ?? allowedWireTypes(pending.fromType, pending.toType);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && onCancel();

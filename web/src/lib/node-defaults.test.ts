@@ -7,7 +7,7 @@ import { defaultConfigFor, newNodeInput } from "./node-defaults";
 import { NODE_TYPES } from "@/lib/schema";
 
 describe("defaultConfigFor — the config an engine will actually accept", () => {
-  it("has a default for every user-placeable type", () => {
+  it("has a default for every type the palette can place", () => {
     for (const type of NODE_TYPES) {
       if (type === "extension") continue;
       expect(defaultConfigFor(type), type).toBeDefined();
@@ -15,9 +15,9 @@ describe("defaultConfigFor — the config an engine will actually accept", () =>
   });
 
   it("throws for extension rather than inventing a fake {extension, kind, version}", () => {
-    // Nothing in the UI should ever reach this — PALETTE_ORDER excludes "extension" — so a throw
-    // here is a loud signal that something called it anyway, not a user-facing failure mode.
-    expect(() => defaultConfigFor("extension")).toThrow(/registered kind/);
+    // An extension node's config comes from the kind the user picks, so there is no default to
+    // give. Nothing in the UI reaches this today (PALETTE_ORDER excludes "extension").
+    expect(() => defaultConfigFor("extension")).toThrow(/no default/);
   });
 });
 

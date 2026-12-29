@@ -55,6 +55,15 @@ export default function BoardPage({ params }: { params: Promise<{ projectId: str
     enabled: running,
   });
 
+  // Which extension kinds this engine can run. Until it loads (or if it fails) the canvas gets
+  // none, so wiring from an extension node stays refused rather than offered and 400'd.
+  const engineInfo = useQuery({
+    queryKey: ["engine-info", projectId],
+    queryFn: () => api.info(),
+    enabled: running,
+    staleTime: 5 * 60_000,
+  });
+
   const refetchBoard = useCallback(() => {
     void qc.invalidateQueries({ queryKey: ["board", projectId] });
   }, [qc, projectId]);
@@ -280,7 +289,12 @@ export default function BoardPage({ params }: { params: Promise<{ projectId: str
                 <BuilderSession projectId={projectId} mode="new" known={known} onApplied={refetchBoard} />
               </div>
             ) : (
-              <Canvas nodes={nodes} api={api} onChanged={refetchBoard} />
+              <Canvas
+                nodes={nodes}
+                api={api}
+                onChanged={refetchBoard}
+                nodeKinds={engineInfo.data?.node_kinds}
+              />
             )}
             {improving && nodes.length ? (
               <div className="flex w-[420px] min-h-0 shrink-0 flex-col border-l border-rule" data-testid="builder-improve">
@@ -297,7 +311,7 @@ export default function BoardPage({ params }: { params: Promise<{ projectId: str
             />
           </div>
           <StatusBar nodes={nodes} />
-          <AgentDrawer nodes={nodes} api={api} projectId={projectId} />
+          <AgentDrawer nodes={nodes} api={api} projectId={projectId} tier={project.data?.tier} />
         </>
       )}
       <MembersPanel

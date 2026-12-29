@@ -47,7 +47,7 @@ agent could flip would not be a policy.
 |---|---|---|
 | `WHEEL_AUTO_UPDATE` | `off` \| `prompt` \| `auto` — **default `off`** | `off`: no notice, and every request surface refuses. `prompt`: notice plus agent/operator request. `auto`: `prompt`, plus apply at quiescence without a request. Anything else fails boot and names the variable. |
 | `WHEEL_UPDATE_REPO` | path, **required unless `off`** | The source checkout to fetch and build from. Remote is always `origin`, branch always `main`; neither is configurable, to keep the attack surface small. |
-| `WHEEL_UPDATE_GITHUB_TOKEN` | token, optional | Reads GitHub check-runs for the CI gate. Without it the gate is **unverifiable**: nothing applies, and boot, every notice and `wheeld update` say so. |
+| `WHEEL_UPDATE_GITHUB_TOKEN` | token, optional | Reads GitHub check-runs for the CI gate. Without it the gate asks **anonymously**, which works for a public repository within GitHub's limit of 60 requests an hour per address. A private repository needs it. |
 | `WHEEL_UPDATE_GITHUB_REPO` | `owner/name`, optional | Defaults to what `origin` points at on github.com. |
 | `WHEEL_UPDATE_REQUIRED_CHECKS` | comma list, default `make check` | Check-run names that must be present and green, in addition to "every GitHub Actions run on the commit is green". |
 | `WHEEL_UPDATE_BIN_DIR` | default: directory of the running `wheeld` | Where `wheeld` and `wheel` live. Both must be present; a missing one fails boot. |
@@ -100,16 +100,19 @@ asked, or by `auto`**: the notice reads `blocked: CI definition changed — oper
 
 ### CI gate
 
-`GET /repos/{repo}/commits/{sha}/check-runs` with the deployment token.
+`GET /repos/{repo}/commits/{sha}/check-runs`, with the deployment token when one is set and anonymously when not.
 
 **Green** requires all three:
 - at least one run from app `github-actions`
 - every such run `completed` with conclusion `success`, `neutral` or `skipped`
 - every name in `WHEEL_UPDATE_REQUIRED_CHECKS` present and `success`
 
-Any run still in progress is **pending**, and the next check retries. Any failure is **red**. No token, a
-non-GitHub origin, or an API error is **unverifiable**. That is never treated as green: it is said on boot
-at error level, in every notice and by `wheeld update`.
+Any run still in progress is **pending**, and the next check retries. Any failure is **red**. A
+non-GitHub origin or an API error, a rate limit included, is **unverifiable**. That is never treated as
+green: it is logged at error level and shown in every notice and by `wheeld update`.
+
+On a rate limit (`429`, or a `403` carrying `retry-after` or `x-ratelimit-remaining: 0`) the gate waits as
+long as GitHub asks, at most an hour, before asking again.
 
 Only **check-runs from the GitHub Actions app** count. Commit *statuses* are ignored entirely: any PAT with
 `repo:status` can post one. A check-run from any other app is ignored too: a GitHub App with `checks:write`
@@ -344,8 +347,8 @@ self-modifying restart of production. Actors:
 - **R2**: a range touching `ci` is operator-only.
 - **R3**: `wheel update` with zero positional args is the runtime update; §3e's `wheel update <agent>`
   keeps its grammar.
-- **R4**: no token means blocked and loud, not an unauthenticated best-effort call. Public repos would
-  answer one, but a gate that works until a rate limit is a gate that fails open at random.
+- **R4**: a token is optional. A public repository is read anonymously, and a rate limit is
+  **unverifiable** like any other error, so running out of quota delays an update and never applies one.
 - **R5**: requests only from agent nodes.
 - **R6**: required reviews plus required checks on `main` before any board runs `auto`.
 - **R7**: accept T7 as documented residual until per-node uids.

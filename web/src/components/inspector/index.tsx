@@ -339,18 +339,17 @@ function BudgetUsage({ node }: { node: AgentNode }) {
 }
 
 /**
- * Step 1 of the extension node type (docs/wow-agent-brief.md #9): read-only, because nothing is
- * editable here that would mean anything yet. `extension`/`kind`/`version` are fixed at creation
- * by whichever registered kind placed this node; `settings` is opaque to the core (the engine
- * cannot tell which fields are sensitive, so a guest never sees it at all — wheel-board's own
- * `RedactCredentials` impl). No engine has registered a kind yet, so a board can't even create one
- * of these today; this panel exists so a node that DOES appear — once one can — has somewhere to
- * land instead of falling into the chest panel's "Blob store" default.
+ * Step 1 of the extension node type (docs/wow-agent-brief.md #9): read-only. A user creates and
+ * configures an extension node once its kind is registered (docs/proposals/extension-nodes.md
+ * §4); `extension`/`kind`/`version` are fixed at creation, and `settings` is opaque to the core
+ * (a guest never sees it — wheel-board's `RedactCredentials`). No kind is registered yet, so
+ * nothing here can be saved; editing settings needs the kind's `settings_schema` (step 2). This
+ * panel exists so such a node has somewhere to land instead of the chest panel's default.
  */
 function ExtensionPanel({ node }: { node: ExtensionNode }) {
   return (
     <div className="flex flex-col gap-3">
-      <Field label="Extension" hint="Fixed at creation. Only the kind that placed this node can change it.">
+      <Field label="Extension" hint="Fixed when the node is created.">
         <p className="ident text-micro text-ink" data-testid="extension-id">
           {node.config.extension}
         </p>
@@ -361,7 +360,7 @@ function ExtensionPanel({ node }: { node: ExtensionNode }) {
         </p>
       </Field>
       <p className="text-micro text-ink-faint">
-        Its settings are managed by the extension, not from here.
+        Its settings can be edited here once this engine registers its kind.
       </p>
     </div>
   );

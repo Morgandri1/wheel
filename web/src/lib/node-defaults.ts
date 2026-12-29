@@ -39,13 +39,13 @@ const DEFAULTS: { [T in NodeType]: () => ConfigFor<T> } = {
     operations: [],
     source: { format: "manual", imported_at: new Date().toISOString(), raw: "" },
   }),
-  // Never actually called: "extension" is deliberately absent from node-meta.ts's PALETTE_ORDER,
-  // so nothing in the UI should ever ask this map for one. Present only because DEFAULTS is a
-  // total map over NodeType — throwing rather than inventing a fake {extension, kind, version}
-  // means a future caller that DOES reach this finds out immediately, the same "fail loudly
-  // rather than ship something the engine will reject" rule the rest of this file already follows.
+  // A user creates an extension node, but only by choosing a registered kind (step 2's kind
+  // picker), and that choice supplies {extension, kind, version}. There is no kind-free default
+  // to invent, and in step 1 the engine refuses creation anyway, so "extension" stays out of
+  // node-meta.ts's PALETTE_ORDER. This entry exists only because DEFAULTS is a total map over
+  // NodeType; it throws so any caller that reaches it finds out immediately.
   extension: () => {
-    throw new Error("extension nodes are placed by a registered kind, never by the palette");
+    throw new Error("an extension node's config comes from the kind chosen for it; there is no default");
   },
 };
 

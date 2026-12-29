@@ -744,6 +744,12 @@ impl Supervisor {
                 "{} is not an agent node",
                 node.name
             );
+            // An ephemeral agent resumes nothing, however its last turn ended: a stop, an
+            // interrupt or a shutdown would otherwise hand that turn's context to the next
+            // message, which may be someone else's.
+            if node.config.as_agent().is_some_and(|a| a.ephemeral_context) {
+                clear_session(&conn, agent);
+            }
             // Idle parking keeps the session id so a resume is transparent.
             let state = board::agent_state(&conn, agent).unwrap_or_default();
             (node, state.session_id, state.fallback_until)
@@ -1959,6 +1965,11 @@ impl Supervisor {
                         if let Some(r) = g.as_mut() {
                             r.retiring = ephemeral;
                         }
+                        // Forgotten now, not at the clear: a restart or a budget stop can get
+                        // in first, and the next child would resume this context.
+                        if ephemeral {
+                            clear_session(&db.lock().unwrap(), agent);
+                        }
                         // A limit belongs to the turn it arrived in, never a later one.
                         let limit_seen = g.as_mut().and_then(|r| r.limit_seen.take());
                         let on_fallback = g.as_ref().is_some_and(|r| r.on_fallback);
@@ -3151,8 +3162,11 @@ mod tests {
         fn program(&self) -> &str {
             &self.program
         }
-        fn argv(&self, _spec: &SpawnSpec) -> Vec<std::ffi::OsString> {
-            Vec::new()
+        fn argv(&self, spec: &SpawnSpec) -> Vec<std::ffi::OsString> {
+            spec.resume
+                .iter()
+                .flat_map(|session| ["--resume".into(), session.into()])
+                .collect()
         }
         fn env(&self, _spec: &SpawnSpec) -> Vec<(String, String)> {
             Vec::new()
@@ -6423,6 +6437,7 @@ done
     const SLOW_TURN_HARNESS: &str = r#"#!/bin/sh
 dir=$(dirname "$0")
 echo run >> "$dir/runs"
+echo "args:$*" >> "$dir/args"
 echo $$ > "$dir/pid"
 echo '{"type":"system","subtype":"init","session_id":"s1"}'
 while IFS= read -r line; do
@@ -6516,6 +6531,126 @@ done
         assert!(sup.slot(id).await.lock().await.is_some());
         sup.stop(id, StopReason::User).await.unwrap();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Holding the sender's slot stops the turn-end handler at its completion notice, between
+    /// the result and the clear.
+    #[tokio::test]
+    async fn a_restart_before_the_ephemeral_clear_starts_a_fresh_session() {
+        // The shim driver passes no `--resume`, so what each spawn was asked to resume is
+        // recorded by the driver.
+        let log = std::env::temp_dir().join(format!("wheel-ephemeral-restart-{}", Uuid::new_v4()));
+        let log_for_driver = log.clone();
+        let (sup, id, dir) = shim_supervisor_inner(
+            "ephemeral-restart",
+            ECHO_HARNESS,
+            |c| c.ephemeral_context = true,
+            wheel_kernel::config::DEFAULT_STARTUP_DEADLINE_SECS,
+            Some(Box::new(move |program| {
+                Arc::new(ResumeRecordingDriver {
+                    program,
+                    log: log_for_driver,
+                }) as Arc<dyn crate::harness::Harness>
+            })),
+            wheel_kernel::config::HarnessAuthPolicy::default(),
+        );
+        enqueue_from_agent(&sup, "asker", id, "tell me when you are done");
+        let (first, asker) = {
+            let conn = sup.db.lock().unwrap();
+            let first = messages::next_for_delivery(&conn, id, 0)
+                .unwrap()
+                .unwrap()
+                .id;
+            messages::request_notification(&conn, first).unwrap();
+            let nodes = board::list(&conn).unwrap();
+            let asker = nodes
+                .iter()
+                .find(|n| n.name.to_string() == "asker")
+                .unwrap();
+            (first, asker.id)
+        };
+        let asker_slot = sup.slot(asker).await;
+        let held = asker_slot.lock().await;
+
+        sup.start(id).await.unwrap();
+        sup.deliver(id).await.unwrap();
+        until("the turn to be settled", || {
+            state_and_error(&sup, first).0 == MessageState::Consumed
+        })
+        .await;
+        let second = send_user(&sup, id, "for the next context");
+        sup.pump_queue(id).await.unwrap();
+        assert_eq!(state_and_error(&sup, second), (MessageState::Queued, None));
+
+        sup.stop(id, StopReason::Restart).await.unwrap();
+        sup.start(id).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "<none>\n<none>\n");
+
+        drop(held);
+        sup.stop(id, StopReason::User).await.unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_file(&log).ok();
+    }
+
+    #[tokio::test]
+    async fn a_budget_stop_leaves_an_ephemeral_agent_no_session() {
+        let (sup, id, dir) = shim_supervisor_cfg("ephemeral-budget", ACCOUNTING_HARNESS, |c| {
+            c.ephemeral_context = true;
+            c.budget = Some(wheel_board::Budget {
+                max_turns: Some(1),
+                max_usd: None,
+            });
+        });
+        enqueue(&sup, id, "the only turn this agent may take");
+        sup.start(id).await.unwrap();
+        sup.deliver(id).await.unwrap();
+
+        until("the agent to be stopped by its budget", || {
+            matches!(status_of(&sup, id), AgentStatus::BudgetExhausted)
+        })
+        .await;
+
+        let state = {
+            let conn = sup.db.lock().unwrap();
+            board::agent_state(&conn, id).unwrap_or_default()
+        };
+        assert_eq!(state.session_id, None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn an_ephemeral_turn_cut_short_is_never_resumed() {
+        for cut in ["stop", "restart", "interrupt"] {
+            let (sup, id, dir) = shim_supervisor_cfg(cut, SLOW_TURN_HARNESS, |c| {
+                c.ephemeral_context = true;
+            });
+            std::fs::write(dir.join("turn_secs"), "3600").unwrap();
+            deliver_one(&sup, id, "somebody's turn").await;
+            until("the session to be recorded", || {
+                let conn = sup.db.lock().unwrap();
+                board::agent_state(&conn, id)
+                    .unwrap_or_default()
+                    .session_id
+                    .is_some()
+            })
+            .await;
+
+            match cut {
+                "stop" => sup.stop(id, StopReason::User).await.unwrap(),
+                "restart" => sup.stop(id, StopReason::Restart).await.unwrap(),
+                _ => sup.interrupt(id).await.unwrap(),
+            };
+            sup.start(id).await.unwrap();
+            until("the next child to start", || count(&dir.join("args")) == 2).await;
+
+            assert_eq!(
+                std::fs::read_to_string(dir.join("args")).unwrap(),
+                "args:\nargs:\n",
+                "{cut}"
+            );
+            sup.stop(id, StopReason::User).await.unwrap();
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     #[tokio::test]

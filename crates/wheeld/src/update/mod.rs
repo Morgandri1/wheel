@@ -867,10 +867,9 @@ impl Lane {
         let repo = ci::github_repo_from_url(&driver.git().origin_url().unwrap_or_default())
             .or_else(|| policy.github_repo.clone());
         if policy.github_token.is_none() {
-            tracing::error!(
-                "{} is set but {} is not: the CI gate cannot be verified, so no update will be \
-                 applied. Set a token that can read this repository's check runs.",
-                policy::ENV_MODE,
+            tracing::info!(
+                "{} is not set: the CI gate asks GitHub anonymously, which works for a public \
+                 repository within 60 requests an hour",
                 policy::ENV_TOKEN
             );
         }
