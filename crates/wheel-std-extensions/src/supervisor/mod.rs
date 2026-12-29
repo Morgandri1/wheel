@@ -6936,6 +6936,11 @@ done
         std::fs::write(dir.join("turn_secs"), "3600").unwrap();
         let mid = send_user(&sup, id, "logs itself in");
         sup.deliver(id).await.unwrap();
+        // A re-check that fires first kills a child with no turn to consume.
+        until("the message to be in flight", || {
+            state_and_error(&sup, mid).0 == MessageState::Delivered
+        })
+        .await;
         std::fs::write(
             dir.join("creds")
                 .join(id.to_string())
