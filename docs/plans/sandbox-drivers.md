@@ -75,7 +75,7 @@ including vaults it has no wire to, by these paths:
 | P2 | open `wheel.db`, `-wal`, `-shm` (vault ciphertext; also any echoed value in transcripts) | V2 allowlist excludes `wheel.db*` |
 | P3 | read a **sibling's** `/proc/<pid>/environ`: vault keys are exported into a wired agent's env at spawn | **V3**: each child gets **its own** nested layer, even with identical rules. Sibling domains are not ancestors of each other, so Landlock's ptrace hook refuses. This is why "one layer per child" is mandatory, not stylistic |
 | P4 | read a sibling's token file and call `wheel secret get` **as** that sibling (a wire bypass through the engine) | V2: a child reads only its own token file and config dir. **So sibling tokens stay in scope**, because they are a vault path |
-| P5 | read a sibling's credential files (`CODEX_AUTH_JSON` written to its private HOME, harness config dirs holding vault-sourced tokens) | V2: own config dir only |
+| P5 | read a sibling's credential files: `D/creds/<node>/` is its HOME and `CLAUDE_CONFIG_DIR`/`CODEX_HOME`, holding `.credentials.json`, `auth.json`, `wheel-token`, `.auth-<uuid>` temp files and harness transcripts (which can echo vault values). `CODEX_AUTH_JSON` delivery is **not built**; codex `auth.json` comes from API login today | V2: own `creds/<node>/` RW, own `run/<node>/` RO, nothing else under `creds/` or `run/` |
 | P6 | make a sibling dump core and read the dump | `RLIMIT_CORE=0` for the engine (V1) and every child |
 
 **E1, defence in depth for P1:** the host stops passing `WHEEL_VAULT_KEY` and `WHEEL_ENGINE_SECRET` in the engine's environment.
@@ -116,6 +116,21 @@ behind the ptrace rule).
   stdin explicitly. git (`workspace.rs:79`, `run_capped`) currently inherits the engine's fd 0; set it to null. The host sets
   explicit stdio on the engine.
 - **V6:** `HardRequirement` everywhere (R3e), plus the zero-skip pinned-kernel CI gate (R6).
+
+**Credential-bearing files under `D = /data/projects/<id>`** (sdk-runtime inventory at 62eca30, static read):
+- *No child may reach:* `D/wheel.db*`; `D/creds/<other node>/`; `D/creds/builder/`; `D/run/<other node>/`; `D/oauth-staging/<id>/`
+  (a live login store during sign-in); `D/run/builder/<uuid>/` (builder child only).
+- *The child's own only:* `D/creds/<node>/` (read/write, because the harness refreshes credentials and writes transcripts) and `D/run/<node>/` (read-only).
+- *Shared by every agent; **accepted limit**, recommended:* `D/ws/**`, `D/repos/*` (bare clone store), `D/chest`, `D/scripts`, `TMPDIR`
+  and the tool caches. A value lands here only if an agent that holds it writes it there. That's the agent disclosing what it was
+  given, the same as messaging it to a sibling, not an engine leak. "Only through a wire" covers what the engine hands out, not what an
+  agent chooses to share.
+- *Open, for adversary to rule:* `D/.cargo/credentials.toml`. `cargo login` writes it into the shared `CARGO_HOME` **by default**, so
+  an agent logging in with a vault value leaves it for unwired siblings by accident, not by choice. Options: deny `credentials.toml`
+  by allowlisting `CARGO_HOME`'s subdirs (`registry/`, `git/`, `bin/`) instead of the dir; or per-node `CARGO_HOME` with a shared
+  download cache. The same question applies to any tool cache that stores auth (unchecked).
+- *Host level:* `/data/host.db*` holds every project's engine secret and vault key. It was found world-readable on prod (2026-12-29),
+  and a hotfix is in flight separately from this plan.
 
 **Known interim (adversary):** until H2's ABI-6 signal scoping lands, a same-uid child can still `kill` its engine. That is denial of
 service only, not a vault path.
