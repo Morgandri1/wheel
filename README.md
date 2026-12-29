@@ -74,7 +74,7 @@ names a concrete implementation.
 
 | Primitive | Trait | What it is | Required surface |
 |---|---|---|---|
-| **Agent** | `wheel_core::Agent` | An agnostic handle on any OpenAI-compatible source | `source()`, `open(resume)`; `ask()` is a provided one-shot |
+| **Agent** | `wheel_core::Agent` | An agnostic handle on any agent source | `source()`, `open(resume)`; `ask()` is a provided one-shot |
 | **Socket** | `wheel_core::Socket` | Any line of communication — pipe, TCP/UDP, unix socket, in-process channel | `kind()`, `local_addr()`, `send()`, `recv()`, `close()` |
 | **Packet** | `wheel_core::Packet` | Any finite, addressable piece of data | `from()`, `to()`, `body()`; `len()`/`digest()` are provided |
 | **Program** | `wheel_core::Program` | Any deterministic, authored compute object | `language()`, `source()`, `run(input)`; `run_ok()` is provided |

@@ -14,7 +14,7 @@
 //!
 //! | primitive | what it is                                    | trait            |
 //! |-----------|-----------------------------------------------|------------------|
-//! | **Agent** | an agnostic handle on any OpenAI-compatible source | [`Agent`]   |
+//! | **Agent** | an agnostic handle on any agent source       | [`Agent`]        |
 //! | **Socket**| any line of communication — a pipe, a tunnel  | [`Socket`]       |
 //! | **Packet**| any finite, addressable piece of data         | [`Packet`]       |
 //! | **Program**| any deterministic / authored compute object  | [`Program`]      |
