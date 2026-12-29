@@ -46,7 +46,26 @@ def measure(platform):
         return None, (p.stderr or "").strip()[:200]
     m = json.loads(p.stdout)
     byid = {pkg["id"]: pkg for pkg in m["packages"]}
-    graph = {n["id"]: [d["pkg"] for d in n.get("deps", [])] for n in m["resolve"]["nodes"]}
+
+    # The graph of BUILD dependencies only. `cargo metadata` resolves
+    # dev-dependencies into the same graph, so a crate's dev-dependency on
+    # `tokio` (for its `#[tokio::test]`s) shows up as an edge -- and the
+    # closure through it drags in parking_lot, mio, socket2 and the rest,
+    # none of which is ever compiled into the binary this gate is measuring.
+    #
+    # That is not a rounding error: a dev-only edge made `wheel-cli` look
+    # like it pulled a whole async runtime, and the forbidden-dep rule then
+    # reported `wheel-cli` pulling `reqwest` for the same reason. The binary
+    # is what ships, so the graph that is measured is the one that builds it.
+    graph = {}
+    for n in m["resolve"]["nodes"]:
+        edges = []
+        for d in n.get("deps", []):
+            kinds = d.get("dep_kinds") or [{}]
+            if any(k.get("kind") == "dev" for k in kinds):
+                continue
+            edges.append(d["pkg"])
+        graph[n["id"]] = edges
 
     def closure(root):
         seen, stack = set(), [root]

@@ -5,7 +5,7 @@
 //! Which part of Wheel a changed path belongs to, and whether this deployment
 //! runs it. First match wins, in the order of the proposal's table.
 
-use wheel_core::Component;
+use wheel_board::Component;
 
 /// What `wheeld` runs. Web is a separate process and docs run nowhere.
 pub const WHEELD_RUNS: &[Component] = &[
@@ -36,11 +36,14 @@ pub fn classify(path: &str) -> Component {
         || under("rust-toolchain")
     {
         Component::Core
-    } else if under("crates/wheel-engine/") {
+    } else if under("crates/wheel-engine/")
+        || under("crates/wheel-kernel/")
+        || under("crates/wheel-std-extensions/")
+    {
         Component::Engine
     } else if under("crates/wheel-cli/") {
         Component::Cli
-    } else if under("crates/wheel-host/") || under("crates/wheeld/") {
+    } else if under("crates/wheeld/") {
         Component::Host
     } else if under("crates/wheel-api/") {
         Component::Api
@@ -112,8 +115,9 @@ mod tests {
             ("rust-toolchain.toml", Core),
             ("crates/wheel-engine/src/supervisor/mod.rs", Engine),
             ("crates/wheel-engine/README.md", Engine),
+            ("crates/wheel-kernel/src/db/mod.rs", Engine),
+            ("crates/wheel-std-extensions/src/harness/mod.rs", Engine),
             ("crates/wheel-cli/src/main.rs", Cli),
-            ("crates/wheel-host/src/lib.rs", Host),
             ("crates/wheeld/src/update/mod.rs", Host),
             ("crates/wheel-api/src/lib.rs", Api),
             ("crates/wheel-new-thing/src/lib.rs", Core),

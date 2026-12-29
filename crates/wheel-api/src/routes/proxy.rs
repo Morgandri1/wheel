@@ -19,7 +19,7 @@
 //!     credentials are stripped by `sanitize_for_upstream` — the host authenticates *us*, not the
 //!     user, and relaying a user token downstream is how replay bugs start.
 //!   * The upstream URL is the project's host base, built from a `Uuid` we loaded from our own
-//!     database, with the caller's suffix appended by `wheel_core::proxy_path`. Concatenating the
+//!     database, with the caller's suffix appended by `wheel_board::proxy_path`. Concatenating the
 //!     suffix instead let an encoded `..` be decoded again by the URL parser and climb into another
 //!     project's route on the host, which answers with that project's engine secret.
 
@@ -34,7 +34,7 @@ use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message as TungMsg;
-use wheel_core::proxy_path::{self, ProxyPathError, Url};
+use wheel_board::proxy_path::{self, ProxyPathError, Url};
 
 /// Ceiling on the upstream WebSocket handshake. Generous for a healthy engine on the same private
 /// network, and short enough that a stalled peer cannot hold the connection open indefinitely.

@@ -15,7 +15,7 @@ use axum::{
 };
 use serde::Deserialize;
 use uuid::Uuid;
-use wheel_core::{
+use wheel_board::{
     AgentStatus, MessageReceipt, MessageSender, NodeType, Timestamp, MAX_MESSAGE_BODY,
 };
 
@@ -30,7 +30,7 @@ pub struct SendBody {
     /// Wait up to this many seconds for the turn that consumes this message,
     /// and answer with how it ended. The operator's half of `--await-reply`
     /// (docs/proposals/agentgrid-parity.md §2), and what the API's MCP `ask`
-    /// tool is built on. Clamped to [`wheel_core::MAX_AWAIT_SECS`].
+    /// tool is built on. Clamped to [`wheel_board::MAX_AWAIT_SECS`].
     #[serde(default)]
     pub await_secs: Option<u64>,
 }
@@ -194,7 +194,7 @@ pub async fn send(
     let wait = match body.await_secs {
         None => None,
         Some(secs) => Some((
-            secs.clamp(1, wheel_core::MAX_AWAIT_SECS),
+            secs.clamp(1, wheel_board::MAX_AWAIT_SECS),
             s.supervisor
                 .begin_await(OPERATOR, id)
                 .map_err(await_refused)?,
@@ -289,7 +289,7 @@ pub async fn log(
     // and 400-ing the default view would be a rude way to say "no filter".
     let stream = q.stream.filter(|s| !s.is_empty());
     if let Some(stream) = stream.as_deref() {
-        if serde_json::from_value::<wheel_core::LogStream>(serde_json::Value::String(
+        if serde_json::from_value::<wheel_board::LogStream>(serde_json::Value::String(
             stream.to_string(),
         ))
         .is_err()
@@ -391,7 +391,7 @@ pub async fn inbox_one(
     State(s): State<AppState>,
     headers: axum::http::HeaderMap,
     Path((id, message_id)): Path<(Uuid, Uuid)>,
-) -> ApiResult<Json<wheel_core::Message>> {
+) -> ApiResult<Json<wheel_board::Message>> {
     let tier = super::actor::tier_from_headers(&headers);
     let caller = super::actor::from_headers(&headers);
     let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
@@ -421,6 +421,9 @@ fn status_body(s: &AppState, id: Uuid, fallback: AgentStatus) -> serde_json::Val
 
 #[derive(Debug, serde::Deserialize)]
 pub struct AuthComplete {
+    /// Codex ChatGPT OAuth credentials exported by `codex login` (auth.json).
+    #[serde(default)]
+    pub codex_auth: Option<serde_json::Value>,
     /// A pasted credential: either a provider API key or the long-lived OAuth
     /// token from `claude setup-token`. The engine tells them apart by prefix
     /// and routes each to its own environment variable — the caller does not
@@ -477,10 +480,26 @@ pub async fn auth_complete(
 ) -> ApiResult<Json<serde_json::Value>> {
     let harness = agent_harness(&s, id)?;
 
+    let supplied = [
+        body.api_key.is_some(),
+        body.setup_token.is_some(),
+        body.code.is_some(),
+        body.codex_auth.is_some(),
+    ]
+    .into_iter()
+    .filter(|v| *v)
+    .count();
+    if supplied > 1 {
+        return Err(ApiError::invalid("supply exactly one credential method"));
+    }
+
     // `api-key-only`: refused at the door, before anything is stored or any
     // login child is fed a code, so a cloud project never holds an OAuth
     // credential even briefly. The spawn gate still backs this up.
     if api_key_only(&s) {
+        if body.codex_auth.is_some() {
+            return Err(ApiError::policy_denied("a Codex OAuth login"));
+        }
         if body.code.is_some() {
             s.logins.cancel(id).await;
             return Err(ApiError::policy_denied("an OAuth sign-in"));
@@ -489,11 +508,31 @@ pub async fn auth_complete(
             return Err(ApiError::policy_denied("a `claude setup-token` credential"));
         }
         let oauth_shaped = body.api_key.as_deref().is_some_and(|k| {
-            crate::auth::classify_token(k, harness) == wheel_core::CredentialKind::OauthToken
+            crate::auth::classify_token(k, harness) == wheel_board::CredentialKind::OauthToken
         });
         if oauth_shaped {
             return Err(ApiError::policy_denied("an OAuth token"));
         }
+    }
+
+    if let Some(auth) = body.codex_auth {
+        if harness != wheel_board::Harness::Codex {
+            return Err(ApiError::invalid(
+                "codex_auth is only valid for Codex agents",
+            ));
+        }
+        if body.save_to_vault.is_some() || body.vault_key.is_some() {
+            return Err(ApiError::invalid(
+                "Codex OAuth is stored per node; vault sharing is not supported",
+            ));
+        }
+        let config_dir = s.cfg.creds_dir().join(id.to_string());
+        crate::auth::store_codex_oauth(&config_dir, &auth)
+            .map_err(|e| ApiError::invalid(e.to_string()))?;
+        resume_if_blocked(&s, id).await?;
+        return Ok(Json(
+            serde_json::json!({"authenticated":true, "mode":"oauth_session", "refreshable":true}),
+        ));
     }
 
     // Paste-code OAuth: the code goes to the child that `auth/begin` left
@@ -536,7 +575,7 @@ pub async fn auth_complete(
     let config_dir = s.cfg.creds_dir().join(id.to_string());
     let kind = crate::auth::store_token(&config_dir, &key, harness)
         .map_err(|e| ApiError::invalid(e.to_string()))?;
-    if harness == wheel_core::Harness::Codex {
+    if harness == wheel_board::Harness::Codex {
         crate::auth::ensure_codex_file_store(&config_dir)
             .map_err(|e| ApiError::internal(e.to_string()))?;
     }
@@ -563,7 +602,7 @@ pub async fn auth_complete(
 
     resume_if_blocked(&s, id).await?;
 
-    let mut out = serde_json::json!(wheel_core::AuthStatus {
+    let mut out = serde_json::json!(wheel_board::AuthStatus {
         authenticated: true,
         mode: Some(kind),
         source: None,
@@ -590,20 +629,20 @@ pub async fn auth_complete(
 async fn finish_setup_token(
     s: &AppState,
     id: Uuid,
-    harness: wheel_core::Harness,
+    harness: wheel_board::Harness,
     token: &str,
     save_to_vault: Option<&str>,
     vault_key: Option<&str>,
     allow_shared_expiry: bool,
 ) -> ApiResult<Json<serde_json::Value>> {
     let token = token.trim();
-    if harness != wheel_core::Harness::Claude {
+    if harness != wheel_board::Harness::Claude {
         return Err(ApiError::invalid(
             "setup_token is a claude credential; a codex node takes api_key",
         ));
     }
     let kind = crate::auth::classify_token(token, harness);
-    if kind != wheel_core::CredentialKind::OauthToken {
+    if kind != wheel_board::CredentialKind::OauthToken {
         return Err(ApiError::invalid(
             "that is not a `claude setup-token` credential (expected one starting \
              `sk-ant-oat`); submit a provider key as api_key instead",
@@ -635,9 +674,9 @@ async fn finish_setup_token(
 
     resume_if_blocked(s, id).await?;
 
-    let mut body = serde_json::json!(wheel_core::AuthStatus {
+    let mut body = serde_json::json!(wheel_board::AuthStatus {
         authenticated: true,
-        mode: Some(wheel_core::CredentialKind::OauthToken),
+        mode: Some(wheel_board::CredentialKind::OauthToken),
         source: None,
         account: None,
         // A `claude setup-token` credential carries no expiry; saying so is
@@ -659,17 +698,17 @@ async fn resume_if_blocked(s: &AppState, id: Uuid) -> ApiResult<()> {
     let was_blocked = {
         let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
         let st = board::agent_state(&conn, id).unwrap_or_default();
-        let blocked = st.status == wheel_core::AgentStatus::NeedsAuth;
+        let blocked = st.status == wheel_board::AgentStatus::NeedsAuth;
         if blocked {
-            board::set_status(&conn, id, wheel_core::AgentStatus::Parked, None);
+            board::set_status(&conn, id, wheel_board::AgentStatus::Parked, None);
         }
         blocked
     };
     if was_blocked {
         let _ = s.supervisor.deliver(id).await;
     }
-    s.events.publish(wheel_core::Event::BoardChanged {
-        at: wheel_core::Timestamp::now(),
+    s.events.publish(wheel_board::Event::BoardChanged {
+        at: wheel_board::Timestamp::now(),
     });
     Ok(())
 }
@@ -684,7 +723,7 @@ async fn resume_readers_if_blocked(s: &AppState, vault: Uuid) -> ApiResult<()> {
             .into_iter()
             .filter(|a| {
                 board::agent_state(&conn, *a).unwrap_or_default().status
-                    == wheel_core::AgentStatus::NeedsAuth
+                    == wheel_board::AgentStatus::NeedsAuth
             })
             .collect()
     };
@@ -729,7 +768,7 @@ fn fresh_login_staging(s: &AppState, id: Uuid) -> ApiResult<std::path::PathBuf> 
 }
 
 /// The harness an agent node is configured for, or a 404/400 that says why not.
-fn agent_harness(s: &AppState, id: Uuid) -> ApiResult<wheel_core::Harness> {
+fn agent_harness(s: &AppState, id: Uuid) -> ApiResult<wheel_board::Harness> {
     let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
     let node = board::get(&conn, id)
         .map_err(|e| ApiError::internal(e.to_string()))?
@@ -753,20 +792,20 @@ fn agent_harness(s: &AppState, id: Uuid) -> ApiResult<wheel_core::Harness> {
 pub async fn auth_begin(
     State(s): State<AppState>,
     Path(id): Path<Uuid>,
-) -> ApiResult<Json<wheel_core::AuthBegin>> {
+) -> ApiResult<Json<wheel_board::AuthBegin>> {
     let harness = agent_harness(&s, id)?;
     // Before anything is spawned: on `api-key-only` no login session may
     // exist at all, not one that is refused when it finishes.
     if api_key_only(&s) {
         return Err(ApiError::policy_denied("an OAuth sign-in"));
     }
-    if harness != wheel_core::Harness::Claude {
+    if harness != wheel_board::Harness::Claude {
         // Codex signs in by device code, which is a poll rather than a submit
         // and is a different shape end to end. Saying so beats returning a
         // paste-code envelope that nothing on the other side can satisfy.
         return Err(ApiError::invalid(
             "codex uses device-code login, which is not implemented yet; \
-             use auth/complete with an api_key for now",
+             import auth.json through auth/complete with codex_auth",
         ));
     }
 
@@ -780,8 +819,8 @@ pub async fn auth_begin(
         .await
         .map_err(login_error)?;
 
-    Ok(Json(wheel_core::AuthBegin {
-        mode: wheel_core::AuthMode::PasteCode,
+    Ok(Json(wheel_board::AuthBegin {
+        mode: wheel_board::AuthMode::PasteCode,
         url: Some(url),
         user_code: None,
         instructions: "Open the link, sign in to your Anthropic account, then paste the code \
@@ -860,9 +899,9 @@ async fn finish_paste_code(
 
     resume_if_blocked(s, id).await?;
 
-    let mut body = serde_json::json!(wheel_core::AuthStatus {
+    let mut body = serde_json::json!(wheel_board::AuthStatus {
         authenticated: true,
-        mode: Some(wheel_core::CredentialKind::OauthSession),
+        mode: Some(wheel_board::CredentialKind::OauthSession),
         source: None,
         account: None,
         expires_at: None,
@@ -881,11 +920,11 @@ fn target_vault(
     conn: &rusqlite::Connection,
     agent: Uuid,
     vault_name: &str,
-) -> ApiResult<wheel_core::Node> {
+) -> ApiResult<wheel_board::Node> {
     let vault = board::get_by_name(conn, vault_name)
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::not_found(format!("no node named {vault_name:?}")))?;
-    if vault.node_type() != wheel_core::NodeType::Vault {
+    if vault.node_type() != wheel_board::NodeType::Vault {
         return Err(ApiError::invalid(format!("{vault_name} is not a vault")));
     }
     let me = board::get(conn, agent)
@@ -893,8 +932,8 @@ fn target_vault(
         .ok_or_else(|| ApiError::not_found(agent.to_string()))?;
     if !me.has_wire(
         vault.id,
-        wheel_core::WireType::Read,
-        wheel_core::NodeType::Vault,
+        wheel_board::WireType::Read,
+        wheel_board::NodeType::Vault,
     ) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
@@ -938,7 +977,7 @@ fn save_session_to_vault(
     session: &crate::auth::OauthSession,
     requested_key: Option<&str>,
 ) -> ApiResult<(Uuid, serde_json::Value)> {
-    const KEY: &str = wheel_core::CLAUDE_OAUTH_SESSION;
+    const KEY: &str = wheel_board::CLAUDE_OAUTH_SESSION;
     // The same ceiling a renewal applies, reported the same way: this sign-in
     // is where the operator finds out what the server actually issues.
     let mut clamped = session.clone();
@@ -1015,7 +1054,7 @@ fn save_session_to_vault(
 fn save_credential_to_vault(
     s: &AppState,
     agent: Uuid,
-    harness: wheel_core::Harness,
+    harness: wheel_board::Harness,
     vault_name: &str,
     found: &crate::auth::StoredOauth,
     requested_key: Option<&str>,
@@ -1185,14 +1224,14 @@ async fn auth_status_full(s: &AppState, id: Uuid) -> ApiResult<serde_json::Value
         // the engine renews it before then. The warning is what the operator
         // must act on, and it arrives before any agent is refused.
         let (refreshable, warning) = match session_vault {
-            Some(vault) if key == wheel_core::CLAUDE_OAUTH_SESSION => {
+            Some(vault) if key == wheel_board::CLAUDE_OAUTH_SESSION => {
                 (Some(true), s.supervisor.refresh_warning(vault))
             }
             _ => (None, None),
         };
-        return Ok(serde_json::json!(wheel_core::AuthStatus {
+        return Ok(serde_json::json!(wheel_board::AuthStatus {
             authenticated: true,
-            mode: Some(wheel_core::CredentialKind::Env),
+            mode: Some(wheel_board::CredentialKind::Env),
             source: Some(source),
             account: None,
             // Absent means durable OR unknown. The UI shows "re-login by ..."
@@ -1211,7 +1250,7 @@ async fn auth_status_full(s: &AppState, id: Uuid) -> ApiResult<serde_json::Value
     // than a mode it does not have.
     let mode = crate::auth::stored_token_kind(&config_dir, harness).or({
         if authenticated {
-            Some(wheel_core::CredentialKind::OauthSession)
+            Some(wheel_board::CredentialKind::OauthSession)
         } else {
             None
         }
@@ -1220,7 +1259,9 @@ async fn auth_status_full(s: &AppState, id: Uuid) -> ApiResult<serde_json::Value
     // For a login on disk, the harness's own store is the only thing that
     // knows when it lapses -- and it is the same store the child reads, so
     // this is the truth rather than a copy of it.
-    let expires_at = if mode == Some(wheel_core::CredentialKind::OauthSession) {
+    let expires_at = if harness == wheel_board::Harness::Claude
+        && mode == Some(wheel_board::CredentialKind::OauthSession)
+    {
         // No freshness floor here: this only REPORTS an expiry for display. An
         // agent that lies about its own credential's expiry misleads the UI
         // about itself and nothing else -- and at worst refuses to start,
@@ -1233,20 +1274,35 @@ async fn auth_status_full(s: &AppState, id: Uuid) -> ApiResult<serde_json::Value
         None
     };
 
-    Ok(serde_json::json!(wheel_core::AuthStatus {
+    Ok(serde_json::json!(wheel_board::AuthStatus {
         authenticated,
         mode,
         source: None,
         account: None,
         expires_at,
-        refreshable: None,
+        refreshable: (harness == wheel_board::Harness::Codex
+            && mode == Some(wheel_board::CredentialKind::OauthSession))
+        .then_some(true),
         warning: None,
     }))
 }
 
 /// `DELETE /v1/agents/:id/auth` — forget stored credentials.
 pub async fn auth_clear(State(s): State<AppState>, Path(id): Path<Uuid>) -> ApiResult<StatusCode> {
+    let harness = agent_harness(&s, id)?;
     let config_dir = s.cfg.creds_dir().join(id.to_string());
+    if harness == wheel_board::Harness::Codex {
+        for path in [
+            config_dir.join("auth.json"),
+            config_dir.join(".codex/auth.json"),
+        ] {
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(ApiError::internal(e.to_string())),
+            }
+        }
+    }
     crate::auth::clear_token(&config_dir).map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1261,7 +1317,7 @@ pub async fn auth_clear(State(s): State<AppState>, Path(id): Path<Uuid>) -> ApiR
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use wheel_core::{AgentConfig, Node, NodeConfig, Position, VaultConfig, WireType};
+    use wheel_board::{AgentConfig, Node, NodeConfig, Position, VaultConfig, WireType};
 
     fn mk(conn: &rusqlite::Connection, name: &str, config: NodeConfig) -> Uuid {
         let n = Node::new(
@@ -1740,7 +1796,7 @@ mod tests {
         let resp = save_credential_to_vault(
             &state,
             agent,
-            wheel_core::Harness::Claude,
+            wheel_board::Harness::Claude,
             "creds",
             &found,
             None,
@@ -1796,7 +1852,7 @@ mod tests {
                 board::set_status(
                     &conn,
                     agent,
-                    wheel_core::AgentStatus::NeedsAuth,
+                    wheel_board::AgentStatus::NeedsAuth,
                     Some("stale login"),
                 );
             }
@@ -1811,17 +1867,17 @@ mod tests {
         };
         assert_ne!(
             status_of(blocked_a),
-            wheel_core::AgentStatus::NeedsAuth,
+            wheel_board::AgentStatus::NeedsAuth,
             "the reader whose lapsed login this is must resume"
         );
         assert_ne!(
             status_of(blocked_b),
-            wheel_core::AgentStatus::NeedsAuth,
+            wheel_board::AgentStatus::NeedsAuth,
             "every OTHER reader of the same vault must resume too, not just one"
         );
         assert_eq!(
             status_of(unrelated),
-            wheel_core::AgentStatus::NeedsAuth,
+            wheel_board::AgentStatus::NeedsAuth,
             "an agent blocked on a DIFFERENT vault must not be touched"
         );
     }
@@ -1856,7 +1912,7 @@ mod tests {
                 &conn,
                 vk,
                 vault,
-                wheel_core::CLAUDE_OAUTH_SESSION,
+                wheel_board::CLAUDE_OAUTH_SESSION,
                 r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-a","refreshToken":"sk-ant-ort01-a"}}"#,
             )
             .unwrap();
@@ -1898,6 +1954,194 @@ mod tests {
             serde_json::json!({ "authenticated": true }),
             "below admin is below admin, not guest-only: {prompter}"
         );
+    }
+
+    #[tokio::test]
+    async fn codex_oauth_import_is_visible_without_exposing_tokens() {
+        let state = crate::api::test_state();
+        let agent = {
+            let conn = state.db.lock().unwrap();
+            mk(
+                &conn,
+                "codex-import",
+                NodeConfig::Agent(AgentConfig {
+                    harness: wheel_board::Harness::Codex,
+                    ..Default::default()
+                }),
+            )
+        };
+        let body = serde_json::from_value(serde_json::json!({"codex_auth": {
+            "tokens": {"access_token":"test-access", "refresh_token":"test-refresh", "id_token":"test-id"}
+        }})).unwrap();
+        let result = auth_complete(State(state.clone()), Path(agent), Json(body))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(result["mode"], "oauth_session");
+        assert!(!result.to_string().contains("test-access"));
+        let status = auth_status(State(state.clone()), Path(agent), tier_headers("admin"))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(status["authenticated"], true);
+        assert_eq!(status["mode"], "oauth_session");
+        assert!(!status.to_string().contains("test-refresh"));
+        auth_clear(State(state.clone()), Path(agent)).await.unwrap();
+        let status = auth_status(State(state.clone()), Path(agent), tier_headers("admin"))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(status["authenticated"], false);
+        std::fs::remove_dir_all(state.cfg.creds_dir().join(agent.to_string())).unwrap();
+    }
+
+    #[tokio::test]
+    async fn durable_setup_tokens_and_api_keys_can_be_saved_to_a_wired_vault() {
+        for (field, token, kind, exported) in [
+            (
+                "setup_token",
+                "sk-ant-oat01-durable-test",
+                "oauth_token",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+            ),
+            (
+                "api_key",
+                "sk-ant-api03-provider-test",
+                "api_key",
+                "ANTHROPIC_API_KEY",
+            ),
+        ] {
+            let rig = Signin::new(
+                "durable-vault",
+                crate::config::HarnessAuthPolicy::OauthToken,
+            );
+            let mut body = serde_json::json!({"save_to_vault":"anthropic", "vault_key":exported});
+            body[field] = serde_json::json!(token);
+            let response = rig.complete(body).await.unwrap();
+            assert_eq!(response["authenticated"], true);
+            assert_eq!(response["mode"], kind);
+            assert_eq!(response["vault"]["stored"], true);
+            assert_eq!(response["vault"]["key"], exported);
+            assert!(!response.to_string().contains(token));
+            let conn = rig.state.db.lock().unwrap();
+            assert_eq!(
+                crate::vault::get(
+                    &conn,
+                    rig.state.supervisor.vault_key().unwrap(),
+                    rig.vault,
+                    exported
+                )
+                .unwrap()
+                .as_deref(),
+                Some(token)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn credential_import_rejects_wrong_vaults_and_wrong_credential_fields() {
+        let rig = Signin::new(
+            "credential-refusals",
+            crate::config::HarnessAuthPolicy::OauthToken,
+        );
+        for body in [
+            serde_json::json!({"setup_token":"sk-ant-api03-wrong-kind"}),
+            serde_json::json!({"setup_token":"sk-ant-oat01-test", "save_to_vault":"missing"}),
+            serde_json::json!({"api_key":"provider-key", "save_to_vault":"worker"}),
+            serde_json::json!({"api_key":"provider-key", "save_to_vault":"anthropic", "vault_key":"UNRELATED_KEY"}),
+        ] {
+            assert!(rig.complete(body).await.is_err());
+        }
+        board::remove_wire(
+            &rig.state.db.lock().unwrap(),
+            rig.agent,
+            rig.vault,
+            WireType::Read,
+        )
+        .unwrap();
+        let error = rig
+            .complete(serde_json::json!({"api_key":"provider-key", "save_to_vault":"anthropic"}))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:?}").contains("wire_denied"));
+        let conn = rig.state.db.lock().unwrap();
+        assert!(crate::vault::list_keys(&conn, rig.vault)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn sharing_an_expiring_bare_token_requires_an_explicit_override() {
+        let rig = Signin::new(
+            "shared-expiry",
+            crate::config::HarnessAuthPolicy::OauthToken,
+        );
+        {
+            let conn = rig.state.db.lock().unwrap();
+            let peer = mk(&conn, "peer", NodeConfig::Agent(AgentConfig::default()));
+            board::add_wire(&conn, peer, rig.vault, WireType::Read, None).unwrap();
+        }
+        let found = crate::auth::StoredOauth {
+            token: "sk-ant-oat01-short-session".into(),
+            expires_at: Some(4_102_444_800_000),
+            durable: false,
+        };
+        let rejected = save_credential_to_vault(
+            &rig.state,
+            rig.agent,
+            wheel_board::Harness::Claude,
+            "anthropic",
+            &found,
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(format!("{rejected:?}").contains("shared_expiry"));
+        assert!(
+            crate::vault::list_keys(&rig.state.db.lock().unwrap(), rig.vault)
+                .unwrap()
+                .is_empty()
+        );
+        let accepted = save_credential_to_vault(
+            &rig.state,
+            rig.agent,
+            wheel_board::Harness::Claude,
+            "anthropic",
+            &found,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(accepted["shared_with"], serde_json::json!(["peer"]));
+        assert!(accepted["warning"]
+            .as_str()
+            .unwrap()
+            .contains("session credential"));
+        assert!(accepted["expires_at"].is_string());
+    }
+
+    #[tokio::test]
+    async fn codex_refuses_claude_setup_tokens_and_the_claude_browser_flow() {
+        let rig = Signin::new(
+            "codex-wrong-flow",
+            crate::config::HarnessAuthPolicy::OauthToken,
+        );
+        {
+            let conn = rig.state.db.lock().unwrap();
+            let mut node = board::get(&conn, rig.agent).unwrap().unwrap();
+            node.config = NodeConfig::Agent(AgentConfig {
+                harness: wheel_board::Harness::Codex,
+                ..AgentConfig::default()
+            });
+            board::update(&conn, &node).unwrap();
+        }
+        let error = rig.begin().await.unwrap_err();
+        assert!(format!("{error:?}").contains("auth.json"));
+        let error = rig
+            .complete(serde_json::json!({"setup_token":"sk-ant-oat01-test"}))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:?}").contains("claude credential"));
     }
 
     // --- the headless sign-in, end to end (docs/proposals/harness-oauth-refresh.md) -----
@@ -1962,7 +2206,7 @@ mod tests {
                 Some(Arc::new(crate::harness::claude::ProgramDriver(
                     program.clone(),
                 ))),
-                |sup| sup.broker.program = Some(program),
+                |sup| sup.set_broker_program(program),
             );
             let mut cfg = (*state.cfg).clone();
             cfg.data_dir = dir.clone();
@@ -1990,7 +2234,7 @@ mod tests {
             }
         }
 
-        async fn begin(&self) -> ApiResult<wheel_core::AuthBegin> {
+        async fn begin(&self) -> ApiResult<wheel_board::AuthBegin> {
             auth_begin(State(self.state.clone()), Path(self.agent))
                 .await
                 .map(|j| j.0)
@@ -2035,7 +2279,7 @@ mod tests {
         let rig = Signin::new("headless", crate::config::HarnessAuthPolicy::OauthToken);
 
         let begun = rig.begin().await.expect("a paste-code login starts");
-        assert_eq!(begun.mode, wheel_core::AuthMode::PasteCode);
+        assert_eq!(begun.mode, wheel_board::AuthMode::PasteCode);
         assert!(
             begun
                 .url
@@ -2054,7 +2298,7 @@ mod tests {
             .await
             .expect("the pasted code completes the login");
 
-        assert_eq!(body["vault"]["key"], wheel_core::CLAUDE_OAUTH_SESSION);
+        assert_eq!(body["vault"]["key"], wheel_board::CLAUDE_OAUTH_SESSION);
         assert_eq!(body["vault"]["refreshable"], true);
         assert_eq!(body["vault"]["exports_as"], "CLAUDE_CODE_OAUTH_TOKEN");
         assert!(
@@ -2168,6 +2412,7 @@ mod tests {
 
         for body in [
             serde_json::json!({"code": "fake-auth-code"}),
+            serde_json::json!({"codex_auth": {"tokens": {}}}),
             serde_json::json!({"setup_token": "sk-ant-oat01-durable"}),
             serde_json::json!({"api_key": "sk-ant-oat01-smuggled"}),
         ] {
@@ -2218,7 +2463,7 @@ mod tests {
         };
         assert_eq!(
             keys,
-            vec![wheel_core::CLAUDE_OAUTH_SESSION.to_string()],
+            vec![wheel_board::CLAUDE_OAUTH_SESSION.to_string()],
             "the bare token it replaces must be gone, not left beside it"
         );
     }
@@ -2228,7 +2473,7 @@ mod tests {
 mod attribution_tests {
     use super::*;
     use axum::http::HeaderMap;
-    use wheel_core::{AgentConfig, Node, NodeConfig, Position};
+    use wheel_board::{AgentConfig, Node, NodeConfig, Position};
 
     /// A fresh agent each time. The name has to be unique — node names are the address other
     /// agents send to, so the board refuses a duplicate.
@@ -2254,7 +2499,7 @@ mod attribution_tests {
         h
     }
 
-    async fn send_with(state: &AppState, id: Uuid, headers: HeaderMap) -> wheel_core::Message {
+    async fn send_with(state: &AppState, id: Uuid, headers: HeaderMap) -> wheel_board::Message {
         let (status, Json(receipt)) = send(
             State(state.clone()),
             Path(id),
@@ -2337,5 +2582,148 @@ mod attribution_tests {
         let id = agent(&state);
         let msg = send_with(&state, id, actor(&"a".repeat(201))).await;
         assert_eq!(msg.on_behalf_of, None);
+    }
+}
+
+/// The agent LIFECYCLE routes, driven through the router.
+///
+/// `start`, `stop`, `interrupt` and `restart` are the four calls an operator
+/// makes when an agent is not behaving, and each of them was covered only
+/// through the supervisor's own methods — not through the route. The route is
+/// where the "is this even an agent" check lives, and that check is the one
+/// that must not be skipped.
+#[cfg(test)]
+mod lifecycle_route_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+    use wheel_board::{AgentConfig, Node, NodeConfig, Position};
+
+    /// An agent on the board.
+    fn agent(state: &AppState) -> uuid::Uuid {
+        let node = Node::new(
+            uuid::Uuid::new_v4(),
+            "worker".parse().unwrap(),
+            Position::default(),
+            NodeConfig::Agent(AgentConfig::default()),
+        );
+        let id = node.id;
+        let conn = state.db.lock().unwrap();
+        board::create(&conn, &node).unwrap();
+        id
+    }
+
+    /// A ctx node on the board — a node that exists but is not an agent.
+    fn not_an_agent(state: &AppState) -> uuid::Uuid {
+        let node = Node::new(
+            uuid::Uuid::new_v4(),
+            "notes".parse().unwrap(),
+            Position::default(),
+            NodeConfig::Ctx(wheel_board::CtxConfig {
+                markdown: "# hi".into(),
+            }),
+        );
+        let id = node.id;
+        let conn = state.db.lock().unwrap();
+        board::create(&conn, &node).unwrap();
+        id
+    }
+
+    /// Call the router with the engine secret and read the answer.
+    async fn call(state: &AppState, method: &str, uri: &str) -> (StatusCode, serde_json::Value) {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(
+                "authorization",
+                format!("Bearer {}", state.cfg.engine_secret),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let response = super::super::router(state.clone())
+            .oneshot(request)
+            .await
+            .expect("the router answers");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        let json = if bytes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+        };
+        (status, json)
+    }
+
+    /// Stopping an agent that was never started is not an error: the caller
+    /// asked for the agent to be stopped, and it is.
+    #[tokio::test]
+    async fn stopping_an_agent_that_is_not_running_succeeds() {
+        let state = super::super::test_state();
+        let id = agent(&state);
+        let (status, json) = call(&state, "POST", &format!("/v1/agents/{id}/stop")).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["status"], "stopped", "{json}");
+        assert_eq!(json["session_id"], serde_json::Value::Null, "{json}");
+    }
+
+    /// Interrupting an agent that is not running is not an error either. The
+    /// operator's intent — "stop whatever it is doing" — is already satisfied.
+    #[tokio::test]
+    async fn interrupting_an_agent_that_is_not_running_succeeds() {
+        let state = super::super::test_state();
+        let id = agent(&state);
+        let (status, json) = call(&state, "POST", &format!("/v1/agents/{id}/interrupt")).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+    }
+
+    /// The route refuses a node that is not an agent, and says what it
+    /// actually is. The engine's lifecycle calls only make sense for an agent,
+    /// and a "ctx node" told to start is a bug somewhere upstream.
+    #[tokio::test]
+    async fn the_lifecycle_routes_refuse_a_node_that_is_not_an_agent() {
+        let state = super::super::test_state();
+        let id = not_an_agent(&state);
+        for route in ["start", "stop", "interrupt", "restart"] {
+            let (status, json) = call(&state, "POST", &format!("/v1/agents/{id}/{route}")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{route}: {json}");
+            assert!(
+                json["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("not an agent"),
+                "{route}: {json}"
+            );
+        }
+    }
+
+    /// A node that is not on the board at all is a 404 — the operator asked
+    /// about a node that does not exist.
+    #[tokio::test]
+    async fn the_lifecycle_routes_refuse_a_node_that_does_not_exist() {
+        let state = super::super::test_state();
+        let missing = uuid::Uuid::new_v4();
+        for route in ["start", "stop", "interrupt", "restart"] {
+            let (status, json) =
+                call(&state, "POST", &format!("/v1/agents/{missing}/{route}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{route}: {json}");
+        }
+    }
+
+    /// The log route returns the agent's lines. An agent that has written
+    /// none gets an empty list, not an error — a fresh agent is not a broken
+    /// one.
+    #[tokio::test]
+    async fn the_log_route_of_an_agent_with_no_lines_is_empty_not_an_error() {
+        let state = super::super::test_state();
+        let id = agent(&state);
+        let (status, json) = call(&state, "GET", &format!("/v1/agents/{id}/log")).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let lines = json["lines"].as_array().unwrap_or_else(|| {
+            panic!("the log route must answer with a list, even an empty one: {json}");
+        });
+        assert!(lines.is_empty(), "{json}");
     }
 }

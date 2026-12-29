@@ -119,7 +119,7 @@ fn confirm_health_when_serving(bind: &str, lane: Arc<update::Lane>) {
 pub struct Host {
     /// The loopback URL the API reaches the host on.
     pub url: String,
-    pub sandbox: Arc<dyn wheel_host::sandbox::Sandbox>,
+    pub sandbox: Arc<dyn wheel_engine::host::sandbox::Sandbox>,
     /// Present only in embedded mode: those engines are tasks in this process and must be stopped
     /// by it. Docker containers are deliberately not stopped when this process exits — they keep
     /// running, and the next boot's reconcile re-adopts them.
@@ -269,12 +269,12 @@ pub async fn start_host_with(
 
     let (host_state, embedded, docker) = build_host_state(data_dir, update, mode).await?;
     let sandbox = host_state.sandbox.clone();
-    wheel_host::reconcile_on_boot(&host_state).await;
+    wheel_engine::host::reconcile_on_boot(&host_state).await;
     if let Some(docker) = &docker {
         docker_arm::reconcile_extras(docker, &host_state.store).await?;
     }
     tokio::spawn(async move {
-        if let Err(e) = wheel_host::serve_on(host_listener, host_state).await {
+        if let Err(e) = wheel_engine::host::serve_on(host_listener, host_state).await {
             tracing::error!(error = %format_args!("{e:#}"), "the sandbox host stopped");
         }
     });
@@ -288,9 +288,9 @@ pub async fn start_host_with(
 
 /// The sandbox behind the host, and whichever concrete handle the daemon itself must keep.
 type ChosenSandbox = (
-    Arc<dyn wheel_host::sandbox::Sandbox>,
+    Arc<dyn wheel_engine::host::sandbox::Sandbox>,
     Option<Arc<embedded::EmbeddedSandbox>>,
-    Option<Arc<wheel_host::sandbox::docker::DockerSandbox>>,
+    Option<Arc<wheel_engine::host::sandbox::docker::DockerSandbox>>,
 );
 
 /// The host over the chosen sandbox: engines embedded in this process, or a container each.
@@ -299,12 +299,12 @@ async fn build_host_state(
     update: Option<Arc<dyn wheel_engine::update::UpdateHook>>,
     mode: config::SandboxMode,
 ) -> Result<(
-    wheel_host::HostState,
+    wheel_engine::host::HostState,
     Option<Arc<embedded::EmbeddedSandbox>>,
-    Option<Arc<wheel_host::sandbox::docker::DockerSandbox>>,
+    Option<Arc<wheel_engine::host::sandbox::docker::DockerSandbox>>,
 )> {
-    let cfg = wheel_host::config::Config::from_env().context("host configuration")?;
-    let store = Arc::new(wheel_host::store::Store::open(
+    let cfg = wheel_engine::host::config::Config::from_env().context("host configuration")?;
+    let store = Arc::new(wheel_engine::host::store::Store::open(
         &data_dir.join("host.db").display().to_string(),
     )?);
     let (sandbox, embedded, docker): ChosenSandbox = match mode {
@@ -323,7 +323,7 @@ async fn build_host_state(
             (docker.clone(), None, Some(docker))
         }
     };
-    let state = wheel_host::HostState {
+    let state = wheel_engine::host::HostState {
         cfg,
         sandbox,
         store,
@@ -331,8 +331,8 @@ async fn build_host_state(
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("building the host http client")?,
-        auth_limiter: Arc::new(wheel_host::auth_limit::AuthLimiter::new(30)),
-        ready: wheel_host::Readiness::serving_from_start(),
+        auth_limiter: Arc::new(wheel_engine::host::auth_limit::AuthLimiter::new(30)),
+        ready: wheel_engine::host::Readiness::serving_from_start(),
     };
     Ok((state, embedded, docker))
 }

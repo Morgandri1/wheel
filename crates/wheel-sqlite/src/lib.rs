@@ -301,6 +301,24 @@ mod tests {
     use super::*;
     use rusqlite::Connection;
 
+    #[test]
+    fn opening_a_missing_parent_reports_the_path_without_creating_it() {
+        let parent = std::env::temp_dir().join(format!(
+            "wheel-missing-parent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = parent.join("board.db");
+        for exclusive in [false, true] {
+            let error = open_configured(path.to_str().unwrap(), exclusive).unwrap_err();
+            assert!(format!("{error:#}").contains(path.to_str().unwrap()));
+            assert!(!parent.exists());
+        }
+    }
+
     /// The engine opens a project database more than once -- `tables::query`
     /// opens the file by path -- so any scheme that makes the first connection
     /// exclusive locks the agent-facing query path out. I shipped exactly that

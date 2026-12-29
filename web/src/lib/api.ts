@@ -331,6 +331,7 @@ export function engineApi(projectId: string) {
         code?: string;
         api_key?: string;
         setup_token?: string;
+        codex_auth?: unknown;
         /** Ties a paste-code submission to the `auth/begin` that issued it. */
         session?: string;
         /** Name of a vault to also store this credential in, so peers wired to it inherit it. */
@@ -418,6 +419,12 @@ export function engineApi(projectId: string) {
      * Vault values are write-only. There is deliberately no getter here — not a missing feature,
      * a guarantee: nothing downstream can render or cache a secret it has no way to fetch.
      */
+    deleteSecret: (nodeId: string, key: string) =>
+      request<void>(engine("vault", nodeId, key), {
+        ...p,
+        method: "DELETE",
+        expect: "void",
+      }),
     putSecret: (nodeId: string, key: string, value: string) =>
       request<void>(engine("vault", nodeId, key), {
         ...p,

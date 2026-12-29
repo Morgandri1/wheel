@@ -128,7 +128,7 @@ jobs:
       # ratchet it down.
       - run: make size
 
-  # API's crates/wheel-host/tests/sandbox_docker.rs creates and destroys real containers
+  # The engine's crates/wheel-engine/tests/host_sandbox_docker.rs creates and destroys real containers
   # and asserts the hardening rather than trusting it: cap_drop ALL with exactly
   # SETUID+SETGID (the COUNT is asserted, so a third capability cannot creep in),
   # no-new-privileges, memory and pid caps, and that no port is published.
@@ -217,7 +217,7 @@ jobs:
       - name: Docker-backed sandbox tests
         env:
           WHEEL_CI_HAS_DOCKER: "1"
-        run: cargo test -p wheel-host
+        run: cargo test -p wheel-engine --test host_sandbox_docker
 
   integration:
     name: integration (docker + fake harness)

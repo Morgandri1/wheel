@@ -134,7 +134,7 @@ impl Git {
             "--quiet",
             &format!("{rev}^{{commit}}"),
         ])?;
-        wheel_core::Sha::parse(&sha)
+        wheel_board::Sha::parse(&sha)
             .map(|s| s.as_str().to_string())
             .with_context(|| format!("git named {rev} as {sha:?}, which is not a commit id"))
     }

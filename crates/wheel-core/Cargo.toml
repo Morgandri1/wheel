@@ -3,7 +3,38 @@ name = "wheel-core"
 version = "0.1.0"
 edition.workspace = true
 license.workspace = true
-description = "Shared canonical types for Wheel: nodes, wires, messages, events, and the wire matrix. Source of truth for engine, api and web."
+description = "Wheel's primitives: Agents, Sockets, Packets and Programs, plus the derived elements behind the `full` feature. The lowest crate in the workspace — it depends on no other Wheel crate."
+
+[features]
+# The default build is the four primitives AND the six derived elements.
+# Both are traits with NO dependency of their own — the derived elements are
+# pure interfaces over a Packet — so they cost nothing to carry and a crate
+# that wants them should not have to know they are behind a flag.
+#
+# What is NOT here is anything with a dependency: the bundled adapter
+# implementations live in `wheel-std-extensions`, one feature each. That
+# separation is not cosmetic. Cargo unifies features workspace-wide, so an
+# implementation behind a feature of THIS crate still reaches every dependent
+# of this crate — which is how `wheel-core`'s `http` feature (and `reqwest`)
+# ended up inside `wheel-cli` before the adapters moved.
+default = ["derived"]
+
+# Everything: the primitives, the derived elements, and the feature flags the
+# adapter implementations used to live behind.
+full = ["derived", "http", "process", "net"]
+
+# The six derived traits. Traits only -- no extra dependencies.
+derived = []
+
+# The features the bundled adapter implementations need. They pull no
+# dependency FROM this crate: the implementations themselves live in
+# `wheel-std-extensions`, one feature each.
+#
+# These are kept so a dependent can still say `features = ["full"]` and get
+# the same thing it got before the adapters moved.
+http = []
+process = []
+net = []
 
 [dependencies]
 serde = { workspace = true }
@@ -12,8 +43,13 @@ uuid = { workspace = true }
 thiserror = { workspace = true }
 schemars = { version = "0.8", features = ["uuid1"] }
 time = { version = "0.3", features = ["serde-well-known", "formatting", "parsing"] }
-url = "2"
 
-[[bin]]
-name = "export-schema"
-path = "src/bin/export_schema.rs"
+[dev-dependencies]
+tokio = { workspace = true }
+
+# The crate's own tests cover ALL of its code, so the test build turns on
+# every feature the crate has. Without this, `derived.rs` is compiled out of
+# the crate's own test binary and its seven tests never run — which is both a
+# coverage hole and a false reading: the crate measured 89.83% with a module
+# the compiler had excluded entirely.
+wheel-core = { path = ".", features = ["full"] }

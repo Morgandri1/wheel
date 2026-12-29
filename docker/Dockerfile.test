@@ -11,6 +11,8 @@ FROM ${BASE}
 USER root
 COPY qa/harness/fake-claude /usr/local/bin/claude
 COPY qa/harness/fake-codex  /usr/local/bin/codex
-RUN chmod +x /usr/local/bin/claude /usr/local/bin/codex \
+COPY qa/harness/fake-acp /usr/local/bin/claude-agent-acp
+COPY qa/harness/fake-acp /usr/local/bin/codex-acp
+RUN chmod +x /usr/local/bin/claude-agent-acp /usr/local/bin/codex-acp /usr/local/bin/claude /usr/local/bin/codex \
     && python3 -c "import sys; assert sys.version_info[0]==3"
 USER agent

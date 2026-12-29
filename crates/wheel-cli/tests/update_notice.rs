@@ -54,11 +54,11 @@ fn run(fx: &Fixture, response: String, args: &[&str]) -> Output {
     let out = Command::new(env!("CARGO_BIN_EXE_wheel"))
         .args(args)
         .env(
-            wheel_core::spawn::ENV_ENGINE_URL,
+            wheel_board::spawn::ENV_ENGINE_URL,
             format!("unix://{}", fx.sock.display()),
         )
-        .env(wheel_core::spawn::ENV_TOKEN_FILE, &fx.token)
-        .env_remove(wheel_core::spawn::ENV_TOKEN)
+        .env(wheel_board::spawn::ENV_TOKEN_FILE, &fx.token)
+        .env_remove(wheel_board::spawn::ENV_TOKEN)
         .output()
         .expect("wheel runs");
     server.join().unwrap();
@@ -67,7 +67,7 @@ fn run(fx: &Fixture, response: String, args: &[&str]) -> Output {
 
 fn answer(status: &str, header: Option<&str>, body: &str) -> String {
     let header = header
-        .map(|h| format!("{}: {h}\r\n", wheel_core::UPDATE_HEADER))
+        .map(|h| format!("{}: {h}\r\n", wheel_board::UPDATE_HEADER))
         .unwrap_or_default();
     format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{header}\r\n{body}")
 }

@@ -22,6 +22,13 @@ pub fn fake_claude_dir() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("wheeld-fake-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&dir).unwrap();
     std::os::unix::fs::symlink(fake, dir.join("claude")).unwrap();
+    let acp = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../qa/harness/fake-acp")
+        .canonicalize()
+        .unwrap();
+    for name in ["claude-agent-acp", "codex-acp"] {
+        std::os::unix::fs::symlink(&acp, dir.join(name)).unwrap();
+    }
     dir
 }
 

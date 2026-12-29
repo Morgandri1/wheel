@@ -25,7 +25,7 @@ async fn a_half_sent_request_cannot_hold_the_engine_open() {
         engine_secret: "serve-until-drain-secret".into(),
         vault_key: None,
         data_dir: dir.join("data"),
-        listen: wheel_core::ListenAddr::Unix(socket.clone()),
+        listen: wheel_board::ListenAddr::Unix(socket.clone()),
         json_logs: false,
         tool_allow_hosts: Vec::new(),
         startup_deadline_secs: wheel_engine::config::DEFAULT_STARTUP_DEADLINE_SECS,

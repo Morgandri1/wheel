@@ -41,3 +41,6 @@ qa/artifacts/
 
 # Coverage instrumentation drops these beside the crate that produced them.
 *.profraw
+
+# Local agent credentials and preferences
+.claude/

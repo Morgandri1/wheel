@@ -28,7 +28,7 @@ use axum::{
 };
 use rusqlite::Connection;
 use serde::Deserialize;
-use wheel_core::{ErrorBody, NodeConfig, NodeName, Position};
+use wheel_board::{ErrorBody, NodeConfig, NodeName, Position};
 
 use crate::{config::Config, db};
 
@@ -69,6 +69,11 @@ pub struct AppState {
     /// The deployment's updater, if it has one. `None` is policy `off`, and
     /// every update surface refuses (docs/proposals/auto-update.md).
     pub update: Option<Arc<dyn crate::update::UpdateHook>>,
+    /// The engine's primitives, resolved over the board and its connections.
+    /// A handler that needs "the databases" or "the secrets" takes this rather
+    /// than reaching for a concrete type, so a deployment's own implementation
+    /// is reachable through the same trait object.
+    pub components: Arc<crate::adapters::EngineComponents>,
 }
 
 /// An error that renders as the uniform `{"error":{"code","message"}}` body.
@@ -188,7 +193,7 @@ async fn attach_update_notice(
     }
     let notice = state.update.as_ref().and_then(|hook| hook.notice());
     if let Some(value) = notice.and_then(|n| header::HeaderValue::from_str(&n.to_header()).ok()) {
-        resp.headers_mut().insert(wheel_core::UPDATE_HEADER, value);
+        resp.headers_mut().insert(wheel_board::UPDATE_HEADER, value);
     }
     resp
 }
@@ -207,6 +212,7 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 pub fn router(state: AppState) -> Router {
     let v1 = Router::new()
         .route("/engine", get(engine_routes::engine_info))
+        .route("/primitives", get(engine_routes::primitives))
         .route("/board", get(board_routes::get_board))
         .route("/nodes", post(board_routes::create_node))
         .route(
@@ -400,7 +406,7 @@ fn stalled_agents(
             .into_iter()
             .filter(|(agent, _)| !wedged.contains(&agent.to_string()))
             .filter_map(|(agent, n)| {
-                use wheel_core::AgentStatus as S;
+                use wheel_board::AgentStatus as S;
                 let state = crate::db::board::agent_state(conn, agent).unwrap_or_default();
                 let reason = match state.status {
                     // Transitional agents are 041's business, and an agent that is
@@ -493,6 +499,54 @@ pub(crate) fn test_state() -> AppState {
     test_state_with(crate::config::HarnessAuthPolicy::default(), None, |_| {})
 }
 
+/// As [`test_state`], on a FILE-backed database.
+///
+/// Some routes open a second, read-only connection to the database FILE —
+/// `/v1/tables/:id/query` is the one, because user SQL must never touch the
+/// engine's own connection. An in-memory database has no file for that
+/// connection to open, so those routes need this one.
+#[cfg(test)]
+pub(crate) fn test_state_on_disk() -> AppState {
+    use base64::Engine;
+
+    let data_dir = std::env::temp_dir().join(format!("wheel-route-disk-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&data_dir).expect("a data dir for the test");
+    let cfg = Arc::new(Config {
+        project_id: uuid::Uuid::new_v4(),
+        engine_secret: "0123456789abcdef".into(),
+        vault_key: Some(base64::engine::general_purpose::STANDARD.encode([7u8; 32])),
+        data_dir: data_dir.clone(),
+        listen: wheel_board::ListenAddr::parse("tcp://127.0.0.1:7999").unwrap(),
+        json_logs: false,
+        tool_allow_hosts: Vec::new(),
+        startup_deadline_secs: crate::config::DEFAULT_STARTUP_DEADLINE_SECS,
+        harness_auth: crate::config::HarnessAuthPolicy::default(),
+        script_execution_enabled: true,
+        ingress_diagnostic_logging: false,
+    });
+    let conn = db::open(&cfg.db_path()).expect("a file-backed database");
+    db::board::ensure_tables(&conn).expect("the node tables");
+    let db = Arc::new(Mutex::new(conn));
+    let events = Arc::new(crate::events::Bus::new());
+    let supervisor = Arc::new(crate::supervisor::Supervisor::new(
+        cfg.clone(),
+        db.clone(),
+        events.clone(),
+    ));
+    let components = test_components(&cfg, &db, supervisor.vault_key().cloned());
+    AppState {
+        supervisor,
+        cfg,
+        db,
+        events,
+        logins: Arc::new(crate::oauth::LoginSessions::default()),
+        ingress_rate: Arc::new(crate::api::ingress::RateLimiter::default()),
+        builder: Arc::new(crate::builder::Builder::default()),
+        update: None,
+        components,
+    }
+}
+
 /// As [`test_state`], on a chosen `WHEEL_HARNESS_AUTH`, optionally driving a
 /// harness other than the real `claude` (the QA fake), with a last look at the
 /// supervisor before it is shared.
@@ -509,7 +563,7 @@ pub(crate) fn test_state_with(
         engine_secret: "0123456789abcdef".into(),
         vault_key: Some(base64::engine::general_purpose::STANDARD.encode([7u8; 32])),
         data_dir: std::env::temp_dir().join(format!("wheel-route-test-{}", uuid::Uuid::new_v4())),
-        listen: wheel_core::ListenAddr::parse("tcp://127.0.0.1:7999").unwrap(),
+        listen: wheel_board::ListenAddr::parse("tcp://127.0.0.1:7999").unwrap(),
         json_logs: false,
         tool_allow_hosts: Vec::new(),
         startup_deadline_secs: crate::config::DEFAULT_STARTUP_DEADLINE_SECS,
@@ -528,8 +582,10 @@ pub(crate) fn test_state_with(
         None => crate::supervisor::Supervisor::new(cfg.clone(), db.clone(), events.clone()),
     };
     tweak(&mut supervisor);
+    let supervisor = Arc::new(supervisor);
+    let components = test_components(&cfg, &db, supervisor.vault_key().cloned());
     AppState {
-        supervisor: Arc::new(supervisor),
+        supervisor,
         cfg,
         db,
         events,
@@ -537,7 +593,26 @@ pub(crate) fn test_state_with(
         ingress_rate: Arc::new(crate::api::ingress::RateLimiter::default()),
         builder: Arc::new(crate::builder::Builder::default()),
         update: None,
+        components,
     }
+}
+
+/// The primitives block for a test state, so every hand-built `AppState` in a
+/// test agrees with the real boot about where the components come from.
+#[cfg(test)]
+pub(crate) fn test_components(
+    cfg: &Arc<Config>,
+    db: &Arc<Mutex<Connection>>,
+    vault_key: Option<crate::vault::VaultKey>,
+) -> Arc<crate::adapters::EngineComponents> {
+    Arc::new(crate::adapters::EngineComponents::new(
+        db.clone(),
+        cfg,
+        vault_key,
+        Arc::new(crate::adapters::AddressOnlyListener::new(
+            wheel_core::Address::new("test", "engine"),
+        )),
+    ))
 }
 
 #[cfg(test)]
@@ -604,15 +679,15 @@ mod tests {
     /// and each false positive is a step toward an operator ignoring the field.
     #[test]
     fn a_stall_report_names_only_agents_nothing_is_coming_for() {
-        use wheel_core::AgentStatus;
+        use wheel_board::AgentStatus;
         let conn = crate::db::open_memory().unwrap();
 
         let agent = |name: &str| {
-            let n = wheel_core::Node::new(
+            let n = wheel_board::Node::new(
                 uuid::Uuid::new_v4(),
                 name.parse().unwrap(),
-                wheel_core::Position::default(),
-                wheel_core::NodeConfig::Agent(wheel_core::AgentConfig::default()),
+                wheel_board::Position::default(),
+                wheel_board::NodeConfig::Agent(wheel_board::AgentConfig::default()),
             );
             crate::db::board::create(&conn, &n).unwrap();
             n.id
@@ -627,7 +702,7 @@ mod tests {
         let queue = |id: uuid::Uuid| {
             crate::db::messages::enqueue(
                 &conn,
-                wheel_core::MessageSender::User,
+                wheel_board::MessageSender::User,
                 id,
                 "work".into(),
                 None,
@@ -718,16 +793,16 @@ mod tests {
     fn a_rate_limited_agent_is_waiting_until_it_is_overdue() {
         let conn = crate::db::open_memory().unwrap();
         let agent = |name: &str| {
-            let n = wheel_core::Node::new(
+            let n = wheel_board::Node::new(
                 uuid::Uuid::new_v4(),
                 name.parse().unwrap(),
-                wheel_core::Position::default(),
-                wheel_core::NodeConfig::Agent(wheel_core::AgentConfig::default()),
+                wheel_board::Position::default(),
+                wheel_board::NodeConfig::Agent(wheel_board::AgentConfig::default()),
             );
             crate::db::board::create(&conn, &n).unwrap();
             crate::db::messages::enqueue(
                 &conn,
-                wheel_core::MessageSender::User,
+                wheel_board::MessageSender::User,
                 n.id,
                 "work".into(),
                 None,
@@ -742,7 +817,7 @@ mod tests {
             n.id
         };
         let at = |secs: i64| {
-            wheel_core::Timestamp::from(
+            wheel_board::Timestamp::from(
                 time::OffsetDateTime::now_utc() + time::Duration::seconds(secs),
             )
         };
@@ -800,7 +875,7 @@ mod tests {
     /// and the only proof a layer runs is a response that went through it.
     #[tokio::test]
     async fn every_cli_answer_carries_the_update_notice_and_a_401_does_not() {
-        use wheel_core::{Component, Sha, UpdateNotice, UpdateState, UPDATE_HEADER};
+        use wheel_board::{Component, Sha, UpdateNotice, UpdateState, UPDATE_HEADER};
 
         struct Noticing;
         impl crate::update::UpdateHook for Noticing {
@@ -823,11 +898,11 @@ mod tests {
         async fn serve(state: AppState) -> (String, String) {
             let token = {
                 let conn = state.db.lock().unwrap();
-                let node = wheel_core::Node::new(
+                let node = wheel_board::Node::new(
                     uuid::Uuid::new_v4(),
                     "caller".parse().unwrap(),
-                    wheel_core::Position::default(),
-                    NodeConfig::Agent(wheel_core::AgentConfig::default()),
+                    wheel_board::Position::default(),
+                    NodeConfig::Agent(wheel_board::AgentConfig::default()),
                 );
                 db::board::create(&conn, &node).unwrap();
                 db::tokens::mint(&conn, node.id).unwrap().plaintext
@@ -982,3 +1057,6 @@ mod tests {
         assert!(crate::supervisor::BAD_VAULT_KEY.contains("base64"));
     }
 }
+
+#[cfg(test)]
+mod cli_contract_tests;

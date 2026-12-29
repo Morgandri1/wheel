@@ -96,11 +96,11 @@ pub async fn list(
     if scope.tier == Tier::Guest {
         let caller = scope.user.id();
         if creator_id != caller {
-            creator_email = creator_email.map(|e| wheel_core::mask_identifier(&e));
+            creator_email = creator_email.map(|e| wheel_board::mask_identifier(&e));
         }
         for member in &mut members {
             if member.user_id != caller {
-                member.email = member.email.as_deref().map(wheel_core::mask_identifier);
+                member.email = member.email.as_deref().map(wheel_board::mask_identifier);
             }
         }
     }

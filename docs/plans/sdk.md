@@ -1,8 +1,9 @@
 # SDK/Engine plan
 
-Owner: SDK/Engine. Scope: `crates/wheel-core`, `crates/wheel-engine`, `crates/wheel-cli`, `docker/`,
-`docs/PROTOCOL.md`, `docs/schema/`. (`crates/wheel-host` was reassigned to API; I own only the engine
-spawn contract on that boundary — §4b.)
+Owner: SDK/Engine. Scope: `crates/wheel-core`, `crates/wheel-board`, `crates/wheel-kernel`,
+`crates/wheel-std-extensions`, `crates/wheel-engine`, `crates/wheel-cli`, `docker/`,
+`docs/PROTOCOL.md`, `docs/schema/`. (The sandbox supervisor was reassigned to API; I own only the
+engine spawn contract on that boundary — §4b.)
 
 ## Principle
 

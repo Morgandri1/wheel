@@ -1,7 +1,7 @@
 # API team plan (`crates/wheel-api`, `docs/API.md`, `infra/`)
 
 Owner: API agent. Contract: `docs/ARCHITECTURE.md` §5, §4b, §5b. Brief: `docs/plans/api.brief.md`.
-Also owns `crates/wheel-host` (sandbox supervisor), `docker/Dockerfile.api`, `infra/railway/{api,host}/`.
+Also owns the sandbox supervisor (`crates/wheel-engine/src/host`), `docker/Dockerfile.api`, `infra/railway/{api,host}/`.
 Status key: [ ] todo · [~] in progress · [x] done
 
 ## Guiding principle
@@ -51,7 +51,7 @@ docs/API.md
 - [x] Engine proxy (HTTP + WS bridge) and public ingress route
 - [x] `infra/docker-compose.yml`, `docker/Dockerfile.api`, Railway configs
 - [x] Database-backed integration tests (ownership 404s, cross-tenant routes, ingress gate)
-- [x] `crates/wheel-host`: `Sandbox` trait + docker backend, host API on :7100, sqlite state, boot reconcile, WS bridge
+- [x] the sandbox supervisor (`crates/wheel-engine/src/host`): `Sandbox` trait + docker backend, host API on :7100, sqlite state, boot reconcile, WS bridge
 - [ ] E2E against the live stack (`infra/dev/e2e.py`) — blocked only on the docker image build
 - [x] Host client (PUT/start/stop/restart/DELETE/status), jittered retry on idempotent calls only
 - [x] Engine proxy HTTP, then WS bridge for `/engine/v1/events` (both API→host and host→engine hops)

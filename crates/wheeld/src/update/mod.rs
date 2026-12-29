@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use uuid::Uuid;
-use wheel_core::{BlockReason, Component, Sha, UpdateNotice, UpdateState};
+use wheel_board::{BlockReason, Component, Sha, UpdateNotice, UpdateState};
 use wheel_engine::update::{EngineControl, RequestOutcome, UpdateHook};
 
 use ci::{CiGate, Verdict};

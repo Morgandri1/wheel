@@ -14,6 +14,11 @@
 #
 # Written to work either way round: if the image already starts unprivileged, there is nothing to
 # drop and we exec directly, so this is safe before and after the `USER` line is removed.
+#
+# Both roles run under tini as PID 1: orphaned agent descendants (git, shells, harnesses) are
+# reparented to PID 1, and neither binary reaps processes it did not spawn. tini is started HERE,
+# after any privilege drop, not in ENTRYPOINT: the docker backend drops every capability, so a
+# root tini could not forward SIGTERM to a non-root engine.
 set -eu
 
 AGENT_UID=10001
@@ -29,7 +34,7 @@ exec_as_agent() {
 }
 
 case "${WHEEL_ROLE:-engine}" in
-  engine) exec_as_agent /usr/local/bin/wheel-engine "$@" ;;
+  engine) exec_as_agent /usr/bin/tini -- /usr/local/bin/wheel-engine "$@" ;;
   host)
     if [ ! -x /usr/local/bin/wheel-host ]; then
       echo "wheel: WHEEL_ROLE=host but wheel-host is not in this image" >&2
@@ -41,7 +46,7 @@ case "${WHEEL_ROLE:-engine}" in
       echo "       but this container is running as uid $(id -u)." >&2
       exit 2
     fi
-    exec /usr/local/bin/wheel-host "$@"
+    exec /usr/bin/tini -- /usr/local/bin/wheel-host "$@"
     ;;
   *)
     echo "wheel: WHEEL_ROLE must be 'engine' or 'host', got '${WHEEL_ROLE}'" >&2

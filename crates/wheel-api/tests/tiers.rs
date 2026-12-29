@@ -67,6 +67,21 @@ async fn recording_engine_with_board(board: serde_json::Value) -> (String, Engin
     let log = EngineLog::default();
     let app = Router::new()
         .route(
+            "/v1/engine",
+            axum::routing::get(
+                |State(log): State<EngineLog>, req: Request<Body>| async move {
+                    log.0
+                        .lock()
+                        .unwrap()
+                        .push(("/v1/engine".into(), req.headers().clone()));
+                    axum::Json(
+                        serde_json::json!({"version":"test", "build":"test", "api_version":"v1",
+                "harnesses":["claude"], "profiles":["sandboxed"], "features":[]}),
+                    )
+                },
+            ),
+        )
+        .route(
             "/v1/board",
             axum::routing::get({
                 let log = log.clone();
@@ -637,6 +652,48 @@ async fn an_admin_who_is_not_the_creator_has_the_admin_surface() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["name"], "renamed by the other admin");
+}
+
+// --------------------------------------------------------------------------- finding 062
+
+/// `redteam/findings/062-guest-tier-reads-full-agent-transcript.md`: the engine, not this table,
+/// decides whether a guest sees transcript content (`docs/PROTOCOL.md`'s "Who may read message
+/// bodies" section) — `policy.rs` can only gate the *route*, since matching never looks at the
+/// body or query string. So the API's one load-bearing job for that fix is to get the guest's
+/// real tier and identity to the engine UNCHANGED, on exactly this route, with the query string
+/// that carries `?stream=transcript` intact — if the proxy ever dropped or mangled either, the
+/// engine's own filtering would have nothing correct to filter on. This is the regression test
+/// for that job specifically; `a_forged_actor_header_never_reaches_the_engine` below covers the
+/// same mechanism on a different route and would not by itself catch a bug scoped to `/log`.
+#[tokio::test]
+async fn a_guests_log_request_carries_their_real_tier_and_the_stream_param_intact() {
+    let h = harness().await;
+    let uri = format!(
+        "/v1/projects/{}/engine/v1/agents/{AGENT}/log?stream=transcript",
+        h.project
+    );
+    let (status, _) = call(&h.app, "GET", &uri, Some(&h.guest), None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the route itself is guest-reachable"
+    );
+
+    let (target, headers) = h.engine.only();
+    assert!(
+        target.ends_with("?stream=transcript"),
+        "the query string the engine's redaction depends on did not survive the proxy: {target}"
+    );
+    assert_eq!(
+        headers.get("x-wheel-actor-id").map(|v| v.to_str().unwrap()),
+        Some(h.guest_id.as_str()),
+        "the engine cannot apply may_read_bodies(guest) without knowing who the guest is"
+    );
+    assert_eq!(
+        headers.get("x-wheel-actor-tier").unwrap(),
+        "guest",
+        "the engine cannot apply may_read_bodies(guest) without being told the real tier"
+    );
 }
 
 // --------------------------------------------------------------------------- forged headers

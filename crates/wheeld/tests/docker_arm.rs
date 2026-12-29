@@ -9,7 +9,7 @@ use bollard::Docker;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
-use wheel_host::docker_proxy::{policy::Policy, serve, Proxy};
+use wheel_engine::host::docker_proxy::{policy::Policy, serve, Proxy};
 use wheeld::config::SandboxMode;
 use wheeld::supervise::Keys;
 
@@ -209,7 +209,8 @@ async fn proxy_in_front_of(daemon: &std::path::Path) -> std::path::PathBuf {
 /// A data dir whose host.db already holds `project`, wanted running — the state a restart finds.
 async fn data_dir_with_running_project(project: Uuid) -> std::path::PathBuf {
     let dir = wheeld::supervise::prepare_data_dir(&short("data")).unwrap();
-    let store = wheel_host::store::Store::open(&dir.join("host.db").display().to_string()).unwrap();
+    let store =
+        wheel_engine::host::store::Store::open(&dir.join("host.db").display().to_string()).unwrap();
     store
         .upsert(&project, "engine-secret-of-this-project", VAULT_KEY)
         .await
@@ -384,7 +385,8 @@ async fn a_rotated_secret_recreates_the_container_on_its_volume() {
     drop(boot(&dir).await.unwrap());
     assert_eq!(creates(&daemon), 1);
 
-    let store = wheel_host::store::Store::open(&dir.join("host.db").display().to_string()).unwrap();
+    let store =
+        wheel_engine::host::store::Store::open(&dir.join("host.db").display().to_string()).unwrap();
     store
         .upsert(&project, "a-different-engine-secret-now", VAULT_KEY)
         .await
@@ -469,7 +471,7 @@ async fn a_project_that_failed_to_come_back_is_an_error_not_a_quiet_stop() {
 
 struct NoUpdates;
 impl wheel_engine::update::UpdateHook for NoUpdates {
-    fn notice(&self) -> Option<wheel_core::UpdateNotice> {
+    fn notice(&self) -> Option<wheel_board::UpdateNotice> {
         None
     }
     fn request(&self, _: wheel_engine::update::Requester) -> wheel_engine::update::RequestOutcome {
@@ -608,7 +610,8 @@ async fn a_container_the_store_says_should_not_run_is_stopped_and_a_wanted_one_i
     let front = proxy_in_front_of(&daemon_sock).await;
     use_docker_host(&front);
     let dir = data_dir_with_running_project(wanted).await;
-    let store = wheel_host::store::Store::open(&dir.join("host.db").display().to_string()).unwrap();
+    let store =
+        wheel_engine::host::store::Store::open(&dir.join("host.db").display().to_string()).unwrap();
     store
         .upsert(&unwanted, "engine-secret-of-that-project", VAULT_KEY)
         .await

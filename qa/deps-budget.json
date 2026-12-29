@@ -17,13 +17,15 @@
   "platforms": {
     "aarch64-apple-darwin": {
       "crates": {
-        "wheel-api": 248,
-        "wheel-cli": 63,
-        "wheel-core": 57,
-        "wheel-engine": 196,
-        "wheel-host": 207,
+        "wheel-api": 249,
+        "wheel-board": 61,
+        "wheel-cli": 67,
+        "wheel-core": 32,
+        "wheel-engine": 228,
+        "wheel-kernel": 184,
         "wheel-sqlite": 32,
-        "wheeld": 278
+        "wheel-std-extensions": 198,
+        "wheeld": 284
       },
       "duplicates": [
         "bitflags",
@@ -38,17 +40,19 @@
         "syn",
         "webpki-roots"
       ],
-      "total": 281
+      "total": 308
     },
     "x86_64-unknown-linux-gnu": {
       "crates": {
-        "wheel-api": 248,
-        "wheel-cli": 63,
-        "wheel-core": 57,
-        "wheel-engine": 197,
-        "wheel-host": 207,
+        "wheel-api": 249,
+        "wheel-board": 61,
+        "wheel-cli": 67,
+        "wheel-core": 32,
+        "wheel-engine": 228,
+        "wheel-kernel": 185,
         "wheel-sqlite": 32,
-        "wheeld": 278
+        "wheel-std-extensions": 198,
+        "wheeld": 284
       },
       "duplicates": [
         "bitflags",
@@ -64,7 +68,7 @@
         "syn",
         "webpki-roots"
       ],
-      "total": 281
+      "total": 308
     }
   }
 }

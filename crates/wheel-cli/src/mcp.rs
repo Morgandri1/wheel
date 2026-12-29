@@ -21,7 +21,7 @@ use anyhow::Result;
 use serde_json::{json, Value};
 
 use crate::transport::{Engine, Reply};
-use wheel_core::UpdateNotice;
+use wheel_board::UpdateNotice;
 
 /// The MCP revision this speaks. Clients send their own; we answer with ours.
 const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -221,7 +221,7 @@ fn route_for(name: &str, args: &Value) -> Option<Route> {
                 "await_secs": args
                     .get("timeout_secs")
                     .and_then(Value::as_u64)
-                    .unwrap_or(wheel_core::DEFAULT_AWAIT_SECS),
+                    .unwrap_or(wheel_board::DEFAULT_AWAIT_SECS),
             }),
         ),
         "sent" => {
@@ -426,7 +426,7 @@ mod tests {
         let body = body.unwrap();
         assert_eq!(body["to"], "builder");
         assert_eq!(body["body"], "ship it");
-        assert_eq!(body["await_secs"], wheel_core::DEFAULT_AWAIT_SECS);
+        assert_eq!(body["await_secs"], wheel_board::DEFAULT_AWAIT_SECS);
         let (_, body) = route("ask", json!({"to": "b", "body": "x", "timeout_secs": 30}));
         assert_eq!(body.unwrap()["await_secs"], 30);
 
@@ -618,7 +618,7 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
         let header = format!(
             "{}: {}",
-            wheel_core::UPDATE_HEADER,
+            wheel_board::UPDATE_HEADER,
             notice_header("def5678")
         );
         let responses = vec![

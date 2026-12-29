@@ -61,7 +61,7 @@ export function VaultPanel({
 
       <div>
         <p className="mb-1.5 text-micro font-medium text-ink-dim">
-          Keys ({keys.length}) — set a new value for any of them
+          Keys ({keys.length}) — replace or remove a secret
         </p>
         {keys.length ? (
           <ul className="border border-rule" data-testid="vault-keys">
@@ -157,9 +157,27 @@ function KeyRow({
 }) {
   const [value, setValue] = useState("");
   const [saving, setSaving] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+
+  const remove = async () => {
+    if (saving || removing) return;
+    setRemoving(true);
+    try {
+      await api.deleteSecret(node.id, name);
+      setValue("");
+      setConfirmRemove(false);
+      onChanged();
+      toast(`Removed ${name}. Restart running agents to clear their inherited value.`);
+    } catch (e) {
+      toastError(e, `Couldn't remove ${name}.`);
+    } finally {
+      setRemoving(false);
+    }
+  };
 
   const save = async () => {
-    if (!value || saving) return;
+    if (!value || saving || removing) return;
     setSaving(true);
     try {
       await api.putSecret(node.id, name, value);
@@ -172,6 +190,21 @@ function KeyRow({
       setSaving(false);
     }
   };
+
+  if (confirmRemove) {
+    return (
+      <div className="flex flex-wrap items-center gap-2 px-2.5 py-2">
+        <p className="w-full text-micro text-ink-dim">
+          Remove {name}? Restart running agents afterward to clear their inherited value.
+        </p>
+        <Button size="sm" disabled={removing} onClick={() => setConfirmRemove(false)}>Cancel</Button>
+        <Button size="sm" tone="danger" disabled={removing} onClick={remove}
+          aria-label={`Confirm removal of ${name}`}>
+          {removing ? "Removing…" : "Remove secret"}
+        </Button>
+      </div>
+    );
+  }
 
   return (
     <div className="flex items-center gap-2 px-2.5 py-1.5">
@@ -198,10 +231,14 @@ function KeyRow({
         size="sm"
         tone="ghost"
         data-testid={`btn-vault-set-${name}`}
-        disabled={!value || saving}
+        disabled={!value || saving || removing}
         onClick={save}
       >
         {saving ? "…" : "Set"}
+      </Button>
+      <Button size="sm" tone="danger" aria-label={`Remove ${name}`} disabled={saving || removing}
+        onClick={() => setConfirmRemove(true)}>
+        Remove
       </Button>
     </div>
   );

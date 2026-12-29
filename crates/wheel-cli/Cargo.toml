@@ -10,7 +10,7 @@ name = "wheel"
 path = "src/main.rs"
 
 [dependencies]
-wheel-core = { path = "../wheel-core" }
+wheel-board = { path = "../wheel-board" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }

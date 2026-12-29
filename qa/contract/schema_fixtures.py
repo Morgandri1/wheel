@@ -62,7 +62,7 @@ def main():
     if schema_path is None:
         if not files:
             print("docs/schema/*.json not exported yet "
-                  "(SDK: cargo run -p wheel-core --bin export-schema)")
+                  "(SDK: cargo run -p wheel-board --bin export-schema)")
             return SKIP
         print("FAIL: found %d schema file(s) in docs/schema but none looks like the Node schema:"
               % len(files))

@@ -12,8 +12,8 @@ silently diverge.
 | Agent (yoke name) | Role                    | Owns (paths in the monorepo)                                         |
 |-------------------|-------------------------|----------------------------------------------------------------------|
 | PM                | Project manager (me)    | docs/ARCHITECTURE.md, docs/plans/, final decisions                   |
-| SDK/Engine        | Engine + SDK dev (Rust) | crates/wheel-core, crates/wheel-engine, crates/wheel-cli, docker/Dockerfile.host (image), docs/PROTOCOL.md |
-| API               | API dev (Rust)          | crates/wheel-api, **crates/wheel-host** (sandbox supervisor), docker/Dockerfile.api, docs/API.md, infra/ (compose, Railway config, deploy) |
+| SDK/Engine        | Engine + SDK dev (Rust) | crates/wheel-core, crates/wheel-board, crates/wheel-kernel, crates/wheel-std-extensions, crates/wheel-engine, crates/wheel-cli, docker/Dockerfile.host (image), docs/PROTOCOL.md |
+| API               | API dev (Rust)          | crates/wheel-api, crates/wheeld, **crates/wheel-engine/src/host** (sandbox supervisor), docker/Dockerfile.api, docs/API.md, infra/ (compose, Railway config, deploy) |
 | Web               | Web dev (TypeScript)    | web/ (Next.js, Vercel config), web/src/lib/schema (generated types)  |
 | QA                | QA engineer             | qa/, Makefile `check` targets, CI config, docs/TESTPLAN.md           |
 | ADVERSARY         | Red team                | redteam/ (threat model, findings, PoCs)                              |
@@ -259,7 +259,7 @@ survives being remembered rather than checked.
   image tags are per-run (name them with your pid) — never a shared mutable name.
 - **PM sends each agent at most ONE message per DONE** — every delivered message spawns a session, so a second message while a worker is live *is* the second session (ruling 2026-09-06 after SDK's evidence that path ownership without separate trees does not hold).
 - **If two sessions of one agent persist anyway, they PARTITION BY PATH** (ruling 2026-09-06, after five collisions): the session that first
-  notices the split posts the partition to PM (e.g. API: A = crates/wheel-api + crates/wheeld; B = crates/wheel-host + infra + docker + deploys);
+  notices the split posts the partition to PM (e.g. API: A = crates/wheel-api + crates/wheeld; B = crates/wheel-engine/src/host + infra + docker + deploys);
   each session works only inside its paths, in its own worktree, and hands cross-path changes to the other via PM. Knowledge does not
   transfer between sessions — read `git log` before assuming a task is unstarted.
 - Each agent works in its own **git worktree** so we don't fight over one index:
@@ -408,12 +408,15 @@ delivers, so a board can be secured after it works.
 Layout:
 ```
 wheel/
-  Cargo.toml                 # workspace: wheel-core, wheel-engine, wheel-cli, wheel-api
-  crates/wheel-core/         # shared types (serde) — Node, Wire, NodeType, configs, events, wire matrix. SOURCE OF TRUTH.
-  crates/wheel-engine/       # ONE PROCESS PER PROJECT (inside its sandbox). sqlite, wire enforcement, agent supervisor, ingress, control plane.
-  crates/wheel-host/         # runs on the single big engine machine. Sandbox supervisor: starts/stops per-project engines, routes API→engine.
+  Cargo.toml                 # workspace: wheel-core, wheel-board, wheel-kernel, wheel-std-extensions, wheel-engine, wheel-cli, wheel-api
+  crates/wheel-core/         # the four primitives (serde): Agent, Socket, Packet, Program + the Extensions registry.
+  crates/wheel-board/        # shared types (serde) — Node, Wire, NodeType, configs, events, wire matrix. SOURCE OF TRUTH.
+  crates/wheel-kernel/       # engine infrastructure below both the control plane and the extensions: config, sqlite, vault, auth, events, caps, tools, mcp.
+  crates/wheel-std-extensions/ # the extensions Wheel ships with: the agent supervisor, the coding-agent harnesses, the Workflow Builder. One feature each.
+  crates/wheel-engine/       # ONE PROCESS PER PROJECT (inside its sandbox). The control plane, the host (sandbox supervisor), the primitive adapters.
   crates/wheel-cli/          # `wheel` binary that agents/scripts call inside the sandbox (like `yoke`).
   crates/wheel-api/          # api.wheel.dev — stateless gateway: auth, projects (Postgres), proxy to wheel-host.
+  crates/wheeld/             # the self-hosted daemon: API + embedded engines + embedded sandbox, in one process.
   web/                       # wheel.dev — Next.js landing + /app board UI (deployed on Vercel).
   docker/                    # Dockerfile.host (host+engine+cli+claude+codex+python+node) and Dockerfile.api.
   infra/                     # docker-compose for local dev (postgres + api + host), railway.toml per service, deploy notes.
@@ -421,6 +424,17 @@ wheel/
   qa/                        # integration + e2e tests, fixtures.
   redteam/                   # threat model, findings, PoCs.
   Makefile                   # `make check` (QA), `make dev` (API), `make engine-image` (SDK)
+```
+
+The crate graph is one-directional, and each layer is smaller than the one above it:
+
+```
+wheel-core            (no Wheel dependency)
+   ↑ wheel-board      (the shared vocabulary: Node, Wire, Message, the wire matrix)
+      ↑ wheel-kernel (config, sqlite, vault, auth, events, caps, tools, mcp)
+         ↑ wheel-std-extensions (supervisor, harnesses, builder — one feature each)
+         ↑ wheel-engine  (the control plane: api + host)
+            ↑ wheel-api, wheel-cli, wheeld
 ```
 
 ## 2. Tech decisions (final unless PM changes them)
@@ -464,7 +478,7 @@ wheel/
 - **Ingress (spec's "Fastify" capability)** is implemented in Rust inside the engine, exposed publicly at
   `https://api.wheel.dev/p/<project_id>/<path>` only while the project capability `http` is enabled (API → host → engine).
 
-## 3. Canonical data model (crates/wheel-core — SDK owns, everyone consumes)
+## 3. Canonical data model (crates/wheel-board — SDK owns, everyone consumes)
 
 All nodes share these traits (per spec): `name`, `position`, `wires`, `type`. Canonical JSON:
 
@@ -493,9 +507,9 @@ Per-type `config`:
 - `chest`:    `{}` — blob store; keys are relative paths, no `..`, no absolute paths, max 50 MiB per blob (v1).
 - `tool`:     `{ kind: "http", source: { format: "openapi"|"swagger2"|"postman"|"insomnia"|"manual", raw: string, imported_at }, base_url: string,
                operations: [ { id: string /* slug, unique in node */, method, path /* may contain {param} */, summary?: string, enabled: bool,
-                 params: [ { name, location: "path"|"query"|"header"|"cookie"|"body", schema: <json-schema subset>, required: bool, fill: Fill } ], /* `location`, not `in` — matches wheel-core ToolParam; body params are the flat top-level properties */
+                 params: [ { name, location: "path"|"query"|"header"|"cookie"|"body", schema: <json-schema subset>, required: bool, fill: Fill } ], /* `location`, not `in` — matches wheel-board ToolParam; body params are the flat top-level properties */
                  body?: { content_type: "application/json"|"application/x-www-form-urlencoded"|"multipart/form-data"|"text/plain", schema: <json-schema>,
-                          fills: { "<top-level body property name>": Fill } /* body fills are FLAT: one param per top-level property; a nested object is one field taking an object — PM ruling 2026-09-06, matches wheel-core ToolParam */ } } ] }`
+                          fills: { "<top-level body property name>": Fill } /* body fills are FLAT: one param per top-level property; a nested object is one field taking an object — PM ruling 2026-09-06, matches wheel-board ToolParam */ } } ] }`
               where `Fill = { mode: "agent" } | { mode: "static", value } | { mode: "vault", ref: "<vault name>/<key>" } | { mode: "hidden" }`
               (default `agent` for everything on import). See §3d.
 
@@ -520,6 +534,7 @@ Per-type `config`:
 | endpoint → script    | —                                           | —                                      | script invoked with the request; with `response_mode: script` its stdout is the HTTP response body |
 | script → agent       | —                                           | —                                      | `wheel msg` from inside the script (script runs with a token scoped to ITS wires) |
 | script → table/chest/vault/ctx | same as agent                     | same as agent                          | —                                                          |
+| extension → agent    | —                                           | —                                      | the only wire cell an extension node may use; a registered kind delivers into the wired agent's inbox, same as `endpoint`/`script` → agent — inert today since no kind is registered, so the engine refuses to create, reconfigure or wire an extension node at all |
 
 ctx, table, vault, chest, mcp have no other outgoing wires; tool's and endpoint's only outgoing `read` wire is → vault. Agents may **only** act on nodes they are wired to; the
 engine checks this on every CLI call using the per-process token — a node's wire set is its capability set.
@@ -659,7 +674,7 @@ We mimic YOKE's *pattern*, not its rough edges. Every one of these was hit in th
 |---|-----------------------|-------------------|-----------|
 | 1 | A body passed as argv goes through the shell: backticks / `$(…)` get substituted and the message is silently corrupted or beheaded. | **Tool calls are the primary agent interface, not the shell.** The engine attaches a built-in MCP server to *every* agent (`wheel mcp-serve` over stdio, forwarding to the engine with the node token; tools: `msg`, `read`, `write`, `rm`, `ls`, `query`, `secret_get`, `run`, `ctx_clear`, `inbox`, `whoami`, `connections`). The `wheel` CLI stays for scripts/humans; `--file`/`--stdin` is THE documented way to pass a body (the argv form is a convenience for humans typing one line); the argv path ALWAYS prints a stderr warning when the body contains `` ` `` or `$(` — on by default, not opt-in — naming `--file` as the fix. The preamble tells agents to prefer the tools, and to use `--file` when they must shell out. | MCP: M2 · CLI warn: M1 |
 | 2 | No way to re-read a message once delivered; a garbled delivery is lost. | Messages are durable. `wheel inbox [--since <ts>] [--limit n]` lists my received messages; `wheel inbox <id>` / MCP `inbox` prints the exact body again. The envelope `id` is the handle. | M1 |
-| 3 | Sender can't tell whether what arrived is what was sent. | `wheel msg` returns `{id, sha256, bytes, state}` where `sha256`/`bytes` are of the ORIGINAL body; the engine stores them and the UI shows them. **On the wire, the body is the escaped form of the original, exactly and deterministically** (§3 envelope escaping — the only transformation applied), so `transcript bytes == escape(original)` and `wheel inbox <id>` returns the original. A test proves both directions with a 200 KiB body containing every ASCII punctuation char, unicode, and forged open/close tags, checked against an implementation of the escaping rule independent of wheel-core. | M1 |
+| 3 | Sender can't tell whether what arrived is what was sent. | `wheel msg` returns `{id, sha256, bytes, state}` where `sha256`/`bytes` are of the ORIGINAL body; the engine stores them and the UI shows them. **On the wire, the body is the escaped form of the original, exactly and deterministically** (§3 envelope escaping — the only transformation applied), so `transcript bytes == escape(original)` and `wheel inbox <id>` returns the original. A test proves both directions with a 200 KiB body containing every ASCII punctuation char, unicode, and forged open/close tags, checked against an implementation of the escaping rule independent of wheel-board. | M1 |
 | 4 | Delivery state is opaque (queued? delivered? consumed?). | Message states `queued → delivered → consumed` (consumed = the harness reported the turn that contained it complete). Visible via `wheel msg --wait[=SECS]` (blocks until `delivered`, `--wait-consumed` until consumed), the `message` WS event, and the Web message list. | M1 states+event · `--wait` M2 |
 | 5 | Inbound messages were presented to the agent as "the user sent a message", blurring who is talking. | The `<AgentPrompt from type>` envelope is the ONLY framing; `type` is one of `agent | user | endpoint | script | system`. Bodies cannot forge attribution (engine escapes `</AgentPrompt>`; envelope attributes are engine-generated). | M1 |
 | 6 | Limits are discovered only by failing. | Limits are documented in PROTOCOL.md and enforced client-side with a clear error *before* sending: message body ≤ 256 KiB, ctx/table-row value ≤ 1 MiB, chest blob ≤ 50 MiB. | M1 |
@@ -808,8 +823,8 @@ GET    /v1/events   (WebSocket)           → { type: "node.state"|"message"|"lo
 ANY    /ingress/*                         → endpoint nodes (only reachable via API /p/<project>/ → host → engine)
 POST   /v1/cli/*                          → used by the `wheel` binary; bearer = per-node token (WHEEL_TOKEN env)
 ```
-SDK documents exact request/response bodies in `docs/PROTOCOL.md` and exports JSON Schema for `wheel-core` types into
-`docs/schema/*.json` (`cargo run -p wheel-core --bin export-schema`). Web generates TS types from that.
+SDK documents exact request/response bodies in `docs/PROTOCOL.md` and exports JSON Schema for `wheel-board` types into
+`docs/schema/*.json` (`cargo run -p wheel-board --bin export-schema`). Web generates TS types from that.
 
 ## 4b. Host API (`wheel-host`, on the engine machine, private network only, bearer `WHEEL_HOST_SECRET`) — API owns; SDK owns the engine spawn contract below
 
@@ -916,7 +931,7 @@ point of failure (v1 accepts this; host reconciles on restart).
   - API: Railway host sized for cargo builds (memory/CPU per §5b), volume sized for toolchains + target dirs; per-project rlimits allow rustc.
   - Web: vault inspector writes via `PUT /v1/vault/:id/:key` (write-only field), agent inspector shows `mode:"env"` as authenticated.
   - QA: VAULT-* IDs (encryption at rest, write-only, wire-gated read, env export, never on board/logs/transcript) + a `wheel-on-wheel` smoke
-    (an agent with a vault-provided token clones the repo and runs `cargo test -p wheel-core`).
+    (an agent with a vault-provided token clones the repo and runs `cargo test -p wheel-board`).
   - PM: `docs/WHEEL-ON-WHEEL.md` — the bootstrap board (nodes, wires, system prompts, run_on_startup flags) and `infra/bootstrap-board.sh`
     that creates it through the public API; secrets are entered by the operator through the vault inspector, never committed.
 - **M1.7 — OPEN-SOURCE LOCAL RUN (operator requirement).** Wheel is open source; anyone must be able to run it on a laptop or their own

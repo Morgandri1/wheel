@@ -6,7 +6,7 @@
 //!
 //! The docker socket is root on the machine, and this process also serves the internet-facing API.
 //! So it is not given the socket. It is given `DOCKER_HOST`, which must name `wheel-docker-proxy`
-//! (`wheel_host::docker_proxy`), and that is checked twice: by what the address says, and by asking
+//! (`wheel_engine::host::docker_proxy`), and that is checked twice: by what the address says, and by asking
 //! it a question the proxy refuses and a real daemon would answer.
 
 use anyhow::{bail, Context, Result};
@@ -14,8 +14,8 @@ use bollard::Docker;
 use std::collections::HashSet;
 use std::sync::Arc;
 use uuid::Uuid;
-use wheel_host::config::{Backend, Config};
-use wheel_host::sandbox::{docker::DockerSandbox, Sandbox};
+use wheel_engine::host::config::{Backend, Config};
+use wheel_engine::host::sandbox::{docker::DockerSandbox, Sandbox};
 
 /// Dev only: run against a daemon socket that is not filtered. Also requires `WHEEL_ENV=dev`,
 /// because a flag that only warns is one `.env` copied from a laptop to a server away from on.
@@ -71,8 +71,8 @@ async fn get_over_socket(path: &std::path::Path, target: &str) -> std::io::Resul
 /// a real daemon answers. Naming the socket proves nothing — an unset `DOCKER_HOST`, a symlink, or a
 /// bind-mount at another path all reach a real daemon under a name that looks innocent.
 pub async fn prove_filtered(socket: &std::path::Path, docker: &Docker) -> Result<(), String> {
-    match get_over_socket(socket, wheel_host::docker_proxy::IDENTITY_PATH).await {
-        Ok((200, body)) if body == wheel_host::docker_proxy::IDENTITY_BODY => {}
+    match get_over_socket(socket, wheel_engine::host::docker_proxy::IDENTITY_PATH).await {
+        Ok((200, body)) if body == wheel_engine::host::docker_proxy::IDENTITY_BODY => {}
         Ok((status, _)) => {
             return Err(format!(
                 "{} did not identify itself as the filtering proxy (answered {status})",
@@ -194,7 +194,7 @@ pub fn check_backend_spelling(mode: crate::config::SandboxMode) -> Result<()> {
 /// otherwise bring it back before this process ever looked.
 pub async fn reconcile_extras(
     sandbox: &DockerSandbox,
-    store: &wheel_host::store::Store,
+    store: &wheel_engine::host::store::Store,
 ) -> Result<()> {
     let wanted: HashSet<Uuid> = store
         .all_desired_running()

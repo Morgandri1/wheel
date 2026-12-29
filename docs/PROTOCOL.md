@@ -144,6 +144,26 @@ not silent.
 | Route | Response | M |
 |---|---|---|
 | `GET /v1/engine` | `EngineInfo` | M1 |
+| `GET /v1/primitives` | `PrimitiveSummary` | M2 |
+
+`GET /v1/primitives` names the *implementations* this build carries, across the
+four primitives and the derived elements: the agent source kinds, the program
+languages a `script` node can run, the packet codecs and socket dialers in the
+registry, and a count of each derived node (databases, secrets, contexts, stores,
+endpoints). Where `/v1/engine` names the *protocol* capabilities this deployment
+honours, this names the concrete set the registry holds — the engine runs on
+extensions, so a client can see what a build actually carries rather than
+assuming a fixed set.
+
+```jsonc
+{
+  "agents": ["claude-cli"],          // source kinds with a driver
+  "programs": ["python", "js", "ts"],// languages a script node can run
+  "codecs": ["agent-prompt", "vec"], // packet codecs in the registry
+  "dialers": ["tcp", "unix"],        // socket dialers in the registry
+  "databases": 0, "secrets": 0, "contexts": 0, "stores": 0, "endpoints": 0
+}
+```
 
 `EngineInfo` (`docs/schema/engine-info.json`) is how a client learns what this engine can do, as deployed,
 before it sends anything optional. `features` can differ between two deployments of one build: see
@@ -189,6 +209,7 @@ a `400`, not an ignored key: check `features` first.
 | `quota_parking` | the `rate_limited` status with `resets_at`/`resume_at` on `/v1/board`: a closed usage window requeues the in-flight message and the engine resumes by itself (§5c) |
 | `credential_fallback` | `AgentConfig.fallback_vault`, a read-wired vault whose credential a spawn switches to once when the window closes (§5c) |
 | `await_reply` | `POST /v1/cli/msg` `{await_secs, notify}` and `GET /v1/cli/sent`: the consuming turn's result comes back to the sender (§5c) |
+| `primitives` | `GET /v1/primitives` exists on this build: the extension registry's contents (agent sources, program languages, codecs, dialers) and a count of each derived node |
 
 Each id is held to its row by a test that calls the routes or creates an agent carrying the field
 (`crates/wheel-engine/src/api/engine_routes.rs`). Advertising an id with nothing behind it fails the suite.

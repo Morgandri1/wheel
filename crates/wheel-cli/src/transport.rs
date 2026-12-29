@@ -40,8 +40,8 @@ pub struct Reply {
 
 impl Engine {
     pub fn from_env() -> Result<Self> {
-        let url = std::env::var(wheel_core::spawn::ENV_ENGINE_URL)
-            .unwrap_or_else(|_| format!("http://127.0.0.1:{}", wheel_core::ENGINE_PORT));
+        let url = std::env::var(wheel_board::spawn::ENV_ENGINE_URL)
+            .unwrap_or_else(|_| format!("http://127.0.0.1:{}", wheel_board::ENGINE_PORT));
 
         let target = if let Some(path) = url.strip_prefix("unix://") {
             Target::Unix(PathBuf::from(path))
@@ -105,7 +105,7 @@ impl Engine {
         // exit code, so it must not be flattened into an error here.
         let reply = |status: u16, r: ureq::Response| Reply {
             status,
-            update: r.header(wheel_core::UPDATE_HEADER).map(str::to_string),
+            update: r.header(wheel_board::UPDATE_HEADER).map(str::to_string),
             body: r.into_json().unwrap_or(serde_json::Value::Null),
         };
         match resp {
@@ -164,7 +164,7 @@ impl Engine {
                 break;
             }
             if let Some((name, value)) = line.split_once(':') {
-                if name.trim().eq_ignore_ascii_case(wheel_core::UPDATE_HEADER) {
+                if name.trim().eq_ignore_ascii_case(wheel_board::UPDATE_HEADER) {
                     update = Some(value.trim().to_string());
                 }
             }
@@ -186,24 +186,24 @@ impl Engine {
 /// to it: silently accepting an env token would undo F007 the first time
 /// something set it.
 fn read_token() -> Result<String> {
-    if let Ok(path) = std::env::var(wheel_core::spawn::ENV_TOKEN_FILE) {
+    if let Ok(path) = std::env::var(wheel_board::spawn::ENV_TOKEN_FILE) {
         let raw = std::fs::read_to_string(&path)
             .with_context(|| format!("reading the node token from {path}"))?;
         return Ok(raw.trim().to_string());
     }
-    if std::env::var(wheel_core::spawn::ENV_TOKEN).is_ok() {
+    if std::env::var(wheel_board::spawn::ENV_TOKEN).is_ok() {
         bail!(
             "{} is set, but the token must be passed as a file via {}. \
              An environment variable is readable through /proc by any process \
              of the same uid, which would share this node's authority with \
              every sibling.",
-            wheel_core::spawn::ENV_TOKEN,
-            wheel_core::spawn::ENV_TOKEN_FILE
+            wheel_board::spawn::ENV_TOKEN,
+            wheel_board::spawn::ENV_TOKEN_FILE
         );
     }
     bail!(
         "no node token: {} is not set. Are you running inside an agent or a script?",
-        wheel_core::spawn::ENV_TOKEN_FILE
+        wheel_board::spawn::ENV_TOKEN_FILE
     )
 }
 
@@ -374,8 +374,8 @@ mod tests {
     #[test]
     fn the_token_comes_from_a_file_and_an_env_token_is_refused_loudly() {
         let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let file_var = wheel_core::spawn::ENV_TOKEN_FILE;
-        let env_var = wheel_core::spawn::ENV_TOKEN;
+        let file_var = wheel_board::spawn::ENV_TOKEN_FILE;
+        let env_var = wheel_board::spawn::ENV_TOKEN;
         let saved = (std::env::var(file_var).ok(), std::env::var(env_var).ok());
 
         std::env::remove_var(file_var);

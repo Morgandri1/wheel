@@ -437,6 +437,7 @@ function AgentPanel({
 
       <AuthFlow
         api={api}
+        harness={node.config.harness}
         nodeId={node.id}
         needsAuth={status === "needs_auth"}
         vaults={wiredVaults}

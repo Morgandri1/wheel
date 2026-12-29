@@ -26,7 +26,14 @@ import sys
 
 SKIP = 77
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
-SRC = os.path.join(ROOT, "crates", "wheel-engine", "src", "supervisor", "mod.rs")
+# The allowlist moved with the spawn discipline. It used to live in the engine's
+# supervisor (`crates/wheel-engine/src/supervisor/mod.rs`); the redesign made
+# the one spawn site a kernel primitive (`child_command`) so the supervisor, the
+# builder, the OAuth flow and the script runner all reach the same `env_clear`,
+# and the constant went with it. Pointed here, and NOT at the old path, because
+# a path that no longer exists makes this gate SKIP — and a gate that skips
+# reads as green under CHECK_STRICT while checking nothing.
+SRC = os.path.join(ROOT, "crates", "wheel-kernel", "src", "spawn.rs")
 PIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "env-allowlist.json")
 
 BLOCK = re.compile(r"const INHERITED_ENV:\s*&\[&str\]\s*=\s*&\[(.*?)\];", re.S)

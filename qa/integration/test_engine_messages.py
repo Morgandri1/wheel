@@ -129,6 +129,9 @@ def read_transcript(pid):
 def envelope_text(entry):
     """Pull the envelope string out of one stdin line."""
     try:
+        if entry.get("method") == "session/prompt":
+            return "\n".join(block["text"] for block in entry["params"]["prompt"]
+                             if block.get("type") == "text")
         c = entry["message"]["content"]
         return c if isinstance(c, str) else c[0]["text"]
     except Exception:

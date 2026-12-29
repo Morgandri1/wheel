@@ -18,7 +18,7 @@ use std::{
 
 use rusqlite::Connection;
 use uuid::Uuid;
-use wheel_core::{MessageSender, UpdateNotice};
+use wheel_board::{MessageSender, UpdateNotice};
 
 use crate::{
     db::{board, messages},

@@ -4,7 +4,7 @@
 
 //! The address a request really came from, as an axum middleware.
 //!
-//! The trust rules live in [`wheel_core::client_ip`], shared with the sandbox host. This is only
+//! The trust rules live in [`wheel_board::client_ip`], shared with the sandbox host. This is only
 //! the HTTP plumbing: read the peer and `X-Forwarded-For`, record the vouched-for client.
 //!
 //! `X-Forwarded-Proto` is not read at all. The scheme the API advertises comes from
@@ -17,7 +17,7 @@ use axum::response::Response;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-pub use wheel_core::client_ip::{TrustedProxies, ENV_TRUSTED_PROXIES};
+pub use wheel_board::client_ip::{TrustedProxies, ENV_TRUSTED_PROXIES};
 
 /// The caller's address, as far as this API can vouch for it. Present on a request when the server
 /// was built with connect info and [`resolve`] ran.

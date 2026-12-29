@@ -17,8 +17,8 @@
 //!   half-applied board as a success, which is exactly the invariant this route exists to keep.
 
 use crate::apply::{
-    execute, validate, ApplyPolicy, ApplyReport, BoardClient, EmittedNode, ExistingBoard,
-    ExistingNode, Plan, Refusal, WireRef,
+    execute, ApplyPolicy, ApplyReport, BoardClient, EmittedNode, ExistingBoard, ExistingNode, Plan,
+    Refusal, WireRef,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -27,7 +27,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use wheel_core::WireType;
+use wheel_board::WireType;
 
 #[derive(Debug, Deserialize)]
 pub struct ApplyRequest {
@@ -96,7 +96,7 @@ pub struct PatchDetail {
 pub struct DeletePreview {
     pub name: String,
     #[serde(rename = "type")]
-    pub node_type: wheel_core::NodeType,
+    pub node_type: wheel_board::NodeType,
     /// Wires that go with the node. A consequence of the deletion, not a second decision.
     pub wires: Vec<WireRef>,
 }
@@ -221,7 +221,7 @@ impl Consent {
 struct DeleteConsent {
     name: String,
     #[serde(rename = "type")]
-    node_type: wheel_core::NodeType,
+    node_type: wheel_board::NodeType,
     /// Said plainly, because "delete node" does not read as "lose the rows".
     destroys: &'static str,
 }
@@ -229,8 +229,8 @@ struct DeleteConsent {
 /// What is gone for good when this node is. Written per type rather than as one warning, because
 /// a ctx node and a vault are not the same loss and a single sentence for both teaches people to
 /// skim it.
-fn destroys(node_type: wheel_core::NodeType) -> &'static str {
-    use wheel_core::NodeType as T;
+fn destroys(node_type: wheel_board::NodeType) -> &'static str {
+    use wheel_board::NodeType as T;
     match node_type {
         T::Table => "its rows are dropped and cannot be recovered",
         T::Vault => "the secrets it holds are destroyed",
@@ -527,7 +527,26 @@ pub async fn apply_board(
         allow_delete: req.allow_delete,
         allow_unwire: req.allow_unwire,
     };
-    let plan = match validate(&board, &existing, policy) {
+    let response = client
+        .request(reqwest::Method::GET, &["v1", "engine"])
+        .map_err(|e| ApiError::Internal(anyhow::anyhow!(e)))?
+        .send()
+        .await
+        .map_err(|e| ApiError::Internal(anyhow::anyhow!("reading engine capabilities: {e}")))?;
+    if !response.status().is_success() {
+        return Err(ApiError::Internal(anyhow::anyhow!(
+            HttpBoardClient::failure(response).await
+        )));
+    }
+    let info: wheel_board::EngineInfo = response
+        .json()
+        .await
+        .map_err(|e| ApiError::Internal(anyhow::anyhow!("reading engine capabilities: {e}")))?;
+    let harnesses: Vec<_> = wheel_board::Harness::ALL
+        .into_iter()
+        .filter(|h| info.harnesses.iter().any(|name| name == h.as_str()))
+        .collect();
+    let plan = match crate::apply::validate_with_harnesses(&board, &existing, policy, &harnesses) {
         Ok(plan) => plan,
         Err(refusals) => return Ok(refused(refusals)),
     };

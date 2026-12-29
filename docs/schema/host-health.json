@@ -23,7 +23,7 @@
   },
   "definitions": {
     "SandboxBackend": {
-      "description": "Which sandbox implementation the host is running.",
+      "description": "Which sandbox implementation the host is running.\n\nThis is the HOST's contract, and the host owns it: the backend it runs is named here so a client can branch on it, and the enum is what makes that branch type-checked rather than a string comparison that accepts anything.",
       "oneOf": [
         {
           "description": "Local dev / any VM with a docker daemon: one container per project, engine reachable over TCP on the container network.",

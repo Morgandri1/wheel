@@ -69,6 +69,7 @@ export function refusalCallout(hasStoredCredential: boolean, source: string | nu
 
 export function AuthFlow({
   api,
+  harness = "claude",
   nodeId,
   needsAuth,
   vaults = [],
@@ -77,6 +78,7 @@ export function AuthFlow({
   onSelectAgent,
 }: {
   api: EngineApi;
+  harness?: "claude" | "codex";
   nodeId: string;
   /** The agent tried to start and had no usable credentials — the one moment this panel is urgent. */
   needsAuth: boolean;
@@ -88,6 +90,7 @@ export function AuthFlow({
   onSelectAgent?: (id: string) => void;
 }) {
   const agent = api.agent(nodeId);
+  const [codexAuth, setCodexAuth] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [justSaved, setJustSaved] = useState(false);
@@ -124,17 +127,18 @@ export function AuthFlow({
     }
   }, [hasStoredCredential, justSaved, onAuthenticated]);
 
-  const saveCredential = async (body: { api_key?: string; setup_token?: string }) => {
+  const saveCredential = async (body: { api_key?: string; setup_token?: string; codex_auth?: unknown }) => {
     setBusy(true);
     try {
       const next = (await agent.authComplete({
         ...body,
-        ...(vault ? { save_to_vault: vault } : {}),
+        ...(vault && !body.codex_auth ? { save_to_vault: vault } : {}),
       })) as AuthStatus & {
         saved_to_vault?: { expires_at?: string | null; warning?: string | null } | null;
       };
       setApiKey("");
       setSetupToken("");
+      setCodexAuth("");
       setReplacing(false);
       setJustSaved(true);
       setSavedHere(true);
@@ -267,7 +271,20 @@ export function AuthFlow({
       ) : null}
 
       {/* The native path first: it needs no CLI, which is the whole reason it exists. */}
-      <OauthPanel
+      {harness === "codex" ? (
+        <div className="flex flex-col gap-2">
+          <Field label="Codex account" hint="Sign in with `codex login` on your computer, then paste the contents of ~/.codex/auth.json. The login is saved privately for this agent and refreshed by Codex.">
+            <Input type="password" autoComplete="off" spellCheck={false}
+              data-testid="input-codex-auth" value={codexAuth}
+              onChange={(e) => setCodexAuth(e.target.value)} />
+          </Field>
+          <Button size="sm" disabled={busy || !codexAuth.trim()} data-testid="btn-auth-save-codex"
+            onClick={() => {
+              try { void saveCredential({ codex_auth: JSON.parse(codexAuth) }); }
+              catch { toastError(new Error("Paste the complete auth.json file."), "Invalid Codex login"); }
+            }}>{busy ? "Saving…" : "Save Codex login"}</Button>
+        </div>
+      ) : <OauthPanel
         api={api}
         nodeId={nodeId}
         vaults={vaults}
@@ -279,7 +296,7 @@ export function AuthFlow({
           void status.refetch();
         }}
         onShareNote={setShareNote}
-      />
+      />}
 
       {/* While replacing, the section below is already open BECAUSE the person asked for it, so a
           toggle would be a control whose label disagrees with the screen. A toggle is only honest
@@ -301,6 +318,7 @@ export function AuthFlow({
 
       {showOther || replacing ? (
         <div className="flex flex-col gap-3" id="auth-other-ways" data-testid="auth-other-ways">
+          {harness === "claude" ? <>
           <Field
             label="Setup token"
             hint="From `claude setup-token` on a machine that has the CLI. Starts with sk-ant-oat."
@@ -327,13 +345,14 @@ export function AuthFlow({
           >
             {busy ? "Saving…" : "Save setup token"}
           </Button>
+          </> : null}
 
           <Field
             label={replacing ? "New API key" : "API key"}
             hint={
               replacing
                 ? "Replaces the credential already stored for this agent."
-                : "An sk-ant- API key. Billed per token rather than against your plan — the account sign-in above is usually what you want."
+                : "A provider API key, billed separately from your account plan."
             }
           >
             <Input
@@ -342,7 +361,7 @@ export function AuthFlow({
               autoComplete="off"
               spellCheck={false}
               data-testid="input-api-key"
-              placeholder="sk-ant-…"
+              placeholder={harness === "codex" ? "sk-…" : "sk-ant-…"}
               value={apiKey}
               onChange={(e) => setApiKey(e.target.value)}
               onKeyDown={(e) => {

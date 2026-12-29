@@ -50,7 +50,7 @@ pub async fn put_value(
     // itself. One pasted in here — a laptop's own store, say — has another
     // live holder that will spend the same single-use refresh token, and the
     // loser of that race is wiped.
-    if key == wheel_core::CLAUDE_OAUTH_SESSION {
+    if key == wheel_board::CLAUDE_OAUTH_SESSION {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "not_writable",
@@ -60,9 +60,14 @@ pub async fn put_value(
             ),
         ));
     }
-    // Under any key name: an agent can export whatever it can read.
+    // Under any key name: an agent can export whatever it can read. A vault
+    // has no harness of its own -- any agent that later wires to it might be
+    // Claude or codex -- but the `sk-ant-oat` prefix is unambiguous regardless
+    // of who eventually reads the key, so `Harness::Claude` here is a
+    // deliberate constant for the shape check, not a claim about the reader.
     if s.cfg.harness_auth == crate::config::HarnessAuthPolicy::ApiKeyOnly
-        && body.value.contains("sk-ant-oat")
+        && crate::auth::classify_token(&body.value, wheel_board::Harness::Claude)
+            == wheel_board::CredentialKind::OauthToken
     {
         return Err(ApiError::policy_denied("an OAuth token"));
     }
@@ -72,8 +77,8 @@ pub async fn put_value(
         store_in_vault(&s, &conn, id, &key, &body.value)?
     };
 
-    s.events.publish(wheel_core::Event::BoardChanged {
-        at: wheel_core::Timestamp::now(),
+    s.events.publish(wheel_board::Event::BoardChanged {
+        at: wheel_board::Timestamp::now(),
     });
     let mut out = serde_json::json!({ "key": key, "stored": true });
     if let Some(w) = warning {
@@ -113,7 +118,7 @@ pub(crate) fn store_in_vault_until(
     vault: Uuid,
     key: &str,
     value: &str,
-    expires_at: Option<wheel_core::Timestamp>,
+    expires_at: Option<wheel_board::Timestamp>,
 ) -> ApiResult<Option<String>> {
     let vk = s.supervisor.require_vault_key().map_err(ApiError::config)?;
 
@@ -121,7 +126,7 @@ pub(crate) fn store_in_vault_until(
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::not_found(vault.to_string()))?;
     let mut cfg = match node.config.clone() {
-        wheel_core::NodeConfig::Vault(v) => v,
+        wheel_board::NodeConfig::Vault(v) => v,
         _ => return Err(ApiError::invalid("not a vault node")),
     };
 
@@ -135,7 +140,7 @@ pub(crate) fn store_in_vault_until(
     // Two keys in ONE vault that reach a child as the same variable (a
     // refreshable login and a bare token). The session's own save removes the
     // bare token itself, so only the other direction is refused here.
-    if !known && key != wheel_core::CLAUDE_OAUTH_SESSION {
+    if !known && key != wheel_board::CLAUDE_OAUTH_SESSION {
         let twin = crate::vault::list_keys(conn, vault)
             .map_err(|e| ApiError::internal(e.to_string()))?
             .into_iter()
@@ -157,7 +162,7 @@ pub(crate) fn store_in_vault_until(
         for agent in crate::vault::agents_reading(conn, vault)
             .map_err(|e| ApiError::internal(e.to_string()))?
         {
-            let what = if wheel_core::is_credential_key(key) {
+            let what = if wheel_board::is_credential_key(key) {
                 "credential"
             } else {
                 "vault key"
@@ -205,7 +210,7 @@ pub(crate) fn store_in_vault_until(
         cfg.keys.push(key.to_string());
         cfg.keys.sort();
         let mut updated = node.clone();
-        updated.config = wheel_core::NodeConfig::Vault(cfg);
+        updated.config = wheel_board::NodeConfig::Vault(cfg);
         board::update(conn, &updated).map_err(ApiError::from)?;
     }
     Ok(warning)
@@ -220,8 +225,8 @@ pub async fn delete_value(
         let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
         remove_from_vault(&conn, id, &key)?;
     }
-    s.events.publish(wheel_core::Event::BoardChanged {
-        at: wheel_core::Timestamp::now(),
+    s.events.publish(wheel_board::Event::BoardChanged {
+        at: wheel_board::Timestamp::now(),
     });
     Ok(StatusCode::NO_CONTENT)
 }
@@ -237,13 +242,13 @@ pub(crate) fn remove_from_vault(
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::not_found(vault.to_string()))?;
     let mut cfg = match node.config.clone() {
-        wheel_core::NodeConfig::Vault(v) => v,
+        wheel_board::NodeConfig::Vault(v) => v,
         _ => return Err(ApiError::invalid("not a vault node")),
     };
     crate::vault::delete(conn, vault, key).map_err(|e| ApiError::internal(e.to_string()))?;
     cfg.keys.retain(|k| k != key);
     let mut updated = node.clone();
-    updated.config = wheel_core::NodeConfig::Vault(cfg);
+    updated.config = wheel_board::NodeConfig::Vault(cfg);
     board::update(conn, &updated).map_err(ApiError::from)?;
     Ok(())
 }
@@ -257,7 +262,7 @@ pub async fn list_keys(
     let node = board::get(&conn, id)
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::not_found(id.to_string()))?;
-    if !matches!(node.config, wheel_core::NodeConfig::Vault(_)) {
+    if !matches!(node.config, wheel_board::NodeConfig::Vault(_)) {
         return Err(ApiError::invalid("not a vault node"));
     }
     let keys = crate::vault::list_keys(&conn, id).map_err(|e| ApiError::internal(e.to_string()))?;
@@ -273,7 +278,7 @@ pub async fn list_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wheel_core::{AgentConfig, Node, NodeConfig, Position, VaultConfig, WireType};
+    use wheel_board::{AgentConfig, Node, NodeConfig, Position, VaultConfig, WireType};
 
     fn mk(conn: &rusqlite::Connection, name: &str, config: NodeConfig) -> Uuid {
         let n = Node::new(
@@ -422,7 +427,7 @@ mod tests {
         };
         let err = put_value(
             State(state),
-            Path((v, wheel_core::CLAUDE_OAUTH_SESSION.to_string())),
+            Path((v, wheel_board::CLAUDE_OAUTH_SESSION.to_string())),
             Json(PutValue {
                 value: r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-x"}}"#.into(),
             }),
@@ -492,7 +497,7 @@ mod tests {
                 &conn,
                 state.supervisor.vault_key().unwrap(),
                 v,
-                wheel_core::CLAUDE_OAUTH_SESSION,
+                wheel_board::CLAUDE_OAUTH_SESSION,
                 r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-x"}}"#,
             )
             .unwrap();
@@ -509,5 +514,218 @@ mod tests {
         .expect_err("two values for one variable must be refused, not resolved");
         assert_eq!(err.0, StatusCode::CONFLICT);
         assert_eq!(err.1, "ambiguous_credential");
+    }
+}
+
+/// The vault routes through the ROUTER.
+///
+/// The vault is where secrets live, so its refusals matter more than most:
+/// an empty value, a key the shell cannot express, and the OAuth session that
+/// only a sign-in may write are all boundaries, and each is enforced by a
+/// line of code that a test has to reach.
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+    use wheel_board::{Node, NodeConfig, Position, VaultConfig};
+
+    /// A vault node on the board.
+    fn vault(state: &AppState, name: &str) -> Uuid {
+        let node = Node::new(
+            Uuid::new_v4(),
+            name.parse().unwrap(),
+            Position::default(),
+            NodeConfig::Vault(VaultConfig { keys: vec![] }),
+        );
+        let id = node.id;
+        let conn = state.db.lock().unwrap();
+        board::create(&conn, &node).unwrap();
+        id
+    }
+
+    /// Call the router with the engine secret and read the answer.
+    async fn call(
+        state: &AppState,
+        method: &str,
+        uri: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(
+                "authorization",
+                format!("Bearer {}", state.cfg.engine_secret),
+            )
+            .header("content-type", "application/json")
+            .body(match body {
+                Some(v) => Body::from(v.to_string()),
+                None => Body::empty(),
+            })
+            .unwrap();
+        let response = super::super::router(state.clone())
+            .oneshot(request)
+            .await
+            .expect("the router answers");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("body");
+        let json = if bytes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+        };
+        (status, json)
+    }
+
+    /// A value written to a vault can be listed back by name — and the VALUE
+    /// is never in the list. Names only, always.
+    #[tokio::test]
+    async fn a_written_value_is_listed_by_name_and_never_by_value() {
+        let state = super::super::test_state();
+        let id = vault(&state, "keys");
+        let (status, json) = call(
+            &state,
+            "PUT",
+            &format!("/v1/vault/{id}/ANTHROPIC_API_KEY"),
+            Some(serde_json::json!({ "value": "sk-ant-secret" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+
+        let (status, json) = call(&state, "GET", &format!("/v1/vault/{id}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(
+            json["keys"],
+            serde_json::json!(["ANTHROPIC_API_KEY"]),
+            "{json}"
+        );
+        assert!(
+            !json.to_string().contains("sk-ant-secret"),
+            "the value must never be in the key list: {json}"
+        );
+    }
+
+    /// An empty value is refused: it reads as "configured" everywhere and
+    /// authenticates nothing.
+    #[tokio::test]
+    async fn an_empty_value_is_refused() {
+        let state = super::super::test_state();
+        let id = vault(&state, "keys");
+        let (status, json) = call(
+            &state,
+            "PUT",
+            &format!("/v1/vault/{id}/ANTHROPIC_API_KEY"),
+            Some(serde_json::json!({ "value": "" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert!(
+            json["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("empty value"),
+            "{json}"
+        );
+    }
+
+    /// A key the shell cannot express is refused: it would be silently
+    /// undeliverable at spawn.
+    #[tokio::test]
+    async fn a_key_the_shell_cannot_express_is_refused() {
+        let state = super::super::test_state();
+        let id = vault(&state, "keys");
+        let (status, json) = call(
+            &state,
+            "PUT",
+            &format!("/v1/vault/{id}/BAD%20KEY"),
+            Some(serde_json::json!({ "value": "secret" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert!(
+            json["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("only letters"),
+            "{json}"
+        );
+    }
+
+    /// The OAuth session is stored only by a sign-in the engine ran. Writing
+    /// it directly would put a single-use refresh token somewhere with
+    /// another live holder.
+    #[tokio::test]
+    async fn the_oauth_session_cannot_be_written_directly() {
+        let state = super::super::test_state();
+        let id = vault(&state, "keys");
+        let (status, json) = call(
+            &state,
+            "PUT",
+            &format!("/v1/vault/{id}/{}", wheel_board::CLAUDE_OAUTH_SESSION),
+            Some(serde_json::json!({ "value": "session-token" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+        assert_eq!(json["error"]["code"], "not_writable", "{json}");
+    }
+
+    /// Deleting a value removes it from the key list too, so the two cannot
+    /// disagree about what the vault holds.
+    #[tokio::test]
+    async fn deleting_a_value_removes_its_name_from_the_list() {
+        let state = super::super::test_state();
+        let id = vault(&state, "keys");
+        call(
+            &state,
+            "PUT",
+            &format!("/v1/vault/{id}/ANTHROPIC_API_KEY"),
+            Some(serde_json::json!({ "value": "sk-ant-secret" })),
+        )
+        .await;
+        let (status, _json) = call(
+            &state,
+            "DELETE",
+            &format!("/v1/vault/{id}/ANTHROPIC_API_KEY"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (status, json) = call(&state, "GET", &format!("/v1/vault/{id}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["keys"], serde_json::json!([]), "{json}");
+    }
+
+    /// A node that is not a vault is refused, and the refusal says what it
+    /// actually is.
+    #[tokio::test]
+    async fn the_key_list_refuses_a_node_that_is_not_a_vault() {
+        let state = super::super::test_state();
+        let node = Node::new(
+            Uuid::new_v4(),
+            "notes".parse().unwrap(),
+            Position::default(),
+            NodeConfig::Ctx(wheel_board::CtxConfig {
+                markdown: "# hi".into(),
+            }),
+        );
+        let id = node.id;
+        {
+            let conn = state.db.lock().unwrap();
+            board::create(&conn, &node).unwrap();
+        }
+        let (status, json) = call(&state, "GET", &format!("/v1/vault/{id}"), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+        assert!(
+            json["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not a vault node"),
+            "{json}"
+        );
     }
 }

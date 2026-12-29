@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use uuid::Uuid;
-use wheel_core::{
+use wheel_board::{
     validate_config_with, validate_name, validate_table_name, wire_allowed, Harness, NodeConfig,
     NodeType, Position, WireType,
 };
@@ -205,7 +205,7 @@ pub enum Refusal {
     },
     /// A node's name fails the §3 name contract.
     InvalidName { name: String, reason: String },
-    /// A node's config fails `wheel_core::validate_config_with`.
+    /// A node's config fails `wheel_board::validate_config_with`.
     InvalidConfig { name: String, reason: String },
     /// The harness this build cannot run. The engine refuses a `codex` node at creation, so
     /// without this the board passed the preview and then died halfway through applying.
@@ -472,6 +472,16 @@ pub fn validate(
     existing: &ExistingBoard,
     policy: ApplyPolicy,
 ) -> Result<Plan, Vec<Refusal>> {
+    validate_with_harnesses(board, existing, policy, &[Harness::Claude])
+}
+
+/// Validate against the capabilities advertised by the target engine.
+pub fn validate_with_harnesses(
+    board: &EmittedBoard,
+    existing: &ExistingBoard,
+    policy: ApplyPolicy,
+    harnesses: &[Harness],
+) -> Result<Plan, Vec<Refusal>> {
     let mut refusals = Vec::new();
 
     // Size first, and returned alone: every later check is per-node or per-wire, so an oversized
@@ -526,7 +536,7 @@ pub fn validate(
         // The engine refuses a codex node outright (`reject_unsupported_harness`), so a board
         // carrying one is refused here rather than allowed to fail halfway through applying.
         if let NodeConfig::Agent(agent) = &node.config {
-            if agent.harness != Harness::Claude {
+            if !harnesses.contains(&agent.harness) {
                 refusals.push(Refusal::UnsupportedHarness {
                     name: node.name.clone(),
                     harness: agent.harness.as_str().to_string(),
@@ -1793,9 +1803,14 @@ mod tests {
                     let mine =
                         validate(&b, &ExistingBoard::default(), ApplyPolicy::default()).is_ok();
                     // The engine's own gate. Distinct ids, so SelfWire is never the reason.
-                    let engine =
-                        wheel_core::check_wire(Uuid::new_v4(), from, Uuid::new_v4(), to, wire_type)
-                            .is_ok();
+                    let engine = wheel_board::check_wire(
+                        Uuid::new_v4(),
+                        from,
+                        Uuid::new_v4(),
+                        to,
+                        wire_type,
+                    )
+                    .is_ok();
 
                     assert_eq!(
                         mine,

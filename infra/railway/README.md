@@ -20,8 +20,8 @@ what runs in production is always a commit that exists in git history and passed
 Each service only rebuilds when a path it actually depends on changes (Railway "watch paths"), so an
 API-only change does not rebuild the host and vice versa:
 
-* `wheel-api` — `crates/wheel-api/**`, `crates/wheel-core/**`, `Cargo.toml`, `Cargo.lock`, `docker/Dockerfile.api`
-* `wheel-host` — `crates/wheel-host/**`, `crates/wheel-engine/**`, `crates/wheel-cli/**`, `crates/wheel-core/**`, `Cargo.toml`, `Cargo.lock`, `docker/Dockerfile.host`, `docker/entrypoint.sh`
+* `wheel-api` — `crates/wheel-api/**`, `crates/wheel-board/**`, `crates/wheel-core/**`, `Cargo.toml`, `Cargo.lock`, `docker/Dockerfile.api`
+* `wheel-host` — `crates/wheel-engine/**`, `crates/wheel-kernel/**`, `crates/wheel-std-extensions/**`, `crates/wheel-cli/**`, `crates/wheel-board/**`, `crates/wheel-core/**`, `Cargo.toml`, `Cargo.lock`, `docker/Dockerfile.host`, `docker/entrypoint.sh`
 
 Confirm what actually shipped — the answer includes the commit, so a stale deploy is visible rather
 than assumed:

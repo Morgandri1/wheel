@@ -10,32 +10,36 @@
 //! around [`serve`], so there is exactly one implementation of what an engine
 //! does and no second copy to drift.
 
-// The supervisor lands next and is the caller for several storage helpers, so
-// they read as dead to the compiler meanwhile. They are unit-tested today.
-#![allow(dead_code)]
-
 use std::sync::{Arc, Mutex};
 
+/// The engine's implementations of Wheel's primitives, wearing the
+/// `wheel-core` traits. The engine runs on extensions: this is where its
+/// existing machinery (vault, tables, script runner, message delivery) is
+/// exposed through a trait object rather than reached for as a concrete type.
+pub mod adapters;
 pub mod api;
-pub mod auth;
-pub mod builder;
-pub mod caps;
-pub mod config;
-pub mod db;
-pub mod events;
-pub mod harness;
-pub mod mcp;
-pub mod oauth;
-pub mod peercred;
-pub mod supervisor;
-pub mod tools;
-pub mod update;
-pub mod vault;
+/// The sandbox supervisor: `wheel-host` (ARCHITECTURE §4b), absorbed into this
+/// crate so a host and an engine are one library. It has no public domain — the
+/// API reaches it over private networking with a bearer secret, and nothing
+/// else may — and its own binary (`src/host_main.rs`) is a thin wrapper around
+/// [`host::serve`], the same way `src/main.rs` wraps [`serve`].
+pub mod host;
+
+// The kernel's modules are re-exported so an existing caller that named
+// `wheel_engine::db` or `wheel_engine::config` keeps working, and so the
+// engine's own code can reach them as `crate::…`. The implementation lives in
+// `wheel-kernel`; this is a facade, not a second copy.
+pub use wheel_kernel::{
+    auth, caps, config, db, events, mcp, oauth, peercred, principal, spawn, tools, update, vault,
+};
+// The supervisor, the harnesses and the Workflow Builder are extensions the
+// engine runs on, not built-in parts of it. Re-exported for the same reason.
+pub use wheel_std_extensions::{builder, harness, supervisor};
 
 use anyhow::Context;
 pub use api::build_id;
 pub use config::Config;
-use wheel_core::ListenAddr;
+use wheel_board::ListenAddr;
 
 /// How long the HTTP server drains open requests after the shutdown signal. An event stream or a
 /// half-sent request would otherwise hold it open forever, and every agent with it.
@@ -94,12 +98,12 @@ pub async fn serve_until_with(
         );
     }
 
-    let isolation = wheel_core::UidIsolation::from_env();
+    let isolation = wheel_board::UidIsolation::from_env();
     if isolation.is_shared() {
         tracing::warn!(
             isolation = isolation.as_str(),
             "{}",
-            wheel_core::SHARED_UID_WARNING
+            wheel_board::SHARED_UID_WARNING
         );
     }
 
@@ -127,12 +131,25 @@ pub async fn serve_until_with(
     let cfg = Arc::new(cfg);
     let db = Arc::new(Mutex::new(conn));
     let events = Arc::new(events::Bus::new());
-    let state = api::AppState {
-        supervisor: Arc::new(supervisor::Supervisor::new(
-            cfg.clone(),
-            db.clone(),
-            events.clone(),
+    let supervisor = Arc::new(supervisor::Supervisor::new(
+        cfg.clone(),
+        db.clone(),
+        events.clone(),
+    ));
+    // The engine's primitives, built once. The vault key is the supervisor's
+    // own (it already parsed and reported a bad one at construction), so the
+    // secret store cannot disagree with the supervisor about whether this
+    // deployment can read secrets at all.
+    let components = Arc::new(adapters::EngineComponents::new(
+        db.clone(),
+        &cfg,
+        supervisor.vault_key().cloned(),
+        Arc::new(adapters::AddressOnlyListener::new(
+            wheel_core::Address::new("engine", cfg.listen.client_url()),
         )),
+    ));
+    let state = api::AppState {
+        supervisor,
         cfg,
         db,
         events,
@@ -140,13 +157,13 @@ pub async fn serve_until_with(
         ingress_rate: Arc::new(api::ingress::RateLimiter::default()),
         builder: Arc::new(builder::Builder::default()),
         update: update.clone(),
+        components,
     };
     // The updater holds only a weak handle; this binding is what keeps it
     // alive, so an engine that has stopped cannot be drained or messaged.
-    let control: Arc<dyn update::EngineControl> = Arc::new(update::SupervisorControl::new(
-        state.supervisor.clone(),
-        state.db.clone(),
-    ));
+    let control: Arc<dyn update::EngineControl> = Arc::new(
+        wheel_std_extensions::SupervisorControl::new(state.supervisor.clone(), state.db.clone()),
+    );
     if let Some(hook) = &update {
         hook.attach(state.cfg.project_id, Arc::downgrade(&control));
     }

@@ -8,7 +8,15 @@ deployment, and every environment variable that shapes how `wheeld` runs.
 Needs: Rust stable 1.88+ ([rustup.rs](https://rustup.rs) — not your distro's packaged `rustc`, it's usually too
 old), a C compiler (`build-essential` on Debian/Ubuntu, Xcode Command Line Tools on macOS), and `git` (also used
 at runtime, for agent workspaces backed by a repo). Building doesn't need Node — but running an agent does:
-`npm install -g @anthropic-ai/claude-code @openai/codex`, or use Docker, which bundles both.
+install the CLIs and the pinned ACP adapters, or use Docker, which bundles them:
+
+```bash
+npm install -g @anthropic-ai/claude-code @openai/codex \
+  @agentclientprotocol/codex-acp@2.18.0 @agentclientprotocol/claude-agent-acp@0.120.1
+```
+
+The full build drives both harnesses over ACP. A smaller embedding can disable default features
+and enable `supervisor,harness-claude` for direct Claude execution without the ACP SDK.
 
 ```bash
 cargo build --release -p wheeld
@@ -261,6 +269,19 @@ wh /v1/projects/$P/engine/v1/agents/$(id worker)/auth/complete -d "$(jq -n --arg
   '{code: $c, session: $s, save_to_vault: "keys", allow_shared_expiry: true}')"
 ```
 
+For **Codex with a ChatGPT plan**, sign in with `codex login` locally, select a Codex agent
+on the board, and paste the contents of `~/.codex/auth.json` into **Codex account**. The engine
+stores the OAuth fields in that node's private `CODEX_HOME/auth.json` with mode `0600`; the
+Codex adapter refreshes its own login. Engine restarts retain the file when the data directory is
+persistent. The import accepts credentials only, not `config.toml` or provider-routing settings.
+The equivalent engine request is `POST /v1/agents/:id/auth/complete` with
+`{"codex_auth": <auth.json object>}`. Codex OAuth is per node; vault sharing and browser device-code
+login are not implemented. `api-key-only` projects refuse this import.
+
+Claude continues to accept `setup_token` or its existing browser sign-in. Both harnesses use
+per-node credential directories. Persistent storage does not prevent a provider from expiring or
+revoking a login; an authentication failure leaves queued work waiting for a replacement credential.
+
 Four traps in that flow, each one a refusal you'd otherwise have to reverse-engineer:
 - The child spawned by `auth/begin` **stays alive between the two calls** — that's the whole reason
   this is two calls instead of one, since the CLI itself is what verifies the pasted code — and the
@@ -271,7 +292,7 @@ Four traps in that flow, each one a refusal you'd otherwise have to reverse-engi
   agent already reads that vault** — `reviewer` does here, so this would 409 (`shared_expiry`)
   without it: every reader stops the moment a shared session lapses, and a warning buried in a
   response body is the wrong place to learn that. `claude setup-token` (run locally, where the CLI
-  is installed) produces a credential that never expires — paste it as
+  is installed) produces a long-lived credential — paste it as
   `{"setup_token": "<token>", "save_to_vault": "keys"}` and the flag is not needed at all.
 - **Never pass `vault_key`.** The engine derives the right variable name from the credential itself
   (`CLAUDE_CODE_OAUTH_TOKEN` for a login, `ANTHROPIC_API_KEY` for a provider key) and refuses a

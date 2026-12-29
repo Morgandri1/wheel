@@ -20,7 +20,9 @@ COPY crates/wheel-api/Cargo.toml crates/wheel-api/
 COPY crates/wheel-cli/Cargo.toml crates/wheel-cli/
 COPY crates/wheel-core/Cargo.toml crates/wheel-core/
 COPY crates/wheel-engine/Cargo.toml crates/wheel-engine/
-COPY crates/wheel-host/Cargo.toml crates/wheel-host/
+COPY crates/wheel-kernel/Cargo.toml crates/wheel-kernel/
+COPY crates/wheel-std-extensions/Cargo.toml crates/wheel-std-extensions/
+COPY crates/wheel-board/Cargo.toml crates/wheel-board/
 COPY crates/wheel-sqlite/Cargo.toml crates/wheel-sqlite/
 COPY crates/wheeld/Cargo.toml crates/wheeld/
 RUN set -eu; \
@@ -28,6 +30,7 @@ RUN set -eu; \
         mkdir -p "$d/src/bin"; \
         : > "$d/src/lib.rs"; \
         echo 'fn main() {}' > "$d/src/main.rs"; \
+        echo 'fn main() {}' > "$d/src/host_main.rs"; \
         echo 'fn main() {}' > "$d/src/bin/export_schema.rs"; \
     done; \
     cargo build --release --locked -p wheel-api --no-default-features --features postgres; \
