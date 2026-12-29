@@ -55,7 +55,7 @@ by wrapping their current string and an `isolation()` that tells the truth. sdk-
 | `process` + **hardening layer** (this plan, H1–H4) | Railway prod | new | + Landlock + seccomp + per-project cgroup (if writable) |
 | `docker` | self-hosted (VPS compose) | exists; arm in #141/#149/#163/#165 | container + proxy-gated daemon |
 | `docker` + `runtime: runsc` or `kata` | self-hosted, where the daemon has the runtime registered | #141 M5 (measure first). **A runtime option on the docker driver, not a new driver.** Note: runsc blocks host unix sockets unless `--host-uds` is set, which the unix engine channel needs | + user-space kernel (gVisor) / guest kernel (Kata) |
-| `firecracker` (opt-in, §6) | any host **with /dev/kvm**; Morgan's local box first | planned, V0–V4. Biggest costs: guest egress (tap + NAT + tenant firewall) and a kernel/rootfs build pipeline from `Dockerfile.host` | a separate guest kernel |
+| `firecracker` (opt-in, §6) | any host **with /dev/kvm**; Morgan's local box first | planned, FC0–FC4. Biggest costs: guest egress (tap + NAT + tenant firewall) and a kernel/rootfs build pipeline from `Dockerfile.host` | a separate guest kernel |
 | `external`, `embedded` | dev; wheeld | exist | none / uid |
 
 **The production critical path is the hardening layer.** It is the only stronger isolation Railway allows, and it is cheap.
@@ -303,13 +303,13 @@ virtualisation enabled). **Unverified; the M-series path gets checked when the d
 
 ### 6.5 Milestones (each its own PR; adversary reviews each)
 
-- **V0:** §2 Changes 1–4 + the conformance suite (shared with the process work).
-- **V1:** guest image pipeline + vsock forwarder + secrets receiver (guest side).
-- **V2:** driver lifecycle + jailer + the boot refusals + the fake-VMM tests.
-- **V3:** tap/NAT/nftables egress.
-- **V4:** real-VM test suite + the §6.4 docs, verified on a KVM box.
+- **FC0:** §2 Changes 1–4 + the conformance suite (shared with the process work).
+- **FC1:** guest image pipeline + vsock forwarder + secrets receiver (guest side).
+- **FC2:** driver lifecycle + jailer + the boot refusals + the fake-VMM tests.
+- **FC3:** tap/NAT/nftables egress.
+- **FC4:** real-VM test suite + the §6.4 docs, verified on a KVM box.
 
-Morgan's local test is the acceptance gate for V4.
+Morgan's local test is the acceptance gate for FC4.
 
 ## 7. Order and ownership
 
@@ -324,8 +324,8 @@ PM rulings, 2026-12-29: the scope is vault isolation (V1–V6); V1 ships first i
    CLOEXEC, HardRequirement, and Change 2 (`isolation()`, truthful, R7). sdk-runtime implements; adversary reviews each PR.
 4. **E1** (engine secrets on a pipe fd, not env): defence in depth behind V1. sdk-runtime, after V3.
 5. **Script gate:** PM/adversary decide whether "vault isolation proven" replaces F007 as the condition.
-6. **Firecracker driver V0–V4** (§6.5), after V1–V6. V0 = seam Changes 1, 3 and 4 + the conformance suite (sdk-runtime; sdk-core reviews
+6. **Firecracker driver FC0–FC4** (§6.5), after V1–V6. FC0 = seam Changes 1, 3 and 4 + the conformance suite (sdk-runtime; sdk-core reviews
    types; api told about the proxy edit). sdk-core owns the guest-side forwarder and receiver if split into a crate; api owns
-   tap/nftables with sdk-runtime. Morgan's local run gates V4.
+   tap/nftables with sdk-runtime. Morgan's local run gates FC4.
 7. **Later hardening, outside vault scope:** H2, H3, then H4 once the root-only cgroupfs probe answers (060).
 8. #141/#163/#165: on hold for Morgan; once he decides, port #163/#165 by hand (§4).
