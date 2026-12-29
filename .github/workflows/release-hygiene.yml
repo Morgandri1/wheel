@@ -1,0 +1,45 @@
+# Release hygiene (docs/plans/releases-and-flags.md §1). Separate from ci.yml on purpose: the
+# CHANGELOG check must re-run when a label is added or removed, and re-running all of CI for a
+# label would be waste. Neither job is a required check on main.
+name: release hygiene
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  changelog:
+    name: changelog line (REL-changelog-line)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: A crates/ or web/ change adds a CHANGELOG line, or is labelled no-changelog
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: python3 qa/contract/changelog_lint.py --base "origin/$BASE_REF" --event "$GITHUB_EVENT_PATH"
+
+  tag-version:
+    name: tag matches the workspace version (REL-version-consistency)
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - name: The pushed tag names the workspace version of its commit
+        env:
+          TAG: ${{ github.ref_name }}
+        run: python3 qa/contract/version_consistency.py --tag "$TAG"

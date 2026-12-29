@@ -232,6 +232,12 @@ step "qa:ci-lint"      "$PY" qa/contract/ci_workflow_lint.py
 # its OWN workflow files, so this has to run on the PR's tree, which `make check` does.
 step "qa:secrets-guard-selftest" "$PY" qa/contract/workflow_secrets_guard.py --selftest
 step "qa:secrets-guard" "$PY" qa/contract/workflow_secrets_guard.py
+# One workspace version, inherited by every crate, matching Cargo.lock and every vX.Y.Z tag
+# (docs/plans/releases-and-flags.md §1.1). The CHANGELOG lint needs a PR's base and labels, so
+# it runs in .github/workflows/release-hygiene.yml; here only its selftest.
+step "qa:version-selftest"    "$PY" qa/contract/version_consistency.py --selftest
+step "qa:version-consistency" "$PY" qa/contract/version_consistency.py
+step "qa:changelog-selftest"  "$PY" qa/contract/changelog_lint.py --selftest
 
 # Every data-testid the E2E suite selects must exist in web/src. Playwright can
 # only report this by launching a browser and failing 30s in; the same drift is

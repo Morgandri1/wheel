@@ -20,6 +20,7 @@ path, exploit or affected configuration. The release PR adds the detail when it 
 - One workspace version (`[workspace.package] version`) shared by every crate, and this changelog.
 - A runtime flag registry in wheel-core (`wheel_core::flags`): typed flags, `WHEEL_FLAGS` parsing, the layered
   resolver and the exported `docs/schema/flags.json`. The registry is empty; nothing is gated yet.
+- CI checks that every crate and tag carries the workspace version, and that a PR changing `crates/` or `web/` adds a line here (or is labelled `no-changelog`).
 
 ## [0.1.0]
 
