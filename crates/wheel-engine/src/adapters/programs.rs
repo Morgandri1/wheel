@@ -122,7 +122,6 @@ pub fn program_for_language(language: &str) -> Option<Arc<dyn Program>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wheel_core::program::ProgramInput;
 
     fn root() -> PathBuf {
         let d = std::env::temp_dir().join(format!("wheel-script-{}", uuid::Uuid::new_v4()));
