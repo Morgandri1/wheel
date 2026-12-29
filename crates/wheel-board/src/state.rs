@@ -121,6 +121,27 @@ pub struct AgentState {
     /// because the primary credential's window is closed until then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_until: Option<Timestamp>,
+    /// Vault keys the last spawn left out of the environment.
+    #[serde(default)]
+    pub skipped_env: Vec<SkippedEnv>,
+}
+
+/// One vault key a child was not given. Names only, never the value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SkippedEnv {
+    /// The vault node's name.
+    pub vault: String,
+    pub key: String,
+    pub reason: SkipReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    /// The variable's name is one a vault may not set.
+    Reserved,
+    /// The wire selects a key the vault does not hold.
+    Missing,
 }
 
 /// A usage window as the harness reported it (`rate_limit_event`).

@@ -75,8 +75,8 @@ pub use preamble::{compose_system_prompt, orchestration_block, PreambleInput, Wi
 pub use spawn::{ListenAddr, ListenAddrError};
 pub use state::{
     is_credential_key, AgentState, AgentStatus, AuthBegin, AuthMode, AuthStatus, BudgetStatus,
-    CredentialKind, NodeState, NodeWithState, QuotaWindow, Spend, CLAUDE_OAUTH_SESSION,
-    CREDENTIAL_KEYS,
+    CredentialKind, NodeState, NodeWithState, QuotaWindow, SkipReason, SkippedEnv, Spend,
+    CLAUDE_OAUTH_SESSION, CREDENTIAL_KEYS,
 };
 pub use tool::{
     embedded_ipv4, host_is_denied, ip_is_denied, Fill, FillMode, ParamLocation, ToolConfig,

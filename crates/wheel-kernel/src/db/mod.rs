@@ -95,6 +95,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     add_column(conn, "agent_state", "resume_at TEXT")?;
     add_column(conn, "agent_state", "quota TEXT")?;
     add_column(conn, "agent_state", "fallback_until TEXT")?;
+    add_column(conn, "agent_state", "skipped_env TEXT")?;
     add_column(
         conn,
         "messages",
