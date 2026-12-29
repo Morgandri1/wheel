@@ -13,7 +13,7 @@
 
 use super::{EngineSecrets, Orchestrator};
 use crate::crypto::Secret;
-use crate::models::ProjectStatus;
+use crate::models::{Capabilities, ProjectStatus};
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -119,11 +119,7 @@ impl Orchestrator for HostClient {
         self.with_retry(3, || async {
             let r = self
                 .req(reqwest::Method::PUT, self.url(project_id, ""))
-                .json(&json!({
-                    "engine_secret": secrets.engine_secret.expose(),
-                    "vault_key": secrets.vault_key.expose(),
-                    "capabilities": { "http": false },
-                }))
+                .json(&project_record(secrets, &Capabilities::default(), None))
                 .send()
                 .await
                 .context("host: provision request failed")?;
@@ -228,20 +224,17 @@ impl Orchestrator for HostClient {
         &self,
         project_id: &Uuid,
         secrets: &EngineSecrets,
+        capabilities: &Capabilities,
         flags: &BTreeMap<String, bool>,
     ) -> Result<()> {
-        // The same create-or-update body `provision` sends, plus `flags`. `provision` itself never
-        // carries `flags`, so creating a project does not depend on the host understanding them.
+        // The same create-or-update record `provision` sends, plus `flags`. `provision` itself
+        // never carries `flags`, so creating a project does not depend on the host understanding
+        // them.
         self.with_retry(2, || async {
             let r = self
                 .req(reqwest::Method::PUT, self.url(project_id, ""))
                 .timeout(Duration::from_secs(10))
-                .json(&json!({
-                    "engine_secret": secrets.engine_secret.expose(),
-                    "vault_key": secrets.vault_key.expose(),
-                    "capabilities": { "http": false },
-                    "flags": flags,
-                }))
+                .json(&project_record(secrets, capabilities, Some(flags)))
                 .send()
                 .await
                 .context("host: project flags push failed")?;
@@ -300,4 +293,22 @@ async fn ensure_ok(r: reqwest::Response) -> Result<()> {
         );
     }
     bail!("host returned {status}: {snippet}");
+}
+
+/// The project record `PUT /host/v1/projects/:id` carries. One builder for every caller, so a
+/// flag push can never send different capabilities from the ones the project has.
+fn project_record(
+    secrets: &EngineSecrets,
+    capabilities: &Capabilities,
+    flags: Option<&BTreeMap<String, bool>>,
+) -> serde_json::Value {
+    let mut record = json!({
+        "engine_secret": secrets.engine_secret.expose(),
+        "vault_key": secrets.vault_key.expose(),
+        "capabilities": capabilities,
+    });
+    if let Some(flags) = flags {
+        record["flags"] = json!(flags);
+    }
+    record
 }

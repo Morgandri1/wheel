@@ -271,6 +271,14 @@ async fn replica(
     operator: Option<&str>,
     ttl: Duration,
 ) -> (Router, AppState) {
+    replica_with(cfg(url, host, operator), ttl).await
+}
+
+async fn replica_with(config: Config, ttl: Duration) -> (Router, AppState) {
+    let url = config.database_url.clone();
+    let host = config.host_url.clone();
+    let url = url.as_str();
+    let host = host.as_str();
     let http = reqwest::Client::new();
     let state = AppState::with_flags(
         Inner {
@@ -278,7 +286,7 @@ async fn replica(
                 "https://clerk.test/jwks".into(),
                 http.clone(),
             ),
-            cfg: cfg(url, host, operator),
+            cfg: config,
             db: Db::connect(url).await.expect("connect and migrate"),
             http: http.clone(),
             orch: Arc::new(HostClient::new(
@@ -1389,16 +1397,75 @@ fn only_bootstrap_owner_writes_the_token_only_sentinel() {
         ["wheel-api/src/auth/local.rs"],
         "the literal"
     );
+    // Every use of the identifier outside tests: the definition, the one insert, and two SELECT
+    // binds. An UPDATE, or a second insert, bound to the constant would be a fifth use.
+    let code_uses = |src: &str| -> Vec<(usize, String)> {
+        let src = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        src.lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains("TOKEN_ONLY") && !l.trim_start().starts_with("//"))
+            .map(|(i, l)| (i, l.trim().to_string()))
+            .collect()
+    };
+    for (path, src) in &files {
+        if !path.ends_with("auth/local.rs") {
+            assert!(code_uses(src).is_empty(), "{path} uses TOKEN_ONLY");
+        }
+    }
     let local = &files
         .iter()
         .find(|(p, _)| p.ends_with("auth/local.rs"))
         .unwrap()
         .1;
-    let writes: Vec<&str> = local
-        .lines()
-        .filter(|l| l.contains("insert_user(") && l.contains("TOKEN_ONLY"))
+    let uses = code_uses(local);
+    let lines: Vec<&str> = local.lines().collect();
+    let statement_before = |i: usize| -> String {
+        lines[..i]
+            .iter()
+            .rev()
+            .find_map(|l| {
+                let t = l.trim_start().trim_start_matches('"');
+                ["SELECT", "INSERT", "UPDATE", "DELETE"]
+                    .into_iter()
+                    .find(|k| t.starts_with(k))
+            })
+            .unwrap_or("none")
+            .to_string()
+    };
+    let kinds: Vec<String> = uses
+        .iter()
+        .map(|(i, l)| {
+            if l.starts_with("pub const TOKEN_ONLY") {
+                "definition".into()
+            } else if l.starts_with("insert_user(") {
+                "insert".into()
+            } else {
+                statement_before(*i)
+            }
+        })
         .collect();
-    assert_eq!(writes.len(), 1, "one insert of the sentinel: {writes:?}");
+    assert_eq!(
+        kinds,
+        ["definition", "insert", "SELECT", "SELECT"],
+        "uses of TOKEN_ONLY in auth/local.rs: {uses:?}"
+    );
+
+    let mut migrations = Vec::new();
+    for dir in ["migrations", "migrations_sqlite"] {
+        for entry in std::fs::read_dir(root.join(dir)).unwrap() {
+            let path = entry.unwrap().path();
+            if std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("token-only")
+            {
+                migrations.push(path.display().to_string());
+            }
+        }
+    }
+    assert!(
+        migrations.is_empty(),
+        "a migration writes the sentinel: {migrations:?}"
+    );
     let mut callers = holding("create_token_only_user(");
     callers.sort();
     assert_eq!(
@@ -1415,4 +1482,115 @@ fn only_bootstrap_owner_writes_the_token_only_sentinel() {
         .unwrap()
         .1;
     assert_eq!(api_token.matches("create_token_only_user(").count(), 1);
+}
+
+/// Adversary F4 Low 2: under `jwks` (or `external`) the user id is the IdP's subject. A subject
+/// equal to the token-only owner's uuid must not make its holder the operator; only the owner's own
+/// `wht_` token (or a local session) proves that account.
+#[tokio::test]
+async fn an_idp_subject_equal_to_the_owners_uuid_is_not_the_operator() {
+    const DEV_SECRET: &str = "flags-dev-secret-at-least-32-characters";
+    let url = store();
+    let (host_url, _host) = recording_host().await;
+    let mut config = cfg(&url, &host_url, None);
+    config.env = Env::Dev;
+    config.auth_mode = AuthMode::Jwks;
+    config.dev_secret = Some(DEV_SECRET.into());
+    config.jwks_issuer = "https://idp.flags.test".into();
+    let (app, state) = replica_with(config, Duration::from_secs(1)).await;
+    let owner =
+        wheel_api::auth::api_token::bootstrap_owner(&state.db, "op@example.test", "operator")
+            .await
+            .unwrap()
+            .expect("an empty store bootstraps");
+    let (_, me) = call(&app, "GET", "/v1/auth/me", Some(&owner.token), None).await;
+    let owner_id = me["id"].as_str().expect("the owner's id").to_string();
+
+    let now = chrono::Utc::now().timestamp();
+    let forged = jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &json!({"sub": owner_id, "iss": "https://idp.flags.test", "exp": now + 3600, "nbf": now - 60}),
+        &jsonwebtoken::EncodingKey::from_secret(DEV_SECRET.as_bytes()),
+    )
+    .unwrap();
+    let (status, body) = call(&app, "GET", "/v1/auth/me", Some(&forged), None).await;
+    assert_eq!(status, StatusCode::OK, "the IdP token is valid: {body}");
+    assert_eq!(body["id"], owner_id.as_str(), "and names the owner's id");
+
+    let (status, _) = call(&app, "GET", "/v1/admin/flags", Some(&forged), None).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "an IdP subject is not the token-only owner"
+    );
+    let (status, _) = call(&app, "GET", "/v1/admin/flags", Some(&owner.token), None).await;
+    assert_eq!(status, StatusCode::OK, "the owner's own token still is");
+}
+
+/// Adversary F4 nit: the record a flag push sends carries the project's real capabilities, so a
+/// host that honours them can never have a flag write switch a project's ingress off.
+#[tokio::test]
+async fn a_flag_push_carries_the_projects_real_capabilities() {
+    let w = world().await;
+    let p = &w.project;
+    let (status, body) = call(
+        &w.app,
+        "PATCH",
+        &format!("/v1/projects/{p}"),
+        Some(&w.owner),
+        Some(json!({"capabilities": {"http": true}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = call(
+        &w.app,
+        "PUT",
+        &format!("/v1/projects/{p}/flags/trial"),
+        Some(&w.owner),
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let record = w
+        .host
+        .last("PUT", &format!("/host/v1/projects/{p}"))
+        .unwrap();
+    assert_eq!(record["capabilities"], json!({"http": true}), "{record}");
+    assert_eq!(record["flags"], json!({"trial": true}));
+}
+
+/// Adversary F4 Low 1: the setting, its audit row and the push mark commit together. With the
+/// audit insert made to fail, the setting must not have changed and nothing may be pending.
+#[tokio::test]
+async fn a_change_that_cannot_be_audited_does_not_happen() {
+    let w = world().await;
+    wheel_api::db_execute!(&w.state.db, "DROP TABLE flag_audit").unwrap();
+    let (status, _) = call(
+        &w.app,
+        "PUT",
+        "/v1/admin/flags/trial",
+        Some(&w.operator),
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        wheel_api::flags::load_host(&w.state.db)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the setting stood without its audit row"
+    );
+    assert!(
+        !wheel_api::flags::is_pending(&w.state.db, wheel_api::flags::HOST_TARGET)
+            .await
+            .unwrap()
+    );
+    assert!(
+        w.host
+            .take()
+            .iter()
+            .all(|(method, path, _)| !(method == "PUT" && path == "/host/v1/flags")),
+        "an unaudited change reached the host"
+    );
 }

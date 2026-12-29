@@ -226,6 +226,25 @@ pub async fn count_users(db: &Db) -> ApiResult<i64> {
     Ok(crate::db_scalar!(db, "SELECT COUNT(*) FROM users")?)
 }
 
+/// Is this caller the token-only owner, proved by a credential only this deployment can issue?
+///
+/// The id alone is not enough: under `jwks` or `external` auth the id is the identity provider's
+/// subject, and an IdP that let someone hold a subject equal to the owner's uuid would make them the
+/// owner. Only an API token (the owner's own `wht_`) or a local session counts.
+pub async fn is_token_only_principal(db: &Db, user: &crate::auth::AuthUser) -> ApiResult<bool> {
+    use crate::auth::Credential;
+    if !matches!(
+        user.credential(),
+        Credential::ApiToken(_) | Credential::Session(Some(_))
+    ) {
+        return Ok(false);
+    }
+    match Uuid::parse_str(user.id()) {
+        Ok(id) => is_token_only(db, &id).await,
+        Err(_) => Ok(false),
+    }
+}
+
 /// Is this the token-only owner: the account `wheeld` creates on first boot, which no signup can
 /// ever produce?
 pub async fn is_token_only(db: &Db, id: &Uuid) -> ApiResult<bool> {

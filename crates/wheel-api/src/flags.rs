@@ -295,76 +295,126 @@ pub async fn load_project(db: &Db, project_id: &Uuid) -> ApiResult<BTreeMap<Stri
     Ok(rows.into_iter().collect())
 }
 
-/// Save (or, with `None`, clear) one host-wide setting. Returns what it was.
-async fn set_host(
-    db: &Db,
-    name: &str,
-    value: Option<bool>,
-    actor: &str,
-) -> ApiResult<Option<bool>> {
-    let previous = load_host(db).await?.get(name).copied();
-    match value {
-        Some(on) => {
-            crate::db_execute!(
-                db,
-                db.pick(
-                    "INSERT INTO flag_host_settings (name, enabled, updated_by) VALUES ($1, $2, $3) \
-                     ON CONFLICT (name) DO UPDATE SET enabled = excluded.enabled, \
-                     updated_by = excluded.updated_by, updated_at = now()",
-                    "INSERT INTO flag_host_settings (name, enabled, updated_by) VALUES ($1, $2, $3) \
-                     ON CONFLICT (name) DO UPDATE SET enabled = excluded.enabled, \
-                     updated_by = excluded.updated_by, \
-                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
-                ),
-                name,
-                on,
-                actor
-            )?;
-        }
-        None => {
-            crate::db_execute!(db, "DELETE FROM flag_host_settings WHERE name = $1", name)?;
-        }
-    }
-    Ok(previous)
-}
+// ---------------------------------------------------------------------------------------- save
 
-/// Save (or clear) one project setting. Returns what it was.
-async fn set_project(
+/// One setting change, whole: the new value, its audit row and the pending-push mark commit
+/// together or not at all, so a change can never stand unaudited or unmarked for the host.
+/// Returns what the setting was. A write that changes nothing touches nothing.
+async fn save(
     db: &Db,
-    project_id: &Uuid,
-    name: &str,
-    value: Option<bool>,
     actor: &str,
+    project_id: Option<&Uuid>,
+    info: &FlagInfo,
+    value: Option<bool>,
 ) -> ApiResult<Option<bool>> {
-    let previous = load_project(db, project_id).await?.get(name).copied();
-    match value {
-        Some(on) => {
-            crate::db_execute!(
-                db,
-                db.pick(
-                    "INSERT INTO flag_project_settings (project_id, name, enabled, updated_by) \
-                     VALUES ($1, $2, $3, $4) ON CONFLICT (project_id, name) DO UPDATE SET \
-                     enabled = excluded.enabled, updated_by = excluded.updated_by, \
-                     updated_at = now()",
-                    "INSERT INTO flag_project_settings (project_id, name, enabled, updated_by) \
-                     VALUES ($1, $2, $3, $4) ON CONFLICT (project_id, name) DO UPDATE SET \
-                     enabled = excluded.enabled, updated_by = excluded.updated_by, \
-                     updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
-                ),
-                project_id,
-                name,
-                on,
-                actor
-            )?;
+    let pg = matches!(db.dialect(), crate::db::Dialect::Postgres);
+    // Row-locks the existing setting on Postgres, so two writers to one flag serialise and each
+    // audits the value it really replaced. SQLite has one writer at a time anyway.
+    let lock = if pg { " FOR UPDATE" } else { "" };
+    let now = if pg {
+        "now()"
+    } else {
+        "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
+    };
+    let (read, upsert, clear) = match project_id {
+        None => (
+            format!("SELECT enabled FROM flag_host_settings WHERE name = $1{lock}"),
+            format!(
+                "INSERT INTO flag_host_settings (name, enabled, updated_by) VALUES ($1, $2, $3) \
+                 ON CONFLICT (name) DO UPDATE SET enabled = excluded.enabled, \
+                 updated_by = excluded.updated_by, updated_at = {now}"
+            ),
+            "DELETE FROM flag_host_settings WHERE name = $1".to_string(),
+        ),
+        Some(_) => (
+            format!(
+                "SELECT enabled FROM flag_project_settings WHERE name = $1 AND project_id = $2{lock}"
+            ),
+            format!(
+                "INSERT INTO flag_project_settings (name, enabled, updated_by, project_id) \
+                 VALUES ($1, $2, $3, $4) ON CONFLICT (project_id, name) DO UPDATE SET \
+                 enabled = excluded.enabled, updated_by = excluded.updated_by, updated_at = {now}"
+            ),
+            "DELETE FROM flag_project_settings WHERE name = $1 AND project_id = $2".to_string(),
+        ),
+    };
+    let scope = if project_id.is_some() {
+        "project"
+    } else {
+        "host"
+    };
+    let target = project_id.map_or_else(|| HOST_TARGET.to_string(), Uuid::to_string);
+
+    let previous: Option<bool> = crate::db_dispatch!(db, pool => {
+        let mut tx = pool.begin().await?;
+        let previous: Option<bool> = match project_id {
+            None => sqlx::query_scalar(&read).bind(info.name).fetch_optional(&mut *tx).await?,
+            Some(p) => sqlx::query_scalar(&read)
+                .bind(info.name)
+                .bind(p)
+                .fetch_optional(&mut *tx)
+                .await?,
+        };
+        if previous != value {
+            match (value, project_id) {
+                (Some(on), None) => {
+                    sqlx::query(&upsert).bind(info.name).bind(on).bind(actor).execute(&mut *tx).await?;
+                }
+                (Some(on), Some(p)) => {
+                    sqlx::query(&upsert)
+                        .bind(info.name)
+                        .bind(on)
+                        .bind(actor)
+                        .bind(p)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                (None, None) => {
+                    sqlx::query(&clear).bind(info.name).execute(&mut *tx).await?;
+                }
+                (None, Some(p)) => {
+                    sqlx::query(&clear)
+                        .bind(info.name)
+                        .bind(p)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+            }
+            sqlx::query(
+                "INSERT INTO flag_audit (actor, scope, project_id, flag, from_value, to_value, apply) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            )
+            .bind(actor)
+            .bind(scope)
+            .bind(project_id.copied())
+            .bind(info.name)
+            .bind(previous)
+            .bind(value)
+            .bind(apply_str(info.apply))
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "INSERT INTO flag_push_pending (target, generation) VALUES ($1, 1) \
+                 ON CONFLICT (target) DO UPDATE SET generation = flag_push_pending.generation + 1",
+            )
+            .bind(&target)
+            .execute(&mut *tx)
+            .await?;
         }
-        None => {
-            crate::db_execute!(
-                db,
-                "DELETE FROM flag_project_settings WHERE project_id = $1 AND name = $2",
-                project_id,
-                name
-            )?;
-        }
+        tx.commit().await?;
+        previous
+    });
+    if previous != value {
+        tracing::info!(
+            actor,
+            scope,
+            project = ?project_id,
+            flag = info.name,
+            from = ?previous,
+            to = ?value,
+            apply = apply_str(info.apply),
+            "flag setting changed"
+        );
     }
     Ok(previous)
 }
@@ -391,45 +441,6 @@ fn apply_str(apply: Apply) -> &'static str {
     }
 }
 
-/// Record a change, and say so in the request log.
-async fn audit(
-    db: &Db,
-    actor: &str,
-    project_id: Option<&Uuid>,
-    info: &FlagInfo,
-    from: Option<bool>,
-    to: Option<bool>,
-) -> ApiResult<()> {
-    let scope = if project_id.is_some() {
-        "project"
-    } else {
-        "host"
-    };
-    crate::db_execute!(
-        db,
-        "INSERT INTO flag_audit (actor, scope, project_id, flag, from_value, to_value, apply) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
-        actor,
-        scope,
-        project_id.copied(),
-        info.name,
-        from,
-        to,
-        apply_str(info.apply)
-    )?;
-    tracing::info!(
-        actor,
-        scope,
-        project = ?project_id,
-        flag = info.name,
-        from = ?from,
-        to = ?to,
-        apply = apply_str(info.apply),
-        "flag setting changed"
-    );
-    Ok(())
-}
-
 /// The most recent changes to one flag, newest first: host-wide, or one project's.
 pub async fn history(db: &Db, flag: &str, project_id: Option<&Uuid>) -> ApiResult<Vec<AuditEntry>> {
     let rows = match project_id {
@@ -454,18 +465,6 @@ pub async fn history(db: &Db, flag: &str, project_id: Option<&Uuid>) -> ApiResul
 }
 
 // ----------------------------------------------------------------------------------------- push
-
-/// Record that `target`'s layer must reach the host, and bump its generation.
-async fn mark_pending(db: &Db, target: &str) -> ApiResult<i64> {
-    let generation: i64 = crate::db_scalar!(
-        db,
-        "INSERT INTO flag_push_pending (target, generation) VALUES ($1, 1) \
-         ON CONFLICT (target) DO UPDATE SET generation = flag_push_pending.generation + 1 \
-         RETURNING generation",
-        target
-    )?;
-    Ok(generation)
-}
 
 async fn pending_generation(db: &Db, target: &str) -> ApiResult<Option<i64>> {
     let row: Option<(i64,)> = crate::db_fetch_optional!(
@@ -520,7 +519,7 @@ async fn sync_inner(state: &AppState, target: &str) -> anyhow::Result<bool> {
             state.orch.put_host_flags(&layer).await?;
         } else {
             let project_id = Uuid::parse_str(target)?;
-            if !project_exists(&state.db, &project_id).await? {
+            let Some(capabilities) = project_capabilities(&state.db, &project_id).await? else {
                 // Gone, and its sandbox with it: nothing left to tell the host.
                 crate::db_execute!(
                     &state.db,
@@ -528,12 +527,12 @@ async fn sync_inner(state: &AppState, target: &str) -> anyhow::Result<bool> {
                     target
                 )?;
                 return Ok(true);
-            }
+            };
             let secrets = crate::routes::projects::load_secrets(state, &project_id).await?;
             let layer = load_project(&state.db, &project_id).await?;
             state
                 .orch
-                .put_project_flags(&project_id, &secrets, &layer)
+                .put_project_flags(&project_id, &secrets, &capabilities, &layer)
                 .await?;
         }
         if clear_if_unchanged(&state.db, target, generation).await? {
@@ -543,13 +542,18 @@ async fn sync_inner(state: &AppState, target: &str) -> anyhow::Result<bool> {
     Ok(false)
 }
 
-async fn project_exists(db: &Db, project_id: &Uuid) -> ApiResult<bool> {
-    let n: i64 = crate::db_scalar!(
+/// The project's current capabilities, or `None` if it no longer exists. A malformed blob fails
+/// closed, as `models::Project` reads it.
+async fn project_capabilities(
+    db: &Db,
+    project_id: &Uuid,
+) -> ApiResult<Option<crate::models::Capabilities>> {
+    let row: Option<(serde_json::Value,)> = crate::db_fetch_optional!(
         db,
-        "SELECT count(*) FROM projects WHERE id = $1",
+        "SELECT capabilities FROM projects WHERE id = $1",
         project_id
     )?;
-    Ok(n > 0)
+    Ok(row.map(|(c,)| serde_json::from_value(c).unwrap_or_default()))
 }
 
 /// Retry every push still pending. Run at boot and after each write.
@@ -587,11 +591,9 @@ pub async fn write_host(
     info: &FlagInfo,
     value: Option<bool>,
 ) -> ApiResult<Written> {
-    let previous = set_host(&state.db, info.name, value, actor).await?;
+    let previous = save(&state.db, actor, None, info, value).await?;
     if previous != value {
-        audit(&state.db, actor, None, info, previous, value).await?;
         state.flags().invalidate();
-        mark_pending(&state.db, HOST_TARGET).await?;
     }
     let pushed = sync(state, HOST_TARGET).await;
     retry_others(state);
@@ -606,12 +608,8 @@ pub async fn write_project(
     info: &FlagInfo,
     value: Option<bool>,
 ) -> ApiResult<Written> {
-    let previous = set_project(&state.db, project_id, info.name, value, actor).await?;
+    let previous = save(&state.db, actor, Some(project_id), info, value).await?;
     let target = project_id.to_string();
-    if previous != value {
-        audit(&state.db, actor, Some(project_id), info, previous, value).await?;
-        mark_pending(&state.db, &target).await?;
-    }
     let pushed = sync(state, &target).await;
     retry_others(state);
     Ok(Written { previous, pushed })

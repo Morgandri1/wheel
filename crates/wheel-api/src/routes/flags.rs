@@ -46,10 +46,7 @@ async fn is_operator(state: &AppState, user: &AuthUser) -> ApiResult<bool> {
     if state.cfg.operator_user_id.as_deref() == Some(user.id()) {
         return Ok(true);
     }
-    match Uuid::parse_str(user.id()) {
-        Ok(id) => crate::auth::local::is_token_only(&state.db, &id).await,
-        Err(_) => Ok(false),
-    }
+    crate::auth::local::is_token_only_principal(&state.db, user).await
 }
 
 /// A project admin (the owner, or a member granted admin), or a 404. `AdminScope` answers a lower
