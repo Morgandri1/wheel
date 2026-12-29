@@ -43,6 +43,11 @@ pub enum ApiError {
     #[error("rate limited")]
     RateLimited,
 
+    /// A project create refused by a creation rate limit: the account's own (`host: false`) or the
+    /// one shared by every account on this host (`host: true`). Answered with `Retry-After`.
+    #[error("project creation rate limited")]
+    CreateLimited { host: bool, retry_after_secs: u64 },
+
     #[error("upstream unavailable")]
     BadGateway(&'static str),
 
@@ -128,6 +133,20 @@ impl ApiError {
                 "rate_limited",
                 "Too many requests. Slow down.".into(),
             ),
+            ApiError::CreateLimited { host: false, .. } => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "project_create_rate_limited",
+                "This account has created too many projects recently (deleted ones count). \
+                 Try again later."
+                    .into(),
+            ),
+            ApiError::CreateLimited { host: true, .. } => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "host_create_rate_limited",
+                "The host creation limit has been reached: too many projects were created on \
+                 this host recently. Try again later."
+                    .into(),
+            ),
             ApiError::BadGateway(_) => (
                 StatusCode::BAD_GATEWAY,
                 "bad_gateway",
@@ -183,11 +202,21 @@ impl IntoResponse for ApiError {
             _ => tracing::debug!(code, "request rejected"),
         }
 
-        (
+        let mut response = (
             status,
             Json(json!({ "error": { "code": code, "message": message } })),
         )
-            .into_response()
+            .into_response();
+        if let ApiError::CreateLimited {
+            retry_after_secs, ..
+        } = self
+        {
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from(retry_after_secs.max(1)),
+            );
+        }
+        response
     }
 }
 

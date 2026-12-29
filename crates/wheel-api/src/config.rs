@@ -116,6 +116,9 @@ pub struct Config {
     // Limits
     pub public_base_url: String,
     pub max_projects_per_user: i64,
+    /// Project creations, deleted projects included, one account may make per rolling hour / day,
+    /// and the whole host per rolling hour. Each create uses a host uid block for good.
+    pub project_creates: CreateLimits,
     pub ingress_rate_per_min: u32,
     pub ingress_body_limit_bytes: usize,
     pub proxy_timeout_secs: u64,
@@ -612,6 +615,49 @@ fn aliased(current: &str, deprecated: &str) -> Result<String> {
     }
 }
 
+/// Project-creation rate limits (`PROJECT_CREATES_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CreateLimits {
+    pub per_account_hour: u32,
+    pub per_account_day: u32,
+    pub host_hour: u32,
+}
+
+impl CreateLimits {
+    pub const DEFAULT: Self = Self {
+        per_account_hour: 10,
+        per_account_day: 50,
+        host_hour: 500,
+    };
+
+    fn from_env() -> Result<Self> {
+        Self::parse(|key| std::env::var(key).ok())
+    }
+
+    /// Zero is refused rather than read as "unlimited": an unlimited create rate is exactly what
+    /// these exist to prevent, so turning one off is not a configuration this accepts.
+    pub fn parse(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let positive = |key: &str, default: u32| -> Result<u32> {
+            let value = match get(key) {
+                Some(raw) if !raw.trim().is_empty() => raw
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| anyhow!("{key} must be a whole number, got {raw:?}"))?,
+                _ => default,
+            };
+            if value == 0 {
+                bail!("{key} must be at least 1; 0 would mean no project can ever be created");
+            }
+            Ok(value)
+        };
+        Ok(Self {
+            per_account_hour: positive("PROJECT_CREATES_PER_HOUR", Self::DEFAULT.per_account_hour)?,
+            per_account_day: positive("PROJECT_CREATES_PER_DAY", Self::DEFAULT.per_account_day)?,
+            host_hour: positive("PROJECT_CREATES_PER_HOUR_GLOBAL", Self::DEFAULT.host_hour)?,
+        })
+    }
+}
+
 fn parse_or<T: std::str::FromStr>(key: &str, default: T) -> Result<T> {
     match std::env::var(key) {
         Ok(v) => v.parse::<T>().map_err(|_| {
@@ -742,6 +788,7 @@ impl Config {
             engine_port: parse_or("ENGINE_PORT", 7000u16)?,
             public_base_url: var_or("PUBLIC_BASE_URL", "http://localhost:8080"),
             max_projects_per_user: parse_or("MAX_PROJECTS_PER_USER", 20i64)?,
+            project_creates: CreateLimits::from_env()?,
             ingress_rate_per_min: parse_or("INGRESS_RATE_PER_MIN", 60u32)?,
             ingress_body_limit_bytes: parse_or("INGRESS_BODY_LIMIT_BYTES", 5 * 1024 * 1024usize)?,
             proxy_timeout_secs: parse_or("PROXY_TIMEOUT_SECS", 30u64)?,
@@ -801,6 +848,7 @@ impl Config {
             engine_port: 7000,
             public_base_url: "https://api.wheel.test".into(),
             max_projects_per_user: 20,
+            project_creates: CreateLimits::DEFAULT,
             ingress_rate_per_min: 60,
             ingress_body_limit_bytes: 5 * 1024 * 1024,
             proxy_timeout_secs: 30,
@@ -921,6 +969,7 @@ impl std::fmt::Debug for Config {
             )
             .field("database_url", &"<redacted>")
             .field("max_projects_per_user", &self.max_projects_per_user)
+            .field("project_creates", &self.project_creates)
             .field("ingress_rate_per_min", &self.ingress_rate_per_min)
             .field("operator_user_id", &self.operator_user_id)
             .field("flags_env", &self.flags_env.overrides)
@@ -944,7 +993,42 @@ fn flags_env(raw: Option<&str>) -> Result<wheel_core::flags::EnvFlags> {
 
 #[cfg(test)]
 mod tests {
-    use super::SignupPolicy;
+    use super::{CreateLimits, SignupPolicy};
+
+    #[test]
+    fn create_limits_default_parse_and_refuse_zero() {
+        let none = |_: &str| None;
+        assert_eq!(CreateLimits::parse(none).unwrap(), CreateLimits::DEFAULT);
+        let set = CreateLimits::parse(|k: &str| match k {
+            "PROJECT_CREATES_PER_HOUR" => Some(" 3 ".into()),
+            "PROJECT_CREATES_PER_DAY" => Some(String::new()),
+            "PROJECT_CREATES_PER_HOUR_GLOBAL" => Some("7".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            set,
+            CreateLimits {
+                per_account_hour: 3,
+                per_account_day: 50,
+                host_hour: 7
+            }
+        );
+        for key in [
+            "PROJECT_CREATES_PER_HOUR",
+            "PROJECT_CREATES_PER_DAY",
+            "PROJECT_CREATES_PER_HOUR_GLOBAL",
+        ] {
+            let zero = CreateLimits::parse(|k: &str| (k == key).then(|| "0".to_string()))
+                .unwrap_err()
+                .to_string();
+            assert!(zero.contains(key) && zero.contains("at least 1"), "{zero}");
+            let junk = CreateLimits::parse(|k: &str| (k == key).then(|| "-1".to_string()))
+                .unwrap_err()
+                .to_string();
+            assert!(junk.contains(key), "{junk}");
+        }
+    }
 
     #[test]
     fn signup_is_closed_unless_opened_and_an_unknown_value_refuses_to_boot() {

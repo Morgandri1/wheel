@@ -9,6 +9,7 @@
 //! that operate on the collection take `AuthUser`. No handler takes a bare project id.
 
 use crate::auth::{AuthUser, ProjectScope};
+use crate::create_limits;
 use crate::crypto;
 use crate::db::Db;
 use crate::error::{ApiError, ApiResult};
@@ -61,19 +62,6 @@ pub(crate) async fn create_project(
     let name = name.trim().to_string();
     validate_project_name(&name).map_err(ApiError::BadRequest)?;
 
-    // Per-user quota. Checked before we do any work that costs money or disk.
-    let count: i64 = crate::db_scalar!(
-        &state.db,
-        "SELECT count(*) FROM projects WHERE owner_id = $1",
-        user.id()
-    )?;
-    if count >= state.cfg.max_projects_per_user {
-        return Err(ApiError::Conflict(format!(
-            "project limit reached ({} per user)",
-            state.cfg.max_projects_per_user
-        )));
-    }
-
     let id = Uuid::new_v4();
     let secrets = EngineSecrets {
         engine_secret: crypto::generate_secret(),
@@ -94,45 +82,70 @@ pub(crate) async fn create_project(
         "INSERT INTO project_secrets (project_id, engine_secret_enc, vault_key_enc) \
          VALUES ($1, $2, $3)";
     let caps = serde_json::to_value(Capabilities::default()).expect("capabilities serialise");
+    // The per-user quota and the creation rate limits are checked in the same transaction as the
+    // insert, so concurrent creates cannot overshoot them (`create_limits`).
+    let limits = state.cfg.project_creates;
+    let max_live = state.cfg.max_projects_per_user;
+    let begin = create_limits::begin(&state.db);
+    let now = create_limits::now_ms();
 
-    let row: ProjectRow = match &state.db {
+    let row: Result<ProjectRow, create_limits::Refused> = match &state.db {
         #[cfg(feature = "postgres")]
         Db::Pg(pool) => {
-            let mut tx = pool.begin().await?;
-            let row = sqlx::query_as::<_, ProjectRow>(INSERT_PROJECT)
-                .bind(id)
-                .bind(user.id())
-                .bind(&name)
-                .bind(&caps)
-                .fetch_one(&mut *tx)
-                .await?;
-            sqlx::query(INSERT_SECRETS)
-                .bind(id)
-                .bind(&engine_enc)
-                .bind(&vault_enc)
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
-            row
+            let mut tx = pool.begin_with(begin).await?;
+            if let Some(refused) =
+                create_limits::check_in_tx!(tx, true, user.id(), limits, max_live, now)
+            {
+                Err(refused)
+            } else {
+                let row = sqlx::query_as::<_, ProjectRow>(INSERT_PROJECT)
+                    .bind(id)
+                    .bind(user.id())
+                    .bind(&name)
+                    .bind(&caps)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                sqlx::query(INSERT_SECRETS)
+                    .bind(id)
+                    .bind(&engine_enc)
+                    .bind(&vault_enc)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                Ok(row)
+            }
         }
         #[cfg(feature = "sqlite")]
         Db::Sqlite(pool) => {
-            let mut tx = pool.begin().await?;
-            let row = sqlx::query_as::<_, ProjectRow>(INSERT_PROJECT)
-                .bind(id)
-                .bind(user.id())
-                .bind(&name)
-                .bind(&caps)
-                .fetch_one(&mut *tx)
-                .await?;
-            sqlx::query(INSERT_SECRETS)
-                .bind(id)
-                .bind(&engine_enc)
-                .bind(&vault_enc)
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
-            row
+            let mut tx = pool.begin_with(begin).await?;
+            if let Some(refused) =
+                create_limits::check_in_tx!(tx, false, user.id(), limits, max_live, now)
+            {
+                Err(refused)
+            } else {
+                let row = sqlx::query_as::<_, ProjectRow>(INSERT_PROJECT)
+                    .bind(id)
+                    .bind(user.id())
+                    .bind(&name)
+                    .bind(&caps)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                sqlx::query(INSERT_SECRETS)
+                    .bind(id)
+                    .bind(&engine_enc)
+                    .bind(&vault_enc)
+                    .execute(&mut *tx)
+                    .await?;
+                tx.commit().await?;
+                Ok(row)
+            }
+        }
+    };
+
+    let row = match row {
+        Ok(row) => row,
+        Err(refused) => {
+            return Err(create_limits::refusal(&state.db, refused, max_live, user.id()).await)
         }
     };
 
