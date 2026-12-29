@@ -96,7 +96,7 @@ behind the ptrace rule).
   - `process_vm_readv`;
   - `ptrace(PTRACE_ATTACH)`;
   - `pidfd_getfd`.
-- **V4:** every agent-controllable spawn (agents, scripts, MCP stdio, builder) goes through V2+V3, enforced by the scanner test (R3b).
+- **V4:** every agent-controllable spawn (agents, scripts, MCP stdio, the builder child via `builder::spawn_turn`, and any other) goes through V2+V3, enforced by the scanner test (R3b).
 - **V5:** `CLOEXEC` on all of the engine's fds (R3d).
 - **V6:** `HardRequirement` everywhere (R3e), plus the zero-skip pinned-kernel CI gate (R6).
 
@@ -141,6 +141,10 @@ Layer and ABI detail sit behind the host bearer, because the host becomes public
     - a child cannot read a **sibling's** `/proc/<pid>/environ` (V3), with a vault key exported into the sibling;
     - end to end: an agent with **no** wire to vault `v` cannot obtain any value of `v` by any of P1–P6;
     - test targets are made `0777`, so a pass proves Landlock blocked the access, not DAC (R6c).
+> **PM scope ruling (2026-12-29):** vault isolation is V1–V6 above. Per-node uids, private workspaces, signal scoping and seccomp are
+> **outside that scope**. H2's network and scoping items and H3 below are kept as written (R2/R4/R5 stand) but are later, separate
+> hardening. They are not part of vault isolation and don't gate it.
+
 - **H2 Landlock network and scoping (R2, R4).**
   - **Decision on TCP connect:** CONNECT_TCP is left **unhandled**. Landlock has no per-port deny, and allowing 65k ports is fragile.
     The host's `:7100` stays bearer-gated, and 048 removes the host from the shared network.
@@ -171,9 +175,7 @@ Layer and ABI detail sit behind the host bearer, because the host becomes public
   - **Never chown** the cgroup dir or its `cgroup.procs` to the project uid. Test: a child writing to `../cgroup.procs` gets `EACCES`.
   - If the cgroupfs isn't writable, `isolation()` says `cgroup: unavailable` and 060 stays open with that reason.
 
-**Order:** see §7. PM ruled (2026-12-29) that H1's per-child layer goes **first**, ahead of the seam changes and the VM
-driver, because it is the closest thing to an S1 fix on prod. Its only predecessor is the R6 gate job. H1 needs just the
-`isolation()` report (Change 2), and lands that part with it.
+**Order:** see §7. PM ruled (2026-12-29): V1 first, inside a normal dev range (not a hotfix); then the gate job and V2–V6; VM drivers after V1–V6.
 
 ## 4. Disposition of #141, #163, #165
 
@@ -311,22 +313,19 @@ Morgan's local test is the acceptance gate for V4.
 
 ## 7. Order and ownership
 
-PM ruling 2026-12-29: the per-child Landlock layer comes first. Everything else follows it.
+PM rulings, 2026-12-29: the scope is vault isolation (V1–V6); V1 ships first in a normal dev range; VM drivers come after V1–V6.
 
-0. **V1 now** (engine `PR_SET_DUMPABLE 0` + `RLIMIT_CORE=0`): a small engine change, sdk-runtime, adversary + QA review. It closes the
-   engine-environ path (P1) on prod today and doesn't wait for the rest of this plan.
-1. **Adversary clears this plan (H1–H3 especially).** No code before that.
-2. **R6 ABI gate job** (§5): a pinned kernel at Landlock ABI ≥ 7 under KVM, zero skips. It must be green before H1 merges.
-   sdk-runtime builds it, QA reviews it (it lives in CI config).
-3. **H1: vault isolation, V2–V6** (§3 "Goal"). A per-child nested Landlock domain + allowlist + `RLIMIT_CORE=0`, built per R2/R3,
-   plus Change 2 (`isolation()`, truthful, R7). sdk-runtime implements; adversary reviews. **Highest priority.**
-4. **E1** (secrets to the engine on a pipe fd, not env): sdk-runtime, host + engine, right after H1. F007 is **dropped** (Morgan's ruling).
-   PM/adversary decide whether "vault isolation proven" replaces F007 as the script-gate condition.
-5. H2 (R2/R4 decisions), then H3 (R5). One PR each, each mutation-checked, each adversary-reviewed.
-6. H4 probe: one root-only read on prod (`cgroup.controllers`, `cgroup.subtree_control`, mount rw/ro), run by Morgan or logged by the
-   host at boot, no writes. Then H4 (R8) if the probe allows it.
-7. Seam Changes 1, 3 and 4 (`EngineEndpoint` + one `connect`, `shutdown_all`, `list`) and the generic conformance suite. sdk-runtime
-   implements; sdk-core reviews the types; api is told about the proxy edit.
-8. Firecracker driver V0–V4 (§6.5; V0 = item 7). sdk-runtime owns the driver and host side; sdk-core owns the guest-side forwarder and
-   receiver if split into a crate; api owns tap/nftables with sdk-runtime. Morgan's local run is V4's gate.
-9. #141/#163/#165: on hold for Morgan; once he decides, port #163/#165 by hand (§4).
+0. **V1** (engine `PR_SET_DUMPABLE 0` + `RLIMIT_CORE=0` at startup): sdk-runtime, on `sdk/dev-reconciled`, adversary + QA review.
+   It closes P1 on prod at the next redeploy. PM picks the window. It doesn't wait for the rest of this plan.
+1. **Adversary clears this plan.** No V2+ code before that.
+2. **R6/V6 ABI gate job** (§5): a pinned kernel at Landlock ABI ≥ 7 under KVM, zero skips. It must be green before V2/V3 merge.
+   sdk-runtime builds it; QA reviews it (CI config).
+3. **V2–V6** (§3 "Requirements"): the per-child Landlock allowlist and nested domain, the single spawn path with its scanner test,
+   CLOEXEC, HardRequirement, and Change 2 (`isolation()`, truthful, R7). sdk-runtime implements; adversary reviews each PR.
+4. **E1** (engine secrets on a pipe fd, not env): defence in depth behind V1. sdk-runtime, after V3.
+5. **Script gate:** PM/adversary decide whether "vault isolation proven" replaces F007 as the condition.
+6. **Firecracker driver V0–V4** (§6.5), after V1–V6. V0 = seam Changes 1, 3 and 4 + the conformance suite (sdk-runtime; sdk-core reviews
+   types; api told about the proxy edit). sdk-core owns the guest-side forwarder and receiver if split into a crate; api owns
+   tap/nftables with sdk-runtime. Morgan's local run gates V4.
+7. **Later hardening, outside vault scope:** H2, H3, then H4 once the root-only cgroupfs probe answers (060).
+8. #141/#163/#165: on hold for Morgan; once he decides, port #163/#165 by hand (§4).
