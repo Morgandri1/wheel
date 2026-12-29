@@ -443,3 +443,59 @@ fn a_host_does_not_start_on_a_flag_value_it_cannot_read() {
         assert!(!refused.to_string().contains('\n'), "{bad:?}");
     }
 }
+
+/// A kill switch stored here must not be skipped because it could not be read.
+#[tokio::test]
+async fn settings_that_cannot_be_read_fail_the_request_rather_than_start_without_them() {
+    let host = host("", Recorder::default());
+    let id = Uuid::new_v4();
+    host.put_project(id, None).await;
+    host.start(id).await;
+    rusqlite::Connection::open(host.dir.join("host.db"))
+        .unwrap()
+        .execute("DROP TABLE flag_settings", [])
+        .unwrap();
+
+    let project = format!("/host/v1/projects/{id}");
+    for (method, uri, body) in [
+        ("GET", "/host/v1/flags".to_string(), None),
+        (
+            "PUT",
+            "/host/v1/flags".to_string(),
+            Some(json!({"settings": {}})),
+        ),
+        ("POST", format!("{project}/start"), None),
+        ("POST", format!("{project}/restart"), None),
+    ] {
+        let (status, body) = host.call(method, &uri, body).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{method} {uri}");
+        assert_eq!(body["error"]["code"], "internal", "{method} {uri}");
+    }
+    for flags in [None, Some(json!({}))] {
+        assert_eq!(
+            host.put_project(id, flags).await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+    reconcile_on_boot(&host.state).await;
+    host.call("POST", "/host/v1/flags/apply", Some(json!({})))
+        .await;
+    assert_eq!(host.applied(id).await, "failed");
+    assert_eq!(host.sandbox.of("start").len(), 1);
+    assert!(host.sandbox.of("restart").is_empty());
+}
+
+#[test]
+fn the_environment_is_read_and_refused_when_unreadable() {
+    use std::os::unix::ffi::OsStringExt;
+    let read = |value: std::ffi::OsString| {
+        std::env::set_var("WHEEL_FLAGS", value);
+        HostFlags::from_env().map(|f| f.env_locked())
+    };
+    assert!(read("".into()).unwrap().is_empty());
+    assert!(read("+no_such_flag".into()).is_err());
+    assert!(read(std::ffi::OsString::from_vec(vec![0xff])).is_err());
+    std::env::remove_var("WHEEL_FLAGS");
+    assert!(HostFlags::from_env().is_ok());
+    assert!(HostFlags::readable("") && !HostFlags::readable("nonsense"));
+}

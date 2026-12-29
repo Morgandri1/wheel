@@ -102,13 +102,17 @@ fn pending_marker(data: &Path, to: &str, attempts: u32) {
 }
 
 fn spawn(b: &Box_, restart: &str) -> std::process::Child {
-    Command::new(env!("CARGO_BIN_EXE_wheeld"))
-        .args([
-            "--data-dir",
-            b.data.to_str().unwrap(),
-            "--bind",
-            "127.0.0.1:0",
-        ])
+    daemon(b, restart, "127.0.0.1:0")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("wheeld runs")
+}
+
+fn daemon(b: &Box_, restart: &str, bind: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_wheeld"));
+    command
+        .args(["--data-dir", b.data.to_str().unwrap(), "--bind", bind])
         .env_clear()
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("HOME", b.root.to_str().unwrap())
@@ -116,11 +120,8 @@ fn spawn(b: &Box_, restart: &str) -> std::process::Child {
         .env("WHEEL_UPDATE_REPO", b.root.join("src"))
         .env("WHEEL_UPDATE_BIN_DIR", &b.bin)
         .env("WHEEL_UPDATE_STAGING", b.root.join("staging"))
-        .env("WHEEL_UPDATE_RESTART", restart)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("wheeld runs")
+        .env("WHEEL_UPDATE_RESTART", restart);
+    command
 }
 
 /// Bounded, because the regression this guards against is a daemon that keeps
@@ -212,4 +213,89 @@ fn a_first_boot_is_given_its_chance_rather_than_rolled_back() {
         "new wheeld",
         "a first boot must not roll back"
     );
+}
+
+const NEWER: &str = "+from_a_newer_build";
+
+fn write_state(data: &Path, state: serde_json::Value) {
+    let dir = data.join("update");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+}
+
+/// The newer build's environment names a flag the older one has never heard of.
+#[test]
+fn a_rollback_starts_the_previous_build_with_the_flags_it_last_served_with() {
+    use std::os::unix::fs::PermissionsExt;
+    let (b, head) = deployment();
+    let previous = b.bin.join("wheeld.prev");
+    std::fs::write(
+        &previous,
+        "#!/bin/sh\nprintf %s \"$WHEEL_FLAGS\" > \"$HOME/got\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&previous, std::fs::Permissions::from_mode(0o755)).unwrap();
+    pending_marker(&b.data, &head, 1);
+    let mut state_file = state(&b);
+    state_file["last_start"] =
+        serde_json::json!({"sha": "c".repeat(40), "wheel_flags": "-kept_value"});
+    write_state(&b.data, state_file);
+
+    let child = daemon(&b, "exec", "127.0.0.1:0")
+        .env("WHEEL_FLAGS", NEWER)
+        .spawn()
+        .expect("wheeld runs");
+
+    assert_eq!(exit_code_within(child, 60), Some(0));
+    assert_eq!(
+        std::fs::read_to_string(b.root.join("got")).unwrap(),
+        "-kept_value"
+    );
+    assert_eq!(state(&b)["rolled_back_over"], NEWER);
+}
+
+/// Under systemd the restored build gets the unit's environment, newer value and all.
+#[test]
+fn a_restored_build_serves_although_the_environment_still_names_the_newer_flag() {
+    let (b, head) = deployment();
+    write_state(
+        &b.data,
+        serde_json::json!({
+            "rolled_back_over": NEWER,
+            "last_start": {"sha": head, "wheel_flags": ""},
+        }),
+    );
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut child = daemon(&b, "exit", &format!("127.0.0.1:{port}"))
+        .env("WHEEL_FLAGS", NEWER)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("wheeld runs");
+
+    // A start is recorded once the daemon answers its own health check.
+    let recorded = serde_json::json!({"sha": head, "wheel_flags": ""});
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut served = false;
+    while !served && std::time::Instant::now() < deadline && child.try_wait().unwrap().is_none() {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let now = state(&b);
+        served = now["last_start"] == recorded && !now["checked_at"].is_null();
+    }
+    let alive = child.try_wait().unwrap().is_none();
+    child.kill().ok();
+    child.wait().ok();
+    assert!(alive, "the restored build did not stay up");
+
+    // A value changed since the rollback is the operator's, and fails as typed.
+    let child = daemon(&b, "exit", "127.0.0.1:0")
+        .env("WHEEL_FLAGS", "+typed_since")
+        .spawn()
+        .expect("wheeld runs");
+    let code = exit_code_within(child, 60);
+    assert!(code.is_some_and(|c| c != 0 && c != 75), "got {code:?}");
 }
