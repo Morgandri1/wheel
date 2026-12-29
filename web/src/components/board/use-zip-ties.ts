@@ -26,11 +26,12 @@ export const UNSAVED_WARNING = "This browser won't store zip ties, so they'll be
  * hidden but never erased — `settleTies` refuses to treat an empty board as "everything deleted".
  */
 export function useZipTies(projectId: string, liveEdges: ReadonlySet<string>) {
-  // The ties are held with the project they were read for, and with the wire set the previous
-  // project last rendered with: until the board hands over a different wire set, that one
-  // belongs to the previous project, so it counts as "not loaded yet". Both are settled during
-  // render, before any effect runs, so the prune below can never judge one project's ties against
-  // another project's wires and save the result over either.
+  // The ties are held with the project they were read for, and with the wires the previous project
+  // last rendered with. A wire id names its nodes' uuids, so none of those wires can belong to this
+  // project: they are left out, however often the board re-emits them, and while nothing else is
+  // live the board counts as "not loaded yet". Both are settled during render, before any effect
+  // runs, so the prune below can never judge one project's ties against another project's wires
+  // and save the result over either.
   const committedWires = useRef(liveEdges);
   useEffect(() => {
     committedWires.current = liveEdges;
@@ -41,7 +42,10 @@ export function useZipTies(projectId: string, liveEdges: ReadonlySet<string>) {
   }
   const current = store.projectId === projectId;
   const stored = current ? store.ties : NONE;
-  const wires = current && liveEdges !== store.staleWires ? liveEdges : NO_WIRES;
+  const wires = useMemo(
+    () => (current ? withoutWires(liveEdges, store.staleWires) : NO_WIRES),
+    [current, liveEdges, store.staleWires],
+  );
   const setStored = useCallback(
     (ties: ZipTie[]) => setStore((prev) => ({ ...prev, projectId, ties })),
     [projectId],
@@ -93,6 +97,11 @@ interface TieStore {
 
 const NONE: ZipTie[] = [];
 const NO_WIRES: ReadonlySet<string> = new Set();
+
+function withoutWires(live: ReadonlySet<string>, gone: ReadonlySet<string> | null): ReadonlySet<string> {
+  if (!gone || gone.size === 0) return live;
+  return new Set([...live].filter((id) => !gone.has(id)));
+}
 
 function newTieId(): string {
   return typeof crypto !== "undefined" && "randomUUID" in crypto
