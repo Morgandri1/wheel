@@ -227,7 +227,7 @@ jobs:
       # file lands in the cached `target` or ~/.cargo (where the cache step would hit EACCES).
       - name: Process-backend tests as root (BACK-process-root)
         run: |
-          sudo -E env "PATH=$PATH" \
+          sudo env "PATH=$PATH" \
             "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=$RUNNER_TEMP/cargo-home-root" \
             WHEEL_CI_HAS_ROOT=1 CARGO_TARGET_DIR=target-root \
             "$(command -v cargo)" test -p wheel-engine --test host_sandbox_process
