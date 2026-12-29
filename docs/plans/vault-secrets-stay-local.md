@@ -157,10 +157,10 @@ A vault wire from an agent, script or tool gains a **mode** (an mcp → vault wi
   - Granting from an `inject` wire creates an `inject` wire with a subset of the grantor's keys under the grantor's
     exact names. The grantee never chooses names, and the result is never `read`.
   - **Narrowing cascades.** When the operator narrows a wire (read → inject, or drops keys), every wire granted from
-    it is clamped to the intersection, or removed if nothing is left.
+    it is clamped to the intersection, or removed if nothing is left, in the same transaction.
   - The agent `wheel grant` is not on `main` yet. These rules bind when it lands.
   - CLI, MCP and grant request bodies have no `inject` field and reject unknown fields, so a `/v1/cli/*` body
-    carrying `inject` is a 400, not ignored.
+    carrying `inject` is a 400, logged as a denial, not ignored.
   - The builder applies boards only with operator authority. An agent cannot drive the builder to an apply.
   - Setting or changing a mode needs the same API tier as wire create, and no lower tier can change a mode through
     a partial update. api confirms this in I4.
@@ -219,6 +219,8 @@ agent inspector shows each injected env var with its vault and key.
 4. Auth detection: a key injected as `CLAUDE_CODE_OAUTH_TOKEN` counts as authentication. A collision between it
    and another vault's credential is refused.
 5. Migration: existing wires come out `read`. Export, import and apply round-trip the field.
+3c. The engine-set list is a superset of every env name the supervisor and kernel actually set on a child. The test
+    derives those names from the spawn code, not from a copy, so the list can't drift as the supervisor grows.
 3b. Reserved names: a reserved name as a `read`-mode raw key is refused at vault PUT and skipped at spawn. Engine
     variables win over vault variables at spawn. A vault PUT that creates a collision through a `read` wire gets 409.
 4b. Fallback honours inject: a fallback vault over an `inject` wire supplies only the selected keys under their
