@@ -149,7 +149,8 @@ pub const RETIRED: &[&str] = &[ … ]; // removed flags, kept for at least one m
   point. Gate checks are not scattered through the logic.
 - **Registry tests** (in wheel-core; they fail CI):
   1. names are unique and match `^[a-z][a-z0-9_]{2,47}$`;
-  2. `introduced_in` ≤ the workspace version;
+  2. `introduced_in` ≤ the next minor of the workspace version (X.(Y+1).0), so a flagged PR can name the next
+     release (§3.1) while a typo such as 9.0.0 still fails;
   3. `stage == On` ⇔ `default_on_in.is_some()`;
   4. **removal clock:** a flag with `default_on_in` two or more minor versions behind the workspace version fails
      the build with "remove flag X". Removal is mandatory, not best-effort.
@@ -171,6 +172,9 @@ overriding an earlier one:
 Env is last on purpose. It is the **locked** layer: a flag named in `WHEEL_FLAGS` wins over both UI settings, and the
 UI shows it as "set by deployment config", read-only. This way the kill switch still works when the API, its
 database or the UI is the thing that is broken. A per-project setting can't re-enable a flag that env turned off.
+Nor can it re-enable a flag that the host-wide UI setting **explicitly** turned off. Such a project opt-in is ignored
+with a warning, like a narrow-form violation. If the host-wide setting is unset or on, projects behave as described
+in 2.4, and a project opt-out of an `on` flag is always allowed. This rule only restricts.
 
 Rules:
 - **Unknown or malformed names are a startup error.** The process exits non-zero with a one-line reason, per the
