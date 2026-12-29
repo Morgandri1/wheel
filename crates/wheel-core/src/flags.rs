@@ -87,9 +87,9 @@ pub const REGISTRY: &[FlagDef] = &[];
 /// `WHEEL_FLAGS` still starts.
 pub const RETIRED: &[&str] = &[];
 
-/// Names no flag may take. The API has `POST .../flags/apply` routes, which a
-/// flag called `apply` would collide with: writing it answers 405.
-pub const RESERVED: &[&str] = &["apply"];
+/// Names no flag may take: each is a static API route segment under `.../flags/`,
+/// so writing a flag of that name would reach the route instead and answer 405.
+pub const RESERVED: &[&str] = &["apply", "resolve"];
 
 /// A release version, without pre-release or build metadata.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -499,6 +499,7 @@ mod tests {
     flag_enum! {
         enum Colliding {
             Apply => "apply",
+            Resolve => "resolve",
         }
     }
 
@@ -661,19 +662,24 @@ mod tests {
 
     #[test]
     fn a_reserved_name_is_refused() {
-        let registry = [FlagDef {
-            flag: Colliding::Apply,
-            introduced_in: V,
-            stage: Stage::Beta,
-            default_on_in: None,
-            owner: "api",
-            scope: Scope::Host,
-            apply: Apply::Restart,
-            gates_features: &[],
-            summary: "a fixture",
-        }];
-        let errors = registry_errors(&registry, GONE, V);
-        assert_bites(&errors, "apply: name is reserved");
+        let registry: Vec<_> = Colliding::ALL
+            .iter()
+            .map(|&flag| FlagDef {
+                flag,
+                introduced_in: V,
+                stage: Stage::Beta,
+                default_on_in: None,
+                owner: "api",
+                scope: Scope::Host,
+                apply: Apply::Restart,
+                gates_features: &[],
+                summary: "a fixture",
+            })
+            .collect();
+        assert_eq!(
+            registry_errors(&registry, GONE, V),
+            ["apply: name is reserved", "resolve: name is reserved"]
+        );
     }
 
     #[test]
