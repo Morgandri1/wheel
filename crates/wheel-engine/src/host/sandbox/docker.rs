@@ -26,6 +26,10 @@ use uuid::Uuid;
 /// raised (review round 2, finding 2).
 const ENGINE_STOP_GRACE_SECS: i32 = 30;
 
+/// The image's unprivileged `agent` user. Set on the container rather than left to the entrypoint:
+/// with every capability dropped, a root entrypoint has no CAP_SETUID to drop privilege with.
+pub(crate) const ENGINE_USER: &str = "10001:10001";
+
 /// Label carrying a hash of everything a container was created from.
 pub const SPEC_LABEL: &str = "wheel.spec";
 
@@ -252,9 +256,14 @@ impl DockerSandbox {
     /// existed — so a rotated secret, a changed harness policy or a new image never reached a
     /// surviving engine. A container whose label differs from this is recreated, on its volume.
     fn spec_hash(&self, id: &Uuid, secrets: &Secrets) -> String {
+        self.spec_hash_as(ENGINE_USER, id, secrets)
+    }
+
+    /// The user is a parameter so a test can show that changing it changes the hash.
+    fn spec_hash_as(&self, user: &str, id: &Uuid, secrets: &Secrets) -> String {
         let c = &self.cfg;
         let mut spec = format!(
-            "{}\n{}\n{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n{}\n{user}\n",
             c.engine_image, c.docker_network, c.memory_bytes, c.nano_cpus, c.pids_limit
         );
         for e in self.env_for(id, secrets) {
@@ -332,6 +341,7 @@ impl DockerSandbox {
 
         let config = bollard::models::ContainerCreateBody {
             image: Some(self.cfg.engine_image.clone()),
+            user: Some(ENGINE_USER.into()),
             env: Some(self.env_for(id, secrets)),
             labels: Some(HashMap::from([
                 ("wheel.project".into(), id.to_string()),
@@ -517,6 +527,30 @@ mod tests {
     // shutdown_grace` in `tests/sandbox_docker_fake.rs` now asserts the value that actually reaches
     // the daemon on the wire, which a bare unit test in this module cannot: `stop()` talks to a
     // real (or faked) docker daemon over HTTP, not to anything this file can call directly.
+
+    /// A container made before the user was set must be recreated, and only the hash does that.
+    #[test]
+    fn a_different_engine_user_changes_the_spec_hash() {
+        // Never dialled: hashing talks to no daemon.
+        let docker =
+            Docker::connect_with_http("http://127.0.0.1:1", 1, bollard::API_DEFAULT_VERSION)
+                .expect("client");
+        let sb = DockerSandbox::with_client(docker, Config::for_tests("/tmp/wheel-docker-test"));
+        let id = Uuid::new_v4();
+        let secrets = Secrets {
+            engine_secret: "engine-secret-at-least-16-chars".into(),
+            vault_key: "dmF1bHQta2V5".into(),
+        };
+
+        assert_eq!(
+            sb.spec_hash(&id, &secrets),
+            sb.spec_hash_as(ENGINE_USER, &id, &secrets)
+        );
+        assert_ne!(
+            sb.spec_hash(&id, &secrets),
+            sb.spec_hash_as("0:0", &id, &secrets)
+        );
+    }
 
     fn docker_404() -> bollard::errors::Error {
         bollard::errors::Error::DockerResponseServerError {

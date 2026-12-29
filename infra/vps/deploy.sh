@@ -69,6 +69,10 @@ if [ "${env_perms#????}" != "------" ]; then
 fi
 
 # shellcheck source=/dev/null
+. "$here/lib/require-readable-mounts.sh"
+wheel_require_readable_mounts "$here" || exit 1
+
+# shellcheck source=/dev/null
 . "$here/lib/derive-env.sh"
 
 work="$(mktemp -d /tmp/wheel-deploy.XXXXXX)"

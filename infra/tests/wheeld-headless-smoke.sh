@@ -49,7 +49,7 @@ ok "wheeld serves $BASE/healthz"
 
 TOKEN_FILE="$DATA/operator-token"
 [ -f "$TOKEN_FILE" ] || fail "no $TOKEN_FILE"
-MODE="$(stat -f %Lp "$TOKEN_FILE" 2>/dev/null || stat -c %a "$TOKEN_FILE")"
+MODE="$(stat -c %a "$TOKEN_FILE" 2>/dev/null || stat -f %Lp "$TOKEN_FILE")"
 [ "$MODE" = "600" ] || fail "operator-token mode is $MODE, want 600"
 ok "operator-token written, mode $MODE"
 grep -q "$TOKEN_FILE" "$WORK/wheeld.log" || fail "the log does not name the token file"

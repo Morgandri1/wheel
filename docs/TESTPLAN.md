@@ -89,7 +89,7 @@ IDs are `WM-<from>-<to>-<type>`, e.g. `WM-agent-ctx-read` (allow),
 | `WM-create-allow` | Each of the 26 allowed cells: `POST /v1/wires` → 201, wire appears in `GET /v1/board` on the FROM node's outgoing list. |
 | `WM-create-deny` | Each of the 217 denied cells: `POST /v1/wires` → 4xx with a machine-readable reason; no wire row is created. |
 | `WM-engine-deny` | Same 217, posted directly to the **engine** control plane, bypassing the API → rejected. Independent defence. |
-| `WM-extension-create-refused` | With no extension kind registered, `POST /v1/nodes` for an `extension` node is refused (not 200/201) and no node is created. This stands in for the 57 extension cells until a kind exists to build a live extension node with. |
+| `WM-extension-create-refused` | With no extension kind registered, `POST /v1/nodes` for an `extension` node is refused (not 200/201) and no node is created. This stands in for the 57 extension cells until a kind exists to build a live extension node with; `WM-export-conformance` still pins the extension → agent (send) cell statically. |
 | `WM-enforce-runtime` | For each allowed cell, the corresponding `wheel` CLI call succeeds; for each denied cell, it fails with **exit 3** and touches nothing. |
 | `WM-write-implies-read` | A `write` wire to table/chest grants read too (`wheel table query` works with only `write` wired). |
 | `WM-read-not-write` | A `read` wire does NOT grant write: INSERT via a read-only table wire → exit 3; `wheel chest put` → exit 3; `wheel write <ctx>` → exit 3. |
@@ -390,6 +390,7 @@ deployed.
 | `DEPLOY-healthz-reachable` | `GET <deployed base><configured path>` answers 200 from outside. The path is read from the config, never typed here: a gate curling a hardcoded path keeps passing after the config moves, and is then testing itself. | **S1** |
 | `DEPLOY-healthz-is-ours` | The 200 carries our health body. A parked page, an edge cache or another service on the domain answers 200 just as happily, so status alone proves only that something on the internet replied. | S2 |
 | `DEPLOY-healthz-host` | The same for `wheel-host`. It has no public domain by design (§5b), so this needs an API-proxied liveness route; **skipped by name** until API adds one — the host holds every project's engine secret, and "never checked" must not read as "fine". | S2 |
+| `DEPLOY-web-referrer-policy` | With `WHEEL_DEPLOY_WEB` set, the deployed web answers `/sign-in?next=%2Fapp%2Finvite%2Fx` and `/app/invite/x` (redirect not followed) with exactly ONE `Referrer-Policy`, `no-referrer`. Middleware is the only source since web 7b003a6; a second one (vercel.json, `next.config` `headers()`, the edge) can undo it and leak the invite token as a Referer, and no unit test sees a header the platform adds. Skipped by name without the variable. Meaningful only once a deploy includes 7b003a6. | S2 |
 
 ### 5b. MCP — the board as tools a model can call (§3c #1)
 
@@ -957,6 +958,35 @@ wheel-on-wheel build leg has one. Web identified this gap and asked for the cove
 | `E2E-pkg-csp-agrees` | The CSP the packaged server sends names the same API it was pointed at. A policy computed for a different origin blocks every call in the browser and surfaces as a CSP violation rather than a failed fetch — so it reads as a network fault and gets debugged in the wrong place. | S2 |
 | `E2E-pkg-assets` | No 404s and no console errors: the package ships the assets it references. `next dev` serves from source and will happily find a file the packer never copied, so this is invisible to every other test, and it degrades quietly — the board renders and one panel is simply dead. | S2 |
 | `E2E-pkg-hydrates` | The packaged board is **interactive**, not merely rendered. A bundle that ships but never hydrates serves perfect HTML and responds to nothing; proving it needs a control whose enabled state only exists once React is live. | S2 |
+| `E2E-zip-tie-persists` | Two wires picked on the packaged board (click, then shift-click) tie into one zip tie that is saved under `wheel.zipTies.<project id>` (`v: 1`, both wire ids) and is still there after a reload. canvas.tsx, which joins picking, the tie bar and the tie layer, has no unit test; this is the only check that the pieces meet. | S2 |
+| `E2E-zip-edit` | Rotating, dragging and untying a tie each change what is stored, not just what is drawn; untying the last tie removes the project's key. | S3 |
+| `E2E-zip-hostile-storage` | Stored ties that are not JSON, another version, carry markup in ids or fields, a non-finite position, wires that do not exist, or thousands of duplicates leave the board usable: only well-formed ties on live wires show, nothing stored runs as markup (no dialog), and the page throws nothing. | S2 |
+| `E2E-zip-prune` | Deleting a wire in a tie drops it from that tie; a tie left with fewer than two wires is removed from storage, not just hidden. | S3 |
+| `E2E-proxy-A` | Packaged server with `WHEEL_PUBLIC_ORIGIN` + `WHEEL_TRUST_PROXY` (the production shape), driven with raw HTTP so the test controls `Host`. Group of the rows below. | S1 |
+| `E2E-proxy-A-exact` | A signed-out `/app`, `/app/<id>` and `/app/invite/<token>` answer **307** with an ABSOLUTE `Location` equal to the configured origin (+`/sign-in[?next=…]`), never the bind address. Regression for the P0 where the redirect was built from `req.url` and sent browsers to `https://localhost:3000`. Also pins a CSP prefix, no `Set-Cookie`, and `Cache-Control: no-store` on the redirect (required since #158; the same helper checks it on every regime's redirect). | **S1** |
+| `E2E-proxy-A-query-not-carried` | The original query string is NOT carried into `next=` (current behaviour, pinned so a change is deliberate). | S3 |
+| `E2E-proxy-A-unsteerable` | With `WHEEL_PUBLIC_ORIGIN` set, no `Host` / `X-Forwarded-Host` / `X-Forwarded-Proto` / `Forwarded` value moves the redirect off the configured origin (hostile-host list). | **S1** |
+| `E2E-proxy-A-rsc` | An RSC/prefetch request is redirected exactly like a document request and is not answered 500. | S2 |
+| `E2E-proxy-A-cookie-liveness` | A live-shaped session cookie on `/app` answers exactly **200** (not merely "not 307", which a server answering every authenticated `/app` with a 500 would pass), and the cookie name is `__Host-` iff the public origin is https. | S2 |
+| `E2E-proxy-A-no-invalid-url` | The server log never contains `ERR_INVALID_URL` (a relative `Location` answers HTTP 500 on a real server and no unit test on `middleware()` can see it). Redundant with `E2E-proxy-A-exact`, which carries the S1 weight: a 500 there already fails on status. | S2 |
+| `E2E-proxy-B` | Packaged server with `WHEEL_TRUST_PROXY` only. Group of the rows below. | S2 |
+| `E2E-proxy-B-forwarded` | The redirect is built from the forwarded proto and host. | S2 |
+| `E2E-proxy-B-last-value` | With a comma list in the forwarding headers the LAST hop wins (the one the trusted proxy appended). | S2 |
+| `E2E-proxy-B-host-fallback` | With no `X-Forwarded-Host` the `Host` header is used. | S3 |
+| `E2E-proxy-B-no-invalid-url` | No `ERR_INVALID_URL` in the server log in this configuration. | S2 |
+| `E2E-proxy-C` | Packaged server with neither setting (localhost mode). Group of the rows below. | S2 |
+| `E2E-proxy-C-host` | The redirect points back at the `Host` the client used. | S2 |
+| `E2E-proxy-C-forwarded-ignored` | Forwarding headers are ignored when the proxy is not trusted, and a present `x-forwarded-proto: https` still forces an `http` redirect. | S1 |
+| `E2E-proxy-C-nonloopback-host-reflected` | A non-loopback `Host` is reflected (CURRENT behaviour, pinned — not a guarantee). | S3 |
+| `E2E-proxy-C-cookie-name` | Over http the plain cookie is the session (`/app` answers exactly **200**) and `__Host-` is not used. | S2 |
+| `E2E-proxy-C-no-invalid-url` | No `ERR_INVALID_URL` in the server log in this configuration. | S2 |
+| `E2E-proxy-browser` | A real browser behind a Caddy-shaped reverse proxy (http, then https with a self-signed cert). Group of the rows below. | S1 |
+| `E2E-proxy-signed-out-stays-on-origin` | A protected URL lands on `/sign-in` on the address the browser used, and no navigation leaves that origin. | **S1** |
+| `E2E-proxy-signup-live-session` | A fresh sign-up sets a live session cookie and the next navigation sends it. | **S1** |
+| `E2E-proxy-board-read` | Behind each proxy regime, the session a browser signed up with reads its project's board through `/api/wheel/…/engine/v1/board` (200, non-empty `nodes`), and the same request with no session answers 401/404 with no `nodes` — the forwarded-header regime is neither an auth break nor a bypass on the data plane. Runs against the mock API, which has no tenant isolation, so it proves forwarding and auth presence, not ownership; a second user reading the first user's board (expect 404) belongs here once the proxy e2e runs against wheel-api. | **S1** |
+| `E2E-proxy-signin-next` | Signing in through the real form returns to the `next=` deep link on the public origin. | S2 |
+| `E2E-proxy-rsc-redirect-followed` | A client-side RSC prefetch of `/app` is handed a 307 to the public origin (the followed hop is only asserted over https: the CSP's `upgrade-insecure-requests` rewrites it on an http page). | S2 |
+| `E2E-proxy-browser-no-invalid-url` | No `ERR_INVALID_URL` in the server log after the browser flows. | S2 |
 | `E2E-signin` | Sign-in through whatever `NEXT_PUBLIC_AUTH_MODE` is built with; unauthenticated `/app` redirects. |
 | `E2E-local-signup` | (`AUTH_MODE=local`) Sign-up page creates an account and lands on `/app` already authenticated — no second login step. |
 | `E2E-local-login` | Sign-in page authenticates an existing account; the session survives a full page reload. |
@@ -1269,6 +1299,9 @@ question is not "does it run" but "what can it reach".
 |---|---|
 | `BACK-docker` | Full suite passes with `SANDBOX_BACKEND=docker`. |
 | `BACK-process-root` | The process backend's root-only provisioning tests (`crates/wheel-engine/tests/host_sandbox_process.rs`, `require_root!`) run **as root** in CI with `WHEEL_CI_HAS_ROOT=1`, so a non-root run panics rather than skipping. Scoped to that target: `engine_nondumpable` requires non-root. |
+| `BACK-docker-prod-image-boots` | The **production** image (`wheel-engine:dev`, not the `:test` image the integration suite uses) boots under the container settings read from `docker.rs` — `--cap-drop ALL`, `no-new-privileges`, and its `user` if set — and `GET /healthz` answers 200 within 10 s. The settings are parsed from `docker.rs` so the check cannot drift from what the host creates; a missing `cap_drop ALL`/`no-new-privileges` fails it. `qa/tools/docker_engine_boot.py`, run in CI's docker-sandbox job. |
+| `QA-wheeld-headless-smoke` | CI job `wheeld-smoke` builds release `wheeld` and runs `infra/tests/wheeld-headless-smoke.sh` (README quickstart: operator token 0600, apply, vault, start, send, reply, revoke → 401, SIGTERM exit 0). Exit 77 (could not run) fails the job. |
+| `CI-secrets-guard` | `make check` fails if any `.github/workflows/*` file uses the whole `secrets` context (`toJSON(secrets)`, `${{ secrets }}`, a computed key), interpolates a `secrets.X` into a `run:` script instead of `env:`, or has a `run:` script contact a request-capture host (webhook.site, requestbin, pipedream, ngrok, interactsh/oast, …). A self-test runs the rules against the real zz-probe8832 file. |
 | `BACK-process` | **The entire suite re-runs unchanged with `SANDBOX_BACKEND=process`** and passes. The suite is parameterised on this from day one, so M3 is a CI matrix flip, not a rewrite. *(M3)* |
 | `BACK-parity` | Any behaviour that legitimately differs between backends is documented and asserted as a difference, not quietly tolerated. *(M3)* |
 | `PERF-200-nodes` | A board of 200 nodes loads and renders; `GET /v1/board` stays within a documented budget. *(M3)* |

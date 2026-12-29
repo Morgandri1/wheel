@@ -17,6 +17,7 @@ passing after the config changed underneath it -- it would be testing this file.
   WHEEL_DEPLOY_API   base URL of the deployed API (required; else SKIP)
   WHEEL_DEPLOY_HOST  optional: an API-proxied liveness route for wheel-host, which has no
                      public domain of its own. Skipped by name until API adds one.
+  WHEEL_DEPLOY_WEB   base URL of the deployed web (optional; its checks skip by name without it)
 """
 import json, os, re, sys, urllib.error, urllib.request
 
@@ -52,11 +53,58 @@ def get(url, timeout=20):
         return 0, str(e)
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+def referrer_policies(url, timeout=20):
+    """Every Referrer-Policy header on the FIRST response, without following a redirect.
+
+    The invite URL answers a signed-out visitor with a 307, and that redirect is a response the
+    browser reads the policy off too, so following it would check the wrong response.
+    """
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(urllib.request.Request(url, method="GET"), timeout=timeout) as r:
+            return r.status, r.headers.get_all("referrer-policy") or []
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers.get_all("referrer-policy") or []
+    except Exception as e:
+        return 0, [str(e)]
+
+
+INVITE_CARRYING_PATHS = ("/sign-in?next=%2Fapp%2Finvite%2Fx", "/app/invite/x")
+
+
+def check_web_referrer_policy(web):
+    """Middleware is the ONLY source of Referrer-Policy (web 7b003a6). A second source — vercel.json,
+    next.config headers(), or the edge — adds a second header, and browsers obey the last valid
+    token, which can undo no-referrer on a URL that carries an invite token. Unit tests cannot
+    see a header the platform adds, so this asks the deployed site."""
+    if not web:
+        R.skip("DEPLOY-web-referrer-policy",
+               "WHEEL_DEPLOY_WEB not set — the deployed web was not asked; an invite token "
+               "leaking through a second Referrer-Policy source is unchecked, not fine")
+        return
+    bad = []
+    for path in INVITE_CARRYING_PATHS:
+        status, values = referrer_policies(web + path)
+        if not (0 < status < 500 and values == ["no-referrer"]):
+            bad.append("%s -> %s referrer-policy=%r" % (path, status, values))
+    R.check("DEPLOY-web-referrer-policy", not bad,
+            "each invite-carrying URL must send exactly one Referrer-Policy, no-referrer. Two "
+            "headers or another value means a second source is back (vercel.json, "
+            "next.config headers(), the edge): %s" % "; ".join(bad))
+
+
 def main():
     base = (os.environ.get("WHEEL_DEPLOY_API") or "").rstrip("/")
+    web = (os.environ.get("WHEEL_DEPLOY_WEB") or "").strip().rstrip("/")
+    check_web_referrer_policy(web)
     if not base:
         print("WHEEL_DEPLOY_API not set — nothing was deployed for this run to check")
-        return SKIP
+        return R.report("deploy-healthcheck") if web else SKIP
 
     # Every service should declare one. A service with no healthcheckPath is called healthy
     # by Railway the moment its container boots, which is the state incident #2 was actually

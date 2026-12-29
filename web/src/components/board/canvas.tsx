@@ -11,6 +11,7 @@ import {
   MiniMap,
   ReactFlow,
   ReactFlowProvider,
+  ViewportPortal,
   useReactFlow,
   type Connection,
   type Edge,
@@ -18,13 +19,17 @@ import {
   type NodeChange,
 } from "@xyflow/react";
 import "@xyflow/react/dist/base.css";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { NodePlate, type PlateData } from "@/components/board/node-plate";
 import { WireEdge, type WireData } from "@/components/board/wire-edge";
 import { Palette } from "@/components/board/palette";
 import { WirePopover } from "@/components/board/wire-popover";
 import { CommandPalette } from "@/components/board/command-palette";
+import { ZipTieLayer } from "@/components/board/zip-tie-layer";
+import { useZipTies } from "@/components/board/use-zip-ties";
 import { NODE_META } from "@/lib/node-meta";
+import { lanesById } from "@/lib/zip-tie-geometry";
+import { planTie, spansOf, togglePick } from "@/lib/zip-ties";
 import {
   canConnect,
   connectionRefusal,
@@ -47,13 +52,15 @@ interface CanvasProps {
   nodes: WheelNode[];
   api: EngineApi;
   onChanged: () => void;
+  /** Keys this browser's zip ties, which are per project. */
+  projectId: string;
   /** `EngineInfo.node_kinds`. Empty until engine info loads, so extension wiring fails closed. */
   nodeKinds?: RegisteredKinds;
 }
 
 const NO_KINDS: RegisteredKinds = [];
 
-function CanvasInner({ nodes, api, onChanged, nodeKinds = NO_KINDS }: CanvasProps) {
+function CanvasInner({ nodes, api, onChanged, projectId, nodeKinds = NO_KINDS }: CanvasProps) {
   const { screenToFlowPosition, getViewport, setCenter } = useReactFlow();
   const wrapper = useRef<HTMLDivElement>(null);
   const select = useBoardStore((s) => s.select);
@@ -125,29 +132,77 @@ function CanvasInner({ nodes, api, onChanged, nodeKinds = NO_KINDS }: CanvasProp
     [api, onChanged],
   );
 
+  /** Every wire on the board, by the id its edge and any zip tie use (`from:to:type`). */
+  const wireIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const n of nodes) {
+      for (const w of n.wires ?? []) if (byId.has(w.to)) ids.add(`${n.id}:${w.to}:${w.type}`);
+    }
+    return ids;
+  }, [nodes, byId]);
+
+  // Zip ties are drawing only: they never change a wire, a permission or the engine's board.
+  const zip = useZipTies(projectId, wireIds);
+  const lanes = useMemo(() => lanesById(zip.ties), [zip.ties]);
+  /** Wires picked (shift/⌘-click) to tie together. */
+  const [pickedWires, setPickedWires] = useState<string[]>([]);
+  const [selectedTie, setSelectedTie] = useState<string | null>(null);
+
+  // A picked wire that was deleted is no longer pickable.
+  useEffect(() => {
+    setPickedWires((prev) => {
+      const kept = prev.filter((id) => wireIds.has(id));
+      return kept.length === prev.length ? prev : kept;
+    });
+  }, [wireIds]);
+
   const rfEdges: Edge[] = useMemo(() => {
     const out: Edge[] = [];
     for (const n of nodes) {
       for (const w of n.wires ?? []) {
         const target = byId.get(w.to);
         if (!target) continue;
+        const id = `${n.id}:${w.to}:${w.type}`;
         out.push({
-          id: `${n.id}:${w.to}:${w.type}`,
+          id,
           source: n.id,
           target: w.to,
           type: "wire",
+          selected: pickedWires.includes(id),
           data: {
             wireType: w.type,
             injection: isInjection(n.type, target.type, w.type),
             fromName: n.name,
             toName: target.name,
             onRemove: () => removeWire(n.id, w.to, w.type),
+            lane: lanes.get(id),
           } satisfies WireData,
         });
       }
     }
     return out;
-  }, [nodes, byId, removeWire]);
+  }, [nodes, byId, removeWire, pickedWires, lanes]);
+
+  /** Shift/⌘/Ctrl-click adds or removes a wire from the pick; a plain click picks only it. */
+  const onEdgeClick = useCallback((e: ReactMouseEvent, edge: Edge) => {
+    setSelectedTie(null);
+    setPickedWires((prev) => togglePick(prev, edge.id, e.shiftKey || e.metaKey || e.ctrlKey));
+  }, []);
+
+  /** Tie the picked wires where they run today: between their nodes' centres. */
+  const tiePicked = useCallback(() => {
+    const spans = spansOf(pickedWires, (id) => {
+      const n = byId.get(id);
+      if (!n) return null;
+      const p = dragged[id] ?? n.position;
+      const size = measured[id] ?? { width: 190, height: 60 };
+      return { x: p.x + size.width / 2, y: p.y + size.height / 2 };
+    });
+    if (spans.length < 2) return;
+    const plan = planTie(spans);
+    zip.tie(plan.edges, plan.at, plan.orientation);
+    setPickedWires([]);
+  }, [byId, dragged, measured, pickedWires, zip]);
 
   const onNodesChange = useCallback(
     (changes: NodeChange[]) => {
@@ -319,6 +374,14 @@ function CanvasInner({ nodes, api, onChanged, nodeKinds = NO_KINDS }: CanvasProp
           setToolUrl("");
           return;
         }
+        if (selectedTie) {
+          setSelectedTie(null);
+          return;
+        }
+        if (pickedWires.length) {
+          setPickedWires([]);
+          return;
+        }
         if (!typing && selectedNodeId) select(null);
         return;
       }
@@ -344,7 +407,20 @@ function CanvasInner({ nodes, api, onChanged, nodeKinds = NO_KINDS }: CanvasProp
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [api, byId, onChanged, select, selectedNodeId, paletteOpen, pendingWire, confirmDelete, pendingTool, setPendingWire]);
+  }, [
+    api,
+    byId,
+    onChanged,
+    select,
+    selectedNodeId,
+    paletteOpen,
+    pendingWire,
+    confirmDelete,
+    pendingTool,
+    setPendingWire,
+    selectedTie,
+    pickedWires.length,
+  ]);
 
   return (
     <div className="flex min-h-0 flex-1">
@@ -359,7 +435,12 @@ function CanvasInner({ nodes, api, onChanged, nodeKinds = NO_KINDS }: CanvasProp
           onNodeDragStop={onNodeDragStop}
           onConnect={onConnect}
           isValidConnection={isValidConnection}
-          onPaneClick={() => select(null)}
+          onEdgeClick={onEdgeClick}
+          onPaneClick={() => {
+            select(null);
+            setPickedWires([]);
+            setSelectedTie(null);
+          }}
           onDrop={onDrop}
           onDragOver={(e) => {
             e.preventDefault();
@@ -386,7 +467,51 @@ function CanvasInner({ nodes, api, onChanged, nodeKinds = NO_KINDS }: CanvasProp
             }}
           />
           <Controls className="!border !border-rule !bg-[var(--panel-1)] [&_button]:!border-rule [&_button]:!bg-[var(--panel-1)] [&_button]:!fill-[var(--ink-dim)]" />
+          <ViewportPortal>
+            <ZipTieLayer
+              ties={zip.ties}
+              selectedId={selectedTie}
+              toFlow={screenToFlowPosition}
+              onSelect={(id) => {
+                setSelectedTie(id);
+                if (id) setPickedWires([]);
+              }}
+              onMove={zip.move}
+              onReorient={zip.reorient}
+              onRemove={zip.remove}
+            />
+          </ViewportPortal>
         </ReactFlow>
+
+        {pickedWires.length ? (
+          <div
+            className="plate absolute left-1/2 top-4 z-30 flex -translate-x-1/2 items-center gap-2 px-3 py-1.5"
+            data-testid="wire-pick-bar"
+          >
+            <span className="text-micro text-ink-dim">
+              {pickedWires.length === 1
+                ? "Shift-click another wire to tie them together."
+                : `${pickedWires.length} wires picked.`}
+            </span>
+            {pickedWires.length >= 2 ? (
+              <button
+                type="button"
+                data-testid="btn-tie-wires"
+                className="h-6 rounded-control border border-rule bg-[var(--panel-2)] px-2 text-micro"
+                onClick={tiePicked}
+              >
+                Tie {pickedWires.length} wires
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="h-6 rounded-control border border-transparent px-2 text-micro text-ink-dim hover:text-ink"
+              onClick={() => setPickedWires([])}
+            >
+              Clear
+            </button>
+          </div>
+        ) : null}
 
         {pendingWire ? (
           <WirePopover
