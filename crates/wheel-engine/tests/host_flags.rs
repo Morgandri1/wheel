@@ -436,20 +436,26 @@ async fn a_push_of_the_wrong_shape_is_refused_and_nothing_is_stored() {
     host.accepted(HOST, 1 << 53, good).await;
 }
 
-/// The create-or-update route carries secrets, so flag pushes have their own.
+/// The create-or-update route carries secrets, so flag pushes have their own. A caller that has
+/// not moved over is told, and nothing it sent is stored.
 #[tokio::test]
-async fn creating_a_project_does_not_write_its_flags() {
+async fn the_create_route_refuses_flags() {
     let host = host("", Recorder::default());
     let id = Uuid::new_v4();
-    let body = json!({
-        "engine_secret": "engine-secret-0123456789",
-        "vault_key": "a2V5",
-        "flags": {"old_one": false},
-    });
-    host.call("PUT", &format!("/host/v1/projects/{id}"), Some(body))
-        .await;
-    let (_, body) = host.call("GET", &layer_of(id), None).await;
-    assert_eq!(body, json!({"generation": 0, "settings": {}}));
+    for flags in [json!({"old_one": false}), json!(null)] {
+        let body = json!({
+            "engine_secret": "engine-secret-0123456789",
+            "vault_key": "a2V5",
+            "flags": flags,
+        });
+        let (status, answer) = host
+            .call("PUT", &format!("/host/v1/projects/{id}"), Some(body))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{flags}");
+        assert_eq!(answer["error"]["code"], "bad_flags");
+    }
+    assert!(host.state.store.get(&id).await.unwrap().is_none());
+    assert!(host.sandbox.of("provision").is_empty());
 }
 
 #[tokio::test]

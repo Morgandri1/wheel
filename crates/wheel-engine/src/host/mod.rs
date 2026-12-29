@@ -619,6 +619,8 @@ pub async fn healthz(State(state): State<HostState>) -> Json<serde_json::Value> 
 pub struct PutProject {
     engine_secret: String,
     vault_key: String,
+    #[serde(flatten)]
+    others: serde_json::Map<String, serde_json::Value>,
 }
 
 fn bad_flags(message: String) -> Response {
@@ -635,6 +637,10 @@ pub async fn put_project(
     Path(id): Path<Uuid>,
     Json(body): Json<PutProject>,
 ) -> Response {
+    // Refused rather than ignored: a caller that still sends them here would lose the save.
+    if body.others.contains_key("flags") {
+        return bad_flags("flags go to /host/v1/projects/:id/flags".into());
+    }
     // Canonicalise once, here, and store that. The engine decodes the vault key with the standard
     // base64 alphabet; storing whatever spelling arrived means a host restart reconciles every
     // engine with a key it cannot use, and the API's own fix-up would only reach projects that get
