@@ -889,6 +889,7 @@ mod tests {
         let secrets = Secrets {
             engine_secret: "engine-secret-at-least-16-chars".into(),
             vault_key: "dmF1bHQta2V5".into(),
+            flags: String::new(),
         };
         let env = sb.engine_env(&id, &secrets, std::path::Path::new("/run/x.sock"));
         let told = env
