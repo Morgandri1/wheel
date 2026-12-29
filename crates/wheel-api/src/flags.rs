@@ -311,6 +311,10 @@ async fn save(
     // Row-locks the existing setting on Postgres, so two writers to one flag serialise and each
     // audits the value it really replaced. SQLite has one writer at a time anyway.
     let lock = if pg { " FOR UPDATE" } else { "" };
+    // SQLite: take the write lock at BEGIN. A deferred transaction that reads first and then writes
+    // cannot wait for a concurrent writer (upgrading would deadlock), so it fails at once with
+    // SQLITE_BUSY; IMMEDIATE waits under the busy timeout like any other write.
+    let begin = if pg { "BEGIN" } else { "BEGIN IMMEDIATE" };
     let now = if pg {
         "now()"
     } else {
@@ -346,7 +350,7 @@ async fn save(
     let target = project_id.map_or_else(|| HOST_TARGET.to_string(), Uuid::to_string);
 
     let previous: Option<bool> = crate::db_dispatch!(db, pool => {
-        let mut tx = pool.begin().await?;
+        let mut tx = pool.begin_with(begin).await?;
         let previous: Option<bool> = match project_id {
             None => sqlx::query_scalar(&read).bind(info.name).fetch_optional(&mut *tx).await?,
             Some(p) => sqlx::query_scalar(&read)
