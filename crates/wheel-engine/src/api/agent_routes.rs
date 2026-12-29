@@ -98,8 +98,8 @@ fn safe_chain(conn: &rusqlite::Connection, error: &anyhow::Error) -> String {
 fn unreadable_node(conn: &rusqlite::Connection) -> Option<Uuid> {
     let mut stmt = conn.prepare("SELECT id FROM nodes ORDER BY name").ok()?;
     let ids = stmt.query_map([], |row| row.get::<_, String>(0)).ok()?;
-    ids.filter_map(|id| id.ok()?.parse().ok())
-        .find(|id| board::get(conn, *id).is_err())
+    let ids: Vec<Uuid> = ids.filter_map(|id| id.ok()?.parse().ok()).collect();
+    ids.into_iter().find(|id| board::get(conn, *id).is_err())
 }
 
 /// A 502 that names the cause, not just the outermost context, and leaves a log line behind.
