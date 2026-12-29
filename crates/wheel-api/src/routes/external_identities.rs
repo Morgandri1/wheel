@@ -25,9 +25,7 @@ use uuid::Uuid;
 
 /// Only the operator account may see or change who is who.
 async fn require_operator(state: &AppState, user: &AuthUser) -> ApiResult<()> {
-    let id = Uuid::parse_str(user.id())
-        .map_err(|_| ApiError::Forbidden("only the owner account may manage identities"))?;
-    match crate::auth::local::is_token_only(&state.db, &id).await? {
+    match crate::auth::local::is_token_only_principal(&state.db, user).await? {
         true => Ok(()),
         false => Err(ApiError::Forbidden(
             "only the owner account may manage identities",

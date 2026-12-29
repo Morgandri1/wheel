@@ -1020,7 +1020,16 @@ The check runs before the body is read.
     `POST /v1/auth/users` and signup create password accounts only, so this arm cannot be reached
     there by anyone.
 
+  The token-only arm counts only for a credential this deployment issued itself, the owner's own
+  `wht_` API token or a local session. Under `jwks` or `external` the user id is the identity
+  provider's subject, and a subject that happens to equal the owner's uuid is not the owner.
+
   It is never "the first user", an email match, or a project owner.
+
+  **Every API token of the operator is a full operator credential.** Tokens have no scopes, so a
+  `wht_` token minted for automation can change host-wide flags and restart every engine. Mint
+  one for the operator only when that is acceptable, and revoke it (`DELETE /v1/auth/tokens/{id}`)
+  when it is no longer needed.
 - **Per-project routes: project admin** (`Tier::Admin`: the owner, or a member granted admin).
   Prompters and guests get 404.
 
@@ -1041,7 +1050,8 @@ Response `200`:
 {"flag": "<name>", "enabled": true, "previous": null, "apply": "restart" | "live", "pushed": true}
 ```
 
-A write that changes nothing writes no audit row. Every change writes one audit row
+A write that changes nothing writes no audit row. Every change commits, in one transaction, the
+new setting, the mark that its layer must be pushed to the host, and one audit row
 `{ts, actor, scope, project_id, flag, from, to, apply}` and one `flag setting changed` log line.
 `apply: "restart"` means the change is **pending** until the affected engines restart (the
 apply-now routes below); `"live"` means it takes effect without a restart (API- and web-gated flags

@@ -54,6 +54,7 @@ pub trait Orchestrator: Send + Sync {
         &self,
         _project_id: &Uuid,
         _secrets: &EngineSecrets,
+        _capabilities: &crate::models::Capabilities,
         _flags: &BTreeMap<String, bool>,
     ) -> Result<()> {
         Ok(())
