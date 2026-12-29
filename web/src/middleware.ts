@@ -40,6 +40,16 @@ const clerkGuard = (): NextMiddleware =>
     if (isProtected(req)) await auth.protect();
   }));
 
+/**
+ * An invite URL carries a credential in its path (`/app/invite/wi_…`). Say outright that it is
+ * never sent on as a Referer, rather than relying on the browser's default policy, which only
+ * trims cross-origin referrers and still sends the full URL on same-origin requests.
+ */
+function guardInviteReferrer(req: NextRequest, res: NextResponse): NextResponse {
+  if (req.nextUrl.pathname.startsWith("/app/invite/")) res.headers.set("referrer-policy", "no-referrer");
+  return res;
+}
+
 export default async function middleware(req: NextRequest, ev: NextFetchEvent) {
   const mode = serverAuthMode();
   // A fresh nonce per request. Reusing one across responses would make it forgeable by anyone
@@ -65,7 +75,7 @@ export default async function middleware(req: NextRequest, ev: NextFetchEvent) {
       // alone. Without this a shared cache keyed on the URL could hand a signed-in visitor someone
       // else's "go sign in". No `Cache-Control` was set at all before.
       redirect.headers.set("cache-control", "no-store");
-      return redirect;
+      return guardInviteReferrer(req, redirect);
     }
   }
 
@@ -80,7 +90,7 @@ export default async function middleware(req: NextRequest, ev: NextFetchEvent) {
   if (!req.nextUrl.pathname.startsWith(PROXIED_API_PREFIX)) {
     out.headers.set("content-security-policy", csp);
   }
-  return out;
+  return guardInviteReferrer(req, out);
 }
 
 export const config = {

@@ -14,6 +14,7 @@ import { clearDraft, readDraft, writeDraft } from "@/lib/drafts";
 import { displayState, senderKind, senderLabel } from "@/lib/message-state";
 import { LIMITS, byteLength, checkLimit, formatBytes } from "@/lib/limits";
 import { HIDDEN_LABEL, isRedactedMessage, redactedStreamsOf, transcriptHidden } from "@/lib/redaction";
+import { tierAtLeast } from "@/lib/tiers";
 import type { EngineApi } from "@/lib/api";
 import type { AgentStatus, Message, WheelNode } from "@/lib/schema";
 
@@ -45,6 +46,8 @@ export function AgentDrawer({
   const seeded = useRef(new Set<string>());
   /** Streams the engine said it left out of each agent's first log page (finding 062). */
   const [withheld, setWithheld] = useState<Record<string, string[]>>({});
+  /** Bumped to re-run the backfill for tabs whose first page is stale. */
+  const [seedGen, setSeedGen] = useState(0);
 
   const byId = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
   const node = activeTab ? byId.get(activeTab) : null;
@@ -67,7 +70,30 @@ export function AgentDrawer({
         if (streams.length) setWithheld((prev) => ({ ...prev, [activeTab]: streams }));
       })
       .catch(() => seeded.current.delete(activeTab));
-  }, [activeTab, api, seedLog]);
+  }, [activeTab, api, seedLog, seedGen]);
+
+  // A `withheld` marker describes the caller's tier when that page was fetched. Once the tier the
+  // project reports is prompter or above (a guest promoted mid-session), it is stale: drop it and
+  // refetch those agents' logs, since their first page carried no transcript rows to show.
+  // Once per agent: if the engine still withholds after the refetch, its marker is the authority
+  // and stays, rather than this clearing and refetching in a loop.
+  const canReadTranscript = tier !== undefined && tierAtLeast(tier, "prompter");
+  const reseeded = useRef(new Set<string>());
+  useEffect(() => {
+    if (!canReadTranscript) return;
+    const stale = Object.keys(withheld).filter((id) => !reseeded.current.has(id));
+    if (!stale.length) return;
+    for (const id of stale) {
+      reseeded.current.add(id);
+      seeded.current.delete(id);
+    }
+    setWithheld((prev) => {
+      const next = { ...prev };
+      for (const id of stale) delete next[id];
+      return next;
+    });
+    setSeedGen((g) => g + 1);
+  }, [canReadTranscript, withheld]);
 
   if (!tabs.length) return null;
 

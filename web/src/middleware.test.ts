@@ -88,6 +88,24 @@ function behindProxy(path: string, headers: Record<string, string> = {}) {
 
 const locationOf = (res: Response) => res.headers.get("location") ?? "";
 
+/**
+ * An invite link's path is a credential. Adversary's follow-up to #170: set the policy explicitly
+ * rather than trust the browser default, which still sends the full URL to same-origin requests.
+ */
+describe("Referrer-Policy on invite pages", () => {
+  it("is no-referrer on /app/invite/<token>", async () => {
+    const res = await middleware(req("https://wheel.test/app/invite/wi_abc"), ev);
+    expect(res.headers.get("referrer-policy")).toBe("no-referrer");
+  });
+
+  it("is left alone on every other page", async () => {
+    for (const path of ["/app", "/app/9b1d-44", "/app/inviter", "/sign-in"]) {
+      const res = await middleware(req(`https://wheel.test${path}`), ev);
+      expect(res.headers.get("referrer-policy"), path).toBeNull();
+    }
+  });
+});
+
 describe("the signed-out redirect, behind a proxy", () => {
   describe("with WHEEL_PUBLIC_ORIGIN set", () => {
     beforeEach(() => {
@@ -130,6 +148,11 @@ describe("the signed-out redirect, behind a proxy", () => {
     it("carries the document CSP on the redirect, as before", async () => {
       const res = await middleware(behindProxy("/app"), ev);
       expect(res.headers.get("content-security-policy")).toContain("default-src 'self'");
+    });
+
+    it("never lets a redirected invite URL go on as a Referer", async () => {
+      const res = await middleware(behindProxy("/app/invite/wi_abc"), ev);
+      expect(res.headers.get("referrer-policy")).toBe("no-referrer");
     });
 
     it("does not redirect a visitor whose session cookie is live", async () => {

@@ -128,3 +128,51 @@ describe("the message list", () => {
     expect(screen.queryByTestId("msg-m3-hidden")).toBeNull();
   });
 });
+
+/**
+ * Adversary's follow-up to #152: the marker came from the first log page and was never cleared, so
+ * a guest promoted mid-session saw "Hidden" until they reloaded.
+ */
+describe("a guest promoted mid-session", () => {
+  const transcriptLine = { at: "t", node_id: AGENT, seq: 1, stream: "transcript", text: "do the thing" };
+
+  function mount(pages: object[]) {
+    const queue = [...pages];
+    const log = vi.fn(async () => queue.shift() ?? { next: 0, lines: [] });
+    const api = { agent: () => ({ log, send: vi.fn() }) } as unknown as EngineApi;
+    useBoardStore.getState().reset();
+    useBoardStore.getState().openTab(AGENT);
+    const view = (tier: string) => <AgentDrawer nodes={[agentNode]} api={api} projectId="p1" tier={tier} />;
+    const { rerender } = render(view("guest"));
+    return { log, promote: () => rerender(view("prompter")) };
+  }
+
+  it("drops the stale marker and refetches, so the transcript they can now read appears", async () => {
+    const { log, promote } = mount([
+      { next: 0, lines: [], redacted_streams: ["transcript"] },
+      { next: 2, lines: [transcriptLine] },
+    ]);
+    await waitFor(() => expect(log).toHaveBeenCalledTimes(1));
+    openTranscript();
+    await waitFor(() => expect(screen.queryByTestId("transcript-hidden")).not.toBeNull());
+
+    promote();
+    await waitFor(() => expect(log).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByTestId("transcript-hidden")).toBeNull());
+    expect(screen.getByText("do the thing")).toBeTruthy();
+  });
+
+  it("keeps Hidden and refetches only once if the engine still withholds after the promotion", async () => {
+    const withheld = { next: 0, lines: [], redacted_streams: ["transcript"] };
+    const { log, promote } = mount([withheld, withheld, withheld, withheld]);
+    await waitFor(() => expect(log).toHaveBeenCalledTimes(1));
+    openTranscript();
+
+    promote();
+    await waitFor(() => expect(log).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByTestId("transcript-hidden")).not.toBeNull());
+    // Give a would-be loop room to run before asserting it didn't.
+    await new Promise((r) => setTimeout(r, 50));
+    expect(log).toHaveBeenCalledTimes(2);
+  });
+});
