@@ -18,39 +18,29 @@ import {
 
 export const UNSAVED_WARNING = "This browser won't store zip ties, so they'll be gone after a reload.";
 
+/** The board's wire ids, with the project whose board they were read from. */
+export interface BoardWires {
+  projectId: string | null;
+  ids: ReadonlySet<string>;
+}
+
 /**
  * A project's zip ties in this browser: read once per project, shown with stale wires dropped, and
  * written back after every change. Nothing here touches the engine; a tie is drawing only.
  *
- * `liveEdges` is the board's current wire ids. While it is empty (still loading, say) ties are
- * hidden but never erased — `settleTies` refuses to treat an empty board as "everything deleted".
+ * `board` is the board's current wire ids. Wires read from another project's board count as no
+ * wires at all, and while there are none (still loading, say) ties are hidden but never erased —
+ * `settleTies` refuses to treat an empty board as "everything deleted". So one project's ties are
+ * never judged against another project's wires, whatever order a switch arrives in.
  */
-export function useZipTies(projectId: string, liveEdges: ReadonlySet<string>) {
-  // The ties are held with the project they were read for. Every wire the hook has accepted as a
-  // project's own is remembered against that project; a wire id names its nodes' uuids, so it never
-  // belongs to any other. On a switch, wires owned by some OTHER project are left out, however often
-  // or in whatever order the board re-emits them, and while nothing else is live the board counts as
-  // "not loaded yet". Returning to a project excludes none of its own wires. All of this is settled
-  // during render, before any effect runs, so the prune below can never judge one project's ties
-  // against another project's wires and save the result over either.
-  const owners = useRef(new Map<string, string>());
-  const [store, setStore] = useState<TieStore>(() => ({ projectId, ties: readTies(projectId), foreign: null }));
-  if (store.projectId !== projectId) {
-    setStore({ projectId, ties: readTies(projectId), foreign: ownedByOthers(owners.current, projectId) });
-  }
-  const current = store.projectId === projectId;
-  const stored = current ? store.ties : NONE;
-  const wires = useMemo(
-    () => (current ? withoutWires(liveEdges, store.foreign) : NO_WIRES),
-    [current, liveEdges, store.foreign],
-  );
-  useEffect(() => {
-    for (const id of wires) owners.current.set(id, projectId);
-  }, [wires, projectId]);
-  const setStored = useCallback(
-    (ties: ZipTie[]) => setStore((prev) => ({ ...prev, projectId, ties })),
-    [projectId],
-  );
+export function useZipTies(projectId: string, board: BoardWires) {
+  // The ties are held with the project they were read for, and re-read during render on a switch,
+  // before any effect can save the previous project's ties under the new one.
+  const [store, setStore] = useState(() => ({ projectId, ties: readTies(projectId) }));
+  if (store.projectId !== projectId) setStore({ projectId, ties: readTies(projectId) });
+  const stored = store.projectId === projectId ? store.ties : NONE;
+  const wires = sameProject(board.projectId, projectId) ? board.ids : NO_WIRES;
+  const setStored = useCallback((ties: ZipTie[]) => setStore({ projectId, ties }), [projectId]);
 
   const warned = useRef(false);
   const persist = useCallback(
@@ -90,24 +80,12 @@ export function useZipTies(projectId: string, liveEdges: ReadonlySet<string>) {
   };
 }
 
-interface TieStore {
-  projectId: string;
-  ties: ZipTie[];
-  foreign: ReadonlySet<string> | null;
-}
-
 const NONE: ZipTie[] = [];
 const NO_WIRES: ReadonlySet<string> = new Set();
 
-function ownedByOthers(owners: ReadonlyMap<string, string>, projectId: string): ReadonlySet<string> {
-  const ids = new Set<string>();
-  for (const [id, owner] of owners) if (owner !== projectId) ids.add(id);
-  return ids;
-}
-
-function withoutWires(live: ReadonlySet<string>, gone: ReadonlySet<string> | null): ReadonlySet<string> {
-  if (!gone || gone.size === 0) return live;
-  return new Set([...live].filter((id) => !gone.has(id)));
+/** Engine and route both carry the API's project uuid; case is the only way they could differ. */
+function sameProject(a: string | null, b: string): boolean {
+  return a !== null && a.toLowerCase() === b.toLowerCase();
 }
 
 function newTieId(): string {
