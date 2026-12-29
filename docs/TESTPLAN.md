@@ -390,6 +390,7 @@ deployed.
 | `DEPLOY-healthz-reachable` | `GET <deployed base><configured path>` answers 200 from outside. The path is read from the config, never typed here: a gate curling a hardcoded path keeps passing after the config moves, and is then testing itself. | **S1** |
 | `DEPLOY-healthz-is-ours` | The 200 carries our health body. A parked page, an edge cache or another service on the domain answers 200 just as happily, so status alone proves only that something on the internet replied. | S2 |
 | `DEPLOY-healthz-host` | The same for `wheel-host`. It has no public domain by design (§5b), so this needs an API-proxied liveness route; **skipped by name** until API adds one — the host holds every project's engine secret, and "never checked" must not read as "fine". | S2 |
+| `DEPLOY-web-referrer-policy` | With `WHEEL_DEPLOY_WEB` set, the deployed web answers `/sign-in?next=%2Fapp%2Finvite%2Fx` and `/app/invite/x` (redirect not followed) with exactly ONE `Referrer-Policy`, `no-referrer`. Middleware is the only source since web 7b003a6; a second one (vercel.json, `next.config` `headers()`, the edge) can undo it and leak the invite token as a Referer, and no unit test sees a header the platform adds. Skipped by name without the variable. Meaningful only once a deploy includes 7b003a6. | S2 |
 
 ### 5b. MCP — the board as tools a model can call (§3c #1)
 
