@@ -104,7 +104,8 @@ needed. Git tags are mutable and `--locked` does not change that, so the release
      for good if it later points elsewhere;
   4. if signed tags are adopted, verifies against the pinned key.
 
-  The `release-tags` ruleset is the server-side half of this, and checks 1–3 are the client-side half. **Checks 1–3
+  The `release-tags` ruleset is the server-side half of this, and checks 1–3 are the client-side half. Today the
+  agents push with Morgan's admin token, so the client-side half is the only half that constrains an agent. **Checks 1–3
   are required, not optional.** Board agents currently push with Morgan's admin token, so "admins only" does not yet
   keep agents away from tags. Until that token is split (PM is raising it with Morgan; adversary residual R1),
   reachable-from-main and tag→SHA pinning are the real control. Signing (4) remains recommended.
@@ -372,7 +373,7 @@ Morgan's addendum governs: flags only "if necessary". This is a lightweight conv
 | F4 API: stored host-wide + per-project settings, `/v1/admin/flags` (operator: 404 check, `WHEEL_OPERATOR_USER_ID`), project `flags` PATCH (owner tier), audit table, `Live` flag cache, `/v1/flags`, healthz version, push to host | api | `crates/wheel-api`, `docs/API.md` | F2, F3's host route |
 | F5 UI: flags page (operator) and project flags panel (owner) with stage, apply mode, env lock, saved vs running, history; gating from server flags; `withFlags` util | web | `web/` | F3, F4 |
 | F6 PR template line, CHANGELOG lint, flag matrix CI job | qa | `.github/`, `qa/` | F2 |
-| F7 `WHEEL_UPDATE_TRACK=tags` (reachable-from-main, tag→SHA pinning, optional signature check), rollback with last-start env | sdk-runtime | `crates/wheeld/src/update/` | F1 |
+| F7 `WHEEL_UPDATE_TRACK=tags` (reachable-from-main, tag→SHA pinning, optional signature check), rollback with the last-start `WHEEL_FLAGS` value + binary SHA only (no other env stored) | sdk-runtime | `crates/wheeld/src/update/` | F1 |
 | PROTOCOL.md sections for flags and versioning | sdk | `docs/PROTOCOL.md` | F3 |
 | Tagging and release PRs | pm | tags, `pm/release-*` | F1 |
 
