@@ -20,6 +20,9 @@
 #   REHEARSE_COMPOSE_EXTRA=<file>          mutation run: add a compose layer
 #
 # Needs docker compose, git, curl and python3, and ports 80 and 443 free on this machine.
+# Run it as the deploy user, with their real umask: the checkout is extracted under it, and the
+# bind-mounted preflight.sh / verify-signup-gate.sh / Caddyfile must come out world-readable
+# (lib/require-readable-mounts.sh says why). A 022 laptop cannot show a 077 server's failure.
 
 set -uo pipefail
 
@@ -29,7 +32,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --ref) ref="${2:?--ref needs a git ref}"; shift 2 ;;
         --keep) keep=1; shift ;;
-        -h | --help) sed -n '6,23p' "$0"; exit 0 ;;
+        -h | --help) sed -n '6,26p' "$0"; exit 0 ;;
         *) echo "rehearse: unknown argument $1" >&2; exit 2 ;;
     esac
 done
@@ -70,6 +73,11 @@ if [ -n "${REHEARSE_COMPOSE_EXTRA:-}" ]; then
     files+=(-f "$REHEARSE_COMPOSE_EXTRA")
     variant="$variant MUTATION:compose+=$REHEARSE_COMPOSE_EXTRA"
 fi
+
+# shellcheck source=/dev/null
+. "$vps/lib/require-readable-mounts.sh"
+echo "rehearse: umask $(umask) — the bind-mounted files below were extracted under it"
+wheel_require_readable_mounts "$vps" || exit 2
 
 # shellcheck source=/dev/null
 . "$vps/lib/derive-env.sh"
