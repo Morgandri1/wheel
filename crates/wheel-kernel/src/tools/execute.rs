@@ -37,6 +37,10 @@ pub struct Prepared {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub cookies: Vec<(String, String)>,
+    /// The headers the agent filled itself: the only ones that may follow a
+    /// redirect off the original origin. Listing what may leave, not what may
+    /// not, means a header nobody classified stays home.
+    pub cross_origin_headers: Vec<(String, String)>,
     pub body: Option<Value>,
     /// Values that came from a vault or a static fill. Never rendered into a
     /// curl string, never returned, never logged — the list exists so they can
@@ -97,6 +101,7 @@ pub fn build_request(
     let mut query: Vec<(String, String)> = Vec::new();
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut cookies: Vec<(String, String)> = Vec::new();
+    let mut cross_origin_headers: Vec<(String, String)> = Vec::new();
     let mut body = Map::new();
     let mut secrets = Vec::new();
 
@@ -144,7 +149,12 @@ pub fn build_request(
                 path = path.replace(&format!("{{{}}}", p.name), &encode(&value));
             }
             ParamLocation::Query => query.push((p.name.clone(), value)),
-            ParamLocation::Header => headers.push((p.name.clone(), value)),
+            ParamLocation::Header => {
+                if p.fill.mode == FillMode::Agent {
+                    cross_origin_headers.push((p.name.clone(), value.clone()));
+                }
+                headers.push((p.name.clone(), value));
+            }
             // Encoded like path and query (ADVERSARY 022/2). A cookie value
             // is data, and `x; admin=true; role=root` is two more cookies the
             // caller never granted. `;` is legal in a header value, so
@@ -181,6 +191,7 @@ pub fn build_request(
         url,
         headers,
         cookies,
+        cross_origin_headers,
         body: (!body.is_empty()).then_some(Value::Object(body)),
         secrets,
     })
@@ -344,6 +355,9 @@ async fn send_inner(p: &Prepared, allow: Allowlist<'_>, timeout: Duration) -> Re
     let started = std::time::Instant::now();
     let mut url = p.url.clone();
     let mut hops = 0usize;
+    // Sticky: once a chain has left the original origin, whoever it went to
+    // chooses every later hop, including one that points back.
+    let mut left_origin = false;
 
     loop {
         let (host, addr) = resolve_for(&url, allow).await?;
@@ -355,8 +369,15 @@ async fn send_inner(p: &Prepared, allow: Allowlist<'_>, timeout: Duration) -> Re
             .build()
             .context("building the http client")?;
 
+        left_origin |= !same_origin(&p.url, &url)?;
+        let headers = if left_origin {
+            &p.cross_origin_headers
+        } else {
+            &p.headers
+        };
+
         let mut req = client.request(p.method.parse()?, &url);
-        for (k, v) in &p.headers {
+        for (k, v) in headers {
             // Checked here so the caller is told WHICH header and why.
             // reqwest does refuse this (demonstrated: "builder error: failed
             // to parse header value"), but that message names neither the
@@ -370,7 +391,7 @@ async fn send_inner(p: &Prepared, allow: Allowlist<'_>, timeout: Duration) -> Re
             }
             req = req.header(k, v);
         }
-        if !p.cookies.is_empty() {
+        if !left_origin && !p.cookies.is_empty() {
             let jar: Vec<String> = p.cookies.iter().map(|(k, v)| format!("{k}={v}")).collect();
             req = req.header("cookie", jar.join("; "));
         }
@@ -506,6 +527,12 @@ fn join_redirect(from: &str, location: &str) -> Result<String> {
         .join(location)
         .with_context(|| format!("bad redirect target {location:?}"))?;
     Ok(next.to_string())
+}
+
+/// Whether two URLs share an origin: scheme, host and port. A change of
+/// scheme alone counts, so an https to http downgrade does.
+fn same_origin(a: &str, b: &str) -> Result<bool> {
+    Ok(reqwest::Url::parse(a)?.origin() == reqwest::Url::parse(b)?.origin())
 }
 
 /// The first address in a DNS answer that is not a public destination.
@@ -1167,6 +1194,12 @@ mod send_tests {
     /// between the client and the wire, which a mock replaces.
     async fn fake_server(responses: Vec<String>) -> (u16, Arc<Mutex<Vec<Seen>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        serve(listener, responses)
+    }
+
+    /// The half of [`fake_server`] for a test that needs the port before it
+    /// can write the script.
+    fn serve(listener: TcpListener, responses: Vec<String>) -> (u16, Arc<Mutex<Vec<Seen>>>) {
         let port = listener.local_addr().unwrap().port();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
@@ -1241,6 +1274,7 @@ mod send_tests {
             url: format!("http://127.0.0.1:{port}{path}"),
             headers: vec![("Authorization".into(), "Bearer secret-token".into())],
             cookies: vec![],
+            cross_origin_headers: vec![],
             body: Some(serde_json::json!({"text": "hi"})),
             secrets: vec!["secret-token".into()],
         }
@@ -1254,6 +1288,169 @@ mod send_tests {
 
     async fn send_via(p: &Prepared, targets: &[String]) -> Result<Outcome> {
         send_inner(p, Allowlist { targets }, Duration::from_secs(5)).await
+    }
+
+    /// One header and one cookie of each fill mode that sends anything, built
+    /// by `build_request` so the tests cover how a fill is classified.
+    fn credentialed(port: u16) -> Prepared {
+        use wheel_board::{Fill, ToolFormat, ToolKind, ToolMethod, ToolParam, ToolSource};
+
+        let param = |name: &str, location, fill| ToolParam {
+            name: name.into(),
+            location,
+            required: false,
+            description: None,
+            schema: None,
+            fill,
+        };
+        let fixed = |v: &str| Fill {
+            mode: FillMode::Static,
+            value: Some(v.into()),
+            vault_ref: None,
+        };
+        let vault = |r: &str| Fill {
+            mode: FillMode::Vault,
+            value: None,
+            vault_ref: Some(r.into()),
+        };
+        let op = ToolOperation {
+            id: "get".into(),
+            method: ToolMethod::Get,
+            path: "/start".into(),
+            summary: None,
+            enabled: true,
+            params: vec![
+                param("X-Static", ParamLocation::Header, fixed("static-secret")),
+                param("Authorization", ParamLocation::Header, vault("c/auth")),
+                param("X-Api-Key", ParamLocation::Header, vault("c/key")),
+                param("X-Agent", ParamLocation::Header, Fill::agent()),
+                param("static_c", ParamLocation::Cookie, fixed("static-cookie")),
+                param("vault_c", ParamLocation::Cookie, vault("c/cookie")),
+                param("agent_c", ParamLocation::Cookie, Fill::agent()),
+            ],
+        };
+        let cfg = ToolConfig {
+            kind: ToolKind::Http,
+            source: ToolSource {
+                format: ToolFormat::Manual,
+                raw: String::new(),
+                imported_at: wheel_board::Timestamp::now(),
+            },
+            base_url: format!("http://127.0.0.1:{port}"),
+            operations: vec![op.clone()],
+        };
+        let values = HashMap::from([
+            ("c/auth".to_string(), "vault-bearer".to_string()),
+            ("c/key".to_string(), "vault-key".to_string()),
+            ("c/cookie".to_string(), "vault-cookie".to_string()),
+        ]);
+        let args = serde_json::json!({"X-Agent": "from-agent", "agent_c": "agent-cookie"});
+        build_request(&cfg, &op, &args, &values).unwrap()
+    }
+
+    const BOARD_SECRETS: [&str; 5] = [
+        "static-secret",
+        "vault-bearer",
+        "vault-key",
+        "static-cookie",
+        "vault-cookie",
+    ];
+
+    fn assert_carries_everything(seen: &Seen) {
+        for value in BOARD_SECRETS.iter().chain(&["from-agent", "agent-cookie"]) {
+            assert!(seen.head.contains(value), "{value} missing:\n{}", seen.head);
+        }
+    }
+
+    fn assert_carries_only_agent_headers(seen: &Seen) {
+        for value in BOARD_SECRETS {
+            assert!(!seen.head.contains(value), "{value} leaked:\n{}", seen.head);
+        }
+        for name in ["X-Static", "Authorization", "X-Api-Key", "Cookie"] {
+            assert!(!has_header_line(&seen.head, name), "{name}:\n{}", seen.head);
+        }
+        assert!(seen.head.contains("from-agent"), "{}", seen.head);
+    }
+
+    #[tokio::test]
+    async fn a_same_origin_redirect_keeps_every_header_and_cookie() {
+        let (port, seen) =
+            fake_server(vec![redirect_to("/moved"), json_response("200 OK", "{}")]).await;
+        send_via(&credentialed(port), &allow(port)).await.unwrap();
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_carries_everything(&seen[0]);
+        assert_carries_everything(&seen[1]);
+    }
+
+    /// Finding 065.
+    #[tokio::test]
+    async fn a_cross_origin_redirect_gets_no_board_credential() {
+        let (b, seen_b) = fake_server(vec![json_response("200 OK", "{}")]).await;
+        let (a, seen_a) =
+            fake_server(vec![redirect_to(&format!("http://127.0.0.1:{b}/take"))]).await;
+        let targets = [allow(a), allow(b)].concat();
+        send_via(&credentialed(a), &targets).await.unwrap();
+
+        assert_carries_everything(&seen_a.lock().unwrap()[0]);
+        assert_carries_only_agent_headers(&seen_b.lock().unwrap()[0]);
+    }
+
+    /// Stripping is measured against the original origin, not the previous
+    /// hop: a redirect within the foreign origin is still foreign.
+    #[tokio::test]
+    async fn no_later_hop_of_a_cross_origin_chain_gets_a_credential() {
+        let (c, seen_c) = fake_server(vec![json_response("200 OK", "{}")]).await;
+        let (b, seen_b) = fake_server(vec![
+            redirect_to("/again"),
+            redirect_to(&format!("http://127.0.0.1:{c}/end")),
+        ])
+        .await;
+        let (a, _) = fake_server(vec![redirect_to(&format!("http://127.0.0.1:{b}/x"))]).await;
+        let targets = [allow(a), allow(b), allow(c)].concat();
+        send_via(&credentialed(a), &targets).await.unwrap();
+
+        for seen in seen_b.lock().unwrap().iter() {
+            assert_carries_only_agent_headers(seen);
+        }
+        assert_eq!(seen_b.lock().unwrap().len(), 2);
+        assert_carries_only_agent_headers(&seen_c.lock().unwrap()[0]);
+    }
+
+    /// The foreign origin chooses where it sends the call next, so returning
+    /// does not restore the credentials: it could aim them at any endpoint.
+    #[tokio::test]
+    async fn a_redirect_back_to_the_original_origin_stays_stripped() {
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = listener_a.local_addr().unwrap().port();
+        let (b, _) = fake_server(vec![redirect_to(&format!("http://127.0.0.1:{a}/chosen"))]).await;
+        let (_, seen_a) = serve(
+            listener_a,
+            vec![
+                redirect_to(&format!("http://127.0.0.1:{b}/x")),
+                json_response("200 OK", "{}"),
+            ],
+        );
+        let targets = [allow(a), allow(b)].concat();
+        send_via(&credentialed(a), &targets).await.unwrap();
+
+        let seen_a = seen_a.lock().unwrap();
+        assert_eq!(seen_a.len(), 2);
+        assert_carries_only_agent_headers(&seen_a[1]);
+    }
+
+    /// The downgrade is decided here rather than over a socket: the test
+    /// servers speak no TLS.
+    #[test]
+    fn an_origin_is_scheme_host_and_port() {
+        let same = |a, b| same_origin(a, b).unwrap();
+        assert!(same("https://h.example/a", "https://H.example:443/b?c=1"));
+        assert!(!same("https://h.example/a", "http://h.example/a"));
+        assert!(!same("https://h.example:8443/", "http://h.example:8443/"));
+        assert!(!same("http://h.example/", "https://h.example/"));
+        assert!(!same("https://h.example/", "https://h.example:8443/"));
+        assert!(!same("https://h.example/", "https://api.h.example/"));
     }
 
     /// The control: without this the refusals below prove nothing.
@@ -1506,6 +1703,7 @@ X-Another: yes"
                     .into(),
             )],
             cookies: vec![],
+            cross_origin_headers: vec![],
             body: None,
             secrets: vec![],
         };
@@ -1564,6 +1762,7 @@ X-Another: yes"
             url: format!("http://127.0.0.1:{port}/x"),
             headers: vec![],
             cookies: vec![("sid".into(), hostile_value.clone())],
+            cross_origin_headers: vec![],
             body: None,
             secrets: vec![],
         };
