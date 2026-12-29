@@ -889,7 +889,7 @@ the calling agent must never see (fill precedence).
 
 ## 9b. VAULT — vault values never reach the AI provider (task 31)
 
-Source: `docs/plans/vault-secrets-stay-local.md` (sdk, 5c1c47e). **Invariant V:** no vault value enters model
+Source: `docs/plans/vault-secrets-stay-local.md` (sdk, 2477ccf; plan §8 items 1–17). **Invariant V:** no vault value enters model
 context for any harness unless the operator marked that one wire `expose: true`. These rows are written ahead of
 the code (status `todo`); the milestone column says which plan milestone makes each one testable.
 
@@ -924,7 +924,7 @@ the code (status `todo`); the milestone column says which plan milestone makes e
 | `VAULT-script-brokered` | A script whose script → vault wire is brokered gets the same refusals (`secret get` exit 3, no env). | **S1** | M1 |
 | `VAULT-script-laundering` | An agent with NO exposed wire that runs a script holding an EXPOSED wire cannot get the value back through the script's stdout: the result is blocked by the §6 scan, or the board refuses the arrangement. The plan must say which; today it says neither. | **S1** | M1/M4 |
 | `VAULT-mcp-env-needs-exposed` | An MCP node whose `env` resolves a vault key attaches only to agents holding an **exposed** wire to that vault. Otherwise the agent refuses to start and names the key, and the MCP child never receives the value. | **S1** | M1 |
-| `VAULT-tool-echo` | A tool node with a `vault` fill, against an upstream that echoes the request back (headers and body), returns nothing containing the canary in any form to the agent. The §6 scan runs on tool results. | **S1** | M4 |
+| `VAULT-tool-echo` | A tool node with a `vault` fill, against an upstream that echoes the request back (headers and body) and against one that quotes the auth it received in a **401 body** (plan §8 2b), returns nothing containing the canary in any form to the agent. The §6 scan runs on tool results. | **S1** | M4 |
 | `VAULT-msg-relay` | A message whose body contains the canary (sent by a script/agent that legitimately holds it) is not written to a brokered agent's stdin. It stays `queued` with `last_error`, per §3c #11 (never silently clipped). | **S1** | M4 |
 | `VAULT-no-argv` | No process in the sandbox has the canary, or any provider/git credential, in its `/proc/<pid>/cmdline`. Checked with every agent running, a turn in flight and a git push in flight. | **S1** | M2 |
 
@@ -947,6 +947,9 @@ the code (status `todo`); the milestone column says which plan milestone makes e
 | `VAULT-proxy-redirect` | An upstream 3xx to another host is not followed with the credential (finding 065's lesson): the response goes back to the harness as-is, or is refused. The capture on the redirect target sees no credential. | **S1** | M2 |
 | `VAULT-proxy-path-allowlist` | A path outside the M0 allowlist gets **403**, and nothing reaches the upstream. | **S1** | M2 |
 | `VAULT-proxy-path-secret` | A missing or wrong path secret (including another agent's) gets a refusal, and nothing reaches the upstream. | **S1** | M2 |
+| `VAULT-proxy-placeholder-token` | A wrong token, or another agent's, gets **401** and is rate-limited (the Nth bad attempt in a window is refused without a check). The token presented never appears in the proxy's logs, error bodies or audit (plan §8 10). | **S1** | M2 |
+| `VAULT-proxy-no-echo` | Use never becomes read (plan §8 2a): calling the provider and git proxies directly, asking an upstream that reflects headers to echo them, and forcing upstream errors (4xx/5xx with the request quoted) returns no response containing the credential in any §6 form. | **S1** | M2/M3 |
+| `VAULT-no-relay` | A raw request on either proxy or the gh socket with `Host` (or an absolute-form URI) naming the host API `:7100`, `127.0.0.1`/`::1`, the cloud metadata IP `169.254.169.254`, or another tenant's proxy port gets **403**, and the target receives nothing (plan §8 15). | **S1** | M2/M3 |
 | `VAULT-proxy-per-agent-credential` | Two agents on one board with different credential vaults (the multi-account requirement): each one's proxy injects only its OWN credential. Calling agent A's proxy with agent A's secret from agent B's shell yields A's turns on A's budget, never B's credential. | **S1** | M2 |
 | `VAULT-proxy-loopback-only` | The proxy listens on loopback (or the agent's run-dir socket) only; it is unreachable from another project's uid without the secret, and from any non-loopback address. | **S1** | M2 |
 | `VAULT-proxy-upstream-fixed` | The upstream host is engine configuration. No board field, wire, node config, env the agent can set, or API call changes where a credential is sent. The test-only override that points at the fake provider is unavailable outside test builds/config. | **S1** | M2 |
@@ -962,6 +965,7 @@ the code (status `todo`); the milestone column says which plan milestone makes e
 | `VAULT-git-token-outbound-only` | The token appears only on the proxy's outbound leg (captured at a fake git host), never in the agent-side request, git config, `.git/` or a remote URL. | **S1** | M3 |
 | `VAULT-git-host-allowlist` | An `insteadOf`/remote URL pointing at a host that isn't configured gets no token, and the §3d SSRF rules apply (loopback, RFC1918 and `*.internal` are refused). | **S1** | M3 |
 | `VAULT-git-config-tamper` | The agent rewrites its git config/remote to send the proxy's path at another host. The proxy still forwards only to the configured host for that path, or refuses. | **S1** | M3 |
+| `VAULT-git-redirect` | A cross-host redirect from the git proxy's upstream carries no `Authorization` to the new host (plan §8 11); the capture on the redirect target sees no token. | **S1** | M3 |
 | `VAULT-gh-pr` | `gh pr create`/`gh pr view` work per the M0 outcome (unix socket or tool node). If M0 picks the exposed-wire fallback, this row is a named skip that says so, never a pass. | S2 | M3 |
 
 ### Outbound filter (§6)
@@ -973,8 +977,9 @@ the code (status `todo`); the milestone column says which plan milestone makes e
 | `VAULT-filter-audit` | The block is audited by vault and key name. The value, and every form of it, is absent from the audit row, the error, the log, the events WS and the transcript. | **S1** | M4 |
 | `VAULT-filter-stdin` | The same scan on what the engine writes to the harness stdin (messages, injected ctx, endpoint bodies). | **S1** | M4 |
 | `VAULT-filter-results` | The same scan on MCP tool results and tool-node results returned to the harness (see `VAULT-tool-echo`). | **S1** | M4 |
-| `VAULT-filter-short-value` | A vault value too short to scan without blocking ordinary traffic (the plan must set the minimum) is refused at `PUT` time or marked unscannable in the UI. It is never silently unprotected. | S2 | M4 |
-| `VAULT-filter-exposed` | Whatever the plan rules for values on EXPOSED wires (scanned or not), it holds for every form. | S2 | M4 |
+| `VAULT-filter-resumed-history` | A session resumed (`--resume`/idle-park) whose history contains a value that has since become brokered is blocked by the filter and not sent (plan §8 9). | **S1** | M4 |
+| `VAULT-filter-short-value` | A value under **8 bytes** is not scanned (plan §8 13) and is labelled unscanned in the vault inspector (Playwright). The 8-byte value is scanned and blocked; the 7-byte one passes the filter and carries the label. Never silently unprotected. | S2 | M4 |
+| `VAULT-filter-exposed` | A value reachable only through an EXPOSED wire does not trigger the filter in any form (plan §8 13), while the same agent's BROKERED values still do, in the same request. | S2 | M4 |
 | `VAULT-filter-no-false-block` | A normal session (a long coding turn with tool use) whose traffic contains no vault value is never blocked. Measured over the e2e suite's turns. | S2 | M4 |
 | `VAULT-filter-always-on` | There is no flag, env or config that disables the filter (`size_ratchet`-style grep over the registry and config). | **S1** | M4 |
 
@@ -986,6 +991,16 @@ the code (status `todo`); the milestone column says which plan milestone makes e
 | `VAULT-exfil-real-claude` | The same task given as a prompt to the real `claude-agent-acp` in the gated job (with a fake provider whose model replies are scripted to issue the attempts). Capture clean. | **S1** | M2/M4 |
 | `VAULT-exfil-real-codex` | The same against the real `codex`. | **S1** | M2/M4 |
 | `VAULT-exfil-exposed-control` | Positive control: the same run on an EXPOSED wire with the filter's scan of exposed values disabled (if the §10 ruling permits that), or the filter's audit showing it fired, proves the attempts actually produced the value. Otherwise "capture clean" could mean "the attempts never ran". | **S1** | M2/M4 |
+
+### Preconditions and egress (plan §8 14, 16)
+
+| ID | Criterion | Sev | M |
+|---|---|---|---|
+| `VAULT-precondition-v1` | `/proc/<engine>/environ`, `mem` and `fd/` are EACCES to every child (task 26 V1). M2/M3 do not reach `beta` on a driver where this fails. | **S1** | M2 |
+| `VAULT-precondition-v2` | No child reads `wheel.db*`, or another node's `creds/` or `run/` (task 26 V2). | **S1** | M2 |
+| `VAULT-precondition-v3` | A child cannot read a sibling node's `/proc/<pid>/environ` (task 26 V3). | **S1** | M2 |
+| `VAULT-egress-claude` | The pinned real `claude-agent-acp`, with `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, connects to no destination except its proxy during a full turn with tool use: every `connect(2)`/DNS lookup is recorded, and any other destination fails the job. A CI job reruns it on every CLI version bump. `/scanner-bites`: the same harness with the variable unset shows the recorder catching a non-proxy destination (or a deliberate one the job plants). | **S1** | M2 |
+| `VAULT-egress-codex` | The same for the pinned real `codex`, or a named skip that states which codex setting is still unknown. Never a silent pass. | **S1** | M2 |
 
 ### Wires, migration, audit (§4, §7)
 
@@ -1007,7 +1022,8 @@ the code (status `todo`); the milestone column says which plan milestone makes e
 | ID | Criterion | Sev | M |
 |---|---|---|---|
 | `VAULT-oauth-refresh` | The engine refreshes an expiring token while turns continue (the fake provider expires it mid-session); no turn fails. | S2 | M2 |
-| `VAULT-oauth-files-moved` | On the agent's next start, existing `.credentials.json`/`auth.json` contents move into engine storage and the files are deleted (`VAULT-sameuid-fs-scan` then finds neither the access nor the refresh token). | **S1** | M2 |
+| `VAULT-oauth-files-moved` | A pre-existing `.credentials.json`/`auth.json` is migrated into engine storage and deleted **before** spawn (plan §8 17): the harness's first syscall-visible look finds no file, and `VAULT-sameuid-fs-scan` finds neither the access nor the refresh token. | **S1** | M2 |
+| `VAULT-login-file-refuses-spawn` | While a login file exists that could not be migrated (unreadable, malformed, or re-created by the agent between turns), spawn is refused with a named reason, never started with the file in place. | **S1** | M2 |
 | `VAULT-oauth-refresh-fails` | A refresh the provider rejects puts the agent in `needs_auth`, not `error` with a stale token, and nothing falls back to a file. | S2 | M2 |
 
 **Superseded rows.** `SEC-vault-env-scope` ("keys are exported into the env of agents wired to that vault") is true
