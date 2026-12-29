@@ -166,4 +166,20 @@ fn host_config_validation() {
     }
 
     base();
+
+    // --- the scratch root ---------------------------------------------------------------------
+    // Agents' TMPDIR lives under it, and tools make unix sockets there.
+    base();
+    std::env::set_var("SANDBOX_BACKEND", "process");
+    std::env::set_var("WHEEL_SCRATCH_ROOT", format!("/{}", "s".repeat(37)));
+    assert!(Config::from_env().is_ok(), "38 bytes leave exactly enough");
+    std::env::set_var("WHEEL_SCRATCH_ROOT", format!("/{}", "s".repeat(38)));
+    let refused = Config::from_env()
+        .err()
+        .expect("39 bytes leave too little")
+        .to_string();
+    assert!(refused.contains("WHEEL_SCRATCH_ROOT"), "{refused}");
+    std::env::set_var("SANDBOX_BACKEND", "docker");
+    assert!(Config::from_env().is_ok(), "docker makes no scratch root");
+    std::env::remove_var("WHEEL_SCRATCH_ROOT");
 }

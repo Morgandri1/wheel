@@ -106,6 +106,10 @@ fn parse_oauth_allowlist() -> Result<Vec<uuid::Uuid>> {
 /// Shortest secret accepted for a host that has a public domain.
 const PUBLIC_SECRET_MIN_LEN: usize = 32;
 
+/// A socket path holds 107 bytes: `<root>/<uid, 10>/tmp/<agent, 12>/` takes 29 past the root, and
+/// a tool's own socket name is allowed 40.
+const MAX_SCRATCH_ROOT_LEN: usize = 107 - 29 - 40;
+
 impl Config {
     pub fn from_env() -> Result<Self> {
         let secret = var("WHEEL_HOST_SECRET")?;
@@ -168,6 +172,18 @@ impl Config {
             ),
         };
 
+        let scratch_dir = var_or(
+            "WHEEL_SCRATCH_ROOT",
+            crate::supervisor::DEFAULT_HOST_SCRATCH_ROOT,
+        );
+        if backend == Backend::Process && scratch_dir.len() > MAX_SCRATCH_ROOT_LEN {
+            bail!(
+                "WHEEL_SCRATCH_ROOT is {} bytes, over the {MAX_SCRATCH_ROOT_LEN} that leave room \
+                 for a unix socket under an agent's TMPDIR",
+                scratch_dir.len()
+            );
+        }
+
         Ok(Config {
             // BIND_ADDR wins if set; otherwise $PORT, which is what the platform's health
             // checker probes. Binding 7100 while the platform checks $PORT means every probe
@@ -209,10 +225,7 @@ impl Config {
             reconcile_concurrency: parse_or("RECONCILE_CONCURRENCY", 8usize)?,
             engine_base_url: var_or("ENGINE_BASE_URL", "http://127.0.0.1:7000"),
             oauth_allowed_projects: parse_oauth_allowlist()?,
-            scratch_dir: var_or(
-                "WHEEL_SCRATCH_ROOT",
-                crate::supervisor::DEFAULT_HOST_SCRATCH_ROOT,
-            ),
+            scratch_dir,
         })
     }
 
