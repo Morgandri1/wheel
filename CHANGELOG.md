@@ -24,6 +24,7 @@ path, exploit or affected configuration. The release PR adds the detail when it 
 
 ### Fixed
 - An agent's `TMPDIR` is now short enough for unix sockets (ssh-agent, gpg-agent, tmux, test runners) to bind under it.
+- A failed agent start, restart or context clear now says why (a missing program or working directory names it), without quoting stored configuration.
 
 ### Security
 - Hardened how the host allocates and cleans per-project resources.
