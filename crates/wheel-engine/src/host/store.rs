@@ -279,6 +279,19 @@ impl Store {
     /// children get `base + 1 ..= base + stride - 1` (ADVERSARY F007 — the isolation boundary is
     /// the node, not the project).
     pub async fn allocate_uid(&self, id: &Uuid, range_start: u32, stride: u32) -> Result<u32> {
+        self.allocate_uid_after(id, range_start, stride, |_| Ok(()))
+            .await
+    }
+
+    /// As [`Store::allocate_uid`], running `prepare` on a new base before it is recorded. If
+    /// `prepare` fails nothing is allocated, so it runs again on the next attempt.
+    pub(crate) async fn allocate_uid_after(
+        &self,
+        id: &Uuid,
+        range_start: u32,
+        stride: u32,
+        prepare: impl FnOnce(u32) -> Result<()>,
+    ) -> Result<u32> {
         anyhow::ensure!(stride > 0, "uid stride must be at least 1");
         let c = self.conn.lock().await;
         let tx = c.unchecked_transaction()?;
@@ -307,6 +320,7 @@ impl Store {
             rusqlite::params![id.to_string(), base as i64],
         )?;
         anyhow::ensure!(updated == 1, "cannot allocate a uid for an unknown project");
+        prepare(base)?;
         tx.commit()?;
         Ok(base)
     }
@@ -643,6 +657,20 @@ mod tests {
 
         assert!(s.allocate_uid(&id, start, 64).await.unwrap() > owner);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_base_that_could_not_be_prepared_is_not_allocated() {
+        let (s, _p) = store();
+        let id = project(&s).await;
+
+        let failed = s
+            .allocate_uid_after(&id, 20_000, 64, |_| anyhow::bail!("still in the way"))
+            .await;
+
+        assert!(failed.is_err());
+        assert_eq!(s.get(&id).await.unwrap().unwrap().uid_base, None);
+        assert_eq!(s.watermark(20_000).await.unwrap(), 20_000);
     }
 
     #[tokio::test]

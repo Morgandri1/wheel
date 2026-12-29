@@ -204,24 +204,19 @@ impl ProcessSandbox {
         self.run_dir(id).join("engine.sock")
     }
 
-    /// A project about to get its uid has used nothing yet, so whatever sits under its scratch
-    /// and socket names was left by someone else. Its data directory is not touched: after a lost
-    /// `host.db` that is the tenant's work. Before the allocation, so a failure is retried.
-    async fn wipe_before_first_use(&self, id: &Uuid) -> Result<()> {
-        if self.store.get(id).await?.and_then(|r| r.uid_base).is_some() {
-            return Ok(());
-        }
-        for dir in [self.scratch_dir(id), self.run_dir(id)] {
-            crate::host::uid_floor::remove(&dir)
-                .with_context(|| format!("clearing {}", dir.display()))?;
-        }
-        Ok(())
-    }
-
+    /// This project's base uid. A new one has been used by nothing yet, so whatever sits under
+    /// its scratch and socket names was left by someone else and is cleared. The data directory
+    /// is not touched: after a lost `host.db` that is the tenant's work.
     async fn uid_for(&self, id: &Uuid) -> Result<u32> {
-        self.wipe_before_first_use(id).await?;
+        let clear = |uid| {
+            for dir in [self.scratch_dir(uid), self.run_dir(id)] {
+                crate::host::uid_floor::remove(&dir)
+                    .with_context(|| format!("clearing {}", dir.display()))?;
+            }
+            Ok(())
+        };
         self.store
-            .allocate_uid(id, self.cfg.uid_range_start, self.cfg.uid_stride)
+            .allocate_uid_after(id, self.cfg.uid_range_start, self.cfg.uid_stride, clear)
             .await
     }
 }
@@ -873,7 +868,10 @@ mod tests {
         let outside = dir.join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("kept"), "").unwrap();
-        let planted = sb.scratch_dir(&id);
+        let start = sb.cfg.uid_range_start;
+        let next = sb.store.watermark(start).await.unwrap();
+        let planted = sb.scratch_dir(next);
+        std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
         std::fs::create_dir_all(&planted).unwrap();
         std::os::unix::fs::symlink(&outside, planted.join("link")).unwrap();
 
