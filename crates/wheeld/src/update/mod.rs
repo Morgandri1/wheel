@@ -652,19 +652,27 @@ impl Updater {
         })
     }
 
-    /// For a build restored by a rollback whose supervisor reloaded the environment: the value to
-    /// use instead of `current`, when `current` is what was rolled back over and this build cannot
-    /// read it. A value changed since then is the operator's, and is left to fail.
+    /// For a build restored by a rollback: what to use instead of `current`, when `current` is
+    /// what was rolled back over and names flags this build does not have. Only those names are
+    /// dropped, so a kill switch set on a known flag stays; a value no build could read gives way
+    /// to what this one last served with. Returns the value and the dropped names. A value changed
+    /// since the rollback is the operator's, and is left to fail.
     pub fn flags_after_rollback(
         &self,
         current: &str,
-        readable: impl Fn(&str) -> bool,
-    ) -> Option<String> {
+        readable_part: impl Fn(&str) -> Option<(String, Vec<String>)>,
+    ) -> Option<(String, Vec<String>)> {
         let over = self.store.read(|s| s.rolled_back_over.clone());
-        if readable(current) || over.as_deref() != Some(current) {
+        if over.as_deref() != Some(current) {
             return None;
         }
-        self.flags_last_used_by(&self.running)
+        match readable_part(current) {
+            Some((_, dropped)) if dropped.is_empty() => None,
+            Some(part) => Some(part),
+            None => self
+                .flags_last_used_by(&self.running)
+                .map(|flags| (flags, Vec::new())),
+        }
     }
 
     /// The new binary proved healthy: keep it, and make the checkout match.
@@ -885,10 +893,6 @@ fn current_flags() -> String {
     std::env::var(ENV_FLAGS).unwrap_or_default()
 }
 
-fn readable_flags(value: &str) -> bool {
-    HostFlags::readable(value)
-}
-
 /// The updater, wired to this daemon: the hook its engines carry, the registry
 /// that reaches them, and the boot decision that runs before anything serves.
 pub struct Lane {
@@ -939,18 +943,18 @@ impl Lane {
         // Acted on, not merely computed: a rollback that restored the previous binaries and then let
         // THIS process carry on serving would leave the running code and the installed code
         // disagreeing until something else restarted it. `restart_process` does not return.
-        let settling = updater.pending();
         let action = updater.settle_boot()?;
         if action == BootAction::Restart {
             tracing::error!("rolled back to the previous build; restarting onto it");
-            let flags = settling.and_then(|p| updater.flags_last_used_by(&p.from));
-            restart_process(restart, &bin_dir, flags);
+            restart_process(restart, &bin_dir);
         }
-        if let Some(flags) = updater.flags_after_rollback(&current_flags(), readable_flags) {
+        if let Some((flags, dropped)) =
+            updater.flags_after_rollback(&current_flags(), HostFlags::readable_part)
+        {
             tracing::error!(
-                "this build cannot read {}, which was set for the build it replaced; using what it \
-                 last started with until that value changes",
-                ENV_FLAGS
+                ?dropped,
+                using = %flags,
+                "this build cannot read all of {ENV_FLAGS}, which was set for the build it replaced"
             );
             // SAFETY: `start` runs before the runtime exists, so no other thread reads the
             // environment.
@@ -975,16 +979,12 @@ impl Lane {
             );
             boot::watchdog(deadline, healthy, move || {
                 tracing::error!("the new build did not become healthy in time; rolling back");
-                let mut flags = None;
                 if let Some(pending) = updater.pending() {
-                    match updater.roll_back(&pending) {
-                        Ok(()) => flags = updater.flags_last_used_by(&pending.from),
-                        Err(e) => {
-                            tracing::error!(error = %format_args!("{e:#}"), "the rollback failed")
-                        }
+                    if let Err(e) = updater.roll_back(&pending) {
+                        tracing::error!(error = %format_args!("{e:#}"), "the rollback failed");
                     }
                 }
-                restart_process(restart, &bin_dir, flags);
+                restart_process(restart, &bin_dir);
             });
         }
         Ok(Some(lane))
@@ -1032,7 +1032,7 @@ impl Lane {
     pub fn install_and_restart(&self, ready: &Ready) -> Result<std::convert::Infallible> {
         self.updater.install(ready)?;
         tracing::info!(to = %ready.candidate.target, "installed; restarting onto it");
-        restart_process(self.restart, &self.bin_dir, None)
+        restart_process(self.restart, &self.bin_dir)
     }
 }
 
@@ -1042,7 +1042,7 @@ impl Lane {
 /// and a `KillMode=mixed` stop expects to see; `exit` is for a supervisor that
 /// would rather start the process itself (infra/vps/systemd/wheeld.service
 /// documents 75 for exactly this).
-fn restart_process(mode: policy::Restart, bin_dir: &std::path::Path, flags: Option<String>) -> ! {
+fn restart_process(mode: policy::Restart, bin_dir: &std::path::Path) -> ! {
     /// `EX_TEMPFAIL`: the exit code infra/vps/systemd/wheeld.service restarts on.
     const RESTART_EXIT: i32 = 75;
     if mode == policy::Restart::Exit {
@@ -1050,12 +1050,9 @@ fn restart_process(mode: policy::Restart, bin_dir: &std::path::Path, flags: Opti
     }
     use std::os::unix::process::CommandExt;
     let exe = bin_dir.join("wheeld");
-    let mut next = std::process::Command::new(&exe);
-    next.args(std::env::args_os().skip(1));
-    if let Some(flags) = flags {
-        next.env(ENV_FLAGS, flags);
-    }
-    let error = next.exec();
+    let error = std::process::Command::new(&exe)
+        .args(std::env::args_os().skip(1))
+        .exec();
     // exec only returns when it failed, and then this process is still the old
     // binary with everything already stopped: say so and let the supervisor
     // start the new one.

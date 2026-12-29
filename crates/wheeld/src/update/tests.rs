@@ -1087,11 +1087,9 @@ fn from_operator_reports_status_and_records_a_request_exactly_when_asked() {
 const NEWER: &str = "+from_a_newer_build";
 
 #[test]
-fn a_rollback_gives_the_restored_build_the_flags_it_last_started_with() {
+fn a_restored_build_drops_only_the_flags_it_does_not_have() {
     let f = fixture(Mode::Prompt);
-    f.updater.record_start("-old_flag".into()).unwrap();
-    let readable = |v: &str| v != NEWER;
-
+    f.updater.record_start("+last_served".into()).unwrap();
     f.updater
         .roll_back(&Pending {
             from: RUNNING.into(),
@@ -1107,19 +1105,25 @@ fn a_rollback_gives_the_restored_build_the_flags_it_last_started_with() {
         .store
         .update(|s| s.rolled_back_over = Some(NEWER.into()))
         .unwrap();
+    let drops = |_: &str| Some(("-kill_switch".to_string(), vec!["newer".to_string()]));
 
+    // The operator's current value wins over what was last served: the switch stays.
     assert_eq!(
-        f.updater.flags_after_rollback(NEWER, readable).as_deref(),
-        Some("-old_flag")
+        f.updater.flags_after_rollback(NEWER, drops),
+        Some(("-kill_switch".to_string(), vec!["newer".to_string()]))
     );
     assert_eq!(
-        f.updater.flags_last_used_by(RUNNING).as_deref(),
-        Some("-old_flag")
+        f.updater.flags_after_rollback(NEWER, |_| None),
+        Some(("+last_served".to_string(), Vec::new()))
     );
-    assert_eq!(f.updater.flags_last_used_by(TARGET), None);
+    assert_eq!(
+        f.updater
+            .flags_after_rollback(NEWER, |v| Some((v.to_string(), Vec::new()))),
+        None
+    );
     // A value the operator has changed since is theirs, and fails as typed.
-    assert_eq!(f.updater.flags_after_rollback("+typo", |_| false), None);
-    assert_eq!(f.updater.flags_after_rollback(NEWER, |_| true), None);
+    assert_eq!(f.updater.flags_after_rollback("+typo", drops), None);
+    assert_eq!(f.updater.flags_last_used_by(TARGET), None);
 }
 
 #[test]

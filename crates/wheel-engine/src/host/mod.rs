@@ -928,7 +928,12 @@ async fn restart_for_flags(state: &HostState, id: Uuid) -> anyhow::Result<flags:
     let secrets = spawn_secrets(state, &id, rec.engine_secret, rec.vault_key).await?;
     state.sandbox.restart(&id, &secrets).await?;
     if still_wanted().await?.is_none() {
-        state.sandbox.stop(&id).await?;
+        // A delete that landed during the restart: the restart made the sandbox again.
+        if state.store.get(&id).await?.is_none() {
+            state.sandbox.destroy(&id).await?;
+        } else {
+            state.sandbox.stop(&id).await?;
+        }
         return Ok(flags::Progress::Skipped);
     }
     Ok(flags::Progress::Done)

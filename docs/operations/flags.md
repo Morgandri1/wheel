@@ -44,6 +44,6 @@ kept and ignored.
 **Edit `WHEEL_FLAGS` first.** Remove every flag the older release does not have; it will not start
 while one is named.
 
-An automatic update that `wheeld` rolls back needs nothing: the restored build uses the
-`WHEEL_FLAGS` it last served with, until you change the value. It logs an error saying so. Fix the
-file when convenient.
+An automatic update that `wheeld` rolls back needs nothing: the restored build ignores the names
+it does not have and keeps the rest, your kill switches included, until you change the value. It
+logs an error naming what it ignored. Fix the file when convenient.

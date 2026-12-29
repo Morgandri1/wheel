@@ -14,7 +14,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 use wheel_core::flags::{Apply, FlagDef, FlagKey, Scope, Stage, Version};
 use wheel_engine::host::config::{Backend, Config};
-use wheel_engine::host::flags::{HostFlags, Push};
+use wheel_engine::host::flags::{readable_part, HostFlags, Progress, Push};
 use wheel_engine::host::sandbox::{Sandbox, Secrets, Status};
 use wheel_engine::host::{build_router, reconcile_on_boot, store::Store, HostState, Readiness};
 
@@ -61,12 +61,21 @@ struct Spawns {
     /// (operation, project, flags) for everything that was handed secrets.
     seen: Vec<(&'static str, Uuid, String)>,
     stopped: Vec<Uuid>,
+    destroyed: Vec<Uuid>,
 }
 
 #[derive(Clone, Default)]
 struct Recorder {
     spawns: Arc<Mutex<Spawns>>,
     fail_restart: bool,
+    /// What happens to the record while a restart is under way.
+    during_restart: Arc<Mutex<Option<(Arc<Store>, Interruption)>>>,
+}
+
+#[derive(Clone, Copy)]
+enum Interruption {
+    Stop,
+    Delete,
 }
 
 impl Recorder {
@@ -106,9 +115,16 @@ impl Sandbox for Recorder {
     async fn restart(&self, id: &Uuid, s: &Secrets) -> anyhow::Result<()> {
         self.note("restart", id, s);
         anyhow::ensure!(!self.fail_restart, "no");
+        let interrupt = self.during_restart.lock().unwrap().take();
+        match interrupt {
+            Some((store, Interruption::Stop)) => store.set_desired_running(id, false).await?,
+            Some((store, Interruption::Delete)) => store.delete(id).await?,
+            None => {}
+        }
         Ok(())
     }
-    async fn destroy(&self, _: &Uuid) -> anyhow::Result<()> {
+    async fn destroy(&self, id: &Uuid) -> anyhow::Result<()> {
+        self.spawns.lock().unwrap().destroyed.push(*id);
         Ok(())
     }
     async fn status(&self, _: &Uuid) -> anyhow::Result<Status> {
@@ -596,5 +612,55 @@ fn the_environment_is_read_and_refused_when_unreadable() {
     assert!(read(std::ffi::OsString::from_vec(vec![0xff])).is_err());
     std::env::remove_var("WHEEL_FLAGS");
     assert!(HostFlags::from_env().is_ok());
-    assert!(HostFlags::readable("") && !HostFlags::readable("nonsense"));
+}
+
+/// What a restart brought up is taken down again, by whichever route matches what happened.
+#[tokio::test]
+async fn a_stop_or_delete_during_an_apply_is_not_undone() {
+    for interruption in [Interruption::Stop, Interruption::Delete] {
+        let host = host("", Recorder::default());
+        let id = Uuid::new_v4();
+        host.put_project(id).await;
+        host.start(id).await;
+        *host.sandbox.during_restart.lock().unwrap() =
+            Some((host.state.store.clone(), interruption));
+
+        host.call("POST", "/host/v1/flags/apply", Some(json!({})))
+            .await;
+        for _ in 0..500 {
+            if host.state.flags.progress(&id) == Some(Progress::Skipped) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(host.state.flags.progress(&id), Some(Progress::Skipped));
+
+        let spawns = host.sandbox.spawns.lock().unwrap();
+        let (stopped, destroyed) = match interruption {
+            Interruption::Stop => (vec![id], vec![]),
+            Interruption::Delete => (vec![], vec![id]),
+        };
+        assert_eq!((&spawns.stopped, &spawns.destroyed), (&stopped, &destroyed));
+    }
+}
+
+/// An update rollback leaves a value naming a newer flag: only that name may go.
+#[test]
+fn what_a_build_cannot_read_is_dropped_and_its_kill_switches_stay() {
+    let part = |v: &str| readable_part(FIXTURES, &["gone_one"], v);
+    assert_eq!(
+        part("-old_one, +from_newer,+gone_one"),
+        Some(("-old_one,+gone_one".into(), vec!["from_newer".to_string()]))
+    );
+    assert_eq!(
+        part("+from_newer"),
+        Some((String::new(), vec!["from_newer".into()]))
+    );
+    for unreadable in ["old_one", "-old_one,+old_one"] {
+        assert_eq!(part(unreadable), None, "{unreadable:?}");
+    }
+    assert_eq!(
+        HostFlags::readable_part(""),
+        Some((String::new(), Vec::new()))
+    );
 }

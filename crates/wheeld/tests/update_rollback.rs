@@ -223,9 +223,10 @@ fn write_state(data: &Path, state: serde_json::Value) {
     std::fs::write(dir.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
 }
 
-/// The newer build's environment names a flag the older one has never heard of.
+/// The previous build gets the operator's environment as it is, and records what it was rolled
+/// back over, so that it can drop only what it does not know.
 #[test]
-fn a_rollback_starts_the_previous_build_with_the_flags_it_last_served_with() {
+fn a_rollback_hands_the_previous_build_the_environment_unchanged() {
     use std::os::unix::fs::PermissionsExt;
     let (b, head) = deployment();
     let previous = b.bin.join("wheeld.prev");
@@ -236,10 +237,6 @@ fn a_rollback_starts_the_previous_build_with_the_flags_it_last_served_with() {
     .unwrap();
     std::fs::set_permissions(&previous, std::fs::Permissions::from_mode(0o755)).unwrap();
     pending_marker(&b.data, &head, 1);
-    let mut state_file = state(&b);
-    state_file["last_start"] =
-        serde_json::json!({"sha": "c".repeat(40), "wheel_flags": "-kept_value"});
-    write_state(&b.data, state_file);
 
     let child = daemon(&b, "exec", "127.0.0.1:0")
         .env("WHEEL_FLAGS", NEWER)
@@ -247,10 +244,7 @@ fn a_rollback_starts_the_previous_build_with_the_flags_it_last_served_with() {
         .expect("wheeld runs");
 
     assert_eq!(exit_code_within(child, 60), Some(0));
-    assert_eq!(
-        std::fs::read_to_string(b.root.join("got")).unwrap(),
-        "-kept_value"
-    );
+    assert_eq!(std::fs::read_to_string(b.root.join("got")).unwrap(), NEWER);
     assert_eq!(state(&b)["rolled_back_over"], NEWER);
 }
 

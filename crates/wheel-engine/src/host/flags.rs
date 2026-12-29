@@ -126,9 +126,9 @@ impl HostFlags {
         Ok(Self::over(registry, parse_env(registry, retired, value)?))
     }
 
-    /// Whether this build would start with `WHEEL_FLAGS=value`.
-    pub fn readable(value: &str) -> bool {
-        Self::parse(REGISTRY, RETIRED, value).is_ok()
+    /// [`readable_part`] as this build reads it.
+    pub fn readable_part(value: &str) -> Option<(String, Vec<String>)> {
+        readable_part(REGISTRY, RETIRED, value)
     }
 
     /// Read `WHEEL_FLAGS` and log the set it leaves.
@@ -190,6 +190,27 @@ fn well_formed(name: &str) -> bool {
             parse_env::<wheel_core::flags::Flag>(&[], &[], &format!("+{name}")),
             Err(FlagError::Malformed(_))
         )
+}
+
+/// `value` without the well-formed names a build with `registry` does not know, and what was
+/// dropped. Every entry it does know survives, kill switches included. `None` if the value is
+/// malformed or repeats a name, which no build accepts.
+pub fn readable_part<F: FlagKey>(
+    registry: &[FlagDef<F>],
+    retired: &[&str],
+    value: &str,
+) -> Option<(String, Vec<String>)> {
+    let (mut kept, mut dropped) = (Vec::new(), Vec::new());
+    for item in value.split(',').map(str::trim).filter(|i| !i.is_empty()) {
+        match parse_env(registry, retired, item) {
+            Ok(_) => kept.push(item),
+            Err(FlagError::Unknown(name)) => dropped.push(name),
+            Err(_) => return None,
+        }
+    }
+    let kept = kept.join(",");
+    parse_env(registry, retired, &kept).ok()?;
+    Some((kept, dropped))
 }
 
 /// A push's `generation` member.
