@@ -80,7 +80,9 @@ A vault wire from an agent, script or tool gains a **mode** (an mcp → vault wi
   redirect isolation the engine sets up (`CLAUDE_CONFIG_DIR`, `WHEEL_TOKEN_FILE`) or where a credential is sent.
   The list applies to effective names in **both** modes. A `read` wire's raw key names count, because board
   apply or a third-party `wheel.toml` or template can carry mappings someone else chose.
-  - Refused at vault `PUT`, wire create/update and apply, with a named reason.
+  - Refused at wire create/update and apply, with a named reason. At vault `PUT`, a reserved raw key is refused
+    only while an agent, script or MCP server holds a `read` wire to that vault. A key that only a tool reads, or
+    that is injected under a safe name (e.g. `SSH_PRIVATE_KEY`, `GIT_TOKEN`), can be stored.
   - Re-checked at spawn: a reserved name that reached storage anyway is skipped there, and the inspector names it.
   - Engine-set variables are applied **after** vault variables at spawn, so the engine always wins even if the list
     grows later while old wires persist.
@@ -177,9 +179,30 @@ A vault wire from an agent, script or tool gains a **mode** (an mcp → vault wi
     create. None of them can produce a wire stronger than its caller's authority allows.
 
 - **Release note (behaviour change to `read`).** Reserved names are now refused as `read`-mode raw keys at vault
-  PUT, and skipped at spawn if already stored. This includes loader and traffic names such as `HTTPS_PROXY` and
+  PUT (while a `read` wire reaches that vault), and skipped at spawn if already stored. This includes loader and traffic names such as `HTTPS_PROXY` and
   `NODE_EXTRA_CA_CERTS`. An operator who set a proxy or CA through a vault loses it on upgrade. The inspector names
   each skipped key, and the CHANGELOG `Changed` section says so.
+
+- **Rollback floor (PM ruling, 2026-12-29).** The db carries no schema version, so an older engine reads an `inject`
+  wire as `read`: full env plus `secret get`. A release note is not enough, so the newer binary's update/rollback
+  driver (wheeld, sdk-runtime) enforces a floor, before it stops the running engine:
+  - The floor version is a code constant: the first inject-aware release. If the target version can't be
+    determined, it counts as below the floor.
+  - Below the floor, the rollback is refused while any project on the host has a wire with `inject` set. An
+    unreadable project db counts as having one (fail closed).
+  - The refusal names the floor and target versions and, per project, the affected wires by node name (never
+    values).
+  - Override only by an explicit flag on the rollback command. It prints the affected wires and records an event
+    with the actor. No env var or config default can make it implicit.
+  - Residual: a rollback outside the driver (deploying an old image by hand) is not covered. Operator procedure
+    only.
+
+- **Changing a running agent's selection.** Engine-side gates (`secret get`/`list`, tool fills, workspace
+  `vault_ref`) read the current wire on every call, so a mode or selection change applies to them at once. A child's
+  env is fixed at spawn, so the engine parks a running agent after its current turn (no mid-turn kill, one stdin
+  writer). The next delivery resumes the session (context kept) with the new env. The inspector shows "applies
+  after the current turn" until then. Values a running child already received can't be recalled: narrowing stops
+  future access, not knowledge already held.
 
 ## 4b. Scope (what "per node" means)
 
@@ -233,7 +256,8 @@ agent inspector shows each injected env var with its vault and key.
 5. Migration: existing wires come out `read`. Export, import and apply round-trip the field.
 3c. The engine-set list is a superset of every env name the supervisor and kernel actually set on a child. The test
     derives those names from the spawn code, not from a copy, so the list can't drift as the supervisor grows.
-3b. Reserved names: a reserved name as a `read`-mode raw key is refused at vault PUT and skipped at spawn. Engine
+3b. Reserved names: a reserved name as a `read`-mode raw key is refused at vault PUT while a `read` wire reaches
+    that vault (and stored when none does), and skipped at spawn. Engine
     variables win over vault variables at spawn. A vault PUT that creates a collision through a `read` wire gets 409.
 4b. Fallback honours inject: a fallback vault over an `inject` wire supplies only the selected keys under their
     effective names. A selected but missing credential reads as not authenticated.
@@ -257,6 +281,10 @@ agent inspector shows each injected env var with its vault and key.
     the value and returns a result works for both. When §3e lands: the agent cannot edit or re-wire such a script, or
     grant it vault access.
 8. Redaction: a value from either mode never appears on `/v1/board`, in logs or in transcripts.
+9. Rollback floor: refused with one inject wire, allowed with none, allowed to a target at or above the floor,
+   override path lists the wires and records the actor, an unreadable db fails closed.
+10. Live change: after narrowing a running agent, `secret get` of the dropped key is refused at once; the in-flight
+    turn completes; the next turn's env lacks the key.
 
 ## 7. Milestones and owners
 
