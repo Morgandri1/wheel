@@ -65,7 +65,7 @@ pub struct InboxQuery {
 fn require_agent(s: &AppState, id: Uuid) -> ApiResult<()> {
     let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
     let node = board::get(&conn, id)
-        .map_err(|e| ApiError::internal(e.to_string()))?
+        .map_err(|e| ApiError::internal(safe_chain(&conn, &e)))?
         .ok_or_else(|| ApiError::not_found(id.to_string()))?;
     if node.node_type() != NodeType::Agent {
         return Err(ApiError::invalid(format!(
@@ -77,10 +77,35 @@ fn require_agent(s: &AppState, id: Uuid) -> ApiResult<()> {
     Ok(())
 }
 
+/// The whole error chain, except for a serde data error: those quote the value they choked on,
+/// and a stored node config can hold secrets (MCP env, static tool fills).
+fn safe_chain(conn: &rusqlite::Connection, error: &anyhow::Error) -> String {
+    let quotes_a_value = error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<serde_json::Error>())
+        .any(serde_json::Error::is_data);
+    if !quotes_a_value {
+        return format!("{error:#}");
+    }
+    match unreadable_node(conn) {
+        Some(id) => format!("node {id} config unreadable: data error"),
+        None => "a stored value is unreadable: data error".to_string(),
+    }
+}
+
+/// A parse error does not say whose row it was, and the failing node is often a peer of the
+/// agent being started.
+fn unreadable_node(conn: &rusqlite::Connection) -> Option<Uuid> {
+    let mut stmt = conn.prepare("SELECT id FROM nodes ORDER BY name").ok()?;
+    let ids = stmt.query_map([], |row| row.get::<_, String>(0)).ok()?;
+    ids.filter_map(|id| id.ok()?.parse().ok())
+        .find(|id| board::get(conn, *id).is_err())
+}
+
 /// A 502 that names the cause, not just the outermost context, and leaves a log line behind.
-/// No error on these paths formats a credential value; keep it that way.
-fn harness_error(agent: Uuid, action: &str, error: anyhow::Error) -> ApiError {
-    let chain = format!("{error:#}");
+/// No error on these paths may format a secret: see [`safe_chain`].
+fn harness_error(s: &AppState, agent: Uuid, action: &str, error: anyhow::Error) -> ApiError {
+    let chain = safe_chain(&s.db.lock().unwrap(), &error);
     tracing::warn!(%agent, action, error = %chain, "agent lifecycle request failed");
     ApiError::new(StatusCode::BAD_GATEWAY, "harness_error", chain)
 }
@@ -95,7 +120,7 @@ pub async fn start(
         .supervisor
         .start(id)
         .await
-        .map_err(|e| harness_error(id, "start", e))?;
+        .map_err(|e| harness_error(&s, id, "start", e))?;
 
     // Anything queued while the agent was stopped drains now.
     let _ = s.supervisor.deliver(id).await;
@@ -148,7 +173,7 @@ pub async fn restart(
         .supervisor
         .start(id)
         .await
-        .map_err(|e| harness_error(id, "restart", e))?;
+        .map_err(|e| harness_error(&s, id, "restart", e))?;
     let _ = s.supervisor.deliver(id).await;
     Ok(Json(status_body(&s, id, status)))
 }
@@ -167,7 +192,7 @@ pub async fn clear(
         .supervisor
         .clear_context(id, wheel_std_extensions::supervisor::ClearReason::User)
         .await
-        .map_err(|e| harness_error(id, "clear", e))?;
+        .map_err(|e| harness_error(&s, id, "clear", e))?;
     Ok(Json(status_body(&s, id, status)))
 }
 
@@ -1378,6 +1403,50 @@ mod tests {
             );
             assert!(!message.contains(SECRET), "{message}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_config_is_reported_without_the_value_it_holds() {
+        const SECRET: &str = "sk-ant-api03-must-not-appear-in-an-error";
+        let s =
+            crate::api::test_state_with(crate::config::HarnessAuthPolicy::default(), None, |_| {});
+        let (agent, mcp) = {
+            let conn = s.db.lock().unwrap();
+            let agent = mk(&conn, "worker", NodeConfig::Agent(AgentConfig::default()));
+            let mcp = mk(
+                &conn,
+                "tools",
+                NodeConfig::Ctx(wheel_board::CtxConfig {
+                    markdown: String::new(),
+                }),
+            );
+            board::add_wire(&conn, mcp, agent, WireType::Send, None).unwrap();
+            conn.execute(
+                "UPDATE nodes SET type = 'mcp', config = ?2 WHERE id = ?1",
+                rusqlite::params![
+                    mcp.to_string(),
+                    format!(r#"{{"transport":"stdio","env":"{SECRET}"}}"#)
+                ],
+            )
+            .unwrap();
+            let raw = board::get(&conn, mcp).unwrap_err();
+            assert!(
+                format!("{raw:#}").contains(SECRET),
+                "this fixture no longer makes serde quote the value: {raw:#}"
+            );
+            (agent, mcp)
+        };
+
+        let ApiError(_, _, message) = start(State(s.clone()), Path(agent))
+            .await
+            .expect_err("a wired peer cannot be read");
+        assert!(!message.contains(SECRET), "{message}");
+        assert_eq!(message, format!("node {mcp} config unreadable: data error"));
+
+        let ApiError(_, _, message) = start(State(s.clone()), Path(mcp))
+            .await
+            .expect_err("the node itself cannot be read");
+        assert!(!message.contains(SECRET), "{message}");
     }
 
     /// The operator's half of §2: a user send can wait for the turn that
