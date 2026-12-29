@@ -26,13 +26,26 @@ export const UNSAVED_WARNING = "This browser won't store zip ties, so they'll be
  * hidden but never erased — `settleTies` refuses to treat an empty board as "everything deleted".
  */
 export function useZipTies(projectId: string, liveEdges: ReadonlySet<string>) {
-  // The ties are held with the project they were read for. On a project switch they are re-read
-  // during render, before any effect runs, so the prune below can never judge one project's ties
-  // against another project's wires and save the result over the second project's.
-  const [store, setStore] = useState(() => ({ projectId, ties: readTies(projectId) }));
-  if (store.projectId !== projectId) setStore({ projectId, ties: readTies(projectId) });
-  const stored = store.projectId === projectId ? store.ties : NONE;
-  const setStored = useCallback((ties: ZipTie[]) => setStore({ projectId, ties }), [projectId]);
+  // The ties are held with the project they were read for, and with the wire set the previous
+  // project last rendered with: until the board hands over a different wire set, that one
+  // belongs to the previous project, so it counts as "not loaded yet". Both are settled during
+  // render, before any effect runs, so the prune below can never judge one project's ties against
+  // another project's wires and save the result over either.
+  const committedWires = useRef(liveEdges);
+  useEffect(() => {
+    committedWires.current = liveEdges;
+  }, [liveEdges]);
+  const [store, setStore] = useState<TieStore>(() => ({ projectId, ties: readTies(projectId), staleWires: null }));
+  if (store.projectId !== projectId) {
+    setStore({ projectId, ties: readTies(projectId), staleWires: committedWires.current });
+  }
+  const current = store.projectId === projectId;
+  const stored = current ? store.ties : NONE;
+  const wires = current && liveEdges !== store.staleWires ? liveEdges : NO_WIRES;
+  const setStored = useCallback(
+    (ties: ZipTie[]) => setStore((prev) => ({ ...prev, projectId, ties })),
+    [projectId],
+  );
 
   const warned = useRef(false);
   const persist = useCallback(
@@ -44,7 +57,7 @@ export function useZipTies(projectId: string, liveEdges: ReadonlySet<string>) {
     [projectId],
   );
 
-  const { shown, save } = useMemo(() => settleTies(stored, liveEdges), [stored, liveEdges]);
+  const { shown, save } = useMemo(() => settleTies(stored, wires), [stored, wires]);
 
   // A wire that was deleted leaves its tie (or the whole tie, if fewer than two remain). Saved so
   // the cleanup sticks, but only once the board has actually loaded.
@@ -72,7 +85,14 @@ export function useZipTies(projectId: string, liveEdges: ReadonlySet<string>) {
   };
 }
 
+interface TieStore {
+  projectId: string;
+  ties: ZipTie[];
+  staleWires: ReadonlySet<string> | null;
+}
+
 const NONE: ZipTie[] = [];
+const NO_WIRES: ReadonlySet<string> = new Set();
 
 function newTieId(): string {
   return typeof crypto !== "undefined" && "randomUUID" in crypto
