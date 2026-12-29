@@ -184,6 +184,7 @@ pub fn check_conversation(turns: &[Turn]) -> Result<(), String> {
 /// Vault VALUES are never on the board to begin with. These three are: an mcp node's `env` is
 /// where a user types a token, an imported tool spec is bulk no model needs, and agent `state`
 /// is runtime noise (sessions, spend, errors) that would read as instructions about what to fix.
+/// A wire's `expose` goes too: only the operator sets it, so the model never sees it to copy.
 pub fn board_for_builder(nodes: &[wheel_board::Node]) -> serde_json::Value {
     let nodes: Vec<serde_json::Value> = nodes
         .iter()
@@ -219,6 +220,11 @@ fn redact(node: &mut serde_json::Value) {
     }
     if let Some(object) = node.as_object_mut() {
         object.remove("state");
+        if let Some(wires) = object.get_mut("wires").and_then(|w| w.as_array_mut()) {
+            for wire in wires.iter_mut().filter_map(|w| w.as_object_mut()) {
+                wire.remove("expose");
+            }
+        }
     }
 }
 
@@ -445,7 +451,11 @@ fn from_agent(
         }
     }
     if let Some(vault_key) = vault_key {
-        let exports = wheel_kernel::vault::env_for_agent(conn, vault_key, node)
+        // What the agent's own child would be started with, never everything its vaults hold.
+        let fallback = wheel_kernel::vault::fallback_vault(conn, node)
+            .map_err(|e| CredentialError::Internal(e.to_string()))?
+            .map(|(id, _)| id);
+        let exports = wheel_kernel::vault::env_for_spawn(conn, vault_key, node, fallback, false)
             .map_err(|e| CredentialError::Ambiguous(e.to_string()))?;
         if let Some(resolved) = of_pairs(exports, &format!("{:?}'s vaults", found.name.as_str()))? {
             return Ok(resolved);
@@ -1012,6 +1022,21 @@ mod tests {
     }
 
     #[test]
+    fn the_board_shown_to_the_builder_never_says_which_wires_expose_a_vault() {
+        let mut agent = node("worker", NodeConfig::Agent(Default::default()));
+        let vault = Uuid::new_v4();
+        let mut wire = wheel_board::Wire::new(vault, wheel_board::WireType::Read);
+        wire.expose = true;
+        agent.wires.push(wire);
+
+        let shown = board_for_builder(&[agent]);
+        assert_eq!(
+            shown.pointer("/nodes/0/wires/0"),
+            Some(&serde_json::json!({ "to": vault, "type": "read" }))
+        );
+    }
+
+    #[test]
     fn improve_shows_the_board_and_new_says_there_is_none() {
         let board = serde_json::json!({"nodes": []});
         let improving = compose_input(Mode::Improve, &user("add a table"), Some(&board));
@@ -1391,6 +1416,140 @@ mod tests {
             ),
             Err(CredentialError::Policy(_))
         ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn vault_key() -> wheel_kernel::vault::VaultKey {
+        use base64::Engine as _;
+        wheel_kernel::vault::VaultKey::from_base64(
+            &base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+        )
+        .unwrap()
+    }
+
+    fn claude_agent(conn: &rusqlite::Connection) -> wheel_board::Node {
+        let agent = node(
+            "worker",
+            NodeConfig::Agent(wheel_board::AgentConfig {
+                harness: HarnessKind::Claude,
+                system_prompt: "w".into(),
+                ..Default::default()
+            }),
+        );
+        board::create(conn, &agent).unwrap();
+        agent
+    }
+
+    /// A vault the agent reads, over a wire nobody has exposed.
+    fn wired_vault(
+        conn: &rusqlite::Connection,
+        key: &wheel_kernel::vault::VaultKey,
+        agent: &wheel_board::Node,
+        name: &str,
+        values: &[(&str, &str)],
+    ) -> Uuid {
+        let vault = node(
+            name,
+            NodeConfig::Vault(wheel_board::VaultConfig { keys: vec![] }),
+        );
+        board::create(conn, &vault).unwrap();
+        for (k, v) in values {
+            wheel_kernel::vault::put(conn, key, vault.id, k, v).unwrap();
+        }
+        board::add_wire(conn, agent.id, vault.id, wheel_board::WireType::Read, None).unwrap();
+        vault.id
+    }
+
+    #[tokio::test]
+    async fn a_brokered_vault_key_never_reaches_the_builder_child() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = scratch("brokered");
+        let cfg = cfg_in(&dir, HarnessAuthPolicy::default());
+        let conn = wheel_kernel::db::open_memory().unwrap();
+        let key = vault_key();
+        let agent = claude_agent(&conn);
+        let vault = wired_vault(
+            &conn,
+            &key,
+            &agent,
+            "secrets",
+            &[
+                ("ANTHROPIC_API_KEY", "sk-ant-api03-wired"),
+                ("DEPLOY_PASSWORD", "brokered-value"),
+            ],
+        );
+        assert!(!board::wires_from(&conn, agent.id)
+            .unwrap()
+            .iter()
+            .any(|w| w.to == vault && w.expose));
+
+        let credential = resolve(
+            &conn,
+            &cfg,
+            Some(&key),
+            CredentialChoice::Agent { node: agent.id },
+        )
+        .unwrap();
+
+        let seen = dir.join("child.env");
+        let program = dir.join("fake-claude");
+        std::fs::write(&program, format!("#!/bin/sh\nenv > '{}'\n", seen.display())).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let builder = Builder::with_program(program.to_str().unwrap(), Duration::from_secs(30));
+        let permit = builder.try_begin().unwrap();
+        let mut frames = spawn_turn(&builder, &cfg, permit, credential, "hi".into())
+            .await
+            .unwrap();
+        while frames.recv().await.is_some() {}
+
+        let env = std::fs::read_to_string(&seen).unwrap();
+        assert!(env.contains("ANTHROPIC_API_KEY=sk-ant-api03-wired"));
+        assert!(
+            !env.contains("DEPLOY_PASSWORD"),
+            "brokered key in child env"
+        );
+        assert!(
+            !env.contains("brokered-value"),
+            "brokered value in child env"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn borrowing_an_agents_credential_ignores_its_fallback_account() {
+        let dir = scratch("fallback");
+        let cfg = cfg_in(&dir, HarnessAuthPolicy::default());
+        let conn = wheel_kernel::db::open_memory().unwrap();
+        let key = vault_key();
+        let mut agent = claude_agent(&conn);
+        let spare = wired_vault(
+            &conn,
+            &key,
+            &agent,
+            "spare",
+            &[("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-spare")],
+        );
+        let NodeConfig::Agent(config) = &mut agent.config else {
+            unreachable!()
+        };
+        config.fallback_vault = Some(spare);
+        board::update(&conn, &agent).unwrap();
+        wired_vault(
+            &conn,
+            &key,
+            &agent,
+            "primary",
+            &[("ANTHROPIC_API_KEY", "sk-ant-api03-primary")],
+        );
+
+        let resolved = resolve(
+            &conn,
+            &cfg,
+            Some(&key),
+            CredentialChoice::Agent { node: agent.id },
+        )
+        .unwrap();
+        assert_eq!(resolved.value, "sk-ant-api03-primary");
         std::fs::remove_dir_all(&dir).ok();
     }
 

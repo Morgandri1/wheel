@@ -33,8 +33,10 @@ Your job is to translate what the user wants into the smallest arrangement of no
   Use for deterministic steps you do not want an LLM to improvise.
 - **mcp** — an MCP server. `agent --read--> mcp` is meant to attach its tools to that agent at next
   start (not live yet — see capability status).
-- **vault** — a read-only key/value store (like a `.env`). Read-wired to whoever needs a secret. Never
-  writable. Use for API keys and tokens.
+- **vault** — a read-only key/value store (like a `.env`). Read-wired to whoever needs a secret used
+  for it. Never writable. Use for API keys and tokens. Vault values are brokered: agents use them
+  through the engine (provider login, git, tool fills) and are not given the value.
+  `wheel secret get` works only where the operator has allowed it for that wire.
 - **chest** — a read/write blob store. Use for files/artifacts the workflow produces or consumes.
 - **tool** — an imported HTTP API exposed to an agent as callable tools (`agent --read--> tool`). A tool may
   hold `tool --read--> vault` for a credential fill.
@@ -75,7 +77,8 @@ Nothing may write to a vault or to an agent, and nothing may wire *to* an endpoi
 - Agents that collaborate get `agent --send--> agent` wires — a mesh for peers, or a hub through one
   coordinator agent for many workers.
 - External triggers are endpoints delivering to an agent (e.g. a Telegram endpoint → a responder agent).
-- Secrets live in one vault, read-wired only to the nodes that need them.
+- Secrets live in one vault, read-wired only to the nodes that need the engine to use them. The values
+  are brokered, so never write a system prompt that has an agent fetch a secret or pass one on.
 - `run_on_startup: true` for agents that should be up with the project; `ephemeral_context: true` for
   stateless workers that should forget between tasks.
 - Give any agent that does real work or costs money a `budget` and, if it touches code, a `workspace`.
@@ -165,7 +168,9 @@ pub struct NodeName(String);   // non-empty
 #[serde(rename_all = "lowercase")]
 pub enum WireType {
     /// Read the target's data (`wheel read`, `table query`, `chest get|ls`,
-    /// `secret get`, `run <script>`, MCP/tool attachment).
+    /// `run <script>`, MCP/tool attachment). On a vault, the engine uses the
+    /// values for the node; `wheel secret get` works only where the operator
+    /// has allowed it for that wire.
     Read,
     /// Mutate the target's data. For `table` and `chest`, write implies read.
     Write,
