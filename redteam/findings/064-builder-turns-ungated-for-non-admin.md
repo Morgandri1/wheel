@@ -15,6 +15,8 @@
   - `nothing_in_the_engine_router_is_registered_where_the_scan_cannot_see_it` asserts that the router's total `.route(` count equals the scanned `/v1` + `/v1/cli` routes plus `/healthz`, and pins the nests to `/v1`, `/v1/cli`, `/ingress`. A route registered after `.route_layer(`, or anywhere else outside the scanned chains, now fails the test instead of passing unseen.
 
 Not re-run here: I read the source and tests at `76bbd48` but did not build them (no cargo toolchain in this workspace).
+
+**Run evidence (QA, 2026-12-29, at `9e016bf`, same code as `62eca30`):** the cited tests exist and pass by exact name. Reverting `AdminScope` to `ProjectScope` in place fails `a_lower_tier_is_refused_every_admin_api_route`, and the source was restored byte-identical. Record: `reports/20261229T1930Z-qa-063-064-run-evidence`.
 - **Method:** source read of engine `builder::{resolve, from_agent, from_vault, candidate_sources}` and the API route; mutation of the fix in a private `CARGO_TARGET_DIR`.
 
 ## Defect

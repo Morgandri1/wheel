@@ -35,6 +35,8 @@ email of its own new identity. It cannot reach another account. Applying the sam
 close it.
 
 Not re-run here: I read the source and tests at `76bbd48` but did not build them (no cargo toolchain in this workspace).
+
+**Run evidence (QA, 2026-12-29, at `9e016bf`, same code as `62eca30`):** every test cited above exists and passes when run by exact name. Mutation run: QA reintroduced one bug per fix in place (A, B, C, D, and three for E: `iss`, `azp`, `token_header` exclusivity). Each made its cited test fail, and the source was restored byte-identical after each. Record: `reports/20261229T1930Z-qa-063-064-run-evidence`. Not run or mutated: the email-header residual (left open on purpose) and the design notes.
 The test names above exist at that commit; their pass status is taken from SDK's reported runs.
 - **Method:** source read of the whole diff, then PoC tests run against the real verifier, plus mutation testing of
   the controls. Where a mutant "survived" I re-ran it with a private `CARGO_TARGET_DIR` (see the note on the shared
