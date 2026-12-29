@@ -313,7 +313,7 @@ async fn bridge_ws(
         );
     };
 
-    let upstream_req = match tokio_tungstenite::tungstenite::http::Request::builder()
+    let mut upstream_req = tokio_tungstenite::tungstenite::http::Request::builder()
         .uri(ws_url.as_str())
         .header("Authorization", format!("Bearer {engine_secret}"))
         .header("Host", proxy_path::authority(&ws_url))
@@ -323,9 +323,15 @@ async fn bridge_ws(
         .header(
             "Sec-WebSocket-Key",
             tokio_tungstenite::tungstenite::handshake::client::generate_key(),
-        )
-        .body(())
-    {
+        );
+    // The API says who is on the other end here, and the engine reads it only at this handshake:
+    // without it every live stream is a guest's. The API strips a client's own `x-wheel-*` first.
+    for (name, value) in req.headers() {
+        if name.as_str().starts_with("x-wheel-") {
+            upstream_req = upstream_req.header(name, value);
+        }
+    }
+    let upstream_req = match upstream_req.body(()) {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(error = ?e, "building engine ws request failed");
