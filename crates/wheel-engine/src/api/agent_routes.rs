@@ -77,6 +77,14 @@ fn require_agent(s: &AppState, id: Uuid) -> ApiResult<()> {
     Ok(())
 }
 
+/// A 502 that names the cause, not just the outermost context, and leaves a log line behind.
+/// No error on these paths formats a credential value; keep it that way.
+fn harness_error(agent: Uuid, action: &str, error: anyhow::Error) -> ApiError {
+    let chain = format!("{error:#}");
+    tracing::warn!(%agent, action, error = %chain, "agent lifecycle request failed");
+    ApiError::new(StatusCode::BAD_GATEWAY, "harness_error", chain)
+}
+
 /// `POST /v1/agents/:id/start` — idempotent (§3c#13).
 pub async fn start(
     State(s): State<AppState>,
@@ -87,7 +95,7 @@ pub async fn start(
         .supervisor
         .start(id)
         .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "harness_error", e.to_string()))?;
+        .map_err(|e| harness_error(id, "start", e))?;
 
     // Anything queued while the agent was stopped drains now.
     let _ = s.supervisor.deliver(id).await;
@@ -140,7 +148,7 @@ pub async fn restart(
         .supervisor
         .start(id)
         .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "harness_error", e.to_string()))?;
+        .map_err(|e| harness_error(id, "restart", e))?;
     let _ = s.supervisor.deliver(id).await;
     Ok(Json(status_body(&s, id, status)))
 }
@@ -159,7 +167,7 @@ pub async fn clear(
         .supervisor
         .clear_context(id, wheel_std_extensions::supervisor::ClearReason::User)
         .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "harness_error", e.to_string()))?;
+        .map_err(|e| harness_error(id, "clear", e))?;
     Ok(Json(status_body(&s, id, status)))
 }
 
@@ -1328,6 +1336,48 @@ mod tests {
         );
         board::create(conn, &n).unwrap();
         n.id
+    }
+
+    /// The body has to say why the spawn failed, and must not carry what the child would have
+    /// been given.
+    #[tokio::test]
+    async fn a_failed_start_reports_the_whole_chain_and_no_secret() {
+        const SECRET: &str = "sk-ant-api03-must-not-appear-in-an-error";
+        let program = "/nonexistent/wheel-test-harness".to_string();
+        let s = crate::api::test_state_with(
+            crate::config::HarnessAuthPolicy::default(),
+            Some(Arc::new(crate::harness::claude::ProgramDriver(program))),
+            |_| {},
+        );
+        let agent = {
+            let conn = s.db.lock().unwrap();
+            let agent = mk(&conn, "worker", NodeConfig::Agent(AgentConfig::default()));
+            let vault = mk(
+                &conn,
+                "keys",
+                NodeConfig::Vault(VaultConfig { keys: vec![] }),
+            );
+            board::add_wire(&conn, agent, vault, WireType::Read, None).unwrap();
+            let key = s
+                .supervisor
+                .vault_key()
+                .expect("test state has a vault key");
+            crate::vault::put(&conn, key, vault, "ANTHROPIC_API_KEY", SECRET).unwrap();
+            agent
+        };
+
+        for failed in [
+            start(State(s.clone()), Path(agent)).await,
+            restart(State(s.clone()), Path(agent)).await,
+        ] {
+            let ApiError(status, code, message) = failed.expect_err("there is no such program");
+            assert_eq!((status, code), (StatusCode::BAD_GATEWAY, "harness_error"));
+            assert!(
+                message.starts_with("spawning the harness: "),
+                "the cause is missing: {message}"
+            );
+            assert!(!message.contains(SECRET), "{message}");
+        }
     }
 
     /// The operator's half of §2: a user send can wait for the turn that
