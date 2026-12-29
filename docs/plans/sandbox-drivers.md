@@ -317,13 +317,67 @@ virtualisation enabled). **Unverified; the M-series path gets checked when the d
    - `stop` → the VMM is gone; `start` → the data is still there; `destroy` → the jail and disk image are gone.
 7. Negative check: run the same command as a user who cannot open `/dev/kvm`. wheeld must exit at boot naming `/dev/kvm`. It must not start on the process driver.
 
-### 6.5 Milestones (each its own PR; adversary reviews each)
+### 6.5 Adversary's §6 requirements (review of 95537f2, binding)
+
+Inside the guest, every node shares the engine's uid as well. So V1–V3 run in-guest, and E applies (§6.2).
+
+**Secrets push**
+- **S1 (High), the boot path trusts nothing in `/data`.** tini → receiver → forwarder → engine executes and parses nothing under
+  `/data`, which a previous run's agent could have written. The rootfs, including `/etc/ld.so.preload` and `PATH`, is read-only.
+  The engine's `PATH` puts no `/data` dir ahead of the rootfs.
+  Test: plant an executable and a profile in `/data`, reboot, and assert neither ran before the engine.
+- **S2 (High), no file left behind.** The receiver hands the secrets to the engine as an exec env or a pipe fd, unlinks anything it
+  wrote before the exec, and exits. The engine applies V1 in the guest.
+- **S3 (Medium), one push per boot, ever.** The receiver closes its listener after exactly one accepted connection. An engine exit in
+  the guest powers the VM off; the host restarts the VM and pushes fresh. The push uses a vsock port < 1024. A receiver that re-listens
+  could be dialled, or pre-bound, by agent code over `VMADDR_CID_LOCAL`.
+
+**vsock trust**
+- **T1, filesystem permissions are the authentication.** The jail dir and its vsock uds are 0700 to the jail uid/root, and the receiver
+  and shutdown handler accept only host-initiated connections on fixed ports. Test with a second local user: they can't connect.
+- **T2 (High), the host treats every vsock byte as hostile.** A guest-kernel escape means root in the guest.
+  - (a) No guest-initiated host listener (Firecracker's `<uds>_<port>` files), ever, without its own reviewed design.
+  - (b) The proxy applies the same parse and size limits to vsock as to tcp/unix, and never relays guest-supplied `x-wheel-*`
+    headers back to the API.
+  - (c) `isolation() = vm` comes from what the host launched, never from what the guest reports.
+  - (d) `list()` keys on `host.db` + pidfd + the VMM uid, never on files in the jail root, which the VMM uid can write (extends D).
+
+**Guest image**
+- **R1 (High), a shared rootfs is read-only everywhere.** It is attached `is_read_only: true` in every VM's drive config. Each jail gets a
+  read-only hard link to a root-owned 0444 file, and the sha256 is checked at every VM start, not just at host boot.
+  Test: a guest writes to `/`, and the host-side sha256 is unchanged.
+- **R2, the guest is built from a dedicated stage.** It comes from the host stage minus `wheel-host` and host-only config, never the full
+  host image. `make vm-guest` fails the build on a secret scan of the exported tree:
+  - gitleaks or equivalent;
+  - no `.git` dirs;
+  - no `~/.cargo/credentials*`, `~/.npmrc`, `~/.config/gh` or `~/.docker/config.json`;
+  - no image ENV keys matching `*TOKEN|*SECRET|*KEY`.
+
+  Any fetch that needs credentials uses BuildKit `--mount=type=secret`.
+- **R3 (Low), no shared per-instance identity.** `/etc/machine-id` is empty and the guest runs no sshd, so no host keys or generated
+  keypairs end up identical across tenants.
+
+**Other**
+- **N1 (Medium), network.** Beyond "global unicast only", the guest is explicitly blocked from:
+  - the host's own public v4/v6 addresses;
+  - other taps' subnets;
+  - the NAT gateway, except DNS.
+
+  Also: per-tap anti-spoofing (`iif tap-X` ⇒ `saddr` must be X's IP), no bridge between taps, and RA/DHCP from the guest dropped.
+  DNS comes from a resolver pinned to the tap IP and port 53 only, and that listener is named as host surface.
+- **N2 (Medium), disk.** The data image size is capped at create, and its apparent size counts against the disk floor, so a sparse
+  image can't fill `/data`, where `host.db` lives. The host never mounts it (F). The "grep the image" test reads the raw file.
+- **N3 (Low), jailer config.** No balloon device. The jailer's seccomp level and cgroup values are pinned in config.
+- **N4 (Low), root and binaries.** `sudo -E wheeld` is acceptable for Morgan's local test only. Anything beyond that factors the root
+  steps (jailer, tap, nft) into a minimal helper. `fetch-firecracker.sh` pins its sha256 in the repo, never fetched alongside the binary.
+
+### 6.6 Milestones (each its own PR; adversary reviews each)
 
 - **FC0:** §2 Changes 1–4 + the conformance suite (shared with the process work).
-- **FC1:** guest image pipeline + vsock forwarder + secrets receiver (guest side).
-- **FC2:** driver lifecycle + jailer + the boot refusals + the fake-VMM tests.
-- **FC3:** tap/NAT/nftables egress.
-- **FC4:** real-VM test suite + the §6.4 docs, verified on a KVM box.
+- **FC1:** guest image pipeline (R1–R3) + vsock forwarder + secrets receiver (S1–S3) + in-guest V1–V3.
+- **FC2:** driver lifecycle + jailer (T1, T2, N2, N3) + the boot refusals + the fake-VMM tests.
+- **FC3:** tap/NAT/nftables egress (N1).
+- **FC4:** real-VM test suite + the §6.4 docs (N4), verified on a KVM box.
 
 Morgan's local test is the acceptance gate for FC4.
 
@@ -340,7 +394,7 @@ PM rulings, 2026-12-29: the scope is vault isolation (V1–V6); V1 ships first i
    CLOEXEC, HardRequirement, and Change 2 (`isolation()`, truthful, R7). sdk-runtime implements; adversary reviews each PR.
 4. **E1** (engine secrets on a pipe fd, not env): defence in depth behind V1. sdk-runtime, after V3.
 5. **Script gate:** PM/adversary decide whether "vault isolation proven" replaces F007 as the condition.
-6. **Firecracker driver FC0–FC4** (§6.5), after V1–V6. FC0 = seam Changes 1, 3 and 4 + the conformance suite (sdk-runtime; sdk-core reviews
+6. **Firecracker driver FC0–FC4** (§6.6), after V1–V6. FC0 = seam Changes 1, 3 and 4 + the conformance suite (sdk-runtime; sdk-core reviews
    types; api told about the proxy edit). sdk-core owns the guest-side forwarder and receiver if split into a crate; api owns
    tap/nftables with sdk-runtime. Morgan's local run gates FC4.
 7. **Later hardening, outside vault scope:** H2, H3, then H4 once the root-only cgroupfs probe answers (060).
