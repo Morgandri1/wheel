@@ -58,7 +58,7 @@ subprocesses: they are the same domain by design.
   - Env export and `wheel secret get` are refused (exit 3, "this vault is brokered: its values are not given to the
     agent"; MCP `secret_get` likewise).
 - `expose: true` restores today's behaviour for that one wire.
-  - The UI shows it as "**can leak to the AI provider**". The wire is drawn distinctly, and the inspector names the
+  - The UI shows it as "**readable by the AI provider**". The wire is drawn distinctly, and the inspector names the
     keys.
   - The API audits every change of `expose`.
 - Harness credential keys (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `CODEX_API_KEY`, `CODEX_AUTH_JSON`) are
@@ -70,7 +70,7 @@ subprocesses: they are the same domain by design.
   "brokered use; export and `secret get` only on an exposed wire". PM owns that edit.
 - **Migration:**
   - Existing wires migrate to `expose: true`, so no board breaks on upgrade. Each migrated wire gets an audit row
-    and the "can leak" badge, and the board shows a one-time banner listing them.
+    and the "readable by the AI provider" badge, and the board shows a one-time banner listing them.
   - New wires default to false.
   - This board: `GITHUB_TOKEN` stays reachable through the migrated exposed wire until §5.2 is verified on the board
     itself. Then the operator un-exposes it.
