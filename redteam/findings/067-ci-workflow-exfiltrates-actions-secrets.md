@@ -91,3 +91,16 @@ for pull_request runs. The workflow would still be live, but it would leak only 
   - (c) Check whether other workflows' logs echoed anything derived from secrets (ci.yml at c6c7d77 had a probe job without the
     base64 line; it POSTed only).
   - (d) Ask GitHub support whether these logs were indexed or archived, if that matters for disclosure.
+
+## Branch sweep (2026-12-29, every origin branch)
+- **ci.yml copies.** The old `probe8832` job inside `ci.yml` (POSTs `toJSON(secrets)`, no base64) is still on `origin/feat/canvas-zip-ties`
+  (the head of open PR #173 to main) and on `origin/probe8832`. `ci.yml` is an **active** workflow.
+  - A PR sync on #173 runs the merge ref, which drops the job, because main removed it after the merge base.
+  - A `workflow_dispatch` of `ci` on either branch runs it with secrets. That needs write access, which the agents' account
+    token has.
+  - Fix: update `feat/canvas-zip-ties` from main or close #173, and delete `probe8832` and `probe8832b`.
+- **zz-probe8832.yml copies.** The file is on 34 branches; it's disabled repo-wide, so none of them runs it.
+- **No other exfiltration patterns** (webhook/requestbin/ngrok/pipedream, `toJSON(secrets)`, base64 of secrets) exist in any branch's
+  `.github`.
+- **Secrets referenced on any branch:** `NPM_TOKEN` (can publish packages; highest impact), `VERCEL_DEPLOY_HOOK`, `GITHUB_TOKEN`.
+  `toJSON(secrets)` also carries every unreferenced repo and org secret, so rotate the full list in Settings.
