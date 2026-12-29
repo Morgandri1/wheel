@@ -8,6 +8,7 @@
 //! still there. The owners of those files put a floor under it.
 
 use anyhow::{Context, Result};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 /// `nobody` and the two "no such uid" values. Things that are not ours run and own files as these.
@@ -15,33 +16,34 @@ pub(crate) fn is_reserved(uid: u32) -> bool {
     matches!(uid, 65_534 | 65_535 | u32::MAX)
 }
 
-/// The first base above every project uid that owns a top-level entry of any of `dirs`, or `None`
+/// The first base above every uid in `uids` that owns a top-level entry of any of `dirs`, or `None`
 /// if none does. Links are not followed. A directory that is absent says nothing; one that cannot
 /// be read is an error, since going on could hand out a uid that is taken.
 #[cfg(unix)]
-pub(crate) fn floor(dirs: &[PathBuf], range_start: u32, stride: u32) -> Result<Option<u32>> {
+pub(crate) fn floor(dirs: &[PathBuf], uids: &Range<u32>, stride: u32) -> Result<Option<u32>> {
     let mut highest = None;
     for dir in dirs {
-        highest = highest.max(highest_owner(dir, range_start)?);
+        highest = highest.max(highest_owner(dir, uids)?);
     }
     highest
         .map(|uid| {
-            let blocks = (uid - range_start) / stride + 1;
+            let blocks = (uid - uids.start) / stride + 1;
             blocks
                 .checked_mul(stride)
-                .and_then(|offset| range_start.checked_add(offset))
+                .and_then(|offset| uids.start.checked_add(offset))
+                .map(|base| base.min(uids.end))
                 .context("uid range exhausted")
         })
         .transpose()
 }
 
 #[cfg(not(unix))]
-pub(crate) fn floor(_: &[PathBuf], _: u32, _: u32) -> Result<Option<u32>> {
+pub(crate) fn floor(_: &[PathBuf], _: &Range<u32>, _: u32) -> Result<Option<u32>> {
     Ok(None)
 }
 
 #[cfg(unix)]
-fn highest_owner(dir: &Path, range_start: u32) -> Result<Option<u32>> {
+fn highest_owner(dir: &Path, uids: &Range<u32>) -> Result<Option<u32>> {
     use std::os::unix::fs::MetadataExt;
     let listing = || format!("listing {}", dir.display());
     let entries = match std::fs::read_dir(dir) {
@@ -59,7 +61,7 @@ fn highest_owner(dir: &Path, range_start: u32) -> Result<Option<u32>> {
                 return Err(e).with_context(|| format!("inspecting {}", entry.path().display()));
             }
         };
-        if owner >= range_start && !is_reserved(owner) {
+        if uids.contains(&owner) && !is_reserved(owner) {
             highest = highest.max(Some(owner));
         }
     }
@@ -70,7 +72,7 @@ fn highest_owner(dir: &Path, range_start: u32) -> Result<Option<u32>> {
 /// Scratch is disposable, so this needs no certainty about whose it was. Links are removed, never
 /// followed; a failure is logged and the sweep goes on.
 #[cfg(unix)]
-pub(crate) fn sweep_scratch(scratch_root: &Path, range_start: u32, bases: &[u32], stride: u32) {
+pub(crate) fn sweep_scratch(scratch_root: &Path, uids: &Range<u32>, bases: &[u32], stride: u32) {
     use std::os::unix::fs::MetadataExt;
     let entries = match std::fs::read_dir(scratch_root) {
         Ok(entries) => entries,
@@ -88,7 +90,7 @@ pub(crate) fn sweep_scratch(scratch_root: &Path, range_start: u32, bases: &[u32]
         let held = bases
             .iter()
             .any(|&base| owner >= base && owner - base < stride);
-        if owner < range_start || is_reserved(owner) || held {
+        if !uids.contains(&owner) || is_reserved(owner) || held {
             continue;
         }
         let path = entry.path();
@@ -134,15 +136,41 @@ mod tests {
         }
         let owner = std::fs::metadata(scratch.join("left")).unwrap().uid();
 
-        sweep_scratch(&scratch, 1, &[owner], 64);
+        sweep_scratch(&scratch, &(1..u32::MAX), &[owner], 64);
         assert!(
             scratch.join("left").exists(),
             "a held directory was removed"
         );
 
-        sweep_scratch(&scratch, 1, &[], 64);
+        sweep_scratch(&scratch, &(1..owner), &[], 64);
+        assert!(
+            scratch.join("left").exists(),
+            "a directory owned past the range was removed"
+        );
+
+        sweep_scratch(&scratch, &(1..u32::MAX), &[], 64);
         assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
         assert!(outside.join("kept").exists(), "the link was followed");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_owner_at_or_past_the_end_of_the_range_does_not_move_the_floor() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("wheel-floor-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let left = dir.join("left");
+        std::fs::write(&left, "").unwrap();
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            std::os::unix::fs::chown(&left, Some(30_000), None).unwrap();
+        }
+        let owner = std::fs::metadata(&left).unwrap().uid();
+        let dirs = [dir.clone()];
+
+        assert_eq!(floor(&dirs, &(1..owner), 64).unwrap(), None);
+        // Inside the range it counts, and the floor stops at the end.
+        assert_eq!(floor(&dirs, &(1..owner + 1), 64).unwrap(), Some(owner + 1));
         std::fs::remove_dir_all(&dir).ok();
     }
 }
