@@ -7,15 +7,17 @@
 import {
   BaseEdge,
   EdgeLabelRenderer,
-  Position,
   getBezierPath,
   useInternalNode,
   type EdgeProps,
+  type InternalNode,
 } from "@xyflow/react";
 import { memo } from "react";
 import { WIRE_META } from "@/lib/node-meta";
 import type { WireType } from "@/lib/schema";
-import { floatingEndpoints, type Side } from "@/lib/edge-geometry";
+import type { Box } from "@/lib/edge-geometry";
+import { wirePath, type WirePath } from "@/lib/wire-path";
+import type { TieLane } from "@/lib/zip-tie-geometry";
 
 export interface WireData extends Record<string, unknown> {
   wireType: WireType;
@@ -23,6 +25,18 @@ export interface WireData extends Record<string, unknown> {
   fromName: string;
   toName: string;
   onRemove: () => void;
+  /** This wire's lane in a zip tie, if it is in one. Visual only. */
+  lane?: TieLane;
+}
+
+function boxOf(n: InternalNode | undefined): Box | null {
+  if (!n?.measured?.width) return null;
+  return {
+    x: n.internals.positionAbsolute.x,
+    y: n.internals.positionAbsolute.y,
+    width: n.measured.width,
+    height: n.measured.height ?? 0,
+  };
 }
 
 /**
@@ -33,13 +47,6 @@ export interface WireData extends Record<string, unknown> {
  *   send       dashed
  *   injection  doubled line with ticks (ctx → agent: prepended, not delivered)
  */
-const SIDE_TO_POSITION: Record<Side, Position> = {
-  top: Position.Top,
-  right: Position.Right,
-  bottom: Position.Bottom,
-  left: Position.Left,
-};
-
 function WireEdgeInner({
   id,
   source,
@@ -53,42 +60,33 @@ function WireEdgeInner({
   data,
   selected,
 }: EdgeProps) {
-  const { wireType, injection, fromName, toName, onRemove } = data as WireData;
+  const { wireType, injection, fromName, toName, onRemove, lane } = data as WireData;
   const meta = WIRE_META[wireType];
 
-  // Anchor each end to the side facing the other node, rather than always right-to-left. A node
-  // dragged to the left of its source used to get a wire that looped around both plates.
-  const sourceNode = useInternalNode(source);
-  const targetNode = useInternalNode(target);
-  const floating =
-    sourceNode?.measured?.width && targetNode?.measured?.width
-      ? floatingEndpoints(
-          {
-            x: sourceNode.internals.positionAbsolute.x,
-            y: sourceNode.internals.positionAbsolute.y,
-            width: sourceNode.measured.width,
-            height: sourceNode.measured.height ?? 0,
-          },
-          {
-            x: targetNode.internals.positionAbsolute.x,
-            y: targetNode.internals.positionAbsolute.y,
-            width: targetNode.measured.width,
-            height: targetNode.measured.height ?? 0,
-          },
-        )
-      : null;
+  // Anchor each end to the side facing the other node (or, tied, the tie's stretch), rather than
+  // always right-to-left. A node dragged to the left of its source used to get a wire that looped
+  // around both plates.
+  const sourceBox = boxOf(useInternalNode(source));
+  const targetBox = boxOf(useInternalNode(target));
 
   // Falls back to xyflow's own handle coordinates while a node is still unmeasured, so a wire
   // never vanishes waiting for geometry.
-  const [path, labelX, labelY] = getBezierPath({
-    sourceX: floating?.source.x ?? sourceX,
-    sourceY: floating?.source.y ?? sourceY,
-    sourcePosition: floating ? SIDE_TO_POSITION[floating.sourceSide] : sourcePosition,
-    targetX: floating?.target.x ?? targetX,
-    targetY: floating?.target.y ?? targetY,
-    targetPosition: floating ? SIDE_TO_POSITION[floating.targetSide] : targetPosition,
-    curvature: 0.32,
-  });
+  let drawn: WirePath;
+  if (sourceBox && targetBox) {
+    drawn = wirePath(sourceBox, targetBox, lane);
+  } else {
+    const [p, x, y] = getBezierPath({
+      sourceX,
+      sourceY,
+      sourcePosition,
+      targetX,
+      targetY,
+      targetPosition,
+      curvature: 0.32,
+    });
+    drawn = { path: p, labelX: x, labelY: y };
+  }
+  const { path, labelX, labelY } = drawn;
 
   const width = wireType === "write" ? 2.6 : 1.5;
 

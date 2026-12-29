@@ -74,6 +74,15 @@ export default defineConfig({
         // read as the product being broken.
         "src/lib/tiers.ts",
         "src/components/members/members-panel.tsx",
+        // Zip ties: which wires share a lane, where it runs, what survives a deleted wire or a
+        // reload, and when a press is a drag. Purely visual, but a wrong branch tangles or loses
+        // someone's layout silently.
+        "src/lib/zip-ties.ts",
+        "src/lib/zip-tie-geometry.ts",
+        "src/lib/zip-tie-storage.ts",
+        "src/lib/wire-path.ts",
+        "src/components/board/use-zip-ties.ts",
+        "src/components/board/zip-tie-layer.tsx",
       ],
       thresholds: { lines: 90, functions: 90, branches: 85, statements: 90 },
     },
