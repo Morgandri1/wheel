@@ -18,6 +18,7 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -206,6 +207,80 @@ impl Orchestrator for HostClient {
             "stopped" => ProjectStatus::Stopped,
             _ => ProjectStatus::Error,
         })
+    }
+
+    async fn put_host_flags(&self, settings: &BTreeMap<String, bool>) -> Result<()> {
+        // A full replace, so a retry or a late duplicate converges rather than compounds.
+        self.with_retry(2, || async {
+            let r = self
+                .req(reqwest::Method::PUT, format!("{}/host/v1/flags", self.base))
+                .timeout(Duration::from_secs(10))
+                .json(&json!({ "settings": settings }))
+                .send()
+                .await
+                .context("host: flags push failed")?;
+            ensure_ok(r).await
+        })
+        .await
+    }
+
+    async fn put_project_flags(
+        &self,
+        project_id: &Uuid,
+        secrets: &EngineSecrets,
+        flags: &BTreeMap<String, bool>,
+    ) -> Result<()> {
+        // The same create-or-update body `provision` sends, plus `flags`. `provision` itself never
+        // carries `flags`, so creating a project does not depend on the host understanding them.
+        self.with_retry(2, || async {
+            let r = self
+                .req(reqwest::Method::PUT, self.url(project_id, ""))
+                .timeout(Duration::from_secs(10))
+                .json(&json!({
+                    "engine_secret": secrets.engine_secret.expose(),
+                    "vault_key": secrets.vault_key.expose(),
+                    "capabilities": { "http": false },
+                    "flags": flags,
+                }))
+                .send()
+                .await
+                .context("host: project flags push failed")?;
+            ensure_ok(r).await
+        })
+        .await
+    }
+
+    async fn host_flags(&self) -> Result<Option<super::HostFlags>> {
+        let r = self
+            .req(reqwest::Method::GET, format!("{}/host/v1/flags", self.base))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .context("host: flags read failed")?;
+        if !r.status().is_success() {
+            bail!("host returned {} for flags", r.status());
+        }
+        Ok(Some(r.json().await.context("host: malformed flags body")?))
+    }
+
+    async fn apply_flags(&self, project_id: Option<&Uuid>) -> Result<()> {
+        // Not retried: an apply is a restart, and a second one is not free. The host drains, so no
+        // turn is killed; it is expected to accept a rolling apply and answer promptly.
+        let body = match project_id {
+            Some(id) => json!({ "project_id": id }),
+            None => json!({}),
+        };
+        let r = self
+            .req(
+                reqwest::Method::POST,
+                format!("{}/host/v1/flags/apply", self.base),
+            )
+            .timeout(Duration::from_secs(35))
+            .json(&body)
+            .send()
+            .await
+            .context("host: flags apply failed")?;
+        ensure_ok(r).await
     }
 }
 

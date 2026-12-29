@@ -13,6 +13,7 @@ use crate::crypto::Secret;
 use crate::models::ProjectStatus;
 use anyhow::Result;
 use async_trait::async_trait;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 pub struct EngineSecrets {
@@ -37,6 +38,48 @@ pub trait Orchestrator: Send + Sync {
     /// Liveness of the host itself rather than of any project, for a deploy gate: the host has no
     /// public domain, so nothing outside this API can ask it directly.
     async fn host_alive(&self) -> Result<()>;
+
+    // Feature flags (docs/plans/releases-and-flags.md §2.4). The API is the only writer; every
+    // write is a FULL replace, so a retried or reordered push converges on whatever it carries.
+    // The defaults do nothing, for a runtime with no host behind it.
+
+    /// `PUT /host/v1/flags`: the complete host-wide UI layer.
+    async fn put_host_flags(&self, _settings: &BTreeMap<String, bool>) -> Result<()> {
+        Ok(())
+    }
+
+    /// `PUT /host/v1/projects/:id` carrying `flags`: the project's complete UI layer. The host's
+    /// PUT is create-or-update, so the project's record travels with it, as `provision` sends it.
+    async fn put_project_flags(
+        &self,
+        _project_id: &Uuid,
+        _secrets: &EngineSecrets,
+        _flags: &BTreeMap<String, bool>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// `GET /host/v1/flags`. `None` from a runtime that has no host to ask.
+    async fn host_flags(&self) -> Result<Option<HostFlags>> {
+        Ok(None)
+    }
+
+    /// `POST /host/v1/flags/apply`: restart through the drain — one project, or every engine.
+    async fn apply_flags(&self, _project_id: Option<&Uuid>) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// The host's own view of the host-wide flag layer.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct HostFlags {
+    /// What the host has stored, which is what the API last pushed.
+    #[serde(default)]
+    pub settings: BTreeMap<String, bool>,
+    /// Flags the host's own `WHEEL_FLAGS` fixes. The host's lock governs every engine it spawns, so
+    /// it counts toward "env-locked" alongside the API's.
+    #[serde(default)]
+    pub env_locked: Vec<String>,
 }
 
 /// A refusal the caller can act on, as opposed to a failure they cannot.

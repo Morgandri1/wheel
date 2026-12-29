@@ -32,6 +32,11 @@ pub enum ApiError {
     #[error("conflict")]
     Conflict(String),
 
+    /// A 409 a client is expected to act on, so its code names the reason (`env_locked`,
+    /// `disabled_by_operator`, …) rather than the generic `conflict`.
+    #[error("conflict")]
+    ConflictCode(&'static str, String),
+
     #[error("payload too large")]
     PayloadTooLarge,
 
@@ -112,6 +117,7 @@ impl ApiError {
             ),
             ApiError::BadRequest(m) => (StatusCode::BAD_REQUEST, "bad_request", m.clone()),
             ApiError::Conflict(m) => (StatusCode::CONFLICT, "conflict", m.clone()),
+            ApiError::ConflictCode(code, m) => (StatusCode::CONFLICT, *code, m.clone()),
             ApiError::PayloadTooLarge => (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "payload_too_large",

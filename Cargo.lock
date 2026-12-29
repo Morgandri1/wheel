@@ -3359,6 +3359,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "wheel-board",
+ "wheel-core",
 ]
 
 [[package]]

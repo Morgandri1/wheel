@@ -141,6 +141,8 @@ fn cfg(db_url: &str) -> Config {
         host_connect_timeout_secs: 3,
         ws_max_bridges_per_project: 16,
         ws_max_lifetime_secs: 3600,
+        operator_user_id: None,
+        flags_env: Default::default(),
     }
 }
 

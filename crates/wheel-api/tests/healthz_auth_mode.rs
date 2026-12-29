@@ -63,6 +63,8 @@ fn cfg(db_url: &str, mode: AuthMode) -> Config {
         external: None,
         ws_max_bridges_per_project: 16,
         ws_max_lifetime_secs: 3600,
+        operator_user_id: None,
+        flags_env: Default::default(),
     }
 }
 
@@ -145,12 +147,15 @@ async fn healthz_publishes_the_mode_and_nothing_else_about_auth() {
             "healthz named the provider rather than the mode: {raw}"
         );
 
+        assert_eq!(v["version"], env!("CARGO_PKG_VERSION"), "{raw}");
+        assert!(v["build"].as_str().is_some_and(|b| !b.is_empty()), "{raw}");
         let obj = v.as_object().expect("an object");
         let mut keys: Vec<_> = obj.keys().map(String::as_str).collect();
         keys.sort_unstable();
         assert_eq!(
             keys,
-            ["auth_mode", "status"],
+            // version and build: plan §2.5, so a deploy check can see what is running. Not flags.
+            ["auth_mode", "build", "status", "version"],
             "an unauthenticated probe grew a field; every one is public forever: {raw}"
         );
     }
