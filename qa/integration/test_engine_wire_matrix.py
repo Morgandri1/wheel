@@ -139,8 +139,17 @@ def main():
                            "position": {"x": 0.0, "y": 0.0},
                            "config": {"extension": "wheel.std", "kind": "loop", "version": 1,
                                       "settings": {}}})
-        R.check("WM-extension-create-refused", st not in (200, 201),
-                "an extension node was created with no kind registered -> %s %r" % (st, resp))
+        # The refusal must be the unregistered-kind one, not any 4xx: a malformed body is refused
+        # too, and would pass a bare non-2xx check without the engine ever reaching the kind.
+        err = (resp or {}).get("error", {}) if isinstance(resp, dict) else {}
+        refused_for_kind = (st == 400 and err.get("code") == "invalid"
+                            and "wheel.std/loop is not registered" in str(err.get("message", "")))
+        _, board, _ = api("GET", "/v1/board")
+        leaked = [n.get("name") for n in (board or {}).get("nodes", [])
+                  if n.get("type") == "extension" or n.get("name") == "extension-refused"]
+        R.check("WM-extension-create-refused", refused_for_kind and not leaked,
+                "creating an extension node with no kind registered -> %s %r; extension nodes on "
+                "the board afterwards: %r" % (st, resp, leaked))
 
         allowed_ok = denied_ok = 0
         bad_allow, bad_deny = [], []
