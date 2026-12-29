@@ -5,7 +5,7 @@ the derivation is in the type system rather than in a convention:
 
 | primitive | what it is | trait | crate |
 |-----------|------------|-------|-------|
-| **Agent**  | an agnostic handle on any OpenAI-compatible source | `wheel_core::Agent` | `wheel-core` |
+| **Agent**  | an agnostic handle on any agent source | `wheel_core::Agent` | `wheel-core` |
 | **Socket** | any line of communication — a shell pipe, a TCP/UDP tunnel, a unix socket, an in-process channel | `wheel_core::Socket` | `wheel-core` |
 | **Packet** | any finite, addressable piece of data | `wheel_core::Packet` | `wheel-core` |
 | **Program** | any deterministic, authored compute object | `wheel_core::Program` | `wheel-core` |

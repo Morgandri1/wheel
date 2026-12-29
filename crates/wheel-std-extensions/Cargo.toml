@@ -19,7 +19,6 @@ full = [
     "harness-claude",
     "harness-acp",
     "builder",
-    "adapters-http",
     "adapters-process",
     "adapters-net",
 ]
@@ -46,11 +45,9 @@ harness-acp = ["dep:agent-client-protocol"]
 builder = ["dep:wheel-kernel", "harness-claude"]
 
 # The bundled adapter implementations. One feature per dependency they pull in,
-# because these are the only things in the workspace that need an HTTP client,
-# a process spawner or a network stack — and Cargo unifies features
+# because these need a process spawner or a network stack — and Cargo unifies features
 # workspace-wide, so a dependency that is optional HERE still reaches every
 # dependent of this crate. Hence separate crates, not separate features.
-adapters-http = ["dep:reqwest"]
 adapters-process = []
 adapters-net = []
 
@@ -79,7 +76,6 @@ rand = "0.8"
 tracing = { workspace = true }
 rusqlite = { version = "0.32", features = ["bundled", "hooks", "limits"] }
 time = { version = "0.3", features = ["std"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
 futures-util = { version = "0.3", default-features = false }
 # The official ACP SDK. `default-features = false` keeps the `process`/`stdio`
 # native-IO features off: Wheel spawns the adapter ITSELF, over pipes it owns,
@@ -89,7 +85,6 @@ futures-util = { version = "0.3", default-features = false }
 agent-client-protocol = { version = "5.10", default-features = false, optional = true }
 
 [dev-dependencies]
-tower = { version = "0.5", features = ["util"] }
 base64 = "0.22"
 # Enable the kernel's test fixtures for this crate's tests only. A dev-dependency
 # entry with the same path as the normal one unifies features for the test build

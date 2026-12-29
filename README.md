@@ -74,7 +74,7 @@ names a concrete implementation.
 
 | Primitive | Trait | What it is | Required surface |
 |---|---|---|---|
-| **Agent** | `wheel_core::Agent` | An agnostic handle on any OpenAI-compatible source | `source()`, `open(resume)`; `ask()` is a provided one-shot |
+| **Agent** | `wheel_core::Agent` | An agnostic handle on any agent source | `source()`, `open(resume)`; `ask()` is a provided one-shot |
 | **Socket** | `wheel_core::Socket` | Any line of communication — pipe, TCP/UDP, unix socket, in-process channel | `kind()`, `local_addr()`, `send()`, `recv()`, `close()` |
 | **Packet** | `wheel_core::Packet` | Any finite, addressable piece of data | `from()`, `to()`, `body()`; `len()`/`digest()` are provided |
 | **Program** | `wheel_core::Program` | Any deterministic, authored compute object | `language()`, `source()`, `run(input)`; `run_ok()` is provided |
@@ -195,7 +195,7 @@ use wheel_core::Extensions;
 use wheel_std_extensions::adapters::socket::TcpDialer; // feature `adapters-net`
 
 let extensions = Extensions::builder()
-    .agent("openai", Arc::new(my_openai_agent))      // Arc<dyn Agent>
+    .agent("openai", Arc::new(my_agent))             // Arc<dyn Agent>
     .program("py", Arc::new(my_python_program))      // Arc<dyn Program>
     .dialer("tcp", Arc::new(TcpDialer))              // Arc<dyn SocketDialer>
     .build();
@@ -245,7 +245,6 @@ that drives a different CLI does not compile the Claude harness:
 | `supervisor` | The agent supervisor: one actor per agent node, owning its child process, message queue, idle parking, budgets, quota parking, credential refresh. Without it the engine serves a board and runs no agents. |
 | `harness-claude` | The Claude Code harness: how the supervisor drives the `claude` CLI (argv, env, stdin encoding, stdout parsing, startup-failure classification). |
 | `builder` | The Workflow Builder: a tool-less conversation that turns a request into a board proposal (`board/apply` + explicit user confirmation turns it into nodes). |
-| `adapters-http` | `OpenAiAgent` — an `Agent` over any OpenAI-compatible HTTP source (see Providers). Pulls in `reqwest`. |
 | `adapters-process` | `CommandProgram` — a `Program` that runs authored source through an interpreter/shell, with capped output, timeouts, and a private run directory. |
 | `adapters-net` | `Socket` adapters: `MemorySocket`, `StreamSocket` (TCP/unix, one `WHEELP1` framing), `UdpSocketAdapter`, TCP/unix listeners and dialers. |
 | `full` | All of the above — what `wheel-engine` and `wheeld` enable. |
@@ -368,15 +367,11 @@ codebase:
    the direct Claude driver. `GET /v1/engine` advertises the running registry,
    and board application validates against that engine's capabilities.
 2. **`wheel_core::Agent` providers** (library-level, registered in
-   `Extensions`). `OpenAiAgent` (`adapters-http`) speaks to any base URL
-   that serves `/chat/completions` — OpenAI, a local llama.cpp server, a
-   gateway — and translates the Anthropic Messages shape when the source
-   kind is `anthropic`; its session is stateless server-side, with the
-   conversation held client-side. The engine's `HarnessAgent` adapter
-   presents a CLI child process as an `Agent` for turn-scoped use (the
-   Workflow Builder's shape). Neither is selectable as a board node's
-   `harness` today — board agents go through layer 1; you register layer-2
-   agents yourself when embedding the primitives.
+   `Extensions`). No HTTP provider is bundled; you implement the trait and
+   register your own. The engine's `HarnessAgent` adapter presents a CLI child
+   process as an `Agent` for turn-scoped use (the Workflow Builder's shape).
+   Neither is selectable as a board node's `harness` today — board agents go
+   through layer 1.
 
 **Agent credentials** are provider keys and logins, delivered only through
 wires: a **vault** node per account (values write-only through the API,
