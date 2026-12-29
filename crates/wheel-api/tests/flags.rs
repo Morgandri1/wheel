@@ -2244,7 +2244,7 @@ async fn a_restored_store_diverges_and_nothing_is_pushed_until_someone_chooses()
         "POST",
         "/v1/admin/flags/resolve",
         op,
-        Some(json!({"keep": "host"})),
+        Some(json!({"keep": "host", "confirm_experimental": true})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{got}");
@@ -2593,7 +2593,8 @@ async fn pushed_is_true_only_on_an_echo_of_the_generation_sent_or_newer() {
     assert_eq!(pushed_generation(&w.state, "host").await, 4);
 }
 
-/// Adversary A1: a store restored with its counter behind the host takes a write before any sync,
+/// Plan tests 4 and 11 (adversary A1): a store restored with its counter behind the host takes a
+/// write before any sync,
 /// so the write reissues a generation the host already holds, for other contents. Same number,
 /// different layer: that is a restore, surfaced as diverged, never recorded as delivered. Also N2:
 /// keeping the host's copy is refused once the host no longer holds the copy that was shown.
@@ -2615,6 +2616,7 @@ async fn a_reissued_generation_with_other_contents_is_a_restore_not_a_delivery()
     assert_eq!(status, StatusCode::OK, "{got}");
     assert_eq!(got["pushed"], false, "{got}");
     settle(&w.host).await;
+    assert!(w.host.decided("host").is_empty(), "a push reached the host");
     assert_eq!(
         w.host.holds("host"),
         Some((1, json!({"trial": false}))),
@@ -2695,4 +2697,129 @@ async fn a_host_that_lost_an_acknowledged_layer_is_sent_it_again() {
     wheel_api::flags::sync_all(&w.state).await;
     assert_eq!(w.host.holds("host"), Some((1, json!({"trial": true}))));
     assert_eq!(pushed_generation(&w.state, "host").await, 1);
+}
+
+/// Plan test 10: keeping the host's adopts each value only through the write checks. Env-locked
+/// values (this API's lock and the host's) are never adopted; an `off`-stage flag turned on is
+/// adopted only with `confirm_experimental`. Every drop is audited under the person resolving.
+#[tokio::test]
+async fn keeping_the_hosts_settings_adopts_only_what_a_write_could_set() {
+    let w = world().await;
+    let op = Some(w.operator.as_str());
+    w.host
+        .0
+        .env_locked
+        .lock()
+        .unwrap()
+        .push("host_locked".into());
+    let host = json!({"api_restart": true, "dark": true, "host_locked": true, "pinned": true});
+    w.host.seed("host", 5, host.clone());
+    wheel_api::flags::sync_all(&w.state).await;
+
+    let (status, got) = call(
+        &w.app,
+        "POST",
+        "/v1/admin/flags/resolve",
+        op,
+        Some(json!({"keep": "host"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    let dropped: Vec<(String, String)> = got["dropped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            (
+                d["flag"].as_str().unwrap().into(),
+                d["reason"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        dropped,
+        [
+            ("dark".to_string(), "experimental_unconfirmed".to_string()),
+            ("host_locked".to_string(), "env_locked".to_string()),
+            ("pinned".to_string(), "env_locked".to_string()),
+        ]
+    );
+    assert_eq!(
+        wheel_api::flags::load_host(&w.state.db).await.unwrap(),
+        std::collections::BTreeMap::from([("api_restart".to_string(), true)])
+    );
+    let (generation, layer) = w.host.holds("host").unwrap();
+    assert!(generation > 5, "{generation}");
+    assert_eq!(layer, json!({"api_restart": true}));
+    let (_, list) = call(&w.app, "GET", "/v1/admin/flags", op, None).await;
+    for name in ["dark", "host_locked", "pinned"] {
+        let row = &find(&list, name)["history"][0];
+        assert_eq!(
+            (row["actor"].clone(), row["from"].clone(), row["to"].clone()),
+            (json!(w.operator_id), json!(true), Value::Null),
+            "{name}"
+        );
+    }
+
+    // With the confirmation, the experimental value is adopted; the locked ones still are not.
+    w.host.seed("host", generation + 10, host);
+    wheel_api::flags::sync_all(&w.state).await;
+    let (status, got) = call(
+        &w.app,
+        "POST",
+        "/v1/admin/flags/resolve",
+        op,
+        Some(json!({"keep": "host", "confirm_experimental": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["dropped"].as_array().unwrap().len(), 2, "{got}");
+    assert_eq!(
+        wheel_api::flags::load_host(&w.state.db).await.unwrap(),
+        std::collections::BTreeMap::from([
+            ("api_restart".to_string(), true),
+            ("dark".to_string(), true)
+        ])
+    );
+
+    // A project route has no experimental confirmation to give.
+    let p = &w.project;
+    let (status, _) = call(
+        &w.app,
+        "POST",
+        &format!("/v1/projects/{p}/flags/resolve"),
+        Some(&w.owner),
+        Some(json!({"keep": "host", "confirm_experimental": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// Plan §2.4a: the API's counter stops at 2^53. A write past it is a 500 and changes nothing; it
+/// never wraps to a generation the host would take as old.
+#[tokio::test]
+async fn the_generation_counter_refuses_to_pass_its_bound() {
+    let w = world().await;
+    wheel_api::db_execute!(
+        &w.state.db,
+        "UPDATE flag_counter SET value = 9007199254740992"
+    )
+    .unwrap();
+    let (status, _) = call(
+        &w.app,
+        "PUT",
+        "/v1/admin/flags/trial",
+        Some(&w.operator),
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(wheel_api::flags::load_host(&w.state.db)
+        .await
+        .unwrap()
+        .is_empty());
+    let (value,): (i64,) =
+        wheel_api::db_fetch_one!(&w.state.db, "SELECT value FROM flag_counter").unwrap();
+    assert_eq!(value, 9007199254740992);
+    assert!(w.host.decided("host").is_empty());
 }

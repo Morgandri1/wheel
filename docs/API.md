@@ -999,7 +999,8 @@ replace. The ordering contract is the plan's §2.4a:
   change (a clear included) takes the next value in the same transaction as the setting and its
   audit row; a layer's generation is that of its last change. It is a counter row, not a sequence,
   so it has no gaps; the host would not care if it did, only that newer is larger. Generations stay
-  within 1..2^53.
+  within 1..2^53: a write that would pass the bound is a `500` and changes nothing; the counter never
+  wraps.
 - **A push is a snapshot**: the layer's settings and its generation, read in one transaction.
   `PUT /host/v1/flags {"generation", "settings"}` for the host-wide layer, and
   `PUT /host/v1/projects/{id}/flags {"generation", "settings"}` for a project. The project route
@@ -1013,7 +1014,8 @@ replace. The ordering contract is the plan's §2.4a:
   newer generation) means the push was overtaken, not failed: the API reads the host again. `"pushed": true` therefore means "the host holds
   this change or a newer one".
 - **The counter never goes backwards.** At boot and before every push the API reads
-  `GET /host/v1/flags` and moves the counter past every generation the host holds.
+  `GET /host/v1/flags` and moves the counter past every generation the host holds. So while the
+  host is down every flag write still stands but answers `"pushed": false`, until the host is back.
 - **A restore is surfaced, never silently reverted.** If the host holds a newer generation for a
   layer than this store has, the store lost writes the host has (restored from a backup). So does
   the **same** generation with different settings: a restored store that took a write before its
@@ -1123,7 +1125,10 @@ only).
   whose running set each engine reports on `GET /v1/engine` and the board.
 - `history`: the 20 most recent host-wide changes to that flag, newest first. An `AuditEntry` is
   `{ts, actor, scope, project_id, flag, from, to, apply}`, with `from`/`to` `null` for "unset".
-- `pending_push`: the host-wide layer has a change the host has not acknowledged yet.
+- `pending_push`: the host-wide layer has a change the host has not acknowledged yet. It reflects
+  acknowledgements, not the host's current copy: if the host later loses a layer it acknowledged (its
+  store rebuilt), this stays `false`, and the layer is sent again at the next flag write, API boot or
+  project start. `WHEEL_FLAGS` is the kill switch meanwhile.
 - `diverged`: `null`, or `{"host_generation": 9, "host_settings": {"<name>": bool, …},
   "host_copy_changed": false}` when the layer diverged from the host. Shown beside `saved` so the
   operator can see both sides. `host_settings` is `null` if the host cannot be asked right now, or no
@@ -1140,11 +1145,14 @@ Body optional: `{"project_id": "<uuid>"}` restarts that project's engine; no bod
 `200 {"applied": true}`; `502` if the host could not do it.
 
 ### `POST /v1/admin/flags/resolve` (operator)
-Settles a diverged host-wide layer: `{"keep": "stored" | "host"}`. `stored` sends the store's
+Settles a diverged host-wide layer: `{"keep": "stored" | "host", "confirm_experimental": false}`. `stored` sends the store's
 settings; `host` adopts the host's settings into the store, but only those an ordinary write could
-set today: an unknown name, an env-locked flag, or (for a project) a setting outside the narrow form
+set today: an unknown name, an env-locked flag, `true` for an `off`-stage flag without
+`"confirm_experimental": true` (as a save needs), or (for a project) a setting outside the narrow form
 or an opt-in under a host-wide off is not adopted. Each of those keeps the store's value, is listed
-in `dropped` with the reason, logged and audited. Either way it is an ordinary write: audited under the caller, at a new generation past
+in `dropped` with the reason (the error code that write would get: `bad_request`, `env_locked`,
+`experimental_unconfirmed`, `disabled_by_operator`), logged and audited. The decision is made by the
+same checks a write runs. Either way it is an ordinary write: audited under the caller, at a new generation past
 the host's, then pushed. `200 {"keep", "differing": ["<name>", …], "dropped": [{"flag", "reason"}, …], "pushed": true}`; `409
 not_diverged` if there is nothing to settle; `409 host_copy_changed` for `keep: "host"` when the
 host no longer holds the copy that was shown (look again, or keep the store's); `502` if the host cannot be read. `resolve` (like
@@ -1170,7 +1178,8 @@ Body, response and errors above. `PATCH /v1/projects/{id}` does not take flags.
 Restarts this project's engine, drained. `200 {"applied": true}`.
 
 ### `POST /v1/projects/{id}/flags/resolve` (project admin)
-As the host-wide resolve, for this project's layer.
+As the host-wide resolve, for this project's layer. `confirm_experimental` is refused here (`400`): a
+project cannot opt in to an `off`-stage flag at all.
 
 ### `GET /v1/flags` (any signed-in user)
 `200 {"flags": [FlagState, …]}` — the API- and web-gated flags (owner `api` or `web`) as this API

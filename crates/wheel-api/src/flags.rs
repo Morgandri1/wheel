@@ -978,6 +978,7 @@ pub async fn resolve(
     actor: &str,
     project_id: Option<&Uuid>,
     keep: Keep,
+    confirm_experimental: bool,
 ) -> ApiResult<Resolved> {
     let db = &state.db;
     let target = project_id.map_or_else(|| HOST_TARGET.to_string(), Uuid::to_string);
@@ -1006,31 +1007,47 @@ pub async fn resolve(
         "host"
     };
 
-    // What an ordinary write could set today: a known flag, not env-locked, and for a project the
-    // narrow form under the host-wide off cap (adversary, plan acc6bc1). The host's copy came from
-    // earlier pushes, but the registry or a stage may have changed since.
-    let host_wide = match project_id {
-        Some(_) => load_host(db).await?,
-        None => BTreeMap::new(),
-    };
-    let host_locked = view
-        .as_ref()
-        .map(|v| v.env_locked.clone())
-        .unwrap_or_default();
-    let adoptable = |name: &str, value: Option<bool>| -> Result<(), &'static str> {
-        let info = registry.find(name).ok_or("unknown flag")?;
-        if registry.env_locked().contains_key(name) || host_locked.contains_key(name) {
-            return Err("env-locked");
+    // Keeping the host's adopts a value only if an ordinary write could set it today, decided by
+    // the very checks a write runs (check_host_write / check_project_write), so the two cannot
+    // drift: unknown names, either env lock, an unconfirmed `off`-stage `true`, and for a project
+    // the narrow form and the host-off cap (adversary; plans acc6bc1, b08ed28). The host's copy
+    // came from earlier pushes, but the registry or a stage may have changed since. Decided before
+    // the transaction, because the checks read the host.
+    let mut verdicts: BTreeMap<String, Result<(), &'static str>> = BTreeMap::new();
+    if keep == Keep::Host {
+        let stored_now = match project_id {
+            None => load_host(db).await?,
+            Some(p) => load_project(db, p).await?,
+        };
+        let names: std::collections::BTreeSet<String> = held
+            .settings
+            .keys()
+            .chain(stored_now.keys())
+            .cloned()
+            .collect();
+        for name in names {
+            let value = held.settings.get(&name).copied();
+            let checked = match project_id {
+                None => check_host_write(state, &name, value, confirm_experimental)
+                    .await
+                    .map(drop),
+                Some(_) => check_project_write(state, &name, value).await.map(drop),
+            };
+            let verdict = match checked {
+                Ok(()) => Ok(()),
+                Err(ApiError::ConflictCode(code, _)) => Err(code),
+                Err(ApiError::BadRequest(_)) => Err("bad_request"),
+                Err(other) => return Err(other),
+            };
+            verdicts.insert(name, verdict);
         }
-        if project_id.is_some() {
-            if !info.project_may_set(value) {
-                return Err("outside the narrow form for a project");
-            }
-            if value == Some(true) && host_wide.get(name) == Some(&false) {
-                return Err("disabled_by_operator");
-            }
-        }
-        Ok(())
+    }
+    // A name stored after the checks ran was not checked: keep the store's value for it.
+    let adoptable = |name: &str, _value: Option<bool>| -> Result<(), &'static str> {
+        verdicts
+            .get(name)
+            .copied()
+            .unwrap_or(Err("changed_meanwhile"))
     };
 
     let (changes, dropped) = crate::db_dispatch!(db, pool => {
