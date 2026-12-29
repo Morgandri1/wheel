@@ -64,12 +64,14 @@ struct Spawns {
     destroyed: Vec<Uuid>,
 }
 
+type Interrupt = (Arc<Store>, Interruption);
+
 #[derive(Clone, Default)]
 struct Recorder {
     spawns: Arc<Mutex<Spawns>>,
     fail_restart: bool,
     /// What happens to the record while a restart is under way.
-    during_restart: Arc<Mutex<Option<(Arc<Store>, Interruption)>>>,
+    during_restart: Arc<Mutex<Option<Interrupt>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -154,6 +156,7 @@ fn config(data_dir: &std::path::Path) -> Config {
         secret: SECRET.into(),
         backend: Backend::Docker,
         data_dir: data_dir.display().to_string(),
+        scratch_dir: data_dir.join("scratch").display().to_string(),
         engine_image: "wheel-engine:stub".into(),
         docker_network: "wheel".into(),
         engine_port: 7000,
