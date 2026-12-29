@@ -255,6 +255,16 @@ if [ -x infra/tests/prune-probe-projects.test.sh ]; then
 else
   skip_absent "infra:prune-probe-projects" "infra/tests/prune-probe-projects.test.sh not present"
 fi
+if [ -x infra/tests/verify-network-isolation.test.sh ]; then
+  step "infra:verify-network-isolation" bash infra/tests/verify-network-isolation.test.sh
+else
+  skip_absent "infra:verify-network-isolation" "infra/tests/verify-network-isolation.test.sh not present"
+fi
+if [ -x infra/tests/require-readable-mounts.test.sh ]; then
+  step "infra:require-readable-mounts" bash infra/tests/require-readable-mounts.test.sh
+else
+  skip_absent "infra:require-readable-mounts" "infra/tests/require-readable-mounts.test.sh not present"
+fi
 
 # The image must contain the binaries the contract depends on. BUG-010: the `wheel`
 # CLI was silently absent because the Dockerfile built a bin name that does not exist
