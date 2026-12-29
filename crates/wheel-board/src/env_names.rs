@@ -18,6 +18,8 @@ const ENGINE_SET: &[&str] = &[
     "LC_ALL",
     "TZ",
     "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    "CLAUDE_CODE_OAUTH_SCOPES",
     "CODEX_HOME",
     "IS_SANDBOX",
     "CARGO_HOME",

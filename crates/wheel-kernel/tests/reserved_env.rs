@@ -1,4 +1,4 @@
-//! §6 3c: every variable the spawn code sets on a child is reserved, read from
+//! §6 3c: every variable any crate sets on a child is reserved, read from
 //! the code itself so the list cannot fall behind it.
 
 use std::path::{Path, PathBuf};
@@ -19,7 +19,16 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn is_name(s: &str) -> bool {
-    s.len() > 1 && s.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+    s.len() > 1
+        && s.starts_with(|c: char| c.is_ascii_uppercase() || c == '_')
+        && s.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn is_test_file(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s == "tests" || s.ends_with("_tests"))
 }
 
 /// The names a source file sets: `.env("X"`, and `("X".into(), …)` pairs as the
@@ -28,7 +37,7 @@ fn names_set(source: &str) -> Vec<String> {
     let code: String = source.split_whitespace().collect();
     let code = code.split("#[cfg(test)]mod").next().unwrap_or_default();
     let mut found = Vec::new();
-    for marker in [".env(\"", "(\""] {
+    for marker in [".env(\"", "set_var(\"", "(\""] {
         for piece in code.split(marker).skip(1) {
             let Some((name, rest)) = piece.split_once('"') else {
                 continue;
@@ -45,16 +54,13 @@ fn names_set(source: &str) -> Vec<String> {
 }
 
 #[test]
-fn every_variable_the_spawn_code_sets_is_reserved() {
+fn every_variable_the_code_sets_is_reserved() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut files = Vec::new();
-    for dir in [
-        "wheel-std-extensions/src/supervisor",
-        "wheel-std-extensions/src/harness",
-    ] {
-        sources(&crates.join(dir), &mut files);
+    for entry in std::fs::read_dir(&crates).unwrap() {
+        sources(&entry.unwrap().path().join("src"), &mut files);
     }
-    files.push(crates.join("wheel-kernel/src/spawn.rs"));
+    files.retain(|f| !is_test_file(f));
 
     let mut set: Vec<String> = files
         .iter()
