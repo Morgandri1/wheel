@@ -433,6 +433,8 @@ async fn booting_the_host_kills_only_strays_and_sweeps_only_unheld_scratch() {
     let mut config = cfg(data.to_str().unwrap(), run.to_str().unwrap());
     // Two blocks ending at 65536, so the reserved uid falls in the dropped project's.
     config.uid_range_start = 65_536 - 2 * config.uid_stride;
+    // Past what `UID_RANGE_END` accepts: no project may hold nobody, and this fixture needs a
+    // dropped block that does, to see the sweep spare it. A `Config` built directly is not checked.
     config.uid_range_end = 65_536;
     let scratch_root = std::path::PathBuf::from(&config.scratch_dir);
     let mut left = Leftovers {
