@@ -77,7 +77,7 @@ including vaults it has no wire to, by these paths:
 | P4 | read a sibling's token file and call `wheel secret get` **as** that sibling (a wire bypass through the engine) | V2: a child reads only its own token file and config dir. **So sibling tokens stay in scope**, because they are a vault path |
 | P5 | read a sibling's credential files: `D/creds/<node>/` is its HOME and `CLAUDE_CONFIG_DIR`/`CODEX_HOME`, holding `.credentials.json`, `auth.json`, `wheel-token`, `.auth-<uuid>` temp files and harness transcripts (which can echo vault values). `CODEX_AUTH_JSON` delivery is **not built**; codex `auth.json` comes from API login today | V2: own `creds/<node>/` RW, own `run/<node>/` RO, nothing else under `creds/` or `run/` |
 | P6 | make a sibling dump core and read the dump | `RLIMIT_CORE=0` for the engine (V1) and every child |
-| P7 | plant code in a writable **workspace** shared with a vault-wired agent (git hooks, build scripts, package scripts); it then runs inside the holder's domain with its env | **Accepted residual** (PM, 2026-12-29): shared workspaces are a deliberate operator feature. Guidance: don't give vault-holding agents writable workspaces shared with agents not trusted with that vault. Implicit toolchain caches are **not** part of this residual: M1 (§3, V2) enforces them |
+| P7 | plant code in a writable **workspace** shared with a vault-wired agent (git hooks, build scripts, package scripts); it then runs inside the holder's domain with its env | **Refused by default, residual only where the operator opts in** (PM, M1 final, 2026-12-29). The engine refuses to start an agent whose workspace overlaps an agent of a different **vault class** (§3, M1), naming both nodes, unless that workspace entry carries `share_across_vault_classes: true`; the UI shows a warning on every agent using such an entry (web, later). Implicit stores (tool caches, target dirs, the `D/repos/*` clone store) are never part of this residual: M1 enforces them |
 
 **E1, defence in depth for P1:** the host stops passing `WHEEL_VAULT_KEY` and `WHEEL_ENGINE_SECRET` in the engine's environment.
 It hands them over on an inherited pipe fd that the engine reads once and closes. `/proc/<pid>/environ` shows the exec-time environment,
@@ -125,8 +125,8 @@ so Rust's own exec-error pipe still works.
 - *No child may reach:* `D/wheel.db*`; `D/creds/<other node>/`; `D/creds/builder/`; `D/run/<other node>/`; `D/oauth-staging/<id>/`
   (a live login store during sign-in); `D/run/builder/<uuid>/` (builder child only).
 - *The child's own only:* `D/creds/<node>/` (read/write, because the harness refreshes credentials and writes transcripts) and `D/run/<node>/` (read-only).
-- *Shared by every agent; **accepted limit**, recommended:* `D/ws/**`, `D/repos/*` (bare clone store), `D/chest`, `D/scripts`, `TMPDIR`,
-  and the shared tool caches of agents **without** a vault wire. A value lands here only if an agent that holds it writes it there. That's the agent disclosing what it was
+- *Shared within a vault class (M1); across classes only by explicit operator opt-in:* `D/ws/**`, `TMPDIR`. The `D/repos/*` bare clone
+  store and the tool caches are **per class** (M1), never shared across classes. A value lands here only if an agent that holds it writes it there. That's the agent disclosing what it was
   given, the same as messaging it to a sibling, not an engine leak. "Only through a wire" covers what the engine hands out, not what an
   agent chooses to share.
 - *Ruled (adversary, 2026-12-29):* `D/.cargo/credentials.toml` and any auth a tool cache stores. **Closed by M1, no extra rule.**
@@ -140,38 +140,6 @@ so Rust's own exec-error pipe still works.
   `D/ws/**`, `D/repos/*`, `TMPDIR` and the non-vault tool caches.
 - *Host level:* `/data/host.db*` holds every project's engine secret and vault key. It was found world-readable on prod (2026-12-29),
   and a hotfix is in flight separately from this plan.
-
-**M1 (High, adversary): shared writable *executable* state is a vault path.** A sibling doesn't need to read a vault holder's
-env if it can make the holder **run its code**, which then executes inside the holder's domain with the holder's env. Vectors:
-- a shared `CARGO_HOME` (a `config.toml` with a `rustc-wrapper`, `bin/` shims, patched registry sources whose `build.rs` runs);
-- a shared `CARGO_TARGET_DIR` (build-script binaries run);
-- a writable `RUSTUP_HOME`;
-- a shared pnpm store or `node_modules`;
-- shared workspaces (git hooks via `core.hooksPath`, `package.json` scripts, Makefiles).
-
-**Ruling (PM, 2026-12-29, after adversary's pushback):**
-- **Toolchain caches are enforced, as part of V2's allowlist:**
-  - (1) `RUSTUP_HOME` and every toolchain install dir, including task 23's future per-project installs, are **read-only to
-    children**. Only the engine and host install toolchains. Today's image-baked `/opt/rust` already satisfies this, and it must
-    stay true when task 23 lands.
-  - (2) **Every build, cache or bin path the engine sets project-wide is per-agent for a vault-wired agent** (adversary's
-    generalisation). Today that is `CARGO_HOME` (including its `bin/` on `PATH`), `CARGO_TARGET_DIR` (cargo runs a build-script
-    binary from `target/` whose fingerprint matches), the pnpm store, any compiler cache (sccache or similar: poisoned objects end
-    up in binaries the holder runs), and any project-shared dir on `PATH`. Agents without a vault wire keep sharing the project
-    caches, so the disk cost falls only on vault agents. Workspace-local config (a `.cargo/config.toml` inside a shared workspace)
-    falls under the workspace residual below.
-  - (3) **"Vault-wired" is decided at each spawn from the current wires.** Grant and revoke change it between runs, so an agent
-    that has just gained a vault wire starts on its own caches, never on the shared ones it used before. The vault env is also
-    set at spawn, so the two always change together.
-  - **V2 tests:**
-    - a sibling writes a `rustc-wrapper` into the project `CARGO_HOME/config.toml`; a vault-wired agent then runs `cargo build`,
-      and the wrapper does **not** execute;
-    - the same with a planted `bin/` shim on `PATH`;
-    - a child's write to `RUSTUP_HOME` fails with `EACCES`;
-    - an agent granted a vault wire between two runs starts its second run on its own caches.
-- **Shared workspaces are an accepted residual.** Two agents sharing a workspace is an explicit operator choice. Code one of them
-  writes there can run in the other. The workspace inspector and the docs say so ("agents sharing a workspace can act with each
-  other's credentials"), and `isolation()` reports the residual.
 
 **Loopback residual (adversary, vault-relevant).** A vault-wired agent running a loopback server that reflects its env or files (a dev
 server, jupyter, an HTTP MCP) hands those values to any sibling. Loopback is shared and Landlock can't filter it. That is the holder's
@@ -189,7 +157,8 @@ The H1 allowlist may still leave some of these out where that's free, but no tes
 (`api/script_routes.rs`) refuses every script, because the child's uid always equals the engine's. With F007 dropped that check can
 never pass. The gate existed because a script child could read sibling tokens and the engine's secrets, so its token didn't bound it
 to its own wires. V1–V4 close exactly that, for scripts the same as for agents, which already run arbitrary code under the same conditions.
-- A script in a workspace shared with an agent that holds a different vault set counts as **unproven** (refused). That's the P7 residual applied to the gate.
+- A script in a workspace shared across vault classes (possible only through the P7 opt-in) counts as **unproven** (refused). That's
+  the P7 residual applied to the gate.
 - **Replacement predicate:** this spawned script child is in its own nested Landlock domain (`restrict_self` returned success in its
   `pre_exec`, under the script profile, which excludes `wheel.db*`, token and vault files, and other nodes' dirs) **and** the engine is
   non-dumpable (V1). It is reported per spawn.
@@ -228,12 +197,27 @@ It reports them on its bearer-gated health/status route. The host's `isolation()
   - *Child domain, nested under the engine's, always its own layer even when the rules are identical:*
     - read-only: the image paths;
     - read/write: its own config dir, its own and shared workspaces, its own tmp dir, and build caches per M1 below;
-    - **M1, build caches (PM ruling, 2026-12-29).** `RUSTUP_HOME` and any toolchain install dir (including task 23's per-project
-      installs) are **read-only** to children; only the engine/host installs toolchains. A non-vault agent shares the project
-      `CARGO_HOME` and pnpm store read/write. A **vault-wired agent**, decided at each spawn from its current wires, gets its **own**
-      `CARGO_HOME`, pnpm store and every other build/cache/bin path the engine sets project-wide (target dir, sccache, `PATH` dirs).
-      Tests: a `rustc-wrapper` planted in the project `CARGO_HOME/config.toml` does not run in a vault-wired agent's `cargo build`;
-      a child write under `RUSTUP_HOME` gets `EACCES`;
+    - **M1, vault classes (PM ruling, final, 2026-12-29).** A node's **vault class** is the exact set of vaults it is wired to,
+      decided at each spawn. Nodes in one class hold the same secrets, so sharing within a class leaks nothing; agents with no vault
+      wire form the empty class.
+      - **Toolchains read-only:** `RUSTUP_HOME` and any toolchain install dir (including task 23's per-project installs) are
+        read-only to children; only the engine/host installs toolchains.
+      - **Per-class caches:** `CARGO_HOME` (and its `bin` on `PATH`), `CARGO_TARGET_DIR`, the pnpm store, compiler caches (sccache)
+        and every other build/cache/bin path the engine sets project-wide exist once per class. A node that changes class uses the
+        new class's caches; **caches never move or get copied between classes**.
+      - **Grants take effect at spawn:** a vault wire granted to a running agent serves nothing (no `secret get`, no env export)
+        until the agent restarts into its new class; the call-time wire check honours the spawn-time class.
+      - **Clone store is an implicit cache:** the `D/repos/*` bare clone store, its git config and `hooks/`, are per class, or their
+        config and hooks are read-only to children with fetch/gc done by the engine's git profile (implementation picks one and
+        says why). One class's git config or hooks (`core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, filters,
+        `credential.helper`) never run in another class's worktree.
+      - **Workspaces:** overlap across classes is refused by default (see P7), with the per-entry opt-in
+        `share_across_vault_classes: true`.
+      - **Out of scope:** native-OAuth (harness login, non-vault) credentials. V2 already excludes other nodes' config dirs.
+      - **Tests:** a `rustc-wrapper` planted in another class's `CARGO_HOME/config.toml` doesn't run in a vault-wired agent's
+        `cargo build`; a planted bin shim doesn't run either; a child write under `RUSTUP_HOME` gets `EACCES`; a hook planted from
+        class A doesn't run on a class-B commit; a vault wire granted at runtime serves nothing before restart; a cross-class
+        workspace overlap is refused without the opt-in and allowed with it;
     - read-only: **its own** run dir, `<data_dir>/run/<node>` (`prompt.txt`, token, `mcp.json`; `supervisor/mod.rs:946-964`,
       wheel-kernel `config.rs:240`). Without it no harness can start. Never another node's run dir;
     - a script child: read-only on **its own** script file, even though `scripts/` as a whole is excluded;
@@ -290,7 +274,7 @@ It reports them on its bearer-gated health/status route. The host's `isolation()
   - **Never chown** the cgroup dir or its `cgroup.procs` to the project uid. Test: a child writing to `../cgroup.procs` gets `EACCES`.
   - If the cgroupfs isn't writable, `isolation()` says `cgroup: unavailable` and 060 stays open with that reason.
 
-**Order:** see §7. PM ruled (2026-12-29): V1 first, as a prod hotfix off `main`; then the gate job and V2–V6; VM drivers after V1–V6.
+**Order:** see §7. PM ruled (2026-12-29): V1 first, as a prod hotfix off `main` (then cherry-picked onto `sdk/dev-reconciled`); then the gate job and V2–V6; VM drivers after V1–V6.
 
 ## 4. Disposition of #141, #163, #165
 
@@ -486,11 +470,11 @@ Morgan's local test is the acceptance gate for FC4.
 
 ## 7. Order and ownership
 
-PM rulings, 2026-12-29: the scope is vault isolation (V1–V6); V1 ships first as a prod hotfix off main; VM drivers come after V1–V6.
+PM rulings, 2026-12-29: the scope is vault isolation (V1–V6); V1 ships first as a prod hotfix off `main`; VM drivers come after V1–V6.
 
-0. **V1** (engine `PR_SET_DUMPABLE 0` + `RLIMIT_CORE=0` at startup): a **prod hotfix off `main`** (sdk-runtime). Adversary and QA
-   review the exact SHA, PM opens the PR to `main`, and it is then cherry-picked onto `sdk/dev-reconciled`. It closes P1 on prod
-   at merge and redeploy. It doesn't wait for the rest of this plan.
+0. **V1** (engine `PR_SET_DUMPABLE 0` + `RLIMIT_CORE=0` at startup): sdk-runtime, a **prod hotfix off `main`** (alongside the host.db fix,
+   finding 066), adversary + QA review the exact SHA, PM PRs it to `main`, then it is cherry-picked onto `sdk/dev-reconciled`.
+   It closes P1 on prod at the next redeploy. PM picks the window. It doesn't wait for the rest of this plan.
 1. **Adversary clears this plan.** No V2+ code before that.
 2. **R6/V6 ABI gate job** (§5): a pinned kernel at Landlock ABI ≥ 7 under KVM, zero skips. It must be green before V2/V3 merge.
    sdk-runtime builds it; QA reviews it (CI config).
