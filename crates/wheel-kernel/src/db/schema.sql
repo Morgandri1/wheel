@@ -26,6 +26,16 @@ CREATE TABLE IF NOT EXISTS wires (
 
 CREATE INDEX IF NOT EXISTS wires_to_idx ON wires(to_id);
 
+-- The vault wires the upgrade that introduced `wires.expose` turned on, so the
+-- engine can audit each once and the board can list them. `audited` is set
+-- after the audit event is written.
+CREATE TABLE IF NOT EXISTS exposed_by_upgrade (
+    from_id     TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    to_id       TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    audited     INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (from_id, to_id)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS messages (
     id           TEXT PRIMARY KEY NOT NULL,
     from_kind    TEXT NOT NULL,          -- node | user | system

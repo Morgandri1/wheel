@@ -8,6 +8,10 @@
     "type"
   ],
   "properties": {
+    "expose": {
+      "description": "On a `read` wire from an agent or script to a vault: the node is given the vault's values, so the AI provider can read them. Otherwise the engine only uses them on its behalf. Never true on any other wire.",
+      "type": "boolean"
+    },
     "to": {
       "description": "Target node id.",
       "type": "string",

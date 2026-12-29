@@ -85,7 +85,9 @@ pub use validate::{
     normalize_chest_key, url_host, url_host_port, validate_config, validate_config_with,
     validate_endpoint_path, ConfigError,
 };
-pub use wire::{allowed_wires, check_wire, wire_allowed, Wire, WireError, WireSpec, WireType};
+pub use wire::{
+    allowed_wires, check_expose, check_wire, wire_allowed, Wire, WireError, WireSpec, WireType,
+};
 
 /// The implicit primary-key column every `table` node has, in addition to its
 /// configured columns (ARCHITECTURE.md §3: "Table nodes therefore always have

@@ -903,10 +903,7 @@ mod tests {
         // No wires at all: nothing is permitted.
         assert!(!node.has_wire(target, WireType::Read, NodeType::Ctx));
 
-        node.wires.push(Wire {
-            to: target,
-            wire_type: WireType::Write,
-        });
+        node.wires.push(Wire::new(target, WireType::Write));
         assert!(node.has_wire(target, WireType::Write, NodeType::Table));
         // write implies read on a keyspace you can enumerate (§3: table and
         // chest say so explicitly)...

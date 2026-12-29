@@ -88,11 +88,21 @@ pub struct Wire {
     pub to: Uuid,
     #[serde(rename = "type")]
     pub wire_type: WireType,
+    /// On a `read` wire from an agent or script to a vault: the node is given the vault's
+    /// values, so the AI provider can read them. Otherwise the engine only uses them on its
+    /// behalf. Never true on any other wire.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expose: bool,
 }
 
 impl Wire {
+    /// A wire that exposes nothing.
     pub fn new(to: Uuid, wire_type: WireType) -> Self {
-        Self { to, wire_type }
+        Self {
+            to,
+            wire_type,
+            expose: false,
+        }
     }
 }
 
@@ -209,6 +219,43 @@ pub enum WireError {
     },
     #[error("a node may not be wired to itself")]
     SelfWire,
+    #[error(
+        "only a read wire from an agent or a script to a vault may be exposed, not {} {from} \
+         node's {wire_type} wire to {} {to} node",
+        from.article(),
+        to.article()
+    )]
+    NotExposable {
+        from: NodeType,
+        to: NodeType,
+        wire_type: WireType,
+    },
+}
+
+/// Refuse `expose` on any wire where it has no meaning. A tool's or endpoint's vault wire is
+/// one: the engine reads the value for it, and no node is ever given it.
+pub fn check_expose(
+    from: NodeType,
+    to: NodeType,
+    wire_type: WireType,
+    expose: bool,
+) -> Result<(), WireError> {
+    let exposable = matches!(
+        (from, to, wire_type),
+        (
+            NodeType::Agent | NodeType::Script,
+            NodeType::Vault,
+            WireType::Read
+        )
+    );
+    if expose && !exposable {
+        return Err(WireError::NotExposable {
+            from,
+            to,
+            wire_type,
+        });
+    }
+    Ok(())
 }
 
 /// Validate a proposed wire: rejects self-wires and anything the matrix denies.

@@ -108,7 +108,51 @@ fn migrate(conn: &Connection) -> Result<()> {
     // 0 = not requested, 1 = requested, 2 = sent. See messages::claim_notification.
     add_column(conn, "messages", "notify INTEGER NOT NULL DEFAULT 0")?;
     add_column(conn, "messages", "result TEXT")?;
+    add_wire_expose(conn)?;
     snap_positions_to_cells(conn)?;
+    Ok(())
+}
+
+/// Add `wires.expose`, and once, on the boot that adds it, expose every wire
+/// that was handing a vault's values to a node, so no board breaks on upgrade.
+/// Those wires are recorded for the audit and the board's notice.
+///
+/// One transaction: a crash between the column and the rows would otherwise
+/// leave existing wires unexposed for good, since the column's presence is what
+/// says this has run.
+fn add_wire_expose(conn: &Connection) -> Result<()> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let present: bool = tx.query_row(
+        "SELECT count(*) > 0 FROM pragma_table_info('wires') WHERE name = 'expose'",
+        [],
+        |r| r.get(0),
+    )?;
+    if present {
+        return Ok(());
+    }
+    add_column(&tx, "wires", "expose INTEGER NOT NULL DEFAULT 0")?;
+    let exposed = tx.execute(
+        "INSERT INTO exposed_by_upgrade (from_id, to_id)
+         SELECT w.from_id, w.to_id FROM wires w
+         JOIN nodes f ON f.id = w.from_id
+         JOIN nodes t ON t.id = w.to_id
+         WHERE w.type = 'read' AND f.type IN ('agent', 'script') AND t.type = 'vault'",
+        [],
+    )?;
+    tx.execute(
+        "UPDATE wires SET expose = 1
+         WHERE type = 'read'
+           AND (from_id, to_id) IN (SELECT from_id, to_id FROM exposed_by_upgrade)",
+        [],
+    )?;
+    tx.commit()?;
+    if exposed > 0 {
+        tracing::warn!(
+            exposed,
+            "vault wires that existed before this upgrade are marked exposed: their values \
+             stay readable by the node, and so by the AI provider"
+        );
+    }
     Ok(())
 }
 

@@ -362,22 +362,70 @@ pub fn list(conn: &Connection) -> Result<Vec<Node>> {
 }
 
 pub fn wires_from(conn: &Connection, from: Uuid) -> Result<Vec<Wire>> {
-    let mut stmt =
-        conn.prepare("SELECT to_id, type FROM wires WHERE from_id = ?1 ORDER BY to_id, type")?;
+    let mut stmt = conn
+        .prepare("SELECT to_id, type, expose FROM wires WHERE from_id = ?1 ORDER BY to_id, type")?;
     let rows = stmt.query_map(params![from.to_string()], |r| {
         let to: String = r.get(0)?;
         let ty: String = r.get(1)?;
-        Ok((to, ty))
+        let expose: bool = r.get(2)?;
+        Ok((to, ty, expose))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (to, ty) = row?;
-        out.push(Wire::new(
+        let (to, ty, expose) = row?;
+        let mut wire = Wire::new(
             to.parse()?,
             serde_json::from_value(serde_json::Value::String(ty))?,
-        ));
+        );
+        wire.expose = expose;
+        out.push(wire);
     }
     Ok(out)
+}
+
+/// A vault wire the upgrade exposed, and whether that has been audited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpgradeExposure {
+    pub from: Uuid,
+    pub to: Uuid,
+    pub audited: bool,
+}
+
+/// The wires the upgrade exposed that are still exposed. A wire since removed
+/// or unexposed is left out: there is nothing left to warn about.
+pub fn exposed_by_upgrade(conn: &Connection) -> Result<Vec<UpgradeExposure>> {
+    let mut stmt = conn.prepare(
+        "SELECT u.from_id, u.to_id, u.audited FROM exposed_by_upgrade u
+         JOIN wires w ON w.from_id = u.from_id AND w.to_id = u.to_id
+         WHERE w.type = 'read' AND w.expose = 1
+         ORDER BY u.from_id, u.to_id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, bool>(2)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (from, to, audited) = row?;
+        out.push(UpgradeExposure {
+            from: from.parse()?,
+            to: to.parse()?,
+            audited,
+        });
+    }
+    Ok(out)
+}
+
+/// Record that the audit event for one of them has been written.
+pub fn mark_exposure_audited(conn: &Connection, from: Uuid, to: Uuid) -> Result<()> {
+    conn.execute(
+        "UPDATE exposed_by_upgrade SET audited = 1 WHERE from_id = ?1 AND to_id = ?2",
+        params![from.to_string(), to.to_string()],
+    )?;
+    Ok(())
 }
 
 /// Wires pointing AT a node — needed for the preamble's "both directions" view
@@ -1696,5 +1744,139 @@ mod extension_tests {
         let loaded = get(&c, looper.id).unwrap().unwrap();
         assert_eq!(loaded.config, looper.config);
         assert!(loaded.wires.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod expose_tests {
+    use super::*;
+    use wheel_board::{AgentConfig, VaultConfig};
+
+    fn node(conn: &Connection, name: &str, ty: &str) -> Uuid {
+        let id = Uuid::new_v4();
+        conn.execute(
+            "INSERT INTO nodes (id,name,type,config,x,y,created_at,updated_at)
+             VALUES (?1,?2,?3,'{}',0,0,'','')",
+            params![id.to_string(), name, ty],
+        )
+        .unwrap();
+        id
+    }
+
+    /// A row as a release without `expose` wrote it.
+    fn old_wire(conn: &Connection, from: Uuid, to: Uuid, ty: &str) {
+        conn.execute(
+            "INSERT INTO wires (from_id,to_id,type,created_at) VALUES (?1,?2,?3,'')",
+            params![from.to_string(), to.to_string(), ty],
+        )
+        .unwrap();
+    }
+
+    fn exposed(conn: &Connection, from: Uuid, to: Uuid) -> bool {
+        conn.query_row(
+            "SELECT expose FROM wires WHERE from_id=?1 AND to_id=?2",
+            params![from.to_string(), to.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn an_upgrade_exposes_the_existing_agent_and_script_vault_wires_only() {
+        let dir = std::env::temp_dir().join(format!("wheel-expose-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wheel.db");
+
+        let (agent, script, tool, vault, ctx, late);
+        {
+            // Put the database back to how the release before this one left it.
+            let conn = crate::db::open(&path).unwrap();
+            conn.execute_batch("ALTER TABLE wires DROP COLUMN expose")
+                .unwrap();
+            agent = node(&conn, "a", "agent");
+            script = node(&conn, "s", "script");
+            tool = node(&conn, "t", "tool");
+            vault = node(&conn, "v", "vault");
+            ctx = node(&conn, "c", "ctx");
+            late = node(&conn, "late", "agent");
+            old_wire(&conn, agent, vault, "read");
+            old_wire(&conn, script, vault, "read");
+            old_wire(&conn, tool, vault, "read");
+            old_wire(&conn, agent, ctx, "read");
+        }
+
+        let conn = crate::db::open(&path).unwrap();
+        assert!(exposed(&conn, agent, vault));
+        assert!(exposed(&conn, script, vault));
+        assert!(!exposed(&conn, tool, vault), "a tool is never given values");
+        assert!(!exposed(&conn, agent, ctx));
+
+        let mut listed: Vec<Uuid> = exposed_by_upgrade(&conn)
+            .unwrap()
+            .iter()
+            .inspect(|e| assert!(e.to == vault && !e.audited))
+            .map(|e| e.from)
+            .collect();
+        listed.sort_unstable();
+        let mut expected = vec![agent, script];
+        expected.sort_unstable();
+        assert_eq!(listed, expected);
+
+        // A wire made after the upgrade exposes nothing, and a later boot
+        // does not change that or list it.
+        old_wire(&conn, late, vault, "read");
+        mark_exposure_audited(&conn, agent, vault).unwrap();
+        drop(conn);
+        let conn = crate::db::open(&path).unwrap();
+        assert!(!exposed(&conn, late, vault));
+        let listed = exposed_by_upgrade(&conn).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().all(|e| e.audited == (e.from == agent)));
+
+        // What is no longer exposed is no longer listed.
+        conn.execute(
+            "UPDATE wires SET expose = 0 WHERE from_id = ?1",
+            params![agent.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM wires WHERE from_id = ?1",
+            params![script.to_string()],
+        )
+        .unwrap();
+        assert!(exposed_by_upgrade(&conn).unwrap().is_empty());
+
+        drop(conn);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_new_board_exposes_nothing_and_a_new_wire_reads_back_unexposed() {
+        let conn = crate::db::open_memory().unwrap();
+        assert!(exposed_by_upgrade(&conn).unwrap().is_empty());
+
+        let make = |name: &str, config| {
+            let node = Node::new(
+                Uuid::new_v4(),
+                name.parse().unwrap(),
+                Position::default(),
+                config,
+            );
+            create(&conn, &node).unwrap();
+            node.id
+        };
+        let agent = make("a", NodeConfig::Agent(AgentConfig::default()));
+        let vault = make("v", NodeConfig::Vault(VaultConfig { keys: vec![] }));
+        add_wire(&conn, agent, vault, WireType::Read, None).unwrap();
+        assert_eq!(
+            wires_from(&conn, agent).unwrap(),
+            [Wire::new(vault, WireType::Read)]
+        );
+
+        conn.execute("UPDATE wires SET expose = 1", []).unwrap();
+        assert!(wires_from(&conn, agent).unwrap()[0].expose);
+        // Making the same wire again neither sets nor clears it.
+        add_wire(&conn, agent, vault, WireType::Read, None).unwrap();
+        assert!(wires_from(&conn, agent).unwrap()[0].expose);
     }
 }
