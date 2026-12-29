@@ -1,6 +1,6 @@
 [package]
 name = "wheel-std-extensions"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Wheel's standard extensions: the agent supervisor, the coding-agent harnesses, and the Workflow Builder. The extensions Wheel ships with; a deployment adds its own against wheel-core's primitives."

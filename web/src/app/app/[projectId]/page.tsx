@@ -295,6 +295,7 @@ export default function BoardPage({ params }: { params: Promise<{ projectId: str
                 api={api}
                 onChanged={refetchBoard}
                 projectId={projectId}
+                boardProjectId={board.data?.project.id ?? null}
                 nodeKinds={engineInfo.data?.node_kinds}
               />
             )}

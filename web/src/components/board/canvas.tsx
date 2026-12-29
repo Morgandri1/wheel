@@ -54,13 +54,15 @@ interface CanvasProps {
   onChanged: () => void;
   /** Keys this browser's zip ties, which are per project. */
   projectId: string;
+  /** The project the engine says `nodes` came from; zip ties ignore wires from any other board. */
+  boardProjectId: string | null;
   /** `EngineInfo.node_kinds`. Empty until engine info loads, so extension wiring fails closed. */
   nodeKinds?: RegisteredKinds;
 }
 
 const NO_KINDS: RegisteredKinds = [];
 
-function CanvasInner({ nodes, api, onChanged, projectId, nodeKinds = NO_KINDS }: CanvasProps) {
+function CanvasInner({ nodes, api, onChanged, projectId, boardProjectId, nodeKinds = NO_KINDS }: CanvasProps) {
   const { screenToFlowPosition, getViewport, setCenter } = useReactFlow();
   const wrapper = useRef<HTMLDivElement>(null);
   const select = useBoardStore((s) => s.select);
@@ -142,7 +144,8 @@ function CanvasInner({ nodes, api, onChanged, projectId, nodeKinds = NO_KINDS }:
   }, [nodes, byId]);
 
   // Zip ties are drawing only: they never change a wire, a permission or the engine's board.
-  const zip = useZipTies(projectId, wireIds);
+  const boardWires = useMemo(() => ({ projectId: boardProjectId, ids: wireIds }), [boardProjectId, wireIds]);
+  const zip = useZipTies(projectId, boardWires);
   const lanes = useMemo(() => lanesById(zip.ties), [zip.ties]);
   /** Wires picked (shift/⌘-click) to tie together. */
   const [pickedWires, setPickedWires] = useState<string[]>([]);

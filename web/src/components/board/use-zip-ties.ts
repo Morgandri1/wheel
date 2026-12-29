@@ -18,34 +18,29 @@ import {
 
 export const UNSAVED_WARNING = "This browser won't store zip ties, so they'll be gone after a reload.";
 
+/** The board's wire ids, with the project whose board they were read from. */
+export interface BoardWires {
+  projectId: string | null;
+  ids: ReadonlySet<string>;
+}
+
 /**
  * A project's zip ties in this browser: read once per project, shown with stale wires dropped, and
  * written back after every change. Nothing here touches the engine; a tie is drawing only.
  *
- * `liveEdges` is the board's current wire ids. While it is empty (still loading, say) ties are
- * hidden but never erased — `settleTies` refuses to treat an empty board as "everything deleted".
+ * `board` is the board's current wire ids. Wires read from another project's board count as no
+ * wires at all, and while there are none (still loading, say) ties are hidden but never erased —
+ * `settleTies` refuses to treat an empty board as "everything deleted". So one project's ties are
+ * never judged against another project's wires, whatever order a switch arrives in.
  */
-export function useZipTies(projectId: string, liveEdges: ReadonlySet<string>) {
-  // The ties are held with the project they were read for, and with the wire set the previous
-  // project last rendered with: until the board hands over a different wire set, that one
-  // belongs to the previous project, so it counts as "not loaded yet". Both are settled during
-  // render, before any effect runs, so the prune below can never judge one project's ties against
-  // another project's wires and save the result over either.
-  const committedWires = useRef(liveEdges);
-  useEffect(() => {
-    committedWires.current = liveEdges;
-  }, [liveEdges]);
-  const [store, setStore] = useState<TieStore>(() => ({ projectId, ties: readTies(projectId), staleWires: null }));
-  if (store.projectId !== projectId) {
-    setStore({ projectId, ties: readTies(projectId), staleWires: committedWires.current });
-  }
-  const current = store.projectId === projectId;
-  const stored = current ? store.ties : NONE;
-  const wires = current && liveEdges !== store.staleWires ? liveEdges : NO_WIRES;
-  const setStored = useCallback(
-    (ties: ZipTie[]) => setStore((prev) => ({ ...prev, projectId, ties })),
-    [projectId],
-  );
+export function useZipTies(projectId: string, board: BoardWires) {
+  // The ties are held with the project they were read for, and re-read during render on a switch,
+  // before any effect can save the previous project's ties under the new one.
+  const [store, setStore] = useState(() => ({ projectId, ties: readTies(projectId) }));
+  if (store.projectId !== projectId) setStore({ projectId, ties: readTies(projectId) });
+  const stored = store.projectId === projectId ? store.ties : NONE;
+  const wires = sameProject(board.projectId, projectId) ? board.ids : NO_WIRES;
+  const setStored = useCallback((ties: ZipTie[]) => setStore({ projectId, ties }), [projectId]);
 
   const warned = useRef(false);
   const persist = useCallback(
@@ -85,14 +80,13 @@ export function useZipTies(projectId: string, liveEdges: ReadonlySet<string>) {
   };
 }
 
-interface TieStore {
-  projectId: string;
-  ties: ZipTie[];
-  staleWires: ReadonlySet<string> | null;
-}
-
 const NONE: ZipTie[] = [];
 const NO_WIRES: ReadonlySet<string> = new Set();
+
+/** Engine and route both carry the API's project uuid; case is the only way they could differ. */
+function sameProject(a: string | null, b: string): boolean {
+  return a !== null && a.toLowerCase() === b.toLowerCase();
+}
 
 function newTieId(): string {
   return typeof crypto !== "undefined" && "randomUUID" in crypto

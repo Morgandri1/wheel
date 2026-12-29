@@ -1,6 +1,6 @@
 [package]
 name = "wheel-core"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Wheel's primitives: Agents, Sockets, Packets and Programs, plus the derived elements behind the `full` feature. The lowest crate in the workspace — it depends on no other Wheel crate."
@@ -25,6 +25,9 @@ full = ["derived", "http", "process", "net"]
 
 # The six derived traits. Traits only -- no extra dependencies.
 derived = []
+
+# `flags::testing`, for the tests of crates that gate on a flag.
+testing = []
 
 # The features the bundled adapter implementations need. They pull no
 # dependency FROM this crate: the implementations themselves live in
@@ -52,4 +55,4 @@ tokio = { workspace = true }
 # the crate's own test binary and its seven tests never run — which is both a
 # coverage hole and a false reading: the crate measured 89.83% with a module
 # the compiler had excluded entirely.
-wheel-core = { path = ".", features = ["full"] }
+wheel-core = { path = ".", features = ["full", "testing"] }

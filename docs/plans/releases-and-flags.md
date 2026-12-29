@@ -149,7 +149,8 @@ pub const RETIRED: &[&str] = &[ … ]; // removed flags, kept for at least one m
   point. Gate checks are not scattered through the logic.
 - **Registry tests** (in wheel-core; they fail CI):
   1. names are unique and match `^[a-z][a-z0-9_]{2,47}$`;
-  2. `introduced_in` ≤ the workspace version;
+  2. `introduced_in` ≤ the next minor of the workspace version (X.(Y+1).0), so a flagged PR can name the next
+     release (§3.1) while a typo such as 9.0.0 still fails;
   3. `stage == On` ⇔ `default_on_in.is_some()`;
   4. **removal clock:** a flag with `default_on_in` two or more minor versions behind the workspace version fails
      the build with "remove flag X". Removal is mandatory, not best-effort.
@@ -171,6 +172,9 @@ overriding an earlier one:
 Env is last on purpose. It is the **locked** layer: a flag named in `WHEEL_FLAGS` wins over both UI settings, and the
 UI shows it as "set by deployment config", read-only. This way the kill switch still works when the API, its
 database or the UI is the thing that is broken. A per-project setting can't re-enable a flag that env turned off.
+Nor can it re-enable a flag that the host-wide UI setting **explicitly** turned off. Such a project opt-in is ignored
+with a warning, like a narrow-form violation. If the host-wide setting is unset or on, projects behave as described
+in 2.4, and a project opt-out of an `on` flag is always allowed. This rule only restricts.
 
 Rules:
 - **Unknown or malformed names are a startup error.** The process exits non-zero with a one-line reason, per the
@@ -220,6 +224,9 @@ Every `FlagDef` declares `apply`:
     setting it is a rolling restart of every engine.
   - Restarts go through the existing drain, so no turn is killed.
   - `GET /v1/engine` keeps showing the running set until the restart, and the UI shows saved vs running.
+  - On the host-wide admin page each flag shows `saved` (the API store), `effective` (what a restart resolves to:
+    defaults + saved + env), and `running`: the API's own value for api/web flags, `null` for engine-side flags.
+    Each project's engine reports its own running set, on its board and project panel.
   - Changing `WHEEL_FLAGS` itself needs a process restart (wheeld, host, API), as before.
 - **`Live`** is allowed only for flags gated entirely in the API or the web, such as a UI entry point or an
   API-only route.
@@ -257,8 +264,10 @@ built-in API locally. Neither goes through an engine.
 **Per-project settings** (narrow form, as approved):
 - Only flags with `scope: Project`, and only an opt-in to `beta` or an opt-out of `on`. An `off`-stage flag stays
   operator-only.
-- Written only by the project **owner tier**: `PATCH /v1/projects/:id {flags: {name: bool | null}}`. Members and
-  guests get 404, as on every owner route.
+- Written only by the project's **admin tier** (`Tier::Admin`, which can already rename and delete the project)
+  through a dedicated route, `PUT /v1/projects/:id/flags/:name {enabled: bool | null}`. It mirrors the admin route,
+  writes one audit row per call, and its extractor returns 404 below the admin tier.
+  `PATCH /v1/projects/:id` is not used for flags: it keeps its existing tier-before-body 403 contract.
 - Stored with the project record (API side → host `PUT /host/v1/projects/:id` → host.db, or the wheeld store).
   Never in the project's own `wheel.db`.
 
@@ -369,10 +378,10 @@ Morgan's addendum governs: flags only "if necessary". This is a lightweight conv
 |---|---|---|---|
 | F1 workspace version + `version.workspace`, CHANGELOG.md seed, version-consistency check | sdk (Cargo.toml), QA (check) | `Cargo.toml`, `crates/*/Cargo.toml`, `CHANGELOG.md`, `qa/contract/` | — |
 | F2 registry, `FlagSet`, parser, test helpers, schema export | sdk-core | `crates/wheel-core/src/flags.rs`, `docs/schema/flags.json` | F1 |
-| F3 resolution in wheeld and host (UI layers + env lock, narrow form re-checked at resolve time), `PUT /host/v1/flags` + host.db persistence (validates names and shape exactly as the resolver does, bearer or not), spawn contract `WHEEL_FLAGS_RESOLVED`, docker value check, `/v1/engine` + board exposure (running vs saved), `features` filtering, apply-now restart via drain, child-env test, runbook | sdk-runtime | `crates/wheeld`, `crates/wheel-engine` (incl. host), supervisor, `docs/operations/flags.md` | F2 |
-| F4 API: stored host-wide + per-project settings, `/v1/admin/flags` (operator: 404 check, `WHEEL_OPERATOR_USER_ID` compared to the authenticated user id as an exact string, never parsed leniently because jwks ids are not uuids, and an empty value counts as unset), project `flags` PATCH (owner tier), audit table, `Live` flag cache, `/v1/flags`, healthz version, push to host | api | `crates/wheel-api`, `docs/API.md` | F2, F3's host route |
+| F3 resolution in wheeld and host (UI layers + env lock, narrow form re-checked at resolve time), `PUT /host/v1/flags` + host.db persistence (validates names and shape exactly as the resolver does, bearer or not), spawn contract `WHEEL_FLAGS_RESOLVED`, docker value check, `/v1/engine` + board exposure (running vs saved), `features` filtering, apply-now restart via drain, child-env test, runbook; the engine's decode path treats `Live` flags as always off (debug_assert if one is queried), so engine code cannot come to depend on one; the project panel shows "disabled by operator" when a host-wide explicit off caps an opt-in | sdk-runtime | `crates/wheeld`, `crates/wheel-engine` (incl. host), supervisor, `docs/operations/flags.md` | F2 |
+| F4 API: stored host-wide + per-project settings, `/v1/admin/flags` (operator: 404 check, `WHEEL_OPERATOR_USER_ID` compared to the authenticated user id as an exact string, never parsed leniently because jwks ids are not uuids, and an empty value counts as unset), `PUT /v1/projects/:id/flags/:name` (admin tier, 404 below), audit table, `Live` flag cache, `/v1/flags`, healthz version, push to host | api | `crates/wheel-api`, `docs/API.md` | F2, F3's host route |
 | F5 UI: flags page (operator) and project flags panel (owner) with stage, apply mode, env lock, saved vs running, history; gating from server flags; `withFlags` util | web | `web/` | F3, F4 |
-| F6 PR template line, CHANGELOG lint, flag matrix CI job | qa | `.github/`, `qa/` | F2 |
+| F6 PR template line, CHANGELOG lint, flag matrix CI job; lint that wheel-core's `testing` feature is enabled only from `[dev-dependencies]` | qa | `.github/`, `qa/` | F2 |
 | F7 `WHEEL_UPDATE_TRACK=tags` (reachable-from-main, tag→SHA pinning, optional signature check), rollback with the last-start `WHEEL_FLAGS` value + binary SHA only (no other env stored) | sdk-runtime | `crates/wheeld/src/update/` | F1 |
 | PROTOCOL.md sections for flags and versioning | sdk | `docs/PROTOCOL.md` | F3 |
 | Tagging and release PRs | pm | tags, `pm/release-*` | F1 |
