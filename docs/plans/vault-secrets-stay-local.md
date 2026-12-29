@@ -150,7 +150,14 @@ that.
 
 ## 5. UI (web)
 
-- When a vault wire is drawn **to an agent**, the inspector defaults the choice to `inject` and suggests the
+- The UI **creates** a drawn vault wire in its intended state, so a wire is never live in a mode the user didn't
+  see:
+  - agent → vault: `inject` with the recognised inference keys the vault holds, possibly `[]`;
+  - script → vault and mcp → vault: `inject: []`;
+  - tool → vault: `inject` with the keys the tool's existing vault fills already name.
+
+  The inspector then opens on that saved state.
+- When a vault wire is drawn **to an agent**, the inspector shows `inject` with the
   inference-credential keys it recognises (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `CODEX_API_KEY`,
   `CODEX_AUTH_JSON`).
   - `read` is one click away, with its wording below.
