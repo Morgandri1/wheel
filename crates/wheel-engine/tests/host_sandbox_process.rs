@@ -367,3 +367,144 @@ fn build_killing_limits_are_off_by_default() {
         limits.fsize
     );
 }
+
+/// Kills and reaps its processes, and removes its directories, however the test ends.
+#[cfg(unix)]
+struct Leftovers {
+    children: Vec<std::process::Child>,
+    dirs: Vec<std::path::PathBuf>,
+}
+
+#[cfg(unix)]
+impl Drop for Leftovers {
+    fn drop(&mut self) {
+        for child in &mut self.children {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        for dir in &self.dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Leftovers {
+    fn sleeper(&mut self, uid: u32) -> usize {
+        use std::os::unix::process::CommandExt;
+        let child = std::process::Command::new("sleep")
+            .arg("600")
+            .current_dir("/")
+            .uid(uid)
+            .gid(uid)
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawning a process as uid {uid}: {e}"));
+        self.children.push(child);
+        self.children.len() - 1
+    }
+
+    fn is_running(&mut self, child: usize) -> bool {
+        self.children[child].try_wait().unwrap().is_none()
+    }
+}
+
+#[cfg(unix)]
+fn assert_owned(path: &std::path::Path, uid: u32, mode: u32) {
+    use std::os::unix::fs::MetadataExt;
+    let found = std::fs::symlink_metadata(path)
+        .unwrap_or_else(|e| panic!("inspecting {}: {e}", path.display()));
+    assert_eq!(
+        (found.uid(), found.gid(), found.mode() & 0o7777),
+        (uid, uid, mode),
+        "owner, group and mode of {}",
+        path.display()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn booting_the_host_kills_only_strays_and_sweeps_only_unheld_scratch() {
+    use std::os::unix::fs::PermissionsExt;
+    use wheel_engine::host::{build_state, reconcile_on_boot};
+
+    require_root!();
+    let data = std::path::PathBuf::from(scratch());
+    let run = std::path::PathBuf::from(short_run_dir());
+    let mut config = cfg(data.to_str().unwrap(), run.to_str().unwrap());
+    // Two blocks ending at 65536, so the reserved uid falls in the dropped project's.
+    config.uid_range_start = 65_536 - 2 * config.uid_stride;
+    let scratch_root = std::path::PathBuf::from(&config.scratch_dir);
+    let mut left = Leftovers {
+        children: Vec::new(),
+        dirs: vec![data.clone(), run.clone(), scratch_root.clone()],
+    };
+
+    std::fs::create_dir_all(&data).unwrap();
+    let kept = Uuid::new_v4();
+    let (kept_base, dropped_base) = {
+        let store = Store::open(data.join("host.db").to_str().unwrap()).unwrap();
+        let (start, stride) = (config.uid_range_start, config.uid_stride);
+        store.upsert(&kept, "s", "v").await.unwrap();
+        let kept_base = store.allocate_uid(&kept, start, stride).await.unwrap();
+        store.set_desired_running(&kept, true).await.unwrap();
+
+        let dropped = Uuid::new_v4();
+        store.upsert(&dropped, "s", "v").await.unwrap();
+        let dropped_base = store.allocate_uid(&dropped, start, stride).await.unwrap();
+        store.delete(&dropped).await.unwrap();
+        (kept_base, dropped_base)
+    };
+    assert!((dropped_base..dropped_base + config.uid_stride).contains(&65_534));
+
+    // A scratch directory the host will not accept stops the restore before it reaps the
+    // project's own processes, so what survives the boot shows what the stray sweep spared.
+    let kept_scratch = scratch_root.join(kept_base.to_string());
+    let dropped_scratch = scratch_root.join(dropped_base.to_string());
+    for (dir, uid, mode) in [
+        (&kept_scratch, kept_base, 0o750),
+        (&dropped_scratch, dropped_base, 0o700),
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("left-behind"), b"x").unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        std::os::unix::fs::chown(dir, Some(uid), Some(uid)).unwrap();
+    }
+
+    let stray = left.sleeper(dropped_base + 1);
+    let restoring = left.sleeper(kept_base + 1);
+    let reserved = left.sleeper(65_534);
+
+    let state = build_state(config).unwrap();
+    reconcile_on_boot(&state).await;
+
+    assert!(
+        !left.is_running(stray),
+        "a process of a dropped project survived the boot"
+    );
+    assert!(
+        left.is_running(restoring),
+        "the stray sweep killed a process of a project being restored"
+    );
+    assert!(
+        left.is_running(reserved),
+        "the stray sweep killed a process running as a reserved uid"
+    );
+    assert!(
+        !dropped_scratch.exists(),
+        "scratch no project holds was not swept"
+    );
+    assert!(
+        kept_scratch.join("left-behind").exists(),
+        "scratch a project holds was swept"
+    );
+
+    // What the restore handed to the project before it stopped.
+    let project = data.join("projects").join(kept.to_string());
+    assert_owned(&project, kept_base, 0o700);
+    assert_owned(&project.join("tmp"), kept_base, 0o700);
+    assert_owned(&run.join(kept.to_string()), kept_base, 0o700);
+
+    std::fs::remove_dir_all(&kept_scratch).unwrap();
+    state.sandbox.provision(&kept, &secrets()).await.unwrap();
+    assert_owned(&kept_scratch, kept_base, 0o700);
+}
