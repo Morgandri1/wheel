@@ -137,8 +137,22 @@ pub fn build_sandbox(
     })
 }
 
+/// Make the data directory passable but not listable: each tenant's own tree is beneath it, so
+/// their processes must get through, and nothing else in it is theirs.
+fn prepare_data_dir(dir: &str) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {dir}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o711))
+            .with_context(|| format!("restricting {dir}"))?;
+    }
+    Ok(())
+}
+
 /// Assemble the running state: sandbox backend, durable store, and an http client for the proxy.
 pub fn build_state(cfg: config::Config) -> anyhow::Result<HostState> {
+    prepare_data_dir(&cfg.data_dir)?;
     let store = Arc::new(store::Store::open(&format!("{}/host.db", cfg.data_dir))?);
     let sandbox = build_sandbox(&cfg, store.clone())?;
     Ok(HostState {
