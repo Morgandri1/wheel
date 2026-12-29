@@ -140,8 +140,8 @@ fn add_wire_expose(conn: &Connection) -> Result<()> {
     }
     add_column(&tx, "wires", "expose INTEGER NOT NULL DEFAULT 0")?;
     let exposed = tx.execute(
-        "INSERT INTO expose_events (from_id, to_id, expose, reason, at)
-         SELECT w.from_id, w.to_id, 1, 'migrated', ?1 FROM wires w
+        "INSERT INTO expose_events (from_id, to_id, expose, reason, actor, at)
+         SELECT w.from_id, w.to_id, 1, 'migrated', 'system:migrate', ?1 FROM wires w
          JOIN nodes f ON f.id = w.from_id
          JOIN nodes t ON t.id = w.to_id
          WHERE w.type = 'read' AND f.type IN ('agent', 'script') AND t.type = 'vault'

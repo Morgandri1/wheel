@@ -402,16 +402,34 @@ pub struct ExposeEvent {
     pub to: Uuid,
     pub expose: bool,
     pub reason: ExposeReason,
+    /// Who did it, as the caller named them; `system:migrate` for the upgrade.
+    pub actor: String,
+    pub tier: Option<String>,
     pub at: Timestamp,
 }
 
+/// A page of the audit, with where the log stands.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ExposeEvents {
+    pub events: Vec<ExposeEvent>,
+    /// The highest id ever assigned, 0 if none was. Lower than a reader's
+    /// cursor means the database was restored from before it.
+    pub last_id: i64,
+}
+
 /// The events after `id` (0 for all), oldest first.
-pub fn expose_events_since(conn: &Connection, id: i64) -> Result<Vec<ExposeEvent>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, from_id, to_id, expose, reason, at FROM expose_events
-         WHERE id > ?1 ORDER BY id",
+pub fn expose_events_since(conn: &Connection, id: i64) -> Result<ExposeEvents> {
+    // Read first and bounding the rows, so the two cannot disagree.
+    let last_id: i64 = conn.query_row(
+        "SELECT coalesce(max(seq), 0) FROM sqlite_sequence WHERE name = 'expose_events'",
+        [],
+        |r| r.get(0),
     )?;
-    let rows = stmt.query_map(params![id], |r| {
+    let mut stmt = conn.prepare(
+        "SELECT id, from_id, to_id, expose, reason, at, actor, tier FROM expose_events
+         WHERE id > ?1 AND id <= ?2 ORDER BY id",
+    )?;
+    let rows = stmt.query_map(params![id, last_id], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
@@ -419,11 +437,13 @@ pub fn expose_events_since(conn: &Connection, id: i64) -> Result<Vec<ExposeEvent
             r.get::<_, bool>(3)?,
             r.get::<_, String>(4)?,
             r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, Option<String>>(7)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, from, to, expose, reason, at) = row?;
+        let (id, from, to, expose, reason, at, actor, tier) = row?;
         out.push(ExposeEvent {
             id,
             from: from.parse()?,
@@ -433,10 +453,15 @@ pub fn expose_events_since(conn: &Connection, id: i64) -> Result<Vec<ExposeEvent
                 "migrated" => ExposeReason::Migrated,
                 _ => ExposeReason::Changed,
             },
+            actor,
+            tier,
             at: Timestamp::parse_rfc3339(&at)?,
         });
     }
-    Ok(out)
+    Ok(ExposeEvents {
+        events: out,
+        last_id,
+    })
 }
 
 /// The `(from, to)` of wires the upgrade exposed that are still as it left
@@ -683,7 +708,8 @@ pub fn add_wire(
 }
 
 /// Set whether an existing wire exposes its vault's values, returning whether
-/// that changed anything, so the caller audits only real changes.
+/// that changed anything, so the caller audits only real changes. `actor` and
+/// `tier` go into that change's [`ExposeEvent`].
 ///
 /// For the operator's control plane only: nothing an agent can reach, a grant
 /// included, may call it. To create and set in one step, wrap [`add_wire`] and
@@ -694,6 +720,8 @@ pub fn set_wire_expose(
     to: Uuid,
     ty: WireType,
     expose: bool,
+    actor: &str,
+    tier: Option<&str>,
 ) -> Result<bool, BoardError> {
     let node_type = |id: Uuid| {
         get(conn, id)
@@ -727,13 +755,15 @@ pub fn set_wire_expose(
             params![from.to_string(), to.to_string(), ty.as_str(), expose],
         )?;
         conn.execute(
-            "INSERT INTO expose_events (from_id,to_id,expose,reason,at)
-             VALUES (?1,?2,?3,'changed',?4)",
+            "INSERT INTO expose_events (from_id,to_id,expose,reason,at,actor,tier)
+             VALUES (?1,?2,?3,'changed',?4,?5,?6)",
             params![
                 from.to_string(),
                 to.to_string(),
                 expose,
-                Timestamp::now().to_rfc3339()
+                Timestamp::now().to_rfc3339(),
+                actor,
+                tier
             ],
         )?;
         Ok(())
@@ -1937,8 +1967,11 @@ mod expose_tests {
         let mut expected = vec![(agent, vault), (script, vault)];
         expected.sort_unstable();
         assert_eq!(exposed_by_upgrade(&conn).unwrap(), expected);
-        let events = expose_events_since(&conn, 0).unwrap();
+        let events = expose_events_since(&conn, 0).unwrap().events;
         assert_eq!(events.len(), 2);
+        assert!(events
+            .iter()
+            .all(|e| e.actor == "system:migrate" && e.tier.is_none()));
         assert!(events
             .iter()
             .all(|e| e.expose && e.to == vault && e.reason == ExposeReason::Migrated));
@@ -1949,19 +1982,19 @@ mod expose_tests {
         drop(conn);
         let conn = crate::db::open(&path).unwrap();
         assert!(!exposed(&conn, late, vault));
-        assert_eq!(expose_events_since(&conn, 0).unwrap(), events);
+        assert_eq!(expose_events_since(&conn, 0).unwrap().events, events);
 
         // What someone has since touched, or removed, is not listed. Its
         // history stays, even when the node is gone.
-        set_wire_expose(&conn, agent, vault, WireType::Read, false).unwrap();
-        set_wire_expose(&conn, agent, vault, WireType::Read, true).unwrap();
+        set_wire_expose(&conn, agent, vault, WireType::Read, false, "op", None).unwrap();
+        set_wire_expose(&conn, agent, vault, WireType::Read, true, "op", None).unwrap();
         conn.execute(
             "DELETE FROM nodes WHERE id = ?1",
             params![script.to_string()],
         )
         .unwrap();
         assert!(exposed_by_upgrade(&conn).unwrap().is_empty());
-        let after = expose_events_since(&conn, events[1].id).unwrap();
+        let after = expose_events_since(&conn, events[1].id).unwrap().events;
         assert_eq!(
             after
                 .iter()
@@ -1972,7 +2005,7 @@ mod expose_tests {
                 (agent, true, ExposeReason::Changed)
             ]
         );
-        assert_eq!(expose_events_since(&conn, 0).unwrap().len(), 4);
+        assert_eq!(expose_events_since(&conn, 0).unwrap().events.len(), 4);
 
         drop(conn);
         std::fs::remove_dir_all(&dir).ok();
@@ -2037,7 +2070,8 @@ mod expose_tests {
         let agent = agent_node(&conn, "a");
         let vault = vault_node(&conn, "v");
         add_wire(&conn, agent, vault, WireType::Read, None).unwrap();
-        let set = |on| set_wire_expose(&conn, agent, vault, WireType::Read, on).unwrap();
+        let set =
+            |on| set_wire_expose(&conn, agent, vault, WireType::Read, on, "op", None).unwrap();
 
         assert!(!set(false), "already unexposed");
         assert!(set(true));
@@ -2061,7 +2095,7 @@ mod expose_tests {
         );
         add_wire(&conn, agent, ctx, WireType::Read, None).unwrap();
 
-        let refused = set_wire_expose(&conn, agent, ctx, WireType::Read, true);
+        let refused = set_wire_expose(&conn, agent, ctx, WireType::Read, true, "op", None);
         assert!(
             matches!(
                 refused,
@@ -2072,10 +2106,10 @@ mod expose_tests {
             "{refused:?}"
         );
         assert!(!exposes(&conn, agent));
-        assert!(!set_wire_expose(&conn, agent, ctx, WireType::Read, false).unwrap());
+        assert!(!set_wire_expose(&conn, agent, ctx, WireType::Read, false, "op", None).unwrap());
 
         for (from, to) in [(agent, vault), (Uuid::new_v4(), vault)] {
-            let missing = set_wire_expose(&conn, from, to, WireType::Read, true);
+            let missing = set_wire_expose(&conn, from, to, WireType::Read, true, "op", None);
             assert!(
                 matches!(missing, Err(BoardError::NotFound(_))),
                 "{missing:?}"
@@ -2093,7 +2127,7 @@ mod expose_tests {
         let grantee = agent_node(&conn, "grantee");
         let vault = vault_node(&conn, "v");
         add_wire(&conn, grantor, vault, WireType::Read, None).unwrap();
-        set_wire_expose(&conn, grantor, vault, WireType::Read, true).unwrap();
+        set_wire_expose(&conn, grantor, vault, WireType::Read, true, "op", None).unwrap();
 
         add_wire(&conn, grantee, vault, WireType::Read, Some(grantor)).unwrap();
         assert!(!exposes(&conn, grantee));
@@ -2134,7 +2168,7 @@ mod expose_tests {
         add_wire(&conn, agent, vault, WireType::Read, None).unwrap();
         conn.execute_batch("DROP TABLE expose_events").unwrap();
 
-        assert!(set_wire_expose(&conn, agent, vault, WireType::Read, true).is_err());
+        assert!(set_wire_expose(&conn, agent, vault, WireType::Read, true, "op", None).is_err());
         assert!(!exposes(&conn, agent));
     }
 
@@ -2179,7 +2213,7 @@ mod expose_tests {
         for id in [by_create.id, by_create_with.id] {
             assert!(wires_from(&conn, id).unwrap().is_empty());
         }
-        assert!(expose_events_since(&conn, 0).unwrap().is_empty());
+        assert!(expose_events_since(&conn, 0).unwrap().events.is_empty());
     }
 
     #[test]
@@ -2194,7 +2228,7 @@ mod expose_tests {
         assert!(!exposes(&conn, node.id), "update");
         update_with(&conn, &node, &[]).unwrap();
         assert!(!exposes(&conn, node.id), "update_with");
-        assert!(expose_events_since(&conn, 0).unwrap().is_empty());
+        assert!(expose_events_since(&conn, 0).unwrap().events.is_empty());
     }
 
     /// `add_wire` serves the operator's POST, a grant, and every apply of a
@@ -2211,7 +2245,35 @@ mod expose_tests {
 
         assert!(!exposes(&conn, operator_made));
         assert!(!exposes(&conn, granted));
-        assert!(expose_events_since(&conn, 0).unwrap().is_empty());
+        assert!(expose_events_since(&conn, 0).unwrap().events.is_empty());
+    }
+
+    #[test]
+    fn an_expose_event_records_who_changed_it_and_at_what_tier() {
+        let conn = crate::db::open_memory().unwrap();
+        let (agent, vault) = (agent_node(&conn, "a"), vault_node(&conn, "v"));
+        add_wire(&conn, agent, vault, WireType::Read, None).unwrap();
+        assert_eq!(expose_events_since(&conn, 0).unwrap().last_id, 0);
+
+        let set =
+            |on, actor, tier| set_wire_expose(&conn, agent, vault, WireType::Read, on, actor, tier);
+        set(true, "user:ada", Some("owner")).unwrap();
+        set(false, "user:bo", None).unwrap();
+
+        let page = expose_events_since(&conn, 0).unwrap();
+        let who: Vec<_> = page
+            .events
+            .iter()
+            .map(|e| (e.actor.as_str(), e.tier.as_deref()))
+            .collect();
+        assert_eq!(who, [("user:ada", Some("owner")), ("user:bo", None)]);
+        assert_eq!(page.last_id, page.events[1].id);
+
+        // It is the highest id assigned, not the highest still held.
+        conn.execute("DELETE FROM expose_events", []).unwrap();
+        let emptied = expose_events_since(&conn, 0).unwrap();
+        assert!(emptied.events.is_empty());
+        assert_eq!(emptied.last_id, page.last_id);
     }
 
     /// A reader's cursor must stay good across a restart: ids carry on, none
@@ -2229,23 +2291,26 @@ mod expose_tests {
             agent = agent_node(&conn, "a");
             vault = vault_node(&conn, "v");
             add_wire(&conn, agent, vault, WireType::Read, None).unwrap();
-            set_wire_expose(&conn, agent, vault, WireType::Read, true).unwrap();
-            set_wire_expose(&conn, agent, vault, WireType::Read, false).unwrap();
-            before = expose_events_since(&conn, 0).unwrap();
+            set_wire_expose(&conn, agent, vault, WireType::Read, true, "op", None).unwrap();
+            set_wire_expose(&conn, agent, vault, WireType::Read, false, "op", None).unwrap();
+            before = expose_events_since(&conn, 0).unwrap().events;
         }
         let cursor = before.last().unwrap().id;
 
         {
             let conn = crate::db::open(&path).unwrap();
-            assert_eq!(expose_events_since(&conn, 0).unwrap(), before);
-            assert!(expose_events_since(&conn, cursor).unwrap().is_empty());
+            assert_eq!(expose_events_since(&conn, 0).unwrap().events, before);
+            assert!(expose_events_since(&conn, cursor)
+                .unwrap()
+                .events
+                .is_empty());
 
             let tx = conn.unchecked_transaction().unwrap();
-            set_wire_expose(&tx, agent, vault, WireType::Read, true).unwrap();
+            set_wire_expose(&tx, agent, vault, WireType::Read, true, "op", None).unwrap();
             tx.rollback().unwrap();
-            set_wire_expose(&conn, agent, vault, WireType::Read, true).unwrap();
+            set_wire_expose(&conn, agent, vault, WireType::Read, true, "op", None).unwrap();
             assert_eq!(
-                ids(&expose_events_since(&conn, cursor).unwrap()),
+                ids(&expose_events_since(&conn, cursor).unwrap().events),
                 [cursor + 1]
             );
 
@@ -2255,9 +2320,9 @@ mod expose_tests {
         }
 
         let conn = crate::db::open(&path).unwrap();
-        set_wire_expose(&conn, agent, vault, WireType::Read, false).unwrap();
+        set_wire_expose(&conn, agent, vault, WireType::Read, false, "op", None).unwrap();
         assert_eq!(
-            ids(&expose_events_since(&conn, cursor).unwrap()),
+            ids(&expose_events_since(&conn, cursor).unwrap().events),
             [cursor + 2]
         );
 

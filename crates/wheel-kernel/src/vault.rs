@@ -1517,7 +1517,7 @@ mod tests {
         let child = || names(env_for_spawn(&c, &key(), a.id, None, false).unwrap());
 
         assert_eq!(child(), sorted(&[]), "nothing is exposed yet");
-        board::set_wire_expose(&c, a.id, open.id, WireType::Read, true).unwrap();
+        board::set_wire_expose(&c, a.id, open.id, WireType::Read, true, "op", None).unwrap();
         assert_eq!(child(), sorted(&["STRIPE_KEY"]));
         assert_eq!(
             names(values_for_engine_use(&c, &key(), a.id, None, false).unwrap()),

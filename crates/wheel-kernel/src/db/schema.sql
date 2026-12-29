@@ -34,6 +34,8 @@ CREATE TABLE IF NOT EXISTS expose_events (
     to_id       TEXT NOT NULL,
     expose      INTEGER NOT NULL,
     reason      TEXT NOT NULL,           -- changed | migrated
+    actor       TEXT NOT NULL,
+    tier        TEXT,
     at          TEXT NOT NULL
 ) STRICT;
 
