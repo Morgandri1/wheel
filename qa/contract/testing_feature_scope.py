@@ -12,6 +12,7 @@ enabled only from [dev-dependencies] (any target), never from:
 """
 import glob
 import os
+import re
 import sys
 import tomllib
 
@@ -79,6 +80,45 @@ def manifests(root):
     return sorted(set(paths))
 
 
+SHIPPING_CARGO = re.compile(r"\bcargo\s+(?:\+\S+\s+)?(?:build|install|run|rustc|chef\s+cook)\b")
+FEATURE_FLAG = re.compile(r"(?:--all-features\b|(?:--features|-F)(?:=|\s+)[\"']?[^\s\"']*\btesting\b)")
+BUILD_SCRIPT_PATHS = ("docker", "infra", ".github", "Makefile", "qa")
+BUILD_SCRIPT_SUFFIXES = (".sh", ".yml", ".yaml", ".toml", ".mk", "Makefile", "Dockerfile")
+
+
+def logical_lines(text):
+    """Lines with shell/Make/Dockerfile backslash continuations joined, numbered by their first line."""
+    start, parts = None, []
+    for n, line in enumerate(text.splitlines(), 1):
+        start = start or n
+        if line.rstrip().endswith("\\"):
+            parts.append(line.rstrip()[:-1])
+            continue
+        yield start, " ".join(parts + [line])
+        start, parts = None, []
+    if parts:
+        yield start, " ".join(parts)
+
+
+def problems_in_script(name, text):
+    """A cargo command that ships a binary must not turn features on wholesale or name `testing`:
+    the command line reaches the feature no manifest check can see."""
+    return [f"{name}:{n}: a shipping cargo command enables every feature or `{FEATURE}`: {line.strip()}"
+            for n, line in logical_lines(text)
+            if SHIPPING_CARGO.search(line) and FEATURE_FLAG.search(line)]
+
+
+def build_scripts(root):
+    for top in BUILD_SCRIPT_PATHS:
+        path = os.path.join(root, top)
+        if os.path.isfile(path):
+            yield path
+        for dirpath, _, files in os.walk(path):
+            for f in files:
+                if f.endswith(BUILD_SCRIPT_SUFFIXES) or f.startswith("Dockerfile"):
+                    yield os.path.join(dirpath, f)
+
+
 def selftest():
     core_ok = {"package": {"name": CRATE}, "features": {"default": [], "full": ["derived"], FEATURE: []},
                "dev-dependencies": {CRATE: {"path": ".", "features": ["full", FEATURE]}}}
@@ -106,14 +146,30 @@ def selftest():
         ("a different crate's `testing`", {"features": {"extra": ["other/testing"]},
                                            "dependencies": {"other": {"path": "x", "features": [FEATURE]}}}, 0),
     ]
+    script_cases = [
+        ("cargo test --all-features is not shipping", "cargo test -p wheel-core --all-features", 0),
+        ("cargo clippy --all-features is not shipping", "cargo clippy --workspace --all-features", 0),
+        ("cargo build --all-features", "RUN cargo build --release --all-features", 1),
+        ("cargo install with -F testing", "cargo install --path crates/wheeld -F wheel-core/testing", 1),
+        ("--features=testing on a toolchain build", "cargo +stable build --features=wheel-core/testing", 1),
+        ("a continued line", "cargo build --release \\\n    --all-features", 1),
+        ("cargo chef cook", "RUN cargo chef cook --release --all-features --recipe-path r.json", 1),
+        ("an unrelated feature", "cargo build --release --features otel", 0),
+        ("a word containing testing", "cargo build --features attestingly", 0),
+    ]
     failed = 0
+    for name, text, want in script_cases:
+        got = problems_in_script("x", text)
+        if len(got) != want:
+            print(f"SELFTEST FAIL {name}: {got}, want {want} problem(s)")
+            failed += 1
     for name, manifest, want in cases:
         got = problems_in("Cargo.toml", manifest)
         if len(got) != want:
             print(f"SELFTEST FAIL {name}: {got}, want {want} problem(s)")
             failed += 1
     if not failed:
-        print(f"REL-testing-feature-dev-only selftest: {len(cases)} cases ok")
+        print(f"REL-testing-feature-dev-only selftest: {len(cases) + len(script_cases)} cases ok")
     return 1 if failed else 0
 
 
@@ -124,12 +180,16 @@ def main():
     for path in paths:
         with open(path, "rb") as f:
             problems += problems_in(os.path.relpath(path, ROOT), tomllib.load(f))
+    scripts = sorted(set(build_scripts(ROOT)))
+    for path in scripts:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            problems += problems_in_script(os.path.relpath(path, ROOT), f.read())
     for problem in problems:
         print(f"FAIL REL-testing-feature-dev-only: {problem}")
     if problems:
         return 1
     print(f"REL-testing-feature-dev-only: {CRATE}/{FEATURE} reaches dev-dependencies only "
-          f"({len(paths)} manifests)")
+          f"({len(paths)} manifests, {len(scripts)} build scripts)")
     return 0
 
 
