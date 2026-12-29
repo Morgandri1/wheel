@@ -12,6 +12,12 @@ use std::process::ExitCode;
 use wheel_engine::Config;
 
 fn main() -> ExitCode {
+    // First, so that no thread or child ever exists in an unhardened engine.
+    if let Err(e) = wheel_engine::harden_process() {
+        eprintln!("wheel-engine: {e}");
+        return ExitCode::FAILURE;
+    }
+
     // Misconfiguration must fail loudly and immediately with a one-line reason:
     // the host reads a non-zero exit as "this sandbox is broken", which is far
     // better than an engine that boots half-configured and accepts traffic.
