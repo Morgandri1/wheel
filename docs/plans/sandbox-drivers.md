@@ -77,7 +77,7 @@ including vaults it has no wire to, by these paths:
 | P4 | read a sibling's token file and call `wheel secret get` **as** that sibling (a wire bypass through the engine) | V2: a child reads only its own token file and config dir. **So sibling tokens stay in scope**, because they are a vault path |
 | P5 | read a sibling's credential files: `D/creds/<node>/` is its HOME and `CLAUDE_CONFIG_DIR`/`CODEX_HOME`, holding `.credentials.json`, `auth.json`, `wheel-token`, `.auth-<uuid>` temp files and harness transcripts (which can echo vault values). `CODEX_AUTH_JSON` delivery is **not built**; codex `auth.json` comes from API login today | V2: own `creds/<node>/` RW, own `run/<node>/` RO, nothing else under `creds/` or `run/` |
 | P6 | make a sibling dump core and read the dump | `RLIMIT_CORE=0` for the engine (V1) and every child |
-| P7 | plant code in shared **writable executable** state (`CARGO_HOME` `config.toml`/`bin/`/registry sources, a shared `CARGO_TARGET_DIR`, the pnpm store, workspace git hooks / package scripts / Makefiles), which a vault holder then **runs inside its own domain with its own env** | **OPEN, PM decision (M1 below):** either enforce vault classes (per-class caches and target dirs, read-only toolchain, the engine refuses cross-class workspace overlap), or mark it **accepted** as a documented residual |
+| P7 | plant code in shared **writable executable** state (`CARGO_HOME` `config.toml`/`bin/`/registry sources, a shared `CARGO_TARGET_DIR`, the pnpm store, workspace git hooks / package scripts / Makefiles), which a vault holder then **runs inside its own domain with its own env** | **Toolchain caches: ENFORCED** (PM ruling, 2026-12-29): every **vault-wired** agent gets its own `CARGO_HOME`, `CARGO_TARGET_DIR` and pnpm store; `RUSTUP_HOME` and every toolchain install dir are read-only to children. **Shared workspaces: ACCEPTED residual**, an explicit operator choice (see M1) |
 
 **E1, defence in depth for P1:** the host stops passing `WHEEL_VAULT_KEY` and `WHEEL_ENGINE_SECRET` in the engine's environment.
 It hands them over on an inherited pipe fd that the engine reads once and closes. `/proc/<pid>/environ` shows the exec-time environment,
@@ -144,18 +144,20 @@ env if it can make the holder **run its code**, which then executes inside the h
 - a shared pnpm store or `node_modules`;
 - shared workspaces (git hooks via `core.hooksPath`, `package.json` scripts, Makefiles).
 
-**Proposal: vault classes.** A node's *vault class* is the exact set of vault nodes it holds a read wire to. Nodes in the same class
-already hold the same secrets, so sharing executable state between them leaks nothing. Therefore:
-- (i) `CARGO_HOME`, `CARGO_TARGET_DIR`, the pnpm store and the other tool caches are **per vault class**, not per project. This keeps
-  most of today's cache sharing (a board usually has a few classes, not one per agent), so the disk cost is small.
-- (ii) `RUSTUP_HOME` and the toolchain are **read-only** to every child.
-- (iii) The engine **refuses to start** an agent whose workspace set overlaps a node in a **different** vault class, naming both nodes
-  and both classes. It re-checks on every wire change touching a vault (a wire change can move a node to a new class; refused nodes
-  stay stopped with that reason).
-- (iv) A class change moves the node to its class's caches at its next start.
-
-The fallback, if PM/Morgan prefer, is to state M1 as an **accepted residual** here and in `isolation()`. Either way it is written
-down. **Decision: PM.** Until it is decided, M1 is listed as open.
+**Ruling (PM, 2026-12-29, after adversary's pushback):**
+- **Toolchain caches are enforced, as part of V2's allowlist:**
+  - (1) `RUSTUP_HOME` and every toolchain install dir, including task 23's future per-project installs, are **read-only to
+    children**. Only the engine and host install toolchains. Today's image-baked `/opt/rust` already satisfies this, and it must
+    stay true when task 23 lands.
+  - (2) A **vault-wired** agent (one holding at least one read wire to a vault) gets its **own** `CARGO_HOME`, `CARGO_TARGET_DIR`
+    and pnpm store under its node dir. Agents without a vault wire keep sharing the project caches. The disk cost falls only on
+    vault agents. `CARGO_TARGET_DIR` is included because build-script binaries in a shared target dir execute too.
+  - (3) Gaining a vault wire switches the agent to its own caches at its next start; losing one switches it back. A **running**
+    agent that gains a vault wire gets the vault's env only after a restart (the env is set at spawn), so its caches move at the
+    same moment.
+- **Shared workspaces are an accepted residual.** Two agents sharing a workspace is an explicit operator choice. Code one of them
+  writes there can run in the other. The workspace inspector and the docs say so ("agents sharing a workspace can act with each
+  other's credentials"), and `isolation()` reports the residual.
 
 **Loopback residual (adversary, vault-relevant).** A vault-wired agent running a loopback server that reflects its env or files (a dev
 server, jupyter, an HTTP MCP) hands those values to any sibling. Loopback is shared and Landlock can't filter it. That is the holder's
@@ -173,7 +175,7 @@ The H1 allowlist may still leave some of these out where that's free, but no tes
 (`api/script_routes.rs`) refuses every script, because the child's uid always equals the engine's. With F007 dropped that check can
 never pass. The gate existed because a script child could read sibling tokens and the engine's secrets, so its token didn't bound it
 to its own wires. V1–V4 close exactly that, for scripts the same as for agents, which already run arbitrary code under the same conditions.
-- **While M1 is open, a script that runs in a workspace shared across vault classes counts as unproven** (refused).
+- A script in a workspace shared with an agent that holds a different vault set counts as **unproven** (refused). That's the P7 residual applied to the gate.
 - **Replacement predicate:** this spawned script child is in its own nested Landlock domain (`restrict_self` returned success in its
   `pre_exec`, under the script profile, which excludes `wheel.db*`, token and vault files, and other nodes' dirs) **and** the engine is
   non-dumpable (V1). It is reported per spawn.
@@ -211,9 +213,9 @@ It reports them on its bearer-gated health/status route. The host's `isolation()
     `/data/projects/<id>`, its `/run/wheel/<id>` and its tmp dir.
   - *Child domain, nested under the engine's, always its own layer even when the rules are identical:*
     - read-only: the image paths;
-    - read/write: its own config dir, its own tmp dir, workspaces (shared ones only within its vault class if M1 is enforced), and
-      `CARGO_HOME`, the target dir and tool caches: **per vault class** if M1 is enforced, project-wide (P7 accepted) otherwise;
-    - read-only: `RUSTUP_HOME` and the toolchain (either way);
+    - read/write: its own config dir, its own tmp dir and its workspaces (shared ones included: P7 accepted residual);
+    - read/write caches: **its own** `CARGO_HOME`, `CARGO_TARGET_DIR` and pnpm store if it is vault-wired; the project's shared ones otherwise;
+    - read-only: `RUSTUP_HOME` and every toolchain install dir;
     - read-only: **its own** run dir, `<data_dir>/run/<node>` (`prompt.txt`, token, `mcp.json`; `supervisor/mod.rs:946-964`,
       wheel-kernel `config.rs:240`). Without it no harness can start. Never another node's run dir;
     - a script child: read-only on **its own** script file, even though `scripts/` as a whole is excluded;
