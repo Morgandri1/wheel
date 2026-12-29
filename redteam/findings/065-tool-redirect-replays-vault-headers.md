@@ -2,7 +2,10 @@
 
 - **Severity:** High. A vault value leaves the project to a host the user never named. The caller only needs a `read` wire to the tool node, not to the vault. Exploitation is conditional: the upstream API must issue a redirect that an agent-mode field can steer (an open redirect, a `?next=` / `?return_to=` parameter, a link shortener, a user-content URL). That condition is common in real APIs.
 - **Owner:** sdk-core (`crates/wheel-kernel/src/tools/execute.rs`).
-- **Status:** OPEN (2026-12-29).
+- **Status:** FIXED on `main` (2026-12-29): #185, merge 2578712 (sdk-core c23f5c7, adversary + QA cleared). Only agent-filled headers follow a
+  redirect off the original origin, with no cookies, and that latches for the rest of the chain. Pending: cherry-pick onto dev.
+  Residual (accepted): an upstream that copies a query-string secret into its own `Location` discloses a value it was legitimately sent.
+- **Opened:** 2026-12-29.
 - **Affects:** `origin/main` `6d4ba0e` (production) and `sdk/dev-reconciled`. Present since `ae05791`.
 - **Method:** source read of `send_inner` at `72e59ce` and `origin/main`. **Not run:** this workspace has no cargo toolchain. The test below is the PoC to add.
 
