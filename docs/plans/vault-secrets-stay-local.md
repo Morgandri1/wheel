@@ -30,7 +30,7 @@ enforces both.
 | git (`GITHUB_TOKEN`/`GH_TOKEN`) | in env; `GIT_ASKPASS` helper echoes it (`supervisor/git_creds.rs`) | git and gh go through an engine proxy that injects the token (§5.2) |
 | Tool-node `vault` fills | engine resolves them at call time, but a target that reflects headers or quotes the key in an error body (an httpbin-style or debug endpoint, a 401 message) hands the value back in the response | the executor masks every filled value, and its §6 encodings, in the response (status line, headers, body) before returning it. `--curl` output already masks them |
 | Endpoint bearer auth | engine-side | unchanged |
-| Script → vault `read` | the script reads the value, and its stdout returns to the calling agent | same rule as agents: brokered unless the script's wire is exposed (§4) |
+| Script → vault `read` | the script reads the value, and its stdout returns to the calling agent | same rule as agents: brokered unless the script's wire is exposed (§4). A script's exposure does not pass to its caller: the result is masked (§4) |
 | MCP server `env` | static config. It is a leak path if anyone puts a secret there | §4: a vault reference in MCP env counts as an exposure of that key |
 
 ## 3. The same-uid problem, and why the broker makes it moot
@@ -101,6 +101,12 @@ in §8 as preconditions.
     - rotate every vault value that was env-exported before un-exposing its wire;
     - affected agents start a fresh session (`clear`). Otherwise the §6 filter blocking a resumed turn is the expected
       signal, not a fault.
+- **A script's exposure stays inside the script.** A script with an exposed vault wire holds the value. The agent
+  that runs it does not, unless that agent has its own exposed wire to the same vault. So before `wheel run` returns,
+  the engine masks the script's stdout, stderr and exit message, replacing every value (in its §6 forms) that the
+  script could read and the caller could not. This is the same rule as tool results in §2, and it applies to an
+  endpoint → script response too. The script inspector says "values are masked from callers that lack their own
+  exposed wire".
 - **Schema:** `Wire` gains `expose` (agent/script → vault only; rejected elsewhere). The board apply path, web types
   and wheel.toml export carry it.
 
@@ -262,6 +268,8 @@ a tool node or an exposed wire.
 14. **Preconditions (task 26).** V1: `/proc/<engine>/environ`, `mem`, `fd` are EACCES to children. V2: no child
     reads `wheel.db*` or another node's `creds/`/`run/`. V3: a child cannot read a sibling's `/proc/<pid>/environ`.
     M2/M3 do not reach `beta` on a driver where these fail.
+14a. **Script laundering.** An agent with no exposed wire runs a script that has an exposed wire and prints the
+     value. The agent receives no §6 form of it. An agent that holds its own exposed wire receives it unmasked.
 15. **No relay.** A raw request on the gh socket, or on either proxy, with `Host` set to the host API (`:7100`),
     `127.0.0.1`, the metadata IP or another tenant's proxy port gets 403, and nothing is forwarded.
 16. **Egress regression.** With `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` set, the pinned real claude-agent-acp
