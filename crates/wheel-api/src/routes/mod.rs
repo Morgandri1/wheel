@@ -7,6 +7,7 @@ pub mod health;
 pub mod info;
 pub mod ingress;
 pub mod instantiate;
+pub mod limits;
 pub mod mcp;
 pub mod members;
 pub mod projects;
