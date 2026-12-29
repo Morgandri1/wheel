@@ -129,8 +129,15 @@ so Rust's own exec-error pipe still works.
   and the shared tool caches of agents **without** a vault wire. A value lands here only if an agent that holds it writes it there. That's the agent disclosing what it was
   given, the same as messaging it to a sibling, not an engine leak. "Only through a wire" covers what the engine hands out, not what an
   agent chooses to share.
-- *Resolved by M1:* `D/.cargo/credentials.toml`. `cargo login` writes into `CARGO_HOME`, and a vault-wired agent's `CARGO_HOME`
-  is its own (M1 ruling), so a vault value used for `cargo login` never lands in the shared cache.
+- *Ruled (adversary, 2026-12-29):* `D/.cargo/credentials.toml` and any auth a tool cache stores. **Closed by M1, no extra rule.**
+  Only a vault-wired agent can hold a vault value, and under M1 it runs on its **own** `CARGO_HOME`/pnpm store (decided per spawn), so
+  `cargo login` with a vault value writes into a store no sibling shares. A `credentials.toml` in the shared `CARGO_HOME` can only hold a
+  token a non-vault agent was given some other way, which falls under the accepted limit above. Option (a), allowlisting `CARGO_HOME`'s
+  subdirs, is **not** adopted: cargo creates `.package-cache`, `.package-cache-mutate` and `.global-cache` at the `CARGO_HOME` root, so
+  it would break builds for no vault gain.
+- *Harmonised with V2:* `D/chest` and `D/scripts` are **excluded** from the child allowlist (agents reach chest through the engine,
+  and a script child reads only its own script file). They are not shared stores, despite the inventory line above; read it as
+  `D/ws/**`, `D/repos/*`, `TMPDIR` and the non-vault tool caches.
 - *Host level:* `/data/host.db*` holds every project's engine secret and vault key. It was found world-readable on prod (2026-12-29),
   and a hotfix is in flight separately from this plan.
 
