@@ -3,7 +3,8 @@
 capture: log and answer 404. forward: inject the token (stdin), pinned hosts,
 GET/HEAD and GraphQL queries only. Never logs a credential.
 """
-import http.client, json, socketserver, sys
+import hmac, http.client, json, os, socketserver, sys
+PLACEHOLDER = os.environ.get("SPIKE_TOKEN", "")
 from http.server import BaseHTTPRequestHandler
 mode, sock, logf = sys.argv[1:4]
 REAL = sys.stdin.readline().strip() if mode == "forward" else None
@@ -22,9 +23,10 @@ class H(BaseHTTPRequestHandler):
         scheme, _, value = auth.partition(" ")
         shown = f"{scheme} <{'placeholder' if 'placeholder' in value else 'OTHER-VALUE'}>" if auth else "-"
         location = None
-        entry = dict(method=self.command, host=host, path=self.path.split("?")[0], auth=shown)
+        known = not PLACEHOLDER or hmac.compare_digest(value.encode(), PLACEHOLDER.encode())
+        entry = dict(exact=known, method=self.command, host=host, path=self.path.split("?")[0], auth=shown)
         read_only = self.command in ("GET", "HEAD") or (self.path == "/graphql" and not json.loads(body or b"{}").get("query", "").lstrip().startswith("mutation"))
-        if mode == "forward" and host in PINNED + NO_TOKEN and read_only:
+        if mode == "forward" and (known and host in PINNED or not auth and host in NO_TOKEN) and read_only:
             out = {k: v for k, v in self.headers.items() if k.lower() not in ("authorization", "host", "content-length", "connection", "accept-encoding")}
             out["Accept-Encoding"] = "identity"
             if host in PINNED: out["Authorization"] = f"token {REAL}"
@@ -33,7 +35,7 @@ class H(BaseHTTPRequestHandler):
             res = up.getresponse(); data = res.read(); status, ctype = res.status, res.getheader("content-type", "")
             location = res.getheader("location")
         else:
-            status, ctype, data = (403 if mode == "forward" else 404), "application/json", b'{"message":"canned refusal"}'
+            status, ctype, data = (401 if auth and not known else 403 if mode == "forward" else 404), "application/json", b'{"message":"canned refusal"}'
         entry["status"] = status
         open(logf, "a").write(json.dumps(entry) + "\n")
         self.send_response(status); self.send_header("content-type", ctype); self.send_header("content-length", str(len(data)))

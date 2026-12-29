@@ -21,7 +21,16 @@ ap.add_argument("--mitm", action="store_true", help="capture mode: terminate CON
 ap.add_argument("--direct-status", type=int, default=404, help="capture: status for intercepted (non base URL) calls")
 args = ap.parse_args()
 MARKS = [m for m in os.environ.get("SPIKE_MARKS", "").split(",") if m]
-import gzip, subprocess, threading
+import gzip, hmac, subprocess, threading
+TOKEN = os.environ.get("SPIKE_TOKEN", "")
+def token_form(headers):
+    """Which header carries the placeholder, byte for byte."""
+    got = []
+    for k, v in headers.items():
+        if v == TOKEN: got.append(f"{k}: <token>")
+        elif v == f"Bearer {TOKEN}": got.append(f"{k}: Bearer <token>")
+        elif TOKEN and TOKEN in v: got.append(f"{k}: <token inside another value>")
+    return got
 CERTS = {}; LOCK = threading.Lock()
 def cert(host):
     with LOCK:
@@ -158,6 +167,7 @@ class H(BaseHTTPRequestHandler):
                      headers=headers, model=model, stream=parsed.get("stream") if isinstance(parsed, dict) else None)
         if self.tunnel: entry["via"] = self.tunnel
         entry["credential_in"] = where
+        entry["token_header"] = token_form(self.headers)
         for m in (parsed.get("messages", []) if isinstance(parsed, dict) else []):
             for b in (m.get("content") if isinstance(m.get("content"), list) else []):
                 if b.get("type") == "tool_result":
@@ -174,8 +184,12 @@ class H(BaseHTTPRequestHandler):
             return self.reply(200, "text/event-stream", (responses if "/responses" in path else anthropic)(model))
         self.reply(404, "application/json", b'{"error":{"message":"canned not found"}}')
 
+    def valid(self):
+        sent = self.headers.get("x-api-key") or self.headers.get("authorization", "").removeprefix("Bearer ")
+        return not TOKEN or hmac.compare_digest(sent.encode(), TOKEN.encode())
+
     def forward(self, path, body, entry):
-        if self.command != "POST" or path.split("?")[0] not in ("/v1/messages", "/v1/messages/count_tokens") or not entry["secret_ok"]:
+        if self.command != "POST" or path.split("?")[0] not in ("/v1/messages", "/v1/messages/count_tokens") or not self.valid():
             log(**entry, status=403); return self.reply(403, "text/plain", b"not allowed")
         out = {k: v for k, v in self.headers.items() if k.lower() not in
                ("authorization", "x-api-key", "host", "content-length", "transfer-encoding", "connection", "accept-encoding", "cookie")}
