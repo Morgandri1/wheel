@@ -7,11 +7,14 @@ import {
   centreOf,
   laneOrder,
   moveTie,
+  planTie,
   pruneTies,
   reorientTie,
   settleTies,
+  spansOf,
   suggestOrientation,
   tieEdges,
+  togglePick,
   untie,
   type ZipTie,
 } from "./zip-ties";
@@ -104,5 +107,44 @@ describe("shaping a new tie", () => {
 
   it("sits in the middle of the wires", () => {
     expect(centreOf(spans)).toEqual({ x: 300, y: 165 });
+  });
+});
+
+describe("planTie", () => {
+  it("orders lanes so wires enter without crossing, centred where the wires already run", () => {
+    // Two mostly-horizontal wires; "low" runs below "high".
+    const spans = [
+      { id: "low", from: { x: 0, y: 200 }, to: { x: 400, y: 220 } },
+      { id: "high", from: { x: 0, y: 0 }, to: { x: 400, y: 40 } },
+    ];
+    expect(planTie(spans)).toEqual({
+      orientation: "horizontal",
+      edges: ["high", "low"],
+      at: { x: 200, y: 115 },
+    });
+  });
+
+  it("runs the stretch upright when the wires mostly go up and down", () => {
+    const spans = [
+      { id: "a", from: { x: 0, y: 0 }, to: { x: 20, y: 400 } },
+      { id: "b", from: { x: 100, y: 0 }, to: { x: 80, y: 400 } },
+    ];
+    expect(planTie(spans).orientation).toBe("vertical");
+    expect(planTie(spans).edges).toEqual(["a", "b"]);
+  });
+});
+
+describe("picking wires to tie", () => {
+  it("adds and removes with a modified click, and replaces the pick with a plain one", () => {
+    expect(togglePick([], "a", true)).toEqual(["a"]);
+    expect(togglePick(["a"], "b", true)).toEqual(["a", "b"]);
+    expect(togglePick(["a", "b"], "a", true)).toEqual(["b"]);
+    expect(togglePick(["a", "b"], "c", false)).toEqual(["c"]);
+  });
+
+  it("turns picked wire ids into spans between their nodes, skipping a wire whose node is gone", () => {
+    const centres: Record<string, { x: number; y: number }> = { n1: { x: 0, y: 0 }, n2: { x: 100, y: 0 } };
+    const spans = spansOf(["n1:n2:send", "n1:gone:read"], (id) => centres[id] ?? null);
+    expect(spans).toEqual([{ id: "n1:n2:send", from: { x: 0, y: 0 }, to: { x: 100, y: 0 } }]);
   });
 });

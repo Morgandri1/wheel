@@ -112,3 +112,32 @@ export function centreOf(spans: WireSpan[]): Point {
   }
   return { x: x / n, y: y / n };
 }
+
+/** Everything a new tie needs from the wires chosen for it: lane order, centre and direction. */
+export function planTie(spans: WireSpan[]): { edges: string[]; at: Point; orientation: Orientation } {
+  const orientation = suggestOrientation(spans);
+  return { edges: laneOrder(spans, orientation), at: centreOf(spans), orientation };
+}
+
+// ---------------------------------------------------------------- picking wires on the board
+
+/** A modified click (shift/⌘/ctrl) adds or removes a wire; a plain click picks only that wire. */
+export function togglePick(picked: string[], id: string, additive: boolean): string[] {
+  if (!additive) return [id];
+  return picked.includes(id) ? picked.filter((p) => p !== id) : [...picked, id];
+}
+
+/**
+ * Picked wire ids (`from:to:type`) as spans between their nodes' centres. A wire whose node is
+ * gone is skipped rather than guessed at.
+ */
+export function spansOf(ids: string[], centreOfNode: (nodeId: string) => Point | null): WireSpan[] {
+  const out: WireSpan[] = [];
+  for (const id of ids) {
+    const [from, to] = id.split(":");
+    const a = from ? centreOfNode(from) : null;
+    const b = to ? centreOfNode(to) : null;
+    if (a && b) out.push({ id, from: a, to: b });
+  }
+  return out;
+}
