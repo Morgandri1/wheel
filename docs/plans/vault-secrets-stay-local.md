@@ -89,7 +89,20 @@ A vault wire from an agent, script or tool gains a **mode** (an mcp → vault wi
   at the effective env names a node will receive from both modes, not at raw vault keys over `read` wires.
 - **`wheel secret list`** (names only): on a `read` wire, every key name. On an `inject` wire, only the selected
   keys.
-- **Scripts.** Same rules, applied to the script child's env at each run. A script on an `inject` wire gets the selected keys in its process env, and `wheel secret
+- **Scripts.** Same rules, applied to the script child's env at each run.
+- **A script's access doesn't pass to its caller** (adversary ruling on script laundering). Before `wheel run`, or
+  an endpoint → script response, returns, the engine masks stdout, stderr and the exit message. It replaces every
+  value the script can read that the caller cannot. The caller can read a value if it holds a `read` wire to that
+  vault, or an `inject` wire selecting that key.
+  - Matching covers the raw value, base64 (standard and URL-safe, all three alignments), hex, reversed,
+    URL-encoded and whitespace-free.
+  - Values derived from caller-supplied args go through the same scan.
+  - This is a backstop for a script that echoes by mistake. Scripts stay a broker: a script that uses a key and
+    returns only a result is the intended pattern, so a caller without its own wire is not refused.
+  - The script inspector says "values are masked from callers that can't read them".
+  - **Condition, binding when §3e place/update/grant land:** an agent must not change the source, config or wires
+    of a script that holds vault access the agent lacks, nor grant vault access to a script it owns. Otherwise
+    laundering becomes a three-line script. A script on an `inject` wire gets the selected keys in its process env, and `wheel secret
   get` is refused with its own token.
 
 ## 3. Kept from the earlier plan (cheap, and they matter)
@@ -158,6 +171,10 @@ agent inspector shows each injected env var with its vault and key.
 7a. A tool on an `inject` wire resolves fills only from the selected keys. A fill naming another key is refused at
     save/import. An `env` name on a tool wire is refused.
 7b. `mcp → vault` is accepted only with `inject`. Its keys reach the MCP process env once MCP attachment exists.
+7c. Script laundering: an agent that can't read a value runs a script that can, and the script prints it. The agent
+    receives no listed form of the value. A caller that can read the value receives it unmasked. A script that uses
+    the value and returns a result works for both. When §3e lands: the agent cannot edit or re-wire such a script, or
+    grant it vault access.
 8. Redaction: a value from either mode never appears on `/v1/board`, in logs or in transcripts.
 
 ## 7. Milestones and owners
