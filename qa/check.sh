@@ -228,6 +228,13 @@ step "qa:suite-isolation" "$PY" qa/contract/suite_isolation.py
 # A broken workflow file means CI never runs, which reads as "no red" not "no verdict".
 step "qa:ci-lint"      "$PY" qa/contract/ci_workflow_lint.py
 
+# One workspace version, inherited by every crate, matching Cargo.lock and every vX.Y.Z tag
+# (docs/plans/releases-and-flags.md §1.1). The CHANGELOG lint needs a PR's base and labels, so
+# it runs in .github/workflows/release-hygiene.yml; here only its selftest.
+step "qa:version-selftest"    "$PY" qa/contract/version_consistency.py --selftest
+step "qa:version-consistency" "$PY" qa/contract/version_consistency.py
+step "qa:changelog-selftest"  "$PY" qa/contract/changelog_lint.py --selftest
+
 # Every data-testid the E2E suite selects must exist in web/src. Playwright can
 # only report this by launching a browser and failing 30s in; the same drift is
 # detectable statically in under a second, so it is caught here instead.

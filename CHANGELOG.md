@@ -18,6 +18,7 @@ path, exploit or affected configuration. The release PR adds the detail when it 
 
 ### Added
 - One workspace version (`[workspace.package] version`) shared by every crate, and this changelog.
+- CI checks that every crate and tag carries the workspace version, and that a PR changing `crates/` or `web/` adds a line here (or is labelled `no-changelog`).
 
 ## [0.1.0]
 
