@@ -83,6 +83,10 @@ pub struct PlanPreview {
     /// Removals, kept as their own kinds so the UI can show them apart from everything else.
     pub delete_wires: Vec<WireRef>,
     pub delete_nodes: Vec<DeletePreview>,
+    /// Vault wires the source asked to expose. They are created brokered; exposing one is the
+    /// separate, audited per-wire action.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub asked_to_expose: Vec<WireRef>,
 }
 
 #[derive(Debug, Serialize)]
@@ -126,6 +130,7 @@ impl From<&Plan> for PlanPreview {
                     wires: n.wires.clone(),
                 })
                 .collect(),
+            asked_to_expose: p.asked_to_expose.iter().map(WireRef::of_emitted).collect(),
         }
     }
 }
@@ -605,10 +610,19 @@ pub async fn apply_board(
     } else {
         StatusCode::MULTI_STATUS
     };
-    Ok((
-        status,
-        Json(serde_json::json!({"applied": complete, "report": report})),
-    ))
+    Ok((status, Json(applied_body(complete, &report, &plan))))
+}
+
+fn applied_body(complete: bool, report: &ApplyReport, plan: &Plan) -> serde_json::Value {
+    let mut body = serde_json::json!({"applied": complete, "report": report});
+    if !plan.asked_to_expose.is_empty() {
+        body["asked_to_expose"] = serde_json::json!(plan
+            .asked_to_expose
+            .iter()
+            .map(WireRef::of_emitted)
+            .collect::<Vec<_>>());
+    }
+    body
 }
 
 /// 422 with every refusal, and — when consent is all that stands in the way — what to grant.

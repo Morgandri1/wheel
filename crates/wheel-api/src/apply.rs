@@ -56,6 +56,10 @@ pub struct EmittedBoard {
     /// What to take away. Never inferred from what the board leaves out.
     #[serde(default)]
     pub remove: Removals,
+    /// Flat wires the source marked `expose: true`. Read for reporting only: apply never sets or
+    /// clears `expose` (task 31) — the audited per-wire `POST /v1/wires` call is the only way.
+    #[serde(skip)]
+    pub asked_to_expose: Vec<EmittedWire>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -89,6 +93,9 @@ pub struct NestedWire {
     pub to: String,
     #[serde(rename = "type")]
     pub wire_type: WireType,
+    /// Reported, never forwarded; see `EmittedBoard::asked_to_expose`.
+    #[serde(default)]
+    pub expose: bool,
 }
 
 impl<'de> Deserialize<'de> for EmittedNode {
@@ -406,6 +413,9 @@ pub struct Plan {
     pub create_wires: Vec<EmittedWire>,
     pub delete_wires: Vec<EmittedWire>,
     pub delete_nodes: Vec<DeleteNode>,
+    /// Legal vault `read` wires the source asked to expose. Informational, and outside the
+    /// digest: apply creates them brokered, so the UI can offer the per-wire expose action.
+    pub asked_to_expose: Vec<EmittedWire>,
 }
 
 impl Plan {
@@ -463,9 +473,20 @@ pub const MAX_WIRES: usize = 1000;
 /// the confirm step renders refusals, and "the board was refused" with nothing in it is the shape
 /// that leaves a user with no idea what the builder got wrong.
 pub fn read_board(value: serde_json::Value) -> Result<EmittedBoard, Refusal> {
-    serde_json::from_value(value).map_err(|e| Refusal::MalformedBoard {
-        reason: e.to_string(),
-    })
+    let asked_to_expose: Vec<EmittedWire> = value
+        .get("wires")
+        .and_then(|w| w.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|w| w.get("expose").and_then(|e| e.as_bool()) == Some(true))
+        .filter_map(|w| serde_json::from_value(w.clone()).ok())
+        .collect();
+    let mut board: EmittedBoard =
+        serde_json::from_value(value).map_err(|e| Refusal::MalformedBoard {
+            reason: e.to_string(),
+        })?;
+    board.asked_to_expose = asked_to_expose;
+    Ok(board)
 }
 
 /// Check an emitted board against the matrix and the current board.
@@ -584,7 +605,11 @@ pub fn validate_with_harnesses(
     }
 
     // Nested wires are addressed by id; everything below works in names.
-    let (mut wires, mut unresolved) = flatten_wires(board, existing);
+    let (mut wires, mut unresolved, mut asked_to_expose) = flatten_wires(board, existing);
+    asked_to_expose.extend(board.asked_to_expose.iter().cloned());
+    asked_to_expose.retain(|w| {
+        w.wire_type == WireType::Read && types.get(w.to.as_str()) == Some(&NodeType::Vault)
+    });
     refusals.append(&mut unresolved);
     wires.extend(board.wires.iter().cloned());
 
@@ -788,6 +813,7 @@ pub fn validate_with_harnesses(
         create_wires,
         delete_wires,
         delete_nodes,
+        asked_to_expose,
     })
 }
 
@@ -798,7 +824,7 @@ pub fn validate_with_harnesses(
 fn flatten_wires(
     board: &EmittedBoard,
     existing: &ExistingBoard,
-) -> (Vec<EmittedWire>, Vec<Refusal>) {
+) -> (Vec<EmittedWire>, Vec<Refusal>, Vec<EmittedWire>) {
     let mut by_id: HashMap<&str, &str> = HashMap::new();
     for node in &board.nodes {
         if let Some(id) = &node.id {
@@ -808,6 +834,7 @@ fn flatten_wires(
 
     let mut wires = Vec::new();
     let mut refusals = Vec::new();
+    let mut asked_to_expose = Vec::new();
     for node in &board.nodes {
         for wire in &node.wires {
             let target = by_id
@@ -815,11 +842,17 @@ fn flatten_wires(
                 .map(|n| (*n).to_string())
                 .or_else(|| existing.name_of(&wire.to).cloned());
             match target {
-                Some(to) => wires.push(EmittedWire {
-                    from: node.name.clone(),
-                    to,
-                    wire_type: wire.wire_type,
-                }),
+                Some(to) => {
+                    let flat = EmittedWire {
+                        from: node.name.clone(),
+                        to,
+                        wire_type: wire.wire_type,
+                    };
+                    if wire.expose {
+                        asked_to_expose.push(flat.clone());
+                    }
+                    wires.push(flat);
+                }
                 None => refusals.push(Refusal::UnknownNode {
                     wire_from: node.name.clone(),
                     wire_to: wire.to.clone(),
@@ -828,7 +861,7 @@ fn flatten_wires(
             }
         }
     }
-    (wires, refusals)
+    (wires, refusals, asked_to_expose)
 }
 
 /// RFC 7386, the same merge the engine applies, so what is planned is what will be stored.
