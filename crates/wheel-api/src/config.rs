@@ -621,6 +621,9 @@ pub struct CreateLimits {
     pub per_account_hour: u32,
     pub per_account_day: u32,
     pub host_hour: u32,
+    /// The hourly limit for an account whose first project creation is under a day old. Never
+    /// above `per_account_hour`: the lower of the two applies.
+    pub new_account_hour: u32,
 }
 
 impl CreateLimits {
@@ -628,6 +631,7 @@ impl CreateLimits {
         per_account_hour: 10,
         per_account_day: 50,
         host_hour: 500,
+        new_account_hour: 2,
     };
 
     fn from_env() -> Result<Self> {
@@ -654,6 +658,10 @@ impl CreateLimits {
             per_account_hour: positive("PROJECT_CREATES_PER_HOUR", Self::DEFAULT.per_account_hour)?,
             per_account_day: positive("PROJECT_CREATES_PER_DAY", Self::DEFAULT.per_account_day)?,
             host_hour: positive("PROJECT_CREATES_PER_HOUR_GLOBAL", Self::DEFAULT.host_hour)?,
+            new_account_hour: positive(
+                "PROJECT_CREATES_PER_HOUR_NEW",
+                Self::DEFAULT.new_account_hour,
+            )?,
         })
     }
 }
@@ -1003,6 +1011,7 @@ mod tests {
             "PROJECT_CREATES_PER_HOUR" => Some(" 3 ".into()),
             "PROJECT_CREATES_PER_DAY" => Some(String::new()),
             "PROJECT_CREATES_PER_HOUR_GLOBAL" => Some("7".into()),
+            "PROJECT_CREATES_PER_HOUR_NEW" => Some("1".into()),
             _ => None,
         })
         .unwrap();
@@ -1011,13 +1020,15 @@ mod tests {
             CreateLimits {
                 per_account_hour: 3,
                 per_account_day: 50,
-                host_hour: 7
+                host_hour: 7,
+                new_account_hour: 1,
             }
         );
         for key in [
             "PROJECT_CREATES_PER_HOUR",
             "PROJECT_CREATES_PER_DAY",
             "PROJECT_CREATES_PER_HOUR_GLOBAL",
+            "PROJECT_CREATES_PER_HOUR_NEW",
         ] {
             let zero = CreateLimits::parse(|k: &str| (k == key).then(|| "0".to_string()))
                 .unwrap_err()
