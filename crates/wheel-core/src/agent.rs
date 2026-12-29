@@ -29,7 +29,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{Address, BoxFuture};
+use crate::BoxFuture;
 
 /// Where an [`Agent`] gets its intelligence: some OpenAI-compatible source.
 ///
@@ -282,12 +282,6 @@ pub trait Agent: Send + Sync {
     }
 }
 
-/// What a caller sends to an agent that is addressed by a [`Address`], so an
-/// agent can sit behind the same addressing a socket and a packet use.
-pub fn address_for(source: &AgentSource) -> Address {
-    Address::new(source.kind.clone(), source.endpoint.clone())
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
     #[error("the {kind} agent source is unreachable at {endpoint}: {reason}")]
@@ -473,13 +467,6 @@ mod tests {
         };
         let err = agent.ask(AgentTurn::user("x")).await.unwrap_err();
         assert!(matches!(err, AgentError::Closed { .. }), "{err:?}");
-    }
-
-    #[test]
-    fn address_for_an_agent_source_names_its_kind_and_endpoint() {
-        let a = address_for(&AgentSource::openai("https://api.example/v1"));
-        assert_eq!(a.kind(), "openai");
-        assert_eq!(a.value(), "https://api.example/v1");
     }
 
     /// The default `kind()` is the label for an implementation that serves

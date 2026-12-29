@@ -39,13 +39,10 @@
 //!
 //! ## What is NOT here
 //!
-//! The bundled *implementations* — an OpenAI-compatible agent, a command
-//! program, sockets for memory, TCP, UDP and unix — live in
-//! `wheel-std-extensions`, one feature each. They are implementations, and
-//! implementations pull dependencies; a crate that wants only the traits must
-//! not compile an HTTP client, and Cargo unifies features workspace-wide, so
-//! an implementation behind a feature of THIS crate still reaches every
-//! dependent of this crate.
+//! Bundled *implementations* (today, a command program) live in
+//! `wheel-std-extensions`, behind a feature. Implementations pull dependencies,
+//! and Cargo unifies features workspace-wide, so an implementation behind a
+//! feature of THIS crate would reach every dependent of this crate.
 
 pub mod agent;
 pub mod digest;
@@ -65,7 +62,7 @@ pub use digest::{sha256, sha256_hex};
 pub use packet::{Address, CodecError, EncodedPacket, Packet, PacketCodec};
 pub use program::{Program, ProgramError, ProgramInput, ProgramOutcome, ProgramSource};
 pub use registry::Extensions;
-pub use socket::{Socket, SocketDialer, SocketError, SocketKind, SocketListener};
+pub use socket::{Socket, SocketError, SocketKind, SocketListener};
 pub use timestamp::Timestamp;
 
 #[cfg(feature = "derived")]

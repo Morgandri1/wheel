@@ -21,10 +21,10 @@
 //! ## Object safety
 //!
 //! `send`/`recv`/`close` return [`BoxFuture`]s rather than being `async fn`, so
-//! `Arc<dyn Socket>` and `Box<dyn Socket>` are legal. The bundled adapters
+//! `Arc<dyn Socket>` and `Box<dyn Socket>` are legal. Implementations
 //! follow the cancellation rule the harness driver already established
 //! (`harness/driver.rs`'s `DriverSession`): a dropped `recv` future must not
-//! lose bytes already read, so any buffering lives in the adapter's own struct,
+//! lose bytes already read, so any buffering lives in the implementation's own struct,
 //! not in the future's stack.
 
 use crate::{Address, BoxFuture, EncodedPacket};
@@ -32,7 +32,7 @@ use crate::{Address, BoxFuture, EncodedPacket};
 /// A live line of communication. Send a packet, receive one, close.
 pub trait Socket: Send + Sync {
     /// A short name for this socket kind — `stdio`, `tcp`, `udp`, `unix`,
-    /// `memory`. For logs and [`crate::Extensions`] lookup.
+    /// `memory`. For logs.
     fn kind(&self) -> &str;
 
     /// This socket's own address, if it has one.
@@ -54,17 +54,16 @@ pub trait Socket: Send + Sync {
     /// packet has been returned.
     fn recv(&mut self) -> BoxFuture<'_, Result<Option<EncodedPacket>, SocketError>>;
 
-    /// Close the line. Idempotent: a second call is a no-op, and every bundled
-    /// adapter makes it so rather than leaving it to the caller to remember.
+    /// Close the line. Idempotent: a second call is a no-op, and an
+    /// implementation makes it so rather than leaving it to the caller.
     fn close(&mut self) -> BoxFuture<'_, Result<(), SocketError>>;
 }
 
 /// A socket that listens: something the outside can dial.
 ///
 /// Kept separate from [`Socket`] because listening and connecting are different
-/// capabilities — an engine binds an ingress listener but a child dials out —
-/// and a single trait that required both would force every outbound socket to
-/// implement an `accept` it can never satisfy.
+/// capabilities: a single trait that required both would force every outbound
+/// socket to implement an `accept` it can never satisfy.
 pub trait SocketListener: Send + Sync {
     fn kind(&self) -> &str;
 
@@ -77,15 +76,8 @@ pub trait SocketListener: Send + Sync {
     fn close(&mut self) -> BoxFuture<'_, Result<(), SocketError>>;
 }
 
-/// A socket that dials out: something that can open a connection to an address.
-pub trait SocketDialer: Send + Sync {
-    fn kind(&self) -> &str;
-
-    fn dial<'a>(&'a self, to: &'a Address) -> BoxFuture<'a, Result<Box<dyn Socket>, SocketError>>;
-}
-
 /// The transport kinds the primitives know by name. A deployment may add
-/// others; this exists so the bundled ones are spelled consistently.
+/// others; this exists so the known ones are spelled consistently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SocketKind {
     /// A child process's stdio: what an agent's stdin/stdout already is.
@@ -191,45 +183,5 @@ mod tests {
         );
         let msg = e.to_string();
         assert!(msg.contains("unix") && msg.contains("gone"), "{msg}");
-    }
-
-    /// The dialer's error path is what a caller sees when the address cannot
-    /// be reached, so the shape of that error is part of the contract.
-    #[tokio::test]
-    async fn a_dial_that_cannot_reach_its_target_says_which_address() {
-        struct MockDialer;
-
-        impl SocketDialer for MockDialer {
-            fn kind(&self) -> &str {
-                "tcp"
-            }
-
-            fn dial<'a>(
-                &'a self,
-                to: &'a crate::Address,
-            ) -> crate::BoxFuture<'a, Result<Box<dyn Socket>, SocketError>> {
-                Box::pin(async move {
-                    Err(SocketError::Unreachable {
-                        kind: "tcp".into(),
-                        address: to.clone(),
-                        reason: "nothing is listening".into(),
-                    })
-                })
-            }
-        }
-
-        let target = crate::Address::new("tcp", "127.0.0.1:1");
-        let Err(err) = MockDialer.dial(&target).await else {
-            panic!("the mock dialer reaches nothing, so it must fail");
-        };
-        let msg = err.to_string();
-        assert!(
-            msg.contains("127.0.0.1:1"),
-            "the address must be named: {msg}"
-        );
-        assert!(
-            msg.contains("nothing is listening"),
-            "the reason too: {msg}"
-        );
     }
 }

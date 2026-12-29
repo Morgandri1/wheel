@@ -106,10 +106,9 @@ has never heard of Wheel.
 ### Socket
 
 A `Socket` moves `EncodedPacket`s, never strings — a socket carries bytes
-plus an address, and a `PacketCodec` owns what the bytes mean. Listening and
-dialing are separate traits (`SocketListener::accept`, `SocketDialer::dial`)
-because they are different capabilities; forcing every outbound socket to
-implement `accept` would be wrong. `SocketKind` names the transports the
+plus an address, and a `PacketCodec` owns what the bytes mean. Listening is a
+separate trait (`SocketListener::accept`), so that an outbound socket never has
+to implement `accept`. `SocketKind` names the transports the
 primitives know by name: `stdio`, `memory`, `pipe`, `tcp`, `udp`, `unix`.
 A dropped `recv` future must not lose bytes — buffering lives in the adapter,
 a rule the harness driver established first.
@@ -124,9 +123,9 @@ unix path, and a `host:port` are all the same kind of thing; the kinds Wheel
 itself uses are `node`, `socket`, `tcp`, `udp`, `unix`, `stdio`, `memory`,
 and a deployment may invent more. `EncodedPacket` is the wire form (bytes +
 addresses + carried digest, with `is_intact()` to refuse corruption), and a
-`PacketCodec` turns a decoded `Packet` into one and back. The two codecs in
-`wheel-core` (`JsonCodec`, `VecCodec`) are both the identity encoding — the
-names document intent; `vec` is the one every registry carries by default.
+`PacketCodec` turns a decoded `Packet` into one and back. The codec in
+`wheel-core` (`VecCodec`, the identity encoding) is the one every registry
+carries by default.
 
 ### Program
 
@@ -196,7 +195,6 @@ use wheel_core::Extensions;
 let extensions = Extensions::builder()
     .agent("openai", Arc::new(my_agent))             // Arc<dyn Agent>
     .program("py", Arc::new(my_python_program))      // Arc<dyn Program>
-    .dialer("tcp", Arc::new(my_dialer))              // Arc<dyn SocketDialer>
     .build();
 
 let reply = extensions.agent_for_source_kind("openai")
@@ -223,12 +221,12 @@ Semantics worth knowing:
   lookup already goes through `Arc<dyn Trait>`, a dynamic loader later
   changes only how a registration is produced, not how it is consumed.
 - At runtime, `GET /v1/primitives` on an engine reports what the build
-  actually carries — agent source kinds, program languages, codec and dialer
-  names, and counts of databases/secrets/contexts/stores/endpoints — from
+  actually carries — agent source kinds, program languages, codec names,
+  and counts of databases/secrets/contexts/stores/endpoints — from
   this same registry (`EngineComponents::summary`), while `GET /v1/engine`
   reports protocol capabilities and advertised harnesses. The shipped
-  engine's boot registry carries the `agent-prompt` envelope codec and no
-  socket dialer; note that board *programs* are built per script node
+  engine's boot registry carries the `agent-prompt` envelope codec (the
+  response's `dialers` list is empty); note that board *programs* are built per script node
   (`ScriptProgram` constructs its own `CommandProgram`), not pulled from the
   registry — a program with independent identity (a WASM runtime, a shared
   binary) is the thing you register.
@@ -272,9 +270,8 @@ Bundled *implementations* live in `wheel-std-extensions`, never in
 `wheel-core`, because implementations pull dependencies and Cargo unifies
 features workspace-wide: an HTTP client behind a `wheel-core` feature would
 leak into every crate that merely names a `Packet` (it did, into
-`wheel-cli`, which must never link one). `wheel-core`'s `http`/`process`/`net`
-features are kept as empty markers so `features = ["full"]` still means what
-it meant; the real gate is the `adapters-process` feature above.
+`wheel-cli`, which must never link one). The gate is the
+`adapters-process` feature above.
 
 **Writing your own extension** needs nothing from `wheel-std-extensions`: it
 is a crate that implements one or more of the four traits against
