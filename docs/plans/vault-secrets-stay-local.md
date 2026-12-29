@@ -78,22 +78,34 @@ A vault wire from an agent, script or tool gains a **mode** (an mcp → vault wi
   effective name must match `^[A-Z_][A-Z0-9_]*$`. It may not be a name the engine sets or relies on, nor one that
   changes how a process loads code, where its traffic goes, or what TLS it trusts. A collision could silently
   redirect isolation the engine sets up (`CLAUDE_CONFIG_DIR`, `WHEEL_TOKEN_FILE`) or where a credential is sent.
-  - **Engine-set** (refused, and on a `read` wire the key is skipped at spawn and named in the inspector):
-    - `PATH`, `HOME`, `USER`, `SHELL`, `TMPDIR`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `CARGO_HOME`, `RUSTUP_HOME`,
-      `IS_SANDBOX`;
-    - anything starting with `WHEEL_`.
-  - **Loader, traffic and trust** (refused as inject names; a `read` wire still exports them as today, since that
-    is the operator's existing setup):
-    - anything starting with `LD_`, `DYLD_`, `NODE_`, `PYTHON`, `PERL5`, `GIT_` or `SSH_`;
-    - `BASH_ENV`, `ENV`, `IFS`, `SHELLOPTS`, `GLIBC_TUNABLES`, `GCONV_PATH`, `RUBYOPT`;
-    - every `*_PROXY` / `*_proxy`;
-    - `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`;
-    - `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NODE_EXTRA_CA_CERTS`.
+  The list applies to effective names in **both** modes. A `read` wire's raw key names count, because board
+  apply or a third-party `wheel.toml` or template can carry mappings someone else chose.
+  - Refused at vault `PUT`, wire create/update and apply, with a named reason.
+  - Re-checked at spawn: a reserved name that reached storage anyway is skipped there, and the inspector names it.
+  - Engine-set variables are applied **after** vault variables at spawn, so the engine always wins even if the list
+    grows later while old wires persist.
 
-  A refused name gets a named reason. One inject list may not hold the same effective name twice.
-- **One name, one source.** Two wires that would put the same env var name into one node are refused at wire
-  create/update, with a 409 naming both vaults and the name. A node that reaches such a state another way (a vault
-  key added later) refuses to start with that reason. This extends today's ambiguity rule for credential keys, which
+  Reserved:
+  - **engine-set:** `PATH`, `HOME`, `USER`, `SHELL`, `TMPDIR`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `CARGO_HOME`,
+    `RUSTUP_HOME`, `IS_SANDBOX`, every name in the spawn's inherited-env allowlist (`spawn::INHERITED_ENV`), and
+    anything starting with `WHEEL_`;
+  - **code and config loading:**
+    - anything starting with `LD_`, `DYLD_`, `NODE_`, `PYTHON`, `PERL5`, `GIT_`, `SSH_` or `MALLOC_`;
+    - `PERLLIB`, `RUBYOPT`, `RUBYLIB`, `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `BASH_ENV`, `ENV`, `IFS`,
+      `SHELLOPTS`, `GLIBC_TUNABLES`, `GCONV_PATH`, `LOCALDOMAIN`, `HOSTALIASES`, `RES_OPTIONS`;
+  - **CA and traffic routing:**
+    - `SSL_CERT_FILE`, `SSL_CERT_DIR`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`;
+    - every `*_PROXY` (and lower-case `*_proxy`, which the pattern already excludes);
+    - `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`.
+
+  One inject list may not hold the same effective name twice.
+- **One name, one source.** This is judged per node, over the union of every `read` wire's raw key names, every
+  `inject` wire's effective names, and the engine-set names.
+  - A collision is refused at wire create/update and at vault `PUT` (adding a key that collides through a `read`
+    wire), with a 409 naming both vaults and the name. That extends the existing `ambiguous_credential` 409 to every
+    name.
+  - A start that finds one anyway is refused with that reason; this is the backstop.
+  - Separate processes (an agent and its MCP server) have separate envs, so no cross-node rule is needed. This extends today's ambiguity rule for credential keys, which
   now applies to the *effective* env name: a key injected as `CLAUDE_CODE_OAUTH_TOKEN` counts as that credential.
 - **Session conversion keys on the vault key.** A `CLAUDE_OAUTH_SESSION` vault key always becomes its access token,
   whatever env name it is injected under (default `CLAUDE_CODE_OAUTH_TOKEN`). The whole session, refresh token
@@ -102,6 +114,8 @@ A vault wire from an agent, script or tool gains a **mode** (an mcp → vault wi
   vault". The spawn does not fail.
 - **Harness credentials.** Auth detection (`GET auth` → `mode:"env"`), the fallback vault and the ambiguity rule look
   at the effective env names a node will receive from both modes, not at raw vault keys over `read` wires.
+  - Auth detection counts only keys the vault actually holds, not the selection. A selected but missing credential
+    reads as not authenticated rather than `mode:"env"`.
   - A fallback vault reached over an `inject` wire may supply only its selected keys.
 - **`wheel secret list`** (names only): on a `read` wire, every key name. On an `inject` wire, only the selected
   keys.
@@ -140,8 +154,18 @@ A vault wire from an agent, script or tool gains a **mode** (an mcp → vault wi
   apply and `wheel.toml` import, which carry the field.
   - Agents cannot change it: no CLI or MCP route sets it, and a `wheel grant` creates a `read`-mode wire only from a
     `read`-mode wire.
-  - Granting from an `inject` wire creates an `inject` wire with a subset of the grantor's keys and names, never
-    wider and never `read`.
+  - Granting from an `inject` wire creates an `inject` wire with a subset of the grantor's keys under the grantor's
+    exact names. The grantee never chooses names, and the result is never `read`.
+  - **Narrowing cascades.** When the operator narrows a wire (read → inject, or drops keys), every wire granted from
+    it is clamped to the intersection, or removed if nothing is left.
+  - The agent `wheel grant` is not on `main` yet. These rules bind when it lands.
+  - CLI, MCP and grant request bodies have no `inject` field and reject unknown fields, so a `/v1/cli/*` body
+    carrying `inject` is a 400, not ignored.
+  - The builder applies boards only with operator authority. An agent cannot drive the builder to an apply.
+  - Setting or changing a mode needs the same API tier as wire create, and no lower tier can change a mode through
+    a partial update. api confirms this in I4.
+  - `secret get` / `secret_get` refusal is enforced in the engine by wire mode, so one check covers the CLI, MCP and
+    script tokens.
   - `place`, `wheel.toml` import, board apply and the builder all go through the same validation as a direct wire
     create. None of them can produce a wire stronger than its caller's authority allows.
 
@@ -150,9 +174,13 @@ A vault wire from an agent, script or tool gains a **mode** (an mcp → vault wi
 Every child in a project currently shares one uid. Without task 26 V3 (a nested Landlock layer per child), a sibling
 agent can read another agent's injected env through `/proc/<pid>/environ`.
 
-So `inject` selects keys **per node only on drivers where task 26 V3 holds**, and **per project** otherwise. The
-inspector states which applies on the running driver. This plan does not depend on V3, and does not claim more than
-that.
+So `inject` selects keys **per node only on drivers where task 26 V3 holds**, and **per project** otherwise. On
+today's drivers that means: "other agents, scripts and MCP servers on this board can read it until per-node
+isolation lands". The inspector and §2.1 say this in those words.
+- Today's `read` has the same exposure, so this is not a regression. The plan does not depend on V3 and does not
+  claim more than that.
+- PM ruled this in writing (2026-12-29: inject is per-node only where V3 holds, per-project until then), and task 26
+  V3 stays on the roadmap for it.
 
 ## 5. UI (web)
 
@@ -191,8 +219,14 @@ agent inspector shows each injected env var with its vault and key.
 4. Auth detection: a key injected as `CLAUDE_CODE_OAUTH_TOKEN` counts as authentication. A collision between it
    and another vault's credential is refused.
 5. Migration: existing wires come out `read`. Export, import and apply round-trip the field.
+3b. Reserved names: a reserved name as a `read`-mode raw key is refused at vault PUT and skipped at spawn. Engine
+    variables win over vault variables at spawn. A vault PUT that creates a collision through a `read` wire gets 409.
+4b. Fallback honours inject: a fallback vault over an `inject` wire supplies only the selected keys under their
+    effective names. A selected but missing credential reads as not authenticated.
 6. Grant: from an `inject` wire, the result is never wider than the grantor's: no `read`, and no key or name it
    lacks. Place, import, apply and builder go through the same validation.
+6d. Narrowing a grantor wire clamps or removes the wires granted from it. A `/v1/cli/*` body carrying `inject` gets
+    400.
 6b. Omission: re-POSTing or applying an existing `inject` wire without the field leaves it `inject`. An explicit
     `null` makes it `read`.
 6c. A `CLAUDE_OAUTH_SESSION` key injected under any name yields only the access token.
