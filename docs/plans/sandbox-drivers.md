@@ -149,12 +149,21 @@ env if it can make the holder **run its code**, which then executes inside the h
   - (1) `RUSTUP_HOME` and every toolchain install dir, including task 23's future per-project installs, are **read-only to
     children**. Only the engine and host install toolchains. Today's image-baked `/opt/rust` already satisfies this, and it must
     stay true when task 23 lands.
-  - (2) A **vault-wired** agent (one holding at least one read wire to a vault) gets its **own** `CARGO_HOME`, `CARGO_TARGET_DIR`
-    and pnpm store under its node dir. Agents without a vault wire keep sharing the project caches. The disk cost falls only on
-    vault agents. `CARGO_TARGET_DIR` is included because build-script binaries in a shared target dir execute too.
-  - (3) Gaining a vault wire switches the agent to its own caches at its next start; losing one switches it back. A **running**
-    agent that gains a vault wire gets the vault's env only after a restart (the env is set at spawn), so its caches move at the
-    same moment.
+  - (2) **Every build, cache or bin path the engine sets project-wide is per-agent for a vault-wired agent** (adversary's
+    generalisation). Today that is `CARGO_HOME` (including its `bin/` on `PATH`), `CARGO_TARGET_DIR` (cargo runs a build-script
+    binary from `target/` whose fingerprint matches), the pnpm store, any compiler cache (sccache or similar: poisoned objects end
+    up in binaries the holder runs), and any project-shared dir on `PATH`. Agents without a vault wire keep sharing the project
+    caches, so the disk cost falls only on vault agents. Workspace-local config (a `.cargo/config.toml` inside a shared workspace)
+    falls under the workspace residual below.
+  - (3) **"Vault-wired" is decided at each spawn from the current wires.** Grant and revoke change it between runs, so an agent
+    that has just gained a vault wire starts on its own caches, never on the shared ones it used before. The vault env is also
+    set at spawn, so the two always change together.
+  - **V2 tests:**
+    - a sibling writes a `rustc-wrapper` into the project `CARGO_HOME/config.toml`; a vault-wired agent then runs `cargo build`,
+      and the wrapper does **not** execute;
+    - the same with a planted `bin/` shim on `PATH`;
+    - a child's write to `RUSTUP_HOME` fails with `EACCES`;
+    - an agent granted a vault wire between two runs starts its second run on its own caches.
 - **Shared workspaces are an accepted residual.** Two agents sharing a workspace is an explicit operator choice. Code one of them
   writes there can run in the other. The workspace inspector and the docs say so ("agents sharing a workspace can act with each
   other's credentials"), and `isolation()` reports the residual.
@@ -214,7 +223,7 @@ It reports them on its bearer-gated health/status route. The host's `isolation()
   - *Child domain, nested under the engine's, always its own layer even when the rules are identical:*
     - read-only: the image paths;
     - read/write: its own config dir, its own tmp dir and its workspaces (shared ones included: P7 accepted residual);
-    - read/write caches: **its own** `CARGO_HOME`, `CARGO_TARGET_DIR` and pnpm store if it is vault-wired; the project's shared ones otherwise;
+    - read/write caches: if it is vault-wired **at this spawn**, its own copy of every engine-set build/cache/bin path; the project's shared ones otherwise;
     - read-only: `RUSTUP_HOME` and every toolchain install dir;
     - read-only: **its own** run dir, `<data_dir>/run/<node>` (`prompt.txt`, token, `mcp.json`; `supervisor/mod.rs:946-964`,
       wheel-kernel `config.rs:240`). Without it no harness can start. Never another node's run dir;
