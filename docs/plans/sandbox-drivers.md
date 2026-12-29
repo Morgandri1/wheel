@@ -126,10 +126,15 @@ behind the ptrace rule).
   and the tool caches. A value lands here only if an agent that holds it writes it there. That's the agent disclosing what it was
   given, the same as messaging it to a sibling, not an engine leak. "Only through a wire" covers what the engine hands out, not what an
   agent chooses to share.
-- *Open, for adversary to rule:* `D/.cargo/credentials.toml`. `cargo login` writes it into the shared `CARGO_HOME` **by default**, so
-  an agent logging in with a vault value leaves it for unwired siblings by accident, not by choice. Options: deny `credentials.toml`
-  by allowlisting `CARGO_HOME`'s subdirs (`registry/`, `git/`, `bin/`) instead of the dir; or per-node `CARGO_HOME` with a shared
-  download cache. The same question applies to any tool cache that stores auth (unchecked).
+- *Ruled (adversary, 2026-12-29):* `D/.cargo/credentials.toml` and any auth a tool cache stores. **Closed by M1, no extra rule.**
+  Only a vault-wired agent can hold a vault value, and under M1 it runs on its **own** `CARGO_HOME`/pnpm store (decided per spawn), so
+  `cargo login` with a vault value writes into a store no sibling shares. A `credentials.toml` in the shared `CARGO_HOME` can only hold a
+  token a non-vault agent was given some other way, which falls under the accepted limit above. Option (a), allowlisting `CARGO_HOME`'s
+  subdirs, is **not** adopted: cargo creates `.package-cache`, `.package-cache-mutate` and `.global-cache` at the `CARGO_HOME` root, so
+  it would break builds for no vault gain.
+- *Harmonised with V2:* `D/chest` and `D/scripts` are **excluded** from the child allowlist (agents reach chest through the engine,
+  and a script child reads only its own script file). They are not shared stores, despite the inventory line above; read it as
+  `D/ws/**`, `D/repos/*`, `TMPDIR` and the non-vault tool caches.
 - *Host level:* `/data/host.db*` holds every project's engine secret and vault key. It was found world-readable on prod (2026-12-29),
   and a hotfix is in flight separately from this plan.
 
