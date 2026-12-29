@@ -84,9 +84,9 @@ impl std::fmt::Display for Address {
     }
 }
 
-/// The address kinds the bundled adapters speak. Not an enum, because
-/// [`Address`] is deliberately open — this is just the set Wheel itself uses,
-/// named so call sites and tests agree.
+/// The kinds of address Wheel itself uses, named so call sites and tests
+/// agree. Not an enum, because [`Address`] is deliberately open: a new kind is
+/// legal.
 pub mod address_kind {
     pub const NODE: &str = "node";
     pub const SOCKET: &str = "socket";
@@ -95,34 +95,6 @@ pub mod address_kind {
     pub const UNIX: &str = "unix";
     pub const STDIO: &str = "stdio";
     pub const MEMORY: &str = "memory";
-}
-
-/// The kinds of address the primitives know by name. A new kind is legal (the
-/// field is a `String`); this exists so the common ones are spelled the same
-/// everywhere.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AddressKind {
-    Node,
-    Socket,
-    Tcp,
-    Udp,
-    Unix,
-    Stdio,
-    Memory,
-}
-
-impl AddressKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            AddressKind::Node => address_kind::NODE,
-            AddressKind::Socket => address_kind::SOCKET,
-            AddressKind::Tcp => address_kind::TCP,
-            AddressKind::Udp => address_kind::UDP,
-            AddressKind::Unix => address_kind::UNIX,
-            AddressKind::Stdio => address_kind::STDIO,
-            AddressKind::Memory => address_kind::MEMORY,
-        }
-    }
 }
 
 /// Any finite, addressable piece of data.
@@ -223,8 +195,8 @@ impl Packet for EncodedPacket {
 ///
 /// The codec is the packet's own business, not the socket's: a socket carries
 /// bytes and an address, and the codec is what a caller reaches for when it
-/// needs the packet back. Two codecs ship — [`JsonCodec`] and [`VecCodec`] —
-/// and both are `dyn`, so a socket-taking function never names either.
+/// needs the packet back. [`VecCodec`] ships here, and a codec is used as
+/// `dyn`, so a socket-taking function never names one.
 pub trait PacketCodec: Send + Sync {
     /// A short name for this encoding, for logs and [`crate::Extensions`]
     /// lookup.
@@ -252,39 +224,10 @@ pub enum CodecError {
     Malformed(String),
 }
 
-/// The bytes of a packet, verbatim. The neutral encoding: no framing, no
-/// metadata — [`EncodedPacket::to`] carries the address and `bytes` is the
-/// packet's body untouched. This is what carries any packet onto a socket
-/// without the socket knowing what the packet is.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct JsonCodec;
-
-impl PacketCodec for JsonCodec {
-    fn name(&self) -> &str {
-        "json"
-    }
-
-    fn encode(&self, packet: &dyn Packet) -> Result<EncodedPacket, CodecError> {
-        Ok(EncodedPacket::new(
-            packet.from(),
-            packet.to(),
-            packet.body().to_vec(),
-        ))
-    }
-
-    fn decode(
-        &self,
-        from: Option<Address>,
-        to: Address,
-        bytes: Vec<u8>,
-    ) -> Result<Box<dyn Packet>, CodecError> {
-        Ok(Box::new(EncodedPacket::new(from, to, bytes)))
-    }
-}
-
-/// The identity codec, named separately so a call site that wants "just the
-/// bytes" reads as such. Identical behaviour to [`JsonCodec`] — the two names
-/// document intent, not two encodings.
+/// The identity codec: the bytes of a packet, verbatim, with no framing and no
+/// metadata. [`EncodedPacket::to`] carries the address and `bytes` is the
+/// packet's body untouched, so a socket can carry any packet without knowing
+/// what it is.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct VecCodec;
 
@@ -353,7 +296,7 @@ mod tests {
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
 
-        let e = JsonCodec.encode(&p).unwrap();
+        let e = VecCodec.encode(&p).unwrap();
         assert_eq!(e.len(), 5);
         assert!(e.is_intact());
         assert_eq!(e.digest, p.digest());
@@ -386,14 +329,6 @@ mod tests {
     }
 
     #[test]
-    fn an_address_kind_names_itself() {
-        assert_eq!(AddressKind::Node.as_str(), "node");
-        assert_eq!(AddressKind::Unix.as_str(), "unix");
-        assert_eq!(AddressKind::Memory.as_str(), "memory");
-        assert_eq!(address_kind::STDIO, "stdio");
-    }
-
-    #[test]
     fn the_vec_codec_decodes_into_an_encoded_packet() {
         let e = VecCodec
             .decode(None, Address::new("t", "x"), b"raw".to_vec())
@@ -414,21 +349,15 @@ mod tests {
         );
     }
 
-    /// Every address kind names itself, and the names are the ones the
-    /// adapters speak. A typo here would make an address unmatchable.
+    /// The names are what an address is matched on, so a typo would make one
+    /// unmatchable.
     #[test]
-    fn every_address_kind_names_itself() {
-        for (kind, want) in [
-            (AddressKind::Node, "node"),
-            (AddressKind::Socket, "socket"),
-            (AddressKind::Tcp, "tcp"),
-            (AddressKind::Udp, "udp"),
-            (AddressKind::Unix, "unix"),
-            (AddressKind::Stdio, "stdio"),
-            (AddressKind::Memory, "memory"),
-        ] {
-            assert_eq!(kind.as_str(), want);
-        }
+    fn the_address_kinds_are_spelled_as_adapters_speak_them() {
+        use address_kind::*;
+        assert_eq!(
+            [NODE, SOCKET, TCP, UDP, UNIX, STDIO, MEMORY],
+            ["node", "socket", "tcp", "udp", "unix", "stdio", "memory"]
+        );
     }
 
     /// An encoded packet's LENGTH is the length of its body, and an empty
@@ -447,18 +376,17 @@ mod tests {
         assert!(empty.is_empty());
     }
 
-    /// The JSON codec carries the body through untouched — it is a codec for
-    /// the WIRE, not a parser of the body.
+    /// The identity codec is a codec for the WIRE, not a parser of the body.
     #[test]
-    fn the_json_codec_carries_the_body_through_untouched() {
+    fn the_vec_codec_carries_the_body_through_untouched() {
         let e = EncodedPacket::new(
             Some(Address::new("a", "1")),
             Address::new("b", "2"),
             b"{\"not\":\"parsed\"}".to_vec(),
         );
-        let encoded = JsonCodec.encode(&e).unwrap();
+        let encoded = VecCodec.encode(&e).unwrap();
         assert_eq!(encoded.body(), b"{\"not\":\"parsed\"}");
-        let decoded = JsonCodec
+        let decoded = VecCodec
             .decode(
                 Some(Address::new("a", "1")),
                 Address::new("b", "2"),
@@ -466,7 +394,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(decoded.body(), b"{\"not\":\"parsed\"}");
-        assert_eq!(JsonCodec.name(), "json");
+        assert_eq!(VecCodec.name(), "vec");
     }
 
     /// `EncodedPacket::encode` is the one-line bridge from the decoded world
