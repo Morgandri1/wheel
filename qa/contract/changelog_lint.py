@@ -189,9 +189,18 @@ def selftest():
     if hunks != [6, 7, 11]:
         print(f"SELFTEST FAIL hunk parsing: {hunks}")
         failed += 1
+    escaped = workflow_command_data("100% done\r\n::error::x")
+    if escaped != "100%25 done%0D%0A::error::x":
+        print(f"SELFTEST FAIL workflow-command escaping: {escaped}")
+        failed += 1
     if not failed:
-        print(f"REL-changelog-line selftest: {len(cases) + 1} cases ok")
+        print(f"REL-changelog-line selftest: {len(cases) + 2} cases ok")
     return 1 if failed else 0
+
+
+def workflow_command_data(text: str) -> str:
+    """Escapes a GitHub workflow-command payload so a % or line break in PR text can't garble the annotation."""
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
 def main():
@@ -218,7 +227,7 @@ def main():
     for n, text, why in security_warnings(changelog, added):
         message = (f"CHANGELOG.md:{n}: this Security line may be too specific before release ({why}); "
                    f"keep it generic until the release PR: {text}")
-        print(f"::warning file=CHANGELOG.md,line={n}::{message}" if annotate else f"WARN REL-changelog-line: {message}")
+        print(f"::warning file=CHANGELOG.md,line={n}::{workflow_command_data(message)}" if annotate else f"WARN REL-changelog-line: {message}")
     print(f"{'REL-changelog-line' if ok else 'FAIL REL-changelog-line'}: {reason}")
     return 0 if ok else 1
 
