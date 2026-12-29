@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 /// exposed through a trait object rather than reached for as a concrete type.
 pub mod adapters;
 pub mod api;
+mod harden;
 /// The sandbox supervisor: `wheel-host` (ARCHITECTURE §4b), absorbed into this
 /// crate so a host and an engine are one library. It has no public domain — the
 /// API reaches it over private networking with a bearer secret, and nothing
@@ -39,6 +40,7 @@ pub use wheel_std_extensions::{builder, harness, supervisor};
 use anyhow::Context;
 pub use api::build_id;
 pub use config::Config;
+pub use harden::harden_process;
 use wheel_board::ListenAddr;
 
 /// How long the HTTP server drains open requests after the shutdown signal. An event stream or a

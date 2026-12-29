@@ -27,6 +27,64 @@ pub struct ProjectRecord {
     pub vault_key: String,
 }
 
+/// `host.db` and every file sqlite may keep beside it. All hold, or can hold, the secrets in it.
+const DB_FILES: [&str; 4] = ["", "-wal", "-shm", "-journal"];
+
+/// Leave nothing of the database open to group or other, and do it before sqlite opens it.
+///
+/// Tenants' processes share this machine, and these files hold every project's engine secret and
+/// vault key. There is no window to race: sqlite gives each file it creates beside a database the
+/// database's own mode, so a database that is 0600 before the first open stays that way, without a
+/// process-wide umask that other threads would inherit.
+#[cfg(unix)]
+fn make_private(path: &str) -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("creating {path}"))?;
+    for (file, mode) in exposed(path)? {
+        tracing::warn!(
+            file,
+            mode = format!("{mode:o}"),
+            "closing a database file left open"
+        );
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| anyhow::anyhow!("refusing to start: cannot restrict {file}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// The database files that group or other can still reach, with their modes.
+#[cfg(unix)]
+fn exposed(path: &str) -> Result<Vec<(String, u32)>> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut found = Vec::new();
+    for suffix in DB_FILES {
+        let file = format!("{path}{suffix}");
+        match std::fs::metadata(&file) {
+            Ok(meta) if meta.is_file() && meta.permissions().mode() & 0o077 != 0 => {
+                found.push((file, meta.permissions().mode() & 0o777));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("inspecting {file}")),
+        }
+    }
+    Ok(found)
+}
+
+/// Refuse to run over a database a tenant can read: a filesystem may ignore a chmod.
+#[cfg(unix)]
+fn refuse_if_exposed(path: &str) -> Result<()> {
+    if let Some((file, mode)) = exposed(path)?.first() {
+        anyhow::bail!("refusing to start: {file} is mode {mode:o}, readable beyond the host");
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(path: &str) -> Result<Self> {
         // Journalling is `wheel-sqlite`'s. This function used to have its own
@@ -39,6 +97,8 @@ impl Store {
         // resort. It can afford to: one replica by contract, one connection
         // behind the mutex below. The engine passes `false` because
         // `tables::query` opens the file a second time.
+        #[cfg(unix)]
+        make_private(path)?;
         let conn = wheel_sqlite::open_configured(path, true)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS projects (
@@ -62,6 +122,8 @@ impl Store {
         // Migrate databases created before uid allocation existed. sqlite has no
         // ADD COLUMN IF NOT EXISTS, so a duplicate-column error here is the success case.
         let _ = conn.execute("ALTER TABLE projects ADD COLUMN uid_base INTEGER", []);
+        #[cfg(unix)]
+        refuse_if_exposed(path)?;
         Ok(Store {
             conn: tokio::sync::Mutex::new(conn),
         })
@@ -654,6 +716,30 @@ mod journal_mode_tests {
         store.upsert(&id, "s", "dg").await.unwrap();
         store.set_desired_running(&id, true).await.unwrap();
         assert_eq!(store.all_desired_running().await.unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod private_file_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_file_left_open_to_others_is_refused_and_named() {
+        let dir = std::env::temp_dir().join(format!("wheel-host-exposed-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("host.db").display().to_string();
+        for suffix in DB_FILES {
+            let file = format!("{path}{suffix}");
+            std::fs::write(&file, "").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+            let error = refuse_if_exposed(&path).unwrap_err().to_string();
+            assert!(error.contains(&file) && error.contains("640"), "{error}");
+            std::fs::remove_file(&file).unwrap();
+        }
+        refuse_if_exposed(&path).expect("nothing left to expose");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
