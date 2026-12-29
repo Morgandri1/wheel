@@ -130,6 +130,19 @@ in §8 as preconditions.
 - **Scope.** It forwards only the provider's model/API paths the harness uses (an allowlist set by the M0 spike).
   Anything else gets 403. A credential is never sent to another host, so an Anthropic token never reaches OpenAI and
   vice versa.
+  - The upstream is pinned per credential. It is never taken from the request's `Host` or path. A path outside the
+    allowlist is refused, never forwarded without the credential.
+  - M0 allowlist (Claude): `POST /v1/messages` and `/v1/messages/count_tokens`, any query. `HEAD /api/hello` is refused.
+- **The harness must not route around it.** M0 found that some Claude calls ignore `ANTHROPIC_BASE_URL` and reach
+  `api.anthropic.com` directly with the harness credential, which is the placeholder.
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` removes them, so it is load-bearing:
+  - the driver always sets it;
+  - the image pins the claude-agent-acp version;
+  - a CI regression test captures the real CLI's egress and requires zero destinations besides the proxy. It reruns
+    on every CLI bump. The proxy protects the credential; it does not confine egress.
+- **No login file, ever.** If a `.credentials.json` or `auth.json` exists, the CLI refreshes directly against the
+  provider's auth host. The supervisor migrates and deletes any existing file before spawn, and the driver refuses to
+  spawn while one exists.
 - **No reflection.** The proxy never forwards hop headers or any header that echoes the request. It masks the
   injected credential (one known value, so this is cheap), and its §6 encodings, in response headers and bodies,
   4xx/5xx bodies included.
@@ -159,8 +172,15 @@ in §8 as preconditions.
   - keep `GH_TOKEN` on an exposed wire, which is the honest fallback until one of the above works.
 - **No helper hands out the token.** A credential helper or askpass, if one remains, returns only an opaque per-agent
   capability that the proxy redeems, never the token. Otherwise the agent could run `git credential fill` and read it.
-- **Scope.** The proxy forwards only to configured hosts (github.com, api.github.com, and per-vault configured
-  others). It is subject to the §3d SSRF policy.
+- **Scope.** The proxy forwards only to configured hosts (github.com, api.github.com, uploads.github.com, and
+  per-vault configured others). It is subject to the §3d SSRF policy.
+  - gh's socket receives plain HTTP with the destination in `Host`, so the caller chooses the host. The proxy
+    **refuses** (403, nothing forwarded) every `Host` not on the allowlist; it does not merely skip injecting.
+    Otherwise it would be an open relay with the engine's network position, reaching the host API, loopback, the
+    metadata IP and other tenants' proxies.
+  - For allowed hosts, §3d applies: resolve, pin, and re-validate on redirects.
+  - A redirect to another host (a release-asset 302) is passed back to the client in `Location` and never followed
+    server-side with the token.
 
 ### 5.3 Everything else
 
@@ -242,6 +262,12 @@ a tool node or an exposed wire.
 14. **Preconditions (task 26).** V1: `/proc/<engine>/environ`, `mem`, `fd` are EACCES to children. V2: no child
     reads `wheel.db*` or another node's `creds/`/`run/`. V3: a child cannot read a sibling's `/proc/<pid>/environ`.
     M2/M3 do not reach `beta` on a driver where these fail.
+15. **No relay.** A raw request on the gh socket, or on either proxy, with `Host` set to the host API (`:7100`),
+    `127.0.0.1`, the metadata IP or another tenant's proxy port gets 403, and nothing is forwarded.
+16. **Egress regression.** With `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` set, the pinned real claude-agent-acp
+    reaches no destination except its proxy. Reruns on every CLI bump.
+17. **Login file.** A pre-existing `.credentials.json` is migrated into engine storage and deleted before spawn.
+    While one exists, spawn is refused.
 
 ## 9. Milestones and owners
 
@@ -255,6 +281,18 @@ a tool node or an exposed wire.
 | M5 | This board: un-expose `GITHUB_TOKEN` once M3 is verified here | operator, with PM | M3 |
 
 Priority (PM): after the current range, alongside F3/F4. M0 and M1 can start immediately and in parallel.
+
+## 9b. M0 result and Codex (adversary S5)
+
+M0 (`docs/spikes/task31-provider-proxy.md`) cleared Claude M2. Codex M2 is blocked until a capture with real
+credentials explains its contacts with `github.com`, `api.github.com` and `chatgpt.com` (PM, 2026-12-29). That run
+must also cover resume through the proxy and tool-use turns. Until it lands, Codex agents keep the env credential
+and show "credential exposed".
+
+When Codex is unblocked:
+- the ChatGPT placeholder JWT carries real account claims, but no secret;
+- `/backend-api/...` is allowlisted path by path, each path reviewed;
+- the engine-side refresh never returns the refresh token or the new access token in any response body.
 
 ## 10. Adversary rulings (review of 5c1c47e)
 
