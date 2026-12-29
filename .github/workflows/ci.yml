@@ -230,7 +230,7 @@ jobs:
           sudo -E env "PATH=$PATH" \
             "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=$RUNNER_TEMP/cargo-home-root" \
             WHEEL_CI_HAS_ROOT=1 CARGO_TARGET_DIR=target-root \
-            "$(command -v cargo)" test -p wheel-engine --test host_sandbox_process
+            "$(command -v cargo)" test --locked -p wheel-engine --test host_sandbox_process
 
   integration:
     name: integration (docker + fake harness)
