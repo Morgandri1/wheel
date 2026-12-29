@@ -70,7 +70,13 @@ feature PRs ──► sdk/dev-reconciled (dev, integration) ──release PR─�
   - lists flag stage changes.
 
   Adversary and QA sign off on the exact tip, as now. Morgan merges. PM then pushes an **annotated tag `vX.Y.Z` on
-  the merge commit on main**. Tags exist only on main.
+  the merge commit on main**. Tags exist only on main. The release notes print the tag's commit SHA.
+- **Tag protection (prerequisite for the first tag; Morgan configures it).** `origin/main` has no branch protection
+  and the repo has no rulesets today, so anyone who can push can create a `v*` tag. Before v0.2.0:
+  - a repository ruleset that restricts creating, moving and deleting `refs/tags/v*` to Morgan (and PM's identity
+    if Morgan chooses);
+  - recommended: signed annotated tags, with the public key pinned in wheeld (F7);
+  - recommended, as a separate item for Morgan: branch protection on main.
 - **Hotfix.** A hotfix branches off the tag or main, follows the existing hotfix flow, gets tagged `vX.Y.(Z+1)`,
   and is cherry-picked onto dev together with its CHANGELOG entry.
 - Not every merge to main needs a tag. Untagged main commits are "X.Y.Z+main.<sha>" in `--version` output (build stamp).
@@ -84,13 +90,19 @@ feature PRs ──► sdk/dev-reconciled (dev, integration) ──release PR─�
 ```
 cargo install --locked --git https://github.com/Morgandri1/wheel --tag vX.Y.Z wheeld
 ```
-`--locked` is required; README and the CHANGELOG release notes say so.
-- **Open question:** the repo's visibility. If it is private, this needs git credentials on the installer's machine,
-  and docs must never suggest a tokenised URL (secret-free git URLs invariant).
-- **Auto-update follow-up** (sdk-runtime, separate PR; behaviour is unchanged until then): a new
-  `WHEEL_UPDATE_TRACK=main|tags`, default `main`. With `tags`, wheeld moves only to the newest `v*` tag that
-  fast-forwards from the running SHA and has green CI. All existing gates (CI-green, `--locked`, smoke, drain, rollback)
-  apply unchanged.
+`--locked` is required; README and the CHANGELOG release notes say so. The repo is public, so no credentials are
+needed. Git tags are mutable and `--locked` does not change that, so the release notes also give the verifiable form,
+`cargo install --locked --git https://github.com/Morgandri1/wheel --rev <tag sha> wheeld`.
+- **Auto-update follow-up** (sdk-runtime, F7, separate PR; behaviour is unchanged until then): a new
+  `WHEEL_UPDATE_TRACK=main|tags`, default `main`. With `tags`, wheeld moves only to a `v*` tag that:
+  1. fast-forwards from the running SHA and has green CI;
+  2. points at a commit reachable from `origin/main`;
+  3. has not moved: wheeld records tag→SHA in its state store the first time it sees a tag, and refuses that tag
+     for good if it later points elsewhere;
+  4. if signed tags are adopted, verifies against the pinned key.
+
+  `tags` mode is refused at startup until the tag ruleset above exists, which the operator asserts by configuration.
+  All existing gates (CI-green, `--locked`, smoke, drain, rollback) apply unchanged.
 
 ## 2. Runtime flags
 
@@ -104,7 +116,7 @@ lightweight/full Cargo build split is separate and stays as it is.
 ```rust
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum Flag { ToolMcpExposure, SandboxDrivers, /* … one variant per flag */ }
+pub enum Flag { ToolMcpExposure, VmDrivers, /* … one variant per flag */ }
 
 pub struct FlagDef {
     pub flag: Flag,
@@ -117,6 +129,7 @@ pub struct FlagDef {
     pub summary: &'static str,
 }
 pub const REGISTRY: &[FlagDef] = &[ … ];
+pub const RETIRED: &[&str] = &[ … ]; // removed flags, kept for at least one major (2.3)
 ```
 - **Stages.**
   - `off`: default disabled; experimental; not shown in the UI.
@@ -141,36 +154,46 @@ pub const REGISTRY: &[FlagDef] = &[ … ];
 In order, with a later step overriding an earlier one:
 1. the registry default (from `stage`);
 2. **`WHEEL_FLAGS`** in the process env of **wheeld, wheel-host and wheel-api**: a comma-separated list of
-   `+name` / `-name`, e.g. `WHEEL_FLAGS=+sandbox_drivers,-tool_mcp_exposure`;
-3. a per-project override, only if Morgan approves 2.4.
+   `+name` / `-name`, e.g. `WHEEL_FLAGS=+vm_drivers,-tool_mcp_exposure`;
+3. the per-project override (2.4).
 
 Rules:
 - **Unknown or malformed names are a startup error.** The process exits non-zero with a one-line reason, per the
   spawn contract. A typo in a kill switch must not silently leave a feature on.
 - A name that appears twice is also an error.
+- **Rollback must still start.** Three cases would otherwise refuse to start: a binary downgrade X.Y.b → X.Y.a
+  while `WHEEL_FLAGS` names a flag introduced in X.Y.b; wheeld's automatic update rollback, with nobody present;
+  and an upgrade past a flag's removal while `WHEEL_FLAGS` still names it. The rules for them:
+  - the registry keeps `RETIRED` names (removed flags) for at least one major. A retired name is accepted with a
+    startup warning and has no effect;
+  - **a name introduced later than this binary** is the downgrade case. The registry cannot know it, so wheeld's
+    auto-update rollback starts the previous binary with the exact env that binary last started with, recorded in
+    its state store at each successful start. A test covers rollback with a newer-flag env;
+  - for a manual downgrade, the runbook says to edit `WHEEL_FLAGS` first;
+  - a typo of a live name stays fatal.
 - An `off`-stage flag *can* be enabled with `+`, so a feature can be tried on one deployment before it reaches beta.
   This is the operator's choice, and it is logged at startup.
 - **Engines do not read their own env for flags.** The host (both backends) and wheeld's embedded runner pass each
   engine its resolved set in the spawn contract:
   - a new `WHEEL_FLAGS_RESOLVED` variable, normalised and canonical, listing every flag with `+` or `-`;
   - the engine refuses to start if a registry flag is missing from it, so host and engine can't drift on versions;
-  - the docker arm's env allowlist gains exactly this one variable.
+  - the docker arm's env allowlist gains exactly this one variable, and `docker_proxy/policy.rs` validates its VALUE
+    the way it validates every allowed key: canonical format only (exact registry names, `+`/`-`, no repeats, every
+    registry flag present). It is never just a key allowlist entry.
 - Resolution happens once per process start. **No hot reload in v1.** A flip takes effect on restart: of wheeld,
   of the host (which restarts its engines), or of one project's engine for project-scoped flags.
 - The startup log prints the resolved set, one line, flag names only. That line is the audit trail; there is no
   separate audit table.
 
-### 2.4 Per-project override (PENDING Morgan; recommendation)
-Recommendation: allow it, narrowly.
+### 2.4 Per-project override (APPROVED by Morgan, in this narrow form)
 - Only flags with `scope: Project`.
 - Only an opt-in to `beta` or an opt-out of `on`. An `off`-stage flag stays host-operator-only.
-- Set only by the project owner through the authenticated API (`PATCH /v1/projects/:id {flags: {name: bool}}`)
-  or by the wheeld operator token.
+- Set only by the project **owner tier** through the authenticated API (`PATCH /v1/projects/:id {flags: {name: bool}}`)
+  or by the wheeld operator token. Members and guests get 404, as on every owner route.
+- Every change writes an audit row `{ts, actor, project, flag, from, to}` next to the project record.
 - Stored with the project record: API Postgres → host `PUT` → host.db, or the wheeld state store. Never in the
   project's own `wheel.db`.
 - Applied when that project's engine starts.
-
-**If Morgan declines,** flags are host-wide only and the `scope` field is dropped.
 
 ### 2.5 Exposure (read-only)
 - `GET /v1/engine` (authenticated) gains `flags: [FlagState]`, the engine's resolved set. `/v1/board` includes the
@@ -180,7 +203,9 @@ Recommendation: allow it, narrowly.
 - Web gates on the server's answer, never on a `NEXT_PUBLIC_*` build variable. A Vercel rebuild must not be part
   of a rollback. Web-only flags are still in the registry, with `owner: "web"`, and the API serves them in
   `GET /v1/flags` (authenticated) from its own `WHEEL_FLAGS`.
-- **No write route exists for flags anywhere in the control plane or the CLI.** `wheel whoami` and MCP do not show them.
+- **No write route exists for flags anywhere in the control plane or the CLI.** No route, CLI command or MCP tool
+  serves flag state to an agent. Flags are not secret, though: where an agent can see `features`, a missing id may
+  imply that a flag is off.
 
 ### 2.6 Relationship to `EngineInfo.features`
 `features` keeps its meaning: "this deployment honours capability id X". A capability id whose gating flag is off
@@ -190,13 +215,17 @@ Clients that only know `features` therefore gate correctly without learning abou
 ### 2.7 Data written while a flag was on
 Turning a flag off must never make an existing board unloadable or destroy data:
 - **Config fields.** Node configs `deny_unknown_fields`, so a flagged config field stays in the schema and in
-  parsing regardless of the flag. The flag gates *behaviour*: the field is ignored when off, and the node shows
-  an `inert: flag <name> is off` warning on the board.
+  parsing regardless of the flag. **If a node has a flagged field SET and the flag is off, the whole node is inert.**
+  It refuses to act and says why (`inert: flag <name> is off`, on the board and in its error). A node never runs with
+  semantics that differ from its stored config. Ignoring the field instead would let a kill switch *remove* a
+  restriction, such as an auth mode, an allowlist, a budget or a filter. A node whose flagged fields are all unset
+  runs normally.
 - **Node kinds.** A node of a flagged kind loads and shows as inert, the same way an unknown extension kind is
   inert today. It is never deleted.
 - **Schema.** A flagged feature's migrations run whether or not the flag is on. They are additive (1.2).
 - **Wires.** Creating a wire whose semantics a disabled flag provides is refused with `flag_disabled` (409, naming
-  the flag). Existing wires stay, inert.
+  the flag). Existing wires of that kind stay stored, and the **engine's wire check denies them** (exit 3, naming
+  the flag) for as long as the flag is off. Being shown as inert in the UI is not enough.
 
 ## 3. Process
 
@@ -216,7 +245,8 @@ Morgan's addendum governs: flags only "if necessary". This is a lightweight conv
      off-path and the flag variant. Removal is a minor bump.
 4. **The off state equals the previous behaviour.** Each flagged PR carries a test showing that with the flag off,
    the changed boundary behaves as before the PR (for example: the route is absent, the `features` id is absent,
-   the spawn argv/env is unchanged).
+   the spawn argv/env is unchanged). If the flag adds a config field or wire semantics, the test also shows that a
+   node with the field set is inert and that an existing wire is denied by the wire check while the flag is off (2.7).
 5. **Both states are tested.** `wheel_core::flags::testing::with_flags(&[(Flag::X, bool)])` builds a `FlagSet` for
    unit tests. Every test touching flagged code runs in both states, via a `for_each_state(Flag::X, |fs| …)` helper.
    - When the registry is non-empty, QA adds one CI job that runs the integration suite with every flag flipped
@@ -235,7 +265,9 @@ Morgan's addendum governs: flags only "if necessary". This is a lightweight conv
 1. **Only operators set flags.** That means host, wheeld or API process env, or (2.4) the owner-authenticated API.
    Agents have no route, CLI command or MCP tool to read or write them. Children are spawned with `env_clear` plus
    the platform allowlist, so `WHEEL_FLAGS` and `WHEEL_FLAGS_RESOLVED` never reach an agent, script or MCP child.
-   A test asserts this, alongside the existing child-env tests.
+   A test asserts this for **every spawn path**: harness, script, program/MCP, builder child, the docker arm's
+   container env (which carries only the validated `WHEEL_FLAGS_RESOLVED`, to the engine, never to its children)
+   and wheeld's embedded runner.
 2. **A security fix is never flag-gated.** A fix PR must not add a `Flag` variant, and PR review enforces this:
    adversary checks the PR template line on every fix.
 3. **No flag may weaken a security control.** Wire enforcement, envelope escaping, secret redaction, auth, sandbox
@@ -244,6 +276,9 @@ Morgan's addendum governs: flags only "if necessary". This is a lightweight conv
    - If a flagged feature needs a new security control, the control ships unflagged, applied whether the flag is
      on or off, or the feature isn't flaggable.
    - The registry carries no "security" flags. Adversary reviews every new `FlagDef` together with its off-path.
+   - **Isolation.** Task 26's vault isolation (V1–V6) ships UNFLAGGED; it is the baseline. A flag may only ADD
+     isolation beyond the shipped baseline (for example the VM drivers FC0–FC4, `vm_drivers`), and its off-path is
+     that baseline, never weaker.
 4. **Failure mode is closed.** An unparsable `WHEEL_FLAGS` refuses to start. The process does not fall back to
    defaults, so a kill switch that failed to apply is visible as a failed deploy, not as a running feature.
 5. Flag states are not secrets, but they are not served unauthenticated (2.5).
@@ -255,21 +290,27 @@ Morgan's addendum governs: flags only "if necessary". This is a lightweight conv
 | F1 workspace version + `version.workspace`, CHANGELOG.md seed, version-consistency check | sdk (Cargo.toml), QA (check) | `Cargo.toml`, `crates/*/Cargo.toml`, `CHANGELOG.md`, `qa/contract/` | — |
 | F2 registry, `FlagSet`, parser, test helpers, schema export | sdk-core | `crates/wheel-core/src/flags.rs`, `docs/schema/flags.json` | F1 |
 | F3 resolution in wheeld and host, spawn contract `WHEEL_FLAGS_RESOLVED`, docker allowlist, `/v1/engine` + board exposure, `features` filtering, child-env test, runbook | sdk-runtime | `crates/wheeld`, `crates/wheel-engine`, supervisor, `docs/operations/flags.md` | F2 |
-| F4 API `WHEEL_FLAGS`, `/v1/flags`, healthz version, (2.4) project override | api | `crates/wheel-api`, `docs/API.md` | F2 |
+| F4 API `WHEEL_FLAGS`, `/v1/flags`, healthz version, (2.4) owner-tier project override + audit row | api | `crates/wheel-api`, `docs/API.md` | F2 |
 | F5 UI gating from server flags, `withFlags` util | web | `web/` | F3, F4 |
 | F6 PR template line, CHANGELOG lint, flag matrix CI job | qa | `.github/`, `qa/` | F2 |
-| F7 `WHEEL_UPDATE_TRACK=tags` | sdk-runtime | `crates/wheeld/src/update/` | F1 |
+| F7 `WHEEL_UPDATE_TRACK=tags` (reachable-from-main, tag→SHA pinning, optional signature check), rollback with last-start env | sdk-runtime | `crates/wheeld/src/update/` | F1, tag ruleset |
+| Tag ruleset on `refs/tags/v*`; branch protection on main (recommended) | Morgan (PM asks) | GitHub settings | before v0.2.0 |
 | PROTOCOL.md sections for flags and versioning | sdk | `docs/PROTOCOL.md` | F3 |
 | Tagging and release PRs | pm | tags, `pm/release-*` | F1 |
 
 The first release under this process is v0.2.0, cut from dev after F1–F3. Flags are not retrofitted onto shipped
 features; F2 starts with an empty registry, except for any feature still unreleased on dev at that point.
 
-## 6. Open questions
+## 6. Decisions and open questions
 
-1. **(Morgan)** Per-project overrides (2.4): approve the narrow form, or host-wide only?
-2. **(Morgan)** First tag v0.2.0, with 0.x breaking changes bumping the minor; v1.0.0 when he declares
-   PROTOCOL/API stable. Agree?
-3. **(Morgan)** Is the repo public, for `cargo install --git`? If not, installs need the user's own git credentials.
-4. **(PM)** Name `WHEEL_FLAGS` (recommended, avoids `features`) vs `WHEEL_FEATURES`.
-5. **(PM)** Removal window N = 2 minor releases after default-on. Agree?
+Decided:
+- Per-project overrides: approved by Morgan in the narrow form (2.4).
+- Env name `WHEEL_FLAGS` (PM).
+- Removal window: 2 minor releases after default-on (PM).
+- The repo is public, so `cargo install --git` needs no credentials (PM, verified via the API).
+
+Open:
+1. **(Morgan)** First tag v0.2.0, with 0.x breaking changes bumping the minor; v1.0.0 when he declares
+   PROTOCOL/API stable. Agree? (PM has relayed this.)
+2. **(Morgan)** The `v*` tag ruleset (1.3) is required before the first tag. Signed tags and branch protection on
+   main are recommended.
