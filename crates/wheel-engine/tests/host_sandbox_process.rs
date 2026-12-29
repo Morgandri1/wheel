@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 use uuid::Uuid;
-use wheel_engine::host::config::{Backend, Config};
+use wheel_engine::host::config::{Backend, Config, DEFAULT_RUN_DIR};
 use wheel_engine::host::sandbox::process::ProcessSandbox;
 use wheel_engine::host::sandbox::{Sandbox, Secrets, Status};
 use wheel_engine::host::store::Store;
@@ -56,9 +56,16 @@ fn cfg(data_dir: &str, run_dir: &str) -> Config {
     }
 }
 
+/// Under `/tmp` and short, because a project's socket path has to fit in `sockaddr_un`.
+fn short_run_dir() -> String {
+    let d = format!("/tmp/wp-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
 fn sandbox() -> (ProcessSandbox, Arc<Store>, String, String) {
     let data = scratch();
-    let run = scratch();
+    let run = short_run_dir();
     let store = Arc::new(Store::open(&format!("{data}/host.db")).unwrap());
     (
         ProcessSandbox::new(cfg(&data, &run), store.clone()),
@@ -113,6 +120,18 @@ async fn engine_is_addressed_by_pathname_socket_never_tcp() {
         !base.contains("://@") && !base.contains('\0'),
         "abstract-namespace socket: filesystem permissions would not apply — {base}"
     );
+}
+
+/// Checked without root, so a path too long for a socket does not wait for the root job to show.
+#[tokio::test]
+async fn socket_paths_fit_in_sockaddr_un() {
+    let (s, store, data, _r) = sandbox();
+    let production = ProcessSandbox::new(cfg(&data, DEFAULT_RUN_DIR), store);
+    for sandbox in [&s, &production] {
+        let socket = sandbox.socket_path(&Uuid::new_v4());
+        let len = socket.as_os_str().len();
+        assert!(len < 100, "{len} bytes: {}", socket.display());
+    }
 }
 
 #[tokio::test]

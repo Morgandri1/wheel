@@ -17,6 +17,10 @@ pub enum Backend {
     External,
 }
 
+/// Where engine sockets go unless `WHEEL_RUN_DIR` says otherwise. Kept short: a socket path has
+/// about a hundred bytes, and a project id takes 36 of them.
+pub const DEFAULT_RUN_DIR: &str = "/run/wheel";
+
 #[derive(Clone)]
 pub struct Config {
     pub bind_addr: String,
@@ -183,7 +187,7 @@ impl Config {
             start_timeout_secs: parse_or("START_TIMEOUT_SECS", 30u64)?,
             uid_range_start: parse_or("UID_RANGE_START", 20_000u32)?,
             uid_stride: parse_or("UID_STRIDE", 64u32)?,
-            run_dir: var_or("WHEEL_RUN_DIR", "/run/wheel"),
+            run_dir: var_or("WHEEL_RUN_DIR", DEFAULT_RUN_DIR),
             rlimit_nproc: parse_or("RLIMIT_NPROC", 4096u64)?,
             // 0 means unlimited, which is the default: a virtual-address-space cap is what kills
             // rustc, and the machine's cgroup is what should bound real memory.
