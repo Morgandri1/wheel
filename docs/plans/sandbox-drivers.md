@@ -77,6 +77,7 @@ including vaults it has no wire to, by these paths:
 | P4 | read a sibling's token file and call `wheel secret get` **as** that sibling (a wire bypass through the engine) | V2: a child reads only its own token file and config dir. **So sibling tokens stay in scope**, because they are a vault path |
 | P5 | read a sibling's credential files: `D/creds/<node>/` is its HOME and `CLAUDE_CONFIG_DIR`/`CODEX_HOME`, holding `.credentials.json`, `auth.json`, `wheel-token`, `.auth-<uuid>` temp files and harness transcripts (which can echo vault values). `CODEX_AUTH_JSON` delivery is **not built**; codex `auth.json` comes from API login today | V2: own `creds/<node>/` RW, own `run/<node>/` RO, nothing else under `creds/` or `run/` |
 | P6 | make a sibling dump core and read the dump | `RLIMIT_CORE=0` for the engine (V1) and every child |
+| P7 | plant code in shared **writable executable** state (`CARGO_HOME` `config.toml`/`bin/`/registry sources, a shared `CARGO_TARGET_DIR`, the pnpm store, workspace git hooks / package scripts / Makefiles), which a vault holder then **runs inside its own domain with its own env** | **OPEN, PM decision (M1 below):** either enforce vault classes (per-class caches and target dirs, read-only toolchain, the engine refuses cross-class workspace overlap), or mark it **accepted** as a documented residual |
 
 **E1, defence in depth for P1:** the host stops passing `WHEEL_VAULT_KEY` and `WHEEL_ENGINE_SECRET` in the engine's environment.
 It hands them over on an inherited pipe fd that the engine reads once and closes. `/proc/<pid>/environ` shows the exec-time environment,
@@ -210,7 +211,9 @@ It reports them on its bearer-gated health/status route. The host's `isolation()
     `/data/projects/<id>`, its `/run/wheel/<id>` and its tmp dir.
   - *Child domain, nested under the engine's, always its own layer even when the rules are identical:*
     - read-only: the image paths;
-    - read/write: its own config dir, its own and shared workspaces, its own tmp dir, and the project `CARGO_HOME`;
+    - read/write: its own config dir, its own tmp dir, workspaces (shared ones only within its vault class if M1 is enforced), and
+      `CARGO_HOME`, the target dir and tool caches: **per vault class** if M1 is enforced, project-wide (P7 accepted) otherwise;
+    - read-only: `RUSTUP_HOME` and the toolchain (either way);
     - read-only: **its own** run dir, `<data_dir>/run/<node>` (`prompt.txt`, token, `mcp.json`; `supervisor/mod.rs:946-964`,
       wheel-kernel `config.rs:240`). Without it no harness can start. Never another node's run dir;
     - a script child: read-only on **its own** script file, even though `scripts/` as a whole is excluded;
