@@ -203,6 +203,12 @@ A vault wire from an agent, script or tool gains a **mode** (an mcp → vault wi
   writer). The next delivery resumes the session (context kept) with the new env. The inspector shows "applies
   after the current turn" until then. Values a running child already received can't be recalled: narrowing stops
   future access, not knowledge already held.
+  - The trigger is any change to a node's effective vault env, not just the edited wire: a mode or selection
+    change, cascaded grantees, a grantor's deletion, a vault key delete, and a `PUT` that changes or rotates a key
+    the node receives. After rotating a leaked token, the agent stops holding the old one once its turn ends.
+  - Parking ends the agent's MCP server processes too; they restart with the new env.
+  - A turn that never ends keeps the old env until the existing turn and budget limits end it. `stop` is the
+    operator's immediate option, and the inspector offers it next to "applies after the current turn".
 
 ## 4b. Scope (what "per node" means)
 
@@ -284,7 +290,8 @@ agent inspector shows each injected env var with its vault and key.
 9. Rollback floor: refused with one inject wire, allowed with none, allowed to a target at or above the floor,
    override path lists the wires and records the actor, an unreadable db fails closed.
 10. Live change: after narrowing a running agent, `secret get` of the dropped key is refused at once; the in-flight
-    turn completes; the next turn's env lacks the key.
+    turn completes; the next turn's env lacks the key, and so does its MCP server's. The same park follows a key
+    rotation by `PUT`, a key delete, and a cascaded grant clamp.
 
 ## 7. Milestones and owners
 
