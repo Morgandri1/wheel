@@ -228,8 +228,11 @@ It reports them on its bearer-gated health/status route. The host's `isolation()
     - read-only: **its own** run dir, `<data_dir>/run/<node>` (`prompt.txt`, token, `mcp.json`; `supervisor/mod.rs:946-964`,
       wheel-kernel `config.rs:240`). Without it no harness can start. Never another node's run dir;
     - a script child: read-only on **its own** script file, even though `scripts/` as a whole is excluded;
-    - devices: `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/tty`, `/dev/pts` and `/dev/fd`;
-    - `/proc` read-only. Tools need `/proc/self`. Another process's `environ`/`mem` stays closed by V1 (engine) and V3 (siblings),
+    - devices: `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/tty` and `/dev/pts`. **Not** a `/dev/fd` rule: Landlock binds a rule to
+      the inode resolved when it is added, and `/dev/fd` → `/proc/self/fd` resolves in the *engine* (the ruleset builder), so the rule
+      would point at the engine's fd dir, not the child's;
+    - `/proc` read-only, **as a hierarchy**. That covers the child's own `/proc/self/fd`, `/proc/self/exe`, `/proc/cpuinfo` and so on; the R4
+      compatibility gate confirms tools work. Tools need `/proc/self`. Another process's `environ`/`mem` stays closed by V1 (engine) and V3 (siblings),
       because those are ptrace-mode checks, not filesystem rules;
     - `/tmp` read/write, for compatibility. Each child's `TMPDIR` points at its own tmp dir, so well-behaved tools stay private. Making
       the shared `/tmp` itself private is the later R4 work (out of vault scope).
