@@ -90,6 +90,10 @@ pub struct AgentState {
     /// Messages persisted but not yet delivered into the child.
     #[serde(default)]
     pub queued_messages: u32,
+    /// Env names of the credentials the engine put into the harness, where the agent, and so
+    /// the AI provider, can read them. Names only, never values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exposed_credentials: Vec<String>,
     /// Where this agent's process lives: `"cloud"`, a local runner id, or
     /// `None` for **unhosted** — a first-class alarming state, not an absence
     /// (§3e). An agent nobody can run is a broken agent and the UI says so.
@@ -483,6 +487,7 @@ mod tests {
                 status: AgentStatus::Parked,
                 session_id: Some("sess-1".into()),
                 queued_messages: 2,
+                exposed_credentials: Vec::new(),
                 hosted_on: Some("cloud".into()),
                 ..Default::default()
             })),

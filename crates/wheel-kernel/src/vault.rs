@@ -628,20 +628,57 @@ pub fn fallback_vault(conn: &Connection, agent: Uuid) -> Result<Option<(Uuid, St
     Ok(board::get(conn, vault)?.map(|n| (n.id, n.name.to_string())))
 }
 
-/// The environment one spawn gets from its wired vaults, with the credential
-/// half chosen by which account this spawn runs as.
+/// Keys a harness or its git needs in its environment to run at all. They reach
+/// the child over any wire until the engine can use them on its behalf.
+fn is_child_credential(key: &str) -> bool {
+    wheel_board::is_credential_key(key)
+        || matches!(key, "CODEX_AUTH_JSON" | "GITHUB_TOKEN" | "GH_TOKEN")
+}
+
+/// The environment a CHILD process gets from its wired vaults at spawn: every
+/// key of a vault whose wire is exposed, and from any other wired vault only the
+/// credentials the harness cannot run without.
 ///
-/// Only CREDENTIAL keys are switched; every other key is exported as
-/// [`env_for_agent`] would. A normal spawn withholds the fallback vault's
-/// credentials, or the harness would pick between two accounts by its own
-/// precedence. A fallback spawn exports ONLY the fallback vault's credentials.
-/// The ambiguity rule runs first and is unchanged.
+/// The credential half is chosen by which account this spawn runs as. A normal
+/// spawn withholds the fallback vault's credentials, or the harness would pick
+/// between two accounts by its own precedence. A fallback spawn exports ONLY the
+/// fallback vault's credentials. The ambiguity rule runs first.
 pub fn env_for_spawn(
     conn: &Connection,
     vk: &VaultKey,
     agent: Uuid,
     fallback: Option<Uuid>,
     use_fallback: bool,
+) -> Result<Vec<(String, String)>> {
+    let exposed: Vec<Uuid> = board::wires_from(conn, agent)?
+        .into_iter()
+        .filter(|w| w.expose && w.wire_type == WireType::Read)
+        .map(|w| w.to)
+        .collect();
+    spawn_values(conn, vk, agent, fallback, use_fallback, |vault, key| {
+        exposed.contains(&vault) || is_child_credential(key)
+    })
+}
+
+/// Every value wired to the agent, exposed or not, for the ENGINE to use on its
+/// behalf. Never give the result to a child: that is [`env_for_spawn`].
+pub fn values_for_engine_use(
+    conn: &Connection,
+    vk: &VaultKey,
+    agent: Uuid,
+    fallback: Option<Uuid>,
+    use_fallback: bool,
+) -> Result<Vec<(String, String)>> {
+    spawn_values(conn, vk, agent, fallback, use_fallback, |_, _| true)
+}
+
+fn spawn_values(
+    conn: &Connection,
+    vk: &VaultKey,
+    agent: Uuid,
+    fallback: Option<Uuid>,
+    use_fallback: bool,
+    include: impl Fn(Uuid, &str) -> bool,
 ) -> Result<Vec<(String, String)>> {
     if let Some(a) = find_ambiguity(conn, agent, None)? {
         bail!(a);
@@ -651,6 +688,9 @@ pub fn env_for_spawn(
         let is_fallback = Some(id) == fallback;
         for key in list_keys(conn, id)? {
             if wheel_board::is_credential_key(&key) && is_fallback != use_fallback {
+                continue;
+            }
+            if !include(id, &key) {
                 continue;
             }
             if let Some(v) = get(conn, vk, id, &key)? {
@@ -1434,5 +1474,54 @@ mod tests {
         assert!(out.contains("«redacted»"));
         // A two-character "secret" would turn ordinary prose into confetti.
         assert_eq!(redact("a cab in ab", &secrets), "a cab in ab");
+    }
+
+    #[test]
+    fn a_child_gets_a_brokered_vaults_credentials_and_nothing_else_of_it() {
+        let c = crate::db::open_memory().unwrap();
+        let shared = vault("brokered", &[]);
+        let open = vault("shown", &[]);
+        let a = node("worker", NodeConfig::Agent(AgentConfig::default()));
+        for n in [&shared, &open, &a] {
+            board::create(&c, n).unwrap();
+        }
+        for v in [&shared, &open] {
+            board::add_wire(&c, a.id, v.id, WireType::Read, None).unwrap();
+        }
+        let credentials = [
+            "ANTHROPIC_API_KEY",
+            "CODEX_API_KEY",
+            "CODEX_AUTH_JSON",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+        ];
+        for k in credentials.iter().chain(&["DATABASE_URL"]) {
+            put(&c, &key(), shared.id, k, "v").unwrap();
+        }
+        put(&c, &key(), open.id, "STRIPE_KEY", "v").unwrap();
+
+        let names = |env: Vec<(String, String)>| {
+            let mut names: Vec<String> = env.into_iter().map(|(k, _)| k).collect();
+            names.sort();
+            names
+        };
+        let sorted = |extra: &[&str]| {
+            let mut all: Vec<String> = credentials
+                .iter()
+                .chain(extra)
+                .map(|k| k.to_string())
+                .collect();
+            all.sort();
+            all
+        };
+        let child = || names(env_for_spawn(&c, &key(), a.id, None, false).unwrap());
+
+        assert_eq!(child(), sorted(&[]), "nothing is exposed yet");
+        board::set_wire_expose(&c, a.id, open.id, WireType::Read, true).unwrap();
+        assert_eq!(child(), sorted(&["STRIPE_KEY"]));
+        assert_eq!(
+            names(values_for_engine_use(&c, &key(), a.id, None, false).unwrap()),
+            sorted(&["DATABASE_URL", "STRIPE_KEY"])
+        );
     }
 }

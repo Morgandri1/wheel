@@ -18,6 +18,13 @@
         }
       ]
     },
+    "exposed_credentials": {
+      "description": "Env names of the credentials the engine put into the harness, where the agent, and so the AI provider, can read them. Names only, never values.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
     "fallback_until": {
       "description": "Spawns use the agent's `fallback_vault` credential until this moment, because the primary credential's window is closed until then.",
       "anyOf": [

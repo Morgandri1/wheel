@@ -383,49 +383,82 @@ pub fn wires_from(conn: &Connection, from: Uuid) -> Result<Vec<Wire>> {
     Ok(out)
 }
 
-/// A vault wire the upgrade exposed, and whether that has been audited.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UpgradeExposure {
-    pub from: Uuid,
-    pub to: Uuid,
-    pub audited: bool,
+/// Why an [`ExposeEvent`] happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExposeReason {
+    /// Someone set or cleared it.
+    Changed,
+    /// The upgrade that introduced `expose` turned it on.
+    Migrated,
 }
 
-/// The wires the upgrade exposed that are still exposed. A wire since removed
-/// or unexposed is left out: there is nothing left to warn about.
-pub fn exposed_by_upgrade(conn: &Connection) -> Result<Vec<UpgradeExposure>> {
+/// One change of a wire's `expose`, kept for the audit.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ExposeEvent {
+    /// Only ever grows, so a reader keeps the last one it saw as its cursor.
+    pub id: i64,
+    pub from: Uuid,
+    pub to: Uuid,
+    pub expose: bool,
+    pub reason: ExposeReason,
+    pub at: Timestamp,
+}
+
+/// The events after `id` (0 for all), oldest first.
+pub fn expose_events_since(conn: &Connection, id: i64) -> Result<Vec<ExposeEvent>> {
     let mut stmt = conn.prepare(
-        "SELECT u.from_id, u.to_id, u.audited FROM exposed_by_upgrade u
-         JOIN wires w ON w.from_id = u.from_id AND w.to_id = u.to_id
-         WHERE w.type = 'read' AND w.expose = 1
-         ORDER BY u.from_id, u.to_id",
+        "SELECT id, from_id, to_id, expose, reason, at FROM expose_events
+         WHERE id > ?1 ORDER BY id",
     )?;
-    let rows = stmt.query_map([], |r| {
+    let rows = stmt.query_map(params![id], |r| {
         Ok((
-            r.get::<_, String>(0)?,
+            r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
-            r.get::<_, bool>(2)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, bool>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (from, to, audited) = row?;
-        out.push(UpgradeExposure {
+        let (id, from, to, expose, reason, at) = row?;
+        out.push(ExposeEvent {
+            id,
             from: from.parse()?,
             to: to.parse()?,
-            audited,
+            expose,
+            reason: match reason.as_str() {
+                "migrated" => ExposeReason::Migrated,
+                _ => ExposeReason::Changed,
+            },
+            at: Timestamp::parse_rfc3339(&at)?,
         });
     }
     Ok(out)
 }
 
-/// Record that the audit event for one of them has been written.
-pub fn mark_exposure_audited(conn: &Connection, from: Uuid, to: Uuid) -> Result<()> {
-    conn.execute(
-        "UPDATE exposed_by_upgrade SET audited = 1 WHERE from_id = ?1 AND to_id = ?2",
-        params![from.to_string(), to.to_string()],
+/// The `(from, to)` of wires the upgrade exposed that are still as it left
+/// them, for the board's notice. One since removed, unexposed or set again by
+/// someone is left out.
+pub fn exposed_by_upgrade(conn: &Connection) -> Result<Vec<(Uuid, Uuid)>> {
+    let mut stmt = conn.prepare(
+        "SELECT m.from_id, m.to_id FROM expose_events m
+         JOIN wires w ON w.from_id = m.from_id AND w.to_id = m.to_id
+         WHERE m.reason = 'migrated' AND w.type = 'read' AND w.expose = 1
+           AND NOT EXISTS (SELECT 1 FROM expose_events c
+                           WHERE c.from_id = m.from_id AND c.to_id = m.to_id
+                             AND c.reason = 'changed')
+         ORDER BY m.from_id, m.to_id",
     )?;
-    Ok(())
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (from, to) = row?;
+        out.push((from.parse()?, to.parse()?));
+    }
+    Ok(out)
 }
 
 /// Wires pointing AT a node — needed for the preamble's "both directions" view
@@ -687,11 +720,32 @@ pub fn set_wire_expose(
     if current == expose {
         return Ok(false);
     }
-    conn.execute(
-        "UPDATE wires SET expose=?4 WHERE from_id=?1 AND to_id=?2 AND type=?3",
-        params![from.to_string(), to.to_string(), ty.as_str(), expose],
-    )
-    .map_err(missing)?;
+    // A savepoint, not a transaction: the caller may already be in one.
+    let written = |conn: &Connection| -> rusqlite::Result<()> {
+        conn.execute(
+            "UPDATE wires SET expose=?4 WHERE from_id=?1 AND to_id=?2 AND type=?3",
+            params![from.to_string(), to.to_string(), ty.as_str(), expose],
+        )?;
+        conn.execute(
+            "INSERT INTO expose_events (from_id,to_id,expose,reason,at)
+             VALUES (?1,?2,?3,'changed',?4)",
+            params![
+                from.to_string(),
+                to.to_string(),
+                expose,
+                Timestamp::now().to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    };
+    conn.execute_batch("SAVEPOINT set_expose")
+        .map_err(missing)?;
+    let result = written(conn);
+    if result.is_err() {
+        let _ = conn.execute_batch("ROLLBACK TO set_expose");
+    }
+    conn.execute_batch("RELEASE set_expose").map_err(missing)?;
+    result.map_err(missing)?;
     Ok(true)
 }
 
@@ -796,7 +850,7 @@ pub fn agent_state(conn: &Connection, node_id: Uuid) -> Result<AgentState> {
     let s = conn
         .prepare(
             "SELECT status, session_id, last_activity, last_error, hosted_on, turns, usd,
-                    resets_at, resume_at, quota, fallback_until
+                    resets_at, resume_at, quota, fallback_until, exposed_credentials
              FROM agent_state WHERE node_id = ?1",
         )?
         .query_row(params![node_id.to_string()], |r| {
@@ -817,6 +871,10 @@ pub fn agent_state(conn: &Connection, node_id: Uuid) -> Result<AgentState> {
                 last_error: r.get(3)?,
                 hosted_on: r.get(4)?,
                 queued_messages: queued as u32,
+                exposed_credentials: r
+                    .get::<_, Option<String>>(11)?
+                    .and_then(|names| serde_json::from_str(&names).ok())
+                    .unwrap_or_default(),
                 budget_status: wheel_board::BudgetStatus::compute(spend, budget),
                 spend: Some(spend),
                 resets_at: at(7)?,
@@ -872,6 +930,18 @@ pub fn set_fallback_until(conn: &Connection, node: Uuid, until: Option<Timestamp
         "UPDATE agent_state SET fallback_until = ?2 WHERE node_id = ?1",
         params![node.to_string(), until.map(|t| t.to_rfc3339())],
     );
+}
+
+/// Record which credentials this agent's harness was given, by env name. An
+/// empty list clears it.
+pub fn set_exposed_credentials(conn: &Connection, node: Uuid, names: &[String]) -> Result<()> {
+    conn.execute(
+        "INSERT INTO agent_state (node_id, status, exposed_credentials)
+         VALUES (?1, 'stopped', ?2)
+         ON CONFLICT(node_id) DO UPDATE SET exposed_credentials = ?2",
+        params![node.to_string(), serde_json::to_string(names)?],
+    )?;
+    Ok(())
 }
 
 /// Every agent parked on a closed usage window, with when it is due back.
@@ -1841,12 +1911,15 @@ mod expose_tests {
         {
             // Put the database back to how the release before this one left it.
             let conn = crate::db::open(&path).unwrap();
-            conn.execute_batch("ALTER TABLE wires DROP COLUMN expose")
-                .unwrap();
-            agent = node(&conn, "a", "agent");
+            conn.execute_batch(
+                "DROP TRIGGER wires_inserted_unexposed;
+                 ALTER TABLE wires DROP COLUMN expose",
+            )
+            .unwrap();
+            agent = agent_node(&conn, "a");
             script = node(&conn, "s", "script");
             tool = node(&conn, "t", "tool");
-            vault = node(&conn, "v", "vault");
+            vault = vault_node(&conn, "v");
             ctx = node(&conn, "c", "ctx");
             late = node(&conn, "late", "agent");
             old_wire(&conn, agent, vault, "read");
@@ -1861,40 +1934,45 @@ mod expose_tests {
         assert!(!exposed(&conn, tool, vault), "a tool is never given values");
         assert!(!exposed(&conn, agent, ctx));
 
-        let mut listed: Vec<Uuid> = exposed_by_upgrade(&conn)
-            .unwrap()
-            .iter()
-            .inspect(|e| assert!(e.to == vault && !e.audited))
-            .map(|e| e.from)
-            .collect();
-        listed.sort_unstable();
-        let mut expected = vec![agent, script];
+        let mut expected = vec![(agent, vault), (script, vault)];
         expected.sort_unstable();
-        assert_eq!(listed, expected);
+        assert_eq!(exposed_by_upgrade(&conn).unwrap(), expected);
+        let events = expose_events_since(&conn, 0).unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events
+            .iter()
+            .all(|e| e.expose && e.to == vault && e.reason == ExposeReason::Migrated));
 
         // A wire made after the upgrade exposes nothing, and a later boot
-        // does not change that or list it.
+        // neither changes that nor records anything again.
         old_wire(&conn, late, vault, "read");
-        mark_exposure_audited(&conn, agent, vault).unwrap();
         drop(conn);
         let conn = crate::db::open(&path).unwrap();
         assert!(!exposed(&conn, late, vault));
-        let listed = exposed_by_upgrade(&conn).unwrap();
-        assert_eq!(listed.len(), 2);
-        assert!(listed.iter().all(|e| e.audited == (e.from == agent)));
+        assert_eq!(expose_events_since(&conn, 0).unwrap(), events);
 
-        // What is no longer exposed is no longer listed.
+        // What someone has since touched, or removed, is not listed. Its
+        // history stays, even when the node is gone.
+        set_wire_expose(&conn, agent, vault, WireType::Read, false).unwrap();
+        set_wire_expose(&conn, agent, vault, WireType::Read, true).unwrap();
         conn.execute(
-            "UPDATE wires SET expose = 0 WHERE from_id = ?1",
-            params![agent.to_string()],
-        )
-        .unwrap();
-        conn.execute(
-            "DELETE FROM wires WHERE from_id = ?1",
+            "DELETE FROM nodes WHERE id = ?1",
             params![script.to_string()],
         )
         .unwrap();
         assert!(exposed_by_upgrade(&conn).unwrap().is_empty());
+        let after = expose_events_since(&conn, events[1].id).unwrap();
+        assert_eq!(
+            after
+                .iter()
+                .map(|e| (e.from, e.expose, e.reason))
+                .collect::<Vec<_>>(),
+            [
+                (agent, false, ExposeReason::Changed),
+                (agent, true, ExposeReason::Changed)
+            ]
+        );
+        assert_eq!(expose_events_since(&conn, 0).unwrap().len(), 4);
 
         drop(conn);
         std::fs::remove_dir_all(&dir).ok();
@@ -2027,5 +2105,48 @@ mod expose_tests {
         remove_wire(&conn, grantor, vault, WireType::Read).unwrap();
         add_wire(&conn, grantor, vault, WireType::Read, Some(grantee)).unwrap();
         assert!(!exposes(&conn, grantor));
+    }
+
+    #[test]
+    fn no_insert_can_make_an_exposed_wire() {
+        let conn = crate::db::open_memory().unwrap();
+        let agent = agent_node(&conn, "a");
+        let vault = vault_node(&conn, "v");
+        for verb in ["INSERT", "INSERT OR IGNORE", "INSERT OR REPLACE"] {
+            let made = conn.execute(
+                &format!(
+                    "{verb} INTO wires (from_id,to_id,type,created_at,expose)
+                     VALUES (?1,?2,'read','',1)"
+                ),
+                params![agent.to_string(), vault.to_string()],
+            );
+            assert!(made.is_err(), "{verb}");
+        }
+        assert!(wires_from(&conn, agent).unwrap().is_empty());
+    }
+
+    /// An audit that cannot be written must not leave the change behind.
+    #[test]
+    fn a_change_and_its_event_are_written_together_or_not_at_all() {
+        let conn = crate::db::open_memory().unwrap();
+        let agent = agent_node(&conn, "a");
+        let vault = vault_node(&conn, "v");
+        add_wire(&conn, agent, vault, WireType::Read, None).unwrap();
+        conn.execute_batch("DROP TABLE expose_events").unwrap();
+
+        assert!(set_wire_expose(&conn, agent, vault, WireType::Read, true).is_err());
+        assert!(!exposes(&conn, agent));
+    }
+
+    #[test]
+    fn exposed_credential_names_are_kept_and_cleared() {
+        let conn = crate::db::open_memory().unwrap();
+        let agent = agent_node(&conn, "a");
+        let names = || agent_state(&conn, agent).unwrap().exposed_credentials;
+        assert!(names().is_empty());
+        set_exposed_credentials(&conn, agent, &["GH_TOKEN".into()]).unwrap();
+        assert_eq!(names(), ["GH_TOKEN"]);
+        set_exposed_credentials(&conn, agent, &[]).unwrap();
+        assert!(names().is_empty());
     }
 }

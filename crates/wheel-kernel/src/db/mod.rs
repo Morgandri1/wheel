@@ -108,14 +108,22 @@ fn migrate(conn: &Connection) -> Result<()> {
     // 0 = not requested, 1 = requested, 2 = sent. See messages::claim_notification.
     add_column(conn, "messages", "notify INTEGER NOT NULL DEFAULT 0")?;
     add_column(conn, "messages", "result TEXT")?;
+    add_column(conn, "agent_state", "exposed_credentials TEXT")?;
     add_wire_expose(conn)?;
+    // No insert may expose, whatever code makes it: a wire is exposed only by
+    // updating one that exists. After the column it names, so not in schema.sql.
+    conn.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS wires_inserted_unexposed BEFORE INSERT ON wires
+         WHEN NEW.expose <> 0
+         BEGIN SELECT RAISE(ABORT, 'a new wire cannot be exposed'); END",
+    )?;
     snap_positions_to_cells(conn)?;
     Ok(())
 }
 
 /// Add `wires.expose`, and once, on the boot that adds it, expose every wire
 /// that was handing a vault's values to a node, so no board breaks on upgrade.
-/// Those wires are recorded for the audit and the board's notice.
+/// Each is recorded as an expose event, for the audit and the board's notice.
 ///
 /// One transaction: a crash between the column and the rows would otherwise
 /// leave existing wires unexposed for good, since the column's presence is what
@@ -132,17 +140,18 @@ fn add_wire_expose(conn: &Connection) -> Result<()> {
     }
     add_column(&tx, "wires", "expose INTEGER NOT NULL DEFAULT 0")?;
     let exposed = tx.execute(
-        "INSERT INTO exposed_by_upgrade (from_id, to_id)
-         SELECT w.from_id, w.to_id FROM wires w
+        "INSERT INTO expose_events (from_id, to_id, expose, reason, at)
+         SELECT w.from_id, w.to_id, 1, 'migrated', ?1 FROM wires w
          JOIN nodes f ON f.id = w.from_id
          JOIN nodes t ON t.id = w.to_id
-         WHERE w.type = 'read' AND f.type IN ('agent', 'script') AND t.type = 'vault'",
-        [],
+         WHERE w.type = 'read' AND f.type IN ('agent', 'script') AND t.type = 'vault'
+         ORDER BY w.from_id, w.to_id",
+        [wheel_board::Timestamp::now().to_rfc3339()],
     )?;
     tx.execute(
         "UPDATE wires SET expose = 1
-         WHERE type = 'read'
-           AND (from_id, to_id) IN (SELECT from_id, to_id FROM exposed_by_upgrade)",
+         WHERE type = 'read' AND (from_id, to_id) IN
+             (SELECT from_id, to_id FROM expose_events WHERE reason = 'migrated')",
         [],
     )?;
     tx.commit()?;
