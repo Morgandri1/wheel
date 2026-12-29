@@ -277,6 +277,48 @@ built-in API locally. Neither goes through an engine.
 - The engine control plane, `/v1/cli/*`, the `wheel` CLI and MCP have **no** flag write route. The API's project
   proxy (`/v1/projects/:id/engine/*`) does not forward to any flag route either.
 
+### 2.4a Push ordering between the API and the host (binding contract for F3 and F4)
+A push replaces a whole layer, so a push that lands late must never overwrite a newer one. Otherwise a kill switch
+turned off can be undone by an older "on" push, while the API reports success (QA S2 on F4 8d14915).
+
+- **One generation counter, strictly increasing, never reset.** The API keeps a single persisted counter
+  (a Postgres sequence on Railway, a row in wheeld's store locally). It shares one counter across every layer.
+  - Every flag write bumps it in the same transaction as the setting, the audit row and the pending-push mark.
+    That includes host-wide writes, per-project writes, and clears (`null`). A clear is just another generation.
+  - A layer's generation is the counter value of the last write to that layer.
+- **A push carries a consistent snapshot.** The layer's full contents and its generation are read in ONE
+  transaction and sent together:
+  - `PUT /host/v1/flags {"generation": n, "settings": {…}}`;
+  - `PUT /host/v1/projects/:id {…, "flags": {…}, "flags_generation": n}`. The generation covers only the `flags`
+    field; the record's other fields are unaffected.
+- **The host is the arbiter.** It stores the last applied generation per layer in host.db, in the same transaction
+  as the layer itself. For an incoming generation `n` against the stored `g`:
+  - `n > g`: apply it, and answer 200 `{"generation": n}`;
+  - `n == g` with identical contents: an idempotent retry. Answer 200 `{"generation": g}` and change nothing;
+  - `n == g` with different contents: 409 `generation_conflict`, logged as an error, since it should be impossible;
+  - `n < g`: 409 `stale_generation {"current": g}`, and change nothing.
+
+  A push without a generation is 400. There is no unversioned path.
+- **The API marks a push done only on an echo.** A layer counts as pushed only when the host's 200 echoes a
+  generation ≥ the one sent.
+  - A 409 `stale_generation` means superseded, not failed. The API clears its pending mark for that generation and
+    re-pushes only if its own latest generation for the layer is newer than `current`.
+  - `pushed: true` in any API response means "the host acknowledged this generation or a newer one". Nothing weaker.
+- **The counter never goes backwards, even after a restore.** At boot, and before every push, the API reads the
+  host's stored generations from `GET /host/v1/flags` (which returns `generation`, plus the per-project generations
+  it holds) and advances its counter past their maximum.
+  - Otherwise an API database restored from an old backup would have every push rejected as stale, forever.
+  - After advancing, the API re-pushes every layer from its own store. The store is the source of truth for
+    settings; the host's generation is only an ordering token.
+- **Tests (F3 and F4 each carry their side):**
+  1. Two concurrent pushes of the same layer landing out of order: the older gets 409 and the host keeps the newer.
+     The final state is the newer snapshot, and the API reports pushed only for the newer.
+  2. Clear-then-set and set-then-clear (the ABA case): the later generation wins, whatever order they arrive in.
+  3. Retry of the same push (response lost): 200 with the same generation, and nothing changes.
+  4. API counter behind the host (simulated restore): the API advances past the host's maximum and re-pushes, and
+     the next write is accepted.
+  5. The host persists generations across a restart. After a reboot it still rejects an older push.
+
 ### 2.5 Exposure to clients
 - `GET /v1/engine` (authenticated) gains `flags: [FlagState]`, the engine's resolved set. `/v1/board` includes the
   same list under `project.flags` so the board UI can gate without a second request.
@@ -378,8 +420,8 @@ Morgan's addendum governs: flags only "if necessary". This is a lightweight conv
 |---|---|---|---|
 | F1 workspace version + `version.workspace`, CHANGELOG.md seed, version-consistency check | sdk (Cargo.toml), QA (check) | `Cargo.toml`, `crates/*/Cargo.toml`, `CHANGELOG.md`, `qa/contract/` | — |
 | F2 registry, `FlagSet`, parser, test helpers, schema export | sdk-core | `crates/wheel-core/src/flags.rs`, `docs/schema/flags.json` | F1 |
-| F3 resolution in wheeld and host (UI layers + env lock, narrow form re-checked at resolve time), `PUT /host/v1/flags` + host.db persistence (validates names and shape exactly as the resolver does, bearer or not), spawn contract `WHEEL_FLAGS_RESOLVED`, docker value check, `/v1/engine` + board exposure (running vs saved), `features` filtering, apply-now restart via drain, child-env test, runbook; the engine's decode path treats `Live` flags as always off (debug_assert if one is queried), so engine code cannot come to depend on one; the project panel shows "disabled by operator" when a host-wide explicit off caps an opt-in | sdk-runtime | `crates/wheeld`, `crates/wheel-engine` (incl. host), supervisor, `docs/operations/flags.md` | F2 |
-| F4 API: stored host-wide + per-project settings, `/v1/admin/flags` (operator: 404 check, `WHEEL_OPERATOR_USER_ID` compared to the authenticated user id as an exact string, never parsed leniently because jwks ids are not uuids, and an empty value counts as unset), `PUT /v1/projects/:id/flags/:name` (admin tier, 404 below), audit table, `Live` flag cache, `/v1/flags`, healthz version, push to host | api | `crates/wheel-api`, `docs/API.md` | F2, F3's host route |
+| F3 resolution in wheeld and host (UI layers + env lock, narrow form re-checked at resolve time), `PUT /host/v1/flags` + host.db persistence with §2.4a per-layer generations (validates names and shape exactly as the resolver does, bearer or not), spawn contract `WHEEL_FLAGS_RESOLVED`, docker value check, `/v1/engine` + board exposure (running vs saved), `features` filtering, apply-now restart via drain, child-env test, runbook; the engine's decode path treats `Live` flags as always off (debug_assert if one is queried), so engine code cannot come to depend on one; the project panel shows "disabled by operator" when a host-wide explicit off caps an opt-in | sdk-runtime | `crates/wheeld`, `crates/wheel-engine` (incl. host), supervisor, `docs/operations/flags.md` | F2 |
+| F4 API: stored host-wide + per-project settings, the §2.4a generation counter and echo rule, `/v1/admin/flags` (operator: 404 check, `WHEEL_OPERATOR_USER_ID` compared to the authenticated user id as an exact string, never parsed leniently because jwks ids are not uuids, and an empty value counts as unset), `PUT /v1/projects/:id/flags/:name` (admin tier, 404 below), audit table, `Live` flag cache, `/v1/flags`, healthz version, push to host | api | `crates/wheel-api`, `docs/API.md` | F2, F3's host route |
 | F5 UI: flags page (operator) and project flags panel (owner) with stage, apply mode, env lock, saved vs running, history; gating from server flags; `withFlags` util | web | `web/` | F3, F4 |
 | F6 PR template line, CHANGELOG lint, flag matrix CI job; lint that wheel-core's `testing` feature is enabled only from `[dev-dependencies]` | qa | `.github/`, `qa/` | F2 |
 | F7 `WHEEL_UPDATE_TRACK=tags` (reachable-from-main, tag→SHA pinning, optional signature check), rollback with the last-start `WHEEL_FLAGS` value + binary SHA only (no other env stored) | sdk-runtime | `crates/wheeld/src/update/` | F1 |
