@@ -383,7 +383,7 @@ pub struct Resolution<F = Flag> {
 /// Stored settings are re-checked against this registry, whatever was true when
 /// they were saved. Unknown names are ignored. A project setting counts only on
 /// a [`Scope::Project`] flag, and only to opt in to a beta flag or out of an on
-/// one.
+/// one. A flag the host setting explicitly turns off cannot be opted in to.
 pub fn resolve<F: FlagKey>(
     registry: &[FlagDef<F>],
     host_ui: &BTreeMap<String, bool>,
@@ -411,14 +411,19 @@ pub fn resolve<F: FlagKey>(
         };
         let allowed = def.scope == Scope::Project
             && matches!((def.stage, on), (Stage::Beta, true) | (Stage::On, false));
-        if allowed {
-            flags.set(def.flag, on);
-        } else {
+        if !allowed {
             warnings.push(format!(
                 "ignored the stored project setting {on} for flag {name:?}: \
                  a project may only opt in to a beta flag or out of an on flag, \
                  and only for a project-scoped one"
             ));
+        } else if on && host_ui.get(name) == Some(&false) {
+            warnings.push(format!(
+                "ignored the stored project opt-in to flag {name:?}: \
+                 the host setting turns it off"
+            ));
+        } else {
+            flags.set(def.flag, on);
         }
     }
 
@@ -536,8 +541,10 @@ mod tests {
             if registry[..i].iter().any(|o| o.flag.name() == name) || retired.contains(&name) {
                 errors.push(format!("{name}: name already used"));
             }
-            if d.introduced_in > current {
-                errors.push(format!("{name}: introduced_in is after {current}"));
+            // A flagged change ships before the release that introduces it.
+            let next = Version::new(current.major, current.minor + 1, 0);
+            if d.introduced_in > next {
+                errors.push(format!("{name}: introduced_in is after {next}"));
             }
             if (d.stage == Stage::On) != d.default_on_in.is_some() {
                 errors.push(format!("{name}: default_on_in is set exactly when on"));
@@ -592,10 +599,6 @@ mod tests {
 
     #[test]
     fn every_registry_rule_bites() {
-        assert_bites(
-            &broken(|d| d.introduced_in = Version::new(0, 1, 1), V),
-            "introduced_in",
-        );
         assert_bites(&broken(|d| d.default_on_in = None, V), "default_on_in");
         assert_bites(
             &broken(
@@ -640,6 +643,21 @@ mod tests {
             errors.iter().any(|e| e.contains("already used")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn a_flag_may_be_introduced_no_later_than_the_next_minor() {
+        for ok in [Version::new(0, 1, 9), Version::new(0, 2, 0)] {
+            let errors = broken(|d| d.introduced_in = ok, V);
+            assert_eq!(errors, Vec::<String>::new(), "{ok}");
+        }
+        for late in [
+            Version::new(0, 2, 1),
+            Version::new(0, 3, 0),
+            Version::new(9, 0, 0),
+        ] {
+            assert_bites(&broken(|d| d.introduced_in = late, V), "introduced_in");
+        }
     }
 
     #[test]
@@ -811,7 +829,9 @@ mod tests {
         assert!(host.flags.enabled(Fixture::HostOnly));
 
         // The project setting overrides the host setting.
-        let project = get(&[("trial_flag", false)], &[("trial_flag", true)], "");
+        let project = get(&[("trial_flag", true)], &[("trial_flag", true)], "");
+        assert!(project.flags.enabled(Fixture::Trial));
+        let project = get(&[], &[("trial_flag", true)], "");
         assert!(project.flags.enabled(Fixture::Trial));
         let project = get(&[("shipped_flag", true)], &[("shipped_flag", false)], "");
         assert!(!project.flags.enabled(Fixture::Shipped));
@@ -848,8 +868,33 @@ mod tests {
             let with = resolve(FIXTURES, &host, &map(&[(name, on)]), &EnvFlags::default());
             assert_eq!(with.flags, without.flags, "{why}");
             assert_eq!(with.warnings.len(), without.warnings.len() + 1, "{why}");
-            assert!(with.warnings.last().unwrap().contains(name), "{why}");
+            let warning = with.warnings.last().unwrap();
+            assert!(warning.contains(name), "{why}: {warning}");
+            // Refused for what it is, not because the host setting happens to
+            // turn the flag off.
+            assert!(!warning.contains("host setting turns it off"), "{why}");
         }
+    }
+
+    #[test]
+    fn a_host_off_setting_caps_the_project_layer() {
+        let off = map(&[("trial_flag", false)]);
+        let opt_in = map(&[("trial_flag", true)]);
+        let got = resolve(FIXTURES, &off, &opt_in, &EnvFlags::default());
+        assert!(!got.flags.enabled(Fixture::Trial));
+        assert_eq!(got.warnings.len(), 1, "{:?}", got.warnings);
+        assert!(got.warnings[0].contains("trial_flag"));
+        assert!(got.warnings[0].contains("host setting turns it off"));
+
+        // The env layer is above the host setting and is not capped by it.
+        let got = resolve(FIXTURES, &off, &opt_in, &env("+trial_flag"));
+        assert!(got.flags.enabled(Fixture::Trial));
+
+        // Opting out of an on flag only restricts, so the cap leaves it alone.
+        let off = map(&[("shipped_flag", false)]);
+        let got = resolve(FIXTURES, &off, &off, &EnvFlags::default());
+        assert!(!got.flags.enabled(Fixture::Shipped));
+        assert!(got.warnings.is_empty(), "{:?}", got.warnings);
     }
 
     #[test]
