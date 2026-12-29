@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "WireSpec",
-  "description": "A wire including its source, used by API/engine payloads (`POST /v1/wires {from,to,type}`).",
+  "description": "A wire including its source, used by API/engine payloads (`POST /v1/wires {from,to,type,expose?}`).",
   "type": "object",
   "required": [
     "from",
@@ -9,6 +9,13 @@
     "type"
   ],
   "properties": {
+    "expose": {
+      "description": "Whether the node is given the vault's values (see [`Wire::expose`]). Absent leaves an existing wire as it is, and a new wire unexposed. Ignored when removing a wire.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "from": {
       "type": "string",
       "format": "uuid"

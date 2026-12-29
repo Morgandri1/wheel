@@ -13,8 +13,8 @@ use super::tables;
 use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 use wheel_board::{
-    check_wire, AgentState, EndpointAuth, Node, NodeConfig, NodeName, NodeType, Position,
-    Timestamp, Wire, WireType,
+    check_expose, check_wire, AgentState, EndpointAuth, Node, NodeConfig, NodeName, NodeType,
+    Position, Timestamp, Wire, WireType,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -576,6 +576,10 @@ fn endpoint_agent_ctx_warning(
 /// 043 and its addendum: an unauthenticated endpoint reaching, directly or
 /// via one more ctx-write hop, a capable agent); it is not an error and must
 /// not be treated as one.
+///
+/// This is the only way a wire is made, granted ones included, and it takes no
+/// `expose`: a new wire never exposes, and an existing one is left as it is.
+/// Only [`set_wire_expose`] changes that.
 pub fn add_wire(
     conn: &Connection,
     from: Uuid,
@@ -643,6 +647,52 @@ pub fn add_wire(
     )
     .map_err(|e| BoardError::NotFound(e.to_string()))?;
     Ok(warning)
+}
+
+/// Set whether an existing wire exposes its vault's values, returning whether
+/// that changed anything, so the caller audits only real changes.
+///
+/// For the operator's control plane only: nothing an agent can reach, a grant
+/// included, may call it. To create and set in one step, wrap [`add_wire`] and
+/// this in a transaction, or a refusal here leaves the new wire behind.
+pub fn set_wire_expose(
+    conn: &Connection,
+    from: Uuid,
+    to: Uuid,
+    ty: WireType,
+    expose: bool,
+) -> Result<bool, BoardError> {
+    let node_type = |id: Uuid| {
+        get(conn, id)
+            .ok()
+            .flatten()
+            .map(|n| n.node_type())
+            .ok_or_else(|| BoardError::NotFound(id.to_string()))
+    };
+    check_expose(node_type(from)?, node_type(to)?, ty, expose)?;
+
+    let key = params![from.to_string(), to.to_string(), ty.as_str()];
+    let missing = |e: rusqlite::Error| BoardError::NotFound(e.to_string());
+    let current: Option<bool> = conn
+        .query_row(
+            "SELECT expose FROM wires WHERE from_id=?1 AND to_id=?2 AND type=?3",
+            key,
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(missing)?;
+    let Some(current) = current else {
+        return Err(BoardError::NotFound(format!("{ty} wire {from} -> {to}")));
+    };
+    if current == expose {
+        return Ok(false);
+    }
+    conn.execute(
+        "UPDATE wires SET expose=?4 WHERE from_id=?1 AND to_id=?2 AND type=?3",
+        params![from.to_string(), to.to_string(), ty.as_str(), expose],
+    )
+    .map_err(missing)?;
+    Ok(true)
 }
 
 /// Update a node's name, position and config in place. The node's TYPE is not
@@ -1878,5 +1928,104 @@ mod expose_tests {
         // Making the same wire again neither sets nor clears it.
         add_wire(&conn, agent, vault, WireType::Read, None).unwrap();
         assert!(wires_from(&conn, agent).unwrap()[0].expose);
+    }
+
+    fn made(conn: &Connection, name: &str, config: NodeConfig) -> Uuid {
+        let node = Node::new(
+            Uuid::new_v4(),
+            name.parse().unwrap(),
+            Position::default(),
+            config,
+        );
+        create(conn, &node).unwrap();
+        node.id
+    }
+
+    fn vault_node(conn: &Connection, name: &str) -> Uuid {
+        made(conn, name, NodeConfig::Vault(VaultConfig { keys: vec![] }))
+    }
+
+    fn agent_node(conn: &Connection, name: &str) -> Uuid {
+        made(conn, name, NodeConfig::Agent(AgentConfig::default()))
+    }
+
+    fn exposes(conn: &Connection, from: Uuid) -> bool {
+        wires_from(conn, from).unwrap()[0].expose
+    }
+
+    #[test]
+    fn setting_expose_reports_only_real_changes() {
+        let conn = crate::db::open_memory().unwrap();
+        let agent = agent_node(&conn, "a");
+        let vault = vault_node(&conn, "v");
+        add_wire(&conn, agent, vault, WireType::Read, None).unwrap();
+        let set = |on| set_wire_expose(&conn, agent, vault, WireType::Read, on).unwrap();
+
+        assert!(!set(false), "already unexposed");
+        assert!(set(true));
+        assert!(exposes(&conn, agent));
+        assert!(!set(true), "already exposed");
+        assert!(set(false));
+        assert!(!exposes(&conn, agent));
+    }
+
+    #[test]
+    fn expose_is_refused_where_it_means_nothing_and_on_a_missing_wire() {
+        let conn = crate::db::open_memory().unwrap();
+        let agent = agent_node(&conn, "a");
+        let vault = vault_node(&conn, "v");
+        let ctx = made(
+            &conn,
+            "c",
+            NodeConfig::Ctx(wheel_board::CtxConfig {
+                markdown: String::new(),
+            }),
+        );
+        add_wire(&conn, agent, ctx, WireType::Read, None).unwrap();
+
+        let refused = set_wire_expose(&conn, agent, ctx, WireType::Read, true);
+        assert!(
+            matches!(
+                refused,
+                Err(BoardError::Wire(
+                    wheel_board::WireError::NotExposable { .. }
+                ))
+            ),
+            "{refused:?}"
+        );
+        assert!(!exposes(&conn, agent));
+        assert!(!set_wire_expose(&conn, agent, ctx, WireType::Read, false).unwrap());
+
+        for (from, to) in [(agent, vault), (Uuid::new_v4(), vault)] {
+            let missing = set_wire_expose(&conn, from, to, WireType::Read, true);
+            assert!(
+                matches!(missing, Err(BoardError::NotFound(_))),
+                "{missing:?}"
+            );
+        }
+    }
+
+    /// A grant makes its wire with `add_wire`, which cannot expose: nothing of
+    /// the grantor's exposure travels, and a grant repeated over a wire the
+    /// operator set does not change it.
+    #[test]
+    fn a_granted_wire_never_exposes() {
+        let conn = crate::db::open_memory().unwrap();
+        let grantor = agent_node(&conn, "grantor");
+        let grantee = agent_node(&conn, "grantee");
+        let vault = vault_node(&conn, "v");
+        add_wire(&conn, grantor, vault, WireType::Read, None).unwrap();
+        set_wire_expose(&conn, grantor, vault, WireType::Read, true).unwrap();
+
+        add_wire(&conn, grantee, vault, WireType::Read, Some(grantor)).unwrap();
+        assert!(!exposes(&conn, grantee));
+
+        add_wire(&conn, grantor, vault, WireType::Read, Some(grantee)).unwrap();
+        assert!(exposes(&conn, grantor));
+
+        // Removed and granted again, it starts unexposed.
+        remove_wire(&conn, grantor, vault, WireType::Read).unwrap();
+        add_wire(&conn, grantor, vault, WireType::Read, Some(grantee)).unwrap();
+        assert!(!exposes(&conn, grantor));
     }
 }

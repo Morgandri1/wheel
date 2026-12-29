@@ -107,13 +107,17 @@ impl Wire {
 }
 
 /// A wire including its source, used by API/engine payloads
-/// (`POST /v1/wires {from,to,type}`).
+/// (`POST /v1/wires {from,to,type,expose?}`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WireSpec {
     pub from: Uuid,
     pub to: Uuid,
     #[serde(rename = "type")]
     pub wire_type: WireType,
+    /// Whether the node is given the vault's values (see [`Wire::expose`]). Absent leaves an
+    /// existing wire as it is, and a new wire unexposed. Ignored when removing a wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expose: Option<bool>,
 }
 
 /// **The wire matrix.** `true` iff a wire `from -> to` of type `ty` may exist.
