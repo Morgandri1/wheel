@@ -8,8 +8,8 @@
 //! This is what makes reconciliation-on-boot possible. The host is a single instance by design, so
 //! if it restarts, the only record that project X should be running is here.
 
-use super::Chmod;
 use super::flags::{Layer, Push, Settings};
+use super::Chmod;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::BTreeMap;

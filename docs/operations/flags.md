@@ -36,7 +36,10 @@ one line per engine start, `resolved feature flags`, with the set and any warnin
 ## Settings saved through the UI
 
 The host keeps what the API sends it and applies it at each engine's next start. "Apply now"
-restarts the affected engines one at a time, each draining first. A setting a build does not know is
+restarts the affected engines one at a time, each draining first.
+
+With the Docker backend, a **start** of a project whose engine is already running also restarts it
+(draining first) if a saved setting has changed what it should run. A setting a build does not know is
 kept and ignored.
 
 ## Before a manual downgrade
