@@ -10,7 +10,7 @@ Versions: claude-agent-acp 0.120.1, codex-acp 2.18.0 (Codex 0.180.0), gh 2.108.0
 | Claude, OAuth | **Yes**, including an opaque placeholder and no path secret |
 | Claude, API key | No: canned replies (an API-key harness with a proxy-injected OAuth bearer did get real replies) |
 | Codex, API key | No: canned replies |
-| Codex, ChatGPT login | No: canned replies, fake tokens. The largest open risk |
+| Codex, ChatGPT login | **Yes**, real backend with a real login (§6) |
 | gh | **Yes**, read-only |
 
 ## 1. The placeholder as the capability
@@ -114,8 +114,7 @@ environment, where `CLAUDE_CODE_OAUTH_TOKEN` is set (variable name checked only)
 
 ## 5. Limits
 
-- No real Anthropic API key or OpenAI/ChatGPT credential. A real ChatGPT backend may insist on calls
-  answered 404 here.
+- No real Anthropic or OpenAI API key.
 - Runs lasted about a minute: slower timers would be missed.
 - Node and Bun set up `io_uring`, which ptrace cannot see into. A `/proc/net` sample and the decoding
   proxy agreed with the tracer; neither is exhaustive.
@@ -125,3 +124,40 @@ environment, where `CLAUDE_CODE_OAUTH_TOKEN` is set (variable name checked only)
 
 This node's wired `secrets/CLAUDE_CODE_OAUTH_TOKEN`, piped into the proxy for a few small turns, and
 this node's `GITHUB_TOKEN` for read-only gh calls. Neither was printed, logged or written to disk.
+
+## 6. Addendum: Codex against the real ChatGPT backend
+
+Script: `task31/run_codex_real.py`. The CLI held a fake `auth.json` (random placeholder, fake account
+id). The real access token stayed in the proxy's memory and was injected on two paths only. The
+refresh token was never used, and no file holding the real login was written. Each pass ran one turn
+with a shell tool call, and completed.
+
+**Forwarded to `chatgpt.com`, both 200, and nothing else was needed:**
+
+| Call | Why |
+|---|---|
+| `GET /backend-api/codex/models` | model list |
+| `POST /backend-api/codex/responses` | the model, streamed |
+
+**The proxy must replace `ChatGPT-Account-Id` as well as `Authorization`**: the CLI sends the fake
+account id from its `auth.json`.
+
+**Also sent to the proxy and answered 404, with the turns unaffected:**
+
+| Call (`/backend-api/…`) | Why, judging by its name (bodies not inspected) | Seen with the §4 switches |
+|---|---|---|
+| `wham/accounts/check`, `wham/settings/user`, `wham/statsig/bootstrap` | account, settings, feature flags | yes |
+| `ps/plugins/installed`, `ps/plugins/suggested/codex` | plugin catalog | no |
+| `codex/analytics-events/events` | analytics | no |
+| `ps/mcp` (no credential) | apps MCP server | no |
+
+**Egress:** in all three passes (§4 switches; defaults; defaults with other HTTPS decoded) there was
+no DNS query, no non-loopback connection and no CONNECT. So in ChatGPT mode with `chatgpt_base_url`
+set, `github.com` and `api.github.com` were **not** contacted, even with defaults. §2's GitHub calls
+are from API-key mode, where `features.plugins = false` stops them. `chatgpt.com` was reached only by
+the proxy.
+
+**Still not exercised:** token refresh against the real `auth.openai.com`, a 401 and retry, resume,
+runs longer than a few minutes, and what the account or settings calls would change if answered.
+`io_uring` traffic is invisible to the tracer, as in §5.
+
