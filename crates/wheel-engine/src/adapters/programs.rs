@@ -21,7 +21,6 @@ use std::sync::Arc;
 use wheel_board::{ScriptConfig, ScriptLanguage};
 use wheel_core::derived::Script;
 use wheel_core::program::{Program, ProgramSource};
-use wheel_core::Extensions;
 use wheel_std_extensions::adapters::program::{CommandProgram, CommandSpec};
 
 /// A `script` node's authored code, as a [`Script`].
@@ -107,20 +106,6 @@ fn language_name(language: ScriptLanguage) -> &'static str {
     }
 }
 
-/// The registry the engine boots with: the codecs and socket adapters it
-/// carries, so a caller looks one up rather than reaching for a concrete type.
-///
-/// Programs are not registered here because a [`Program`] bakes in its source,
-/// and a `script` node's source is per-node — a `Script` builds its own program
-/// (see [`ScriptProgram::from_config`]). A deployment that owns a program with
-/// independent identity (a WASM runtime, a shared binary) registers it through
-/// [`Extensions::register_program`].
-pub fn engine_extensions() -> Extensions {
-    Extensions::builder()
-        .codec("agent-prompt", Arc::new(super::messages::EngineCodes))
-        .build()
-}
-
 /// The [`Program`] a language resolves to, if this build carries one. The one
 /// place a caller asks instead of naming an executable.
 pub fn program_for_language(language: &str) -> Option<Arc<dyn Program>> {
@@ -201,12 +186,5 @@ mod tests {
         // The registered `sh` program has empty source, so it succeeds with no
         // output — the point is that `run` reached it at all.
         assert!(outcome.is_success());
-    }
-
-    #[test]
-    fn the_engine_registry_carries_the_agent_prompt_codec() {
-        let ex = engine_extensions();
-        assert!(ex.codec("agent-prompt").is_some());
-        let _ = ProgramInput::empty();
     }
 }

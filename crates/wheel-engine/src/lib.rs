@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 /// exposed through a trait object rather than reached for as a concrete type.
 pub mod adapters;
 pub mod api;
+mod extend;
 mod harden;
 /// The sandbox supervisor: `wheel-host` (ARCHITECTURE §4b), absorbed into this
 /// crate so a host and an engine are one library. It has no public domain — the
@@ -40,6 +41,7 @@ pub use wheel_std_extensions::{builder, harness, supervisor};
 use anyhow::Context;
 pub use api::build_id;
 pub use config::Config;
+pub use extend::EngineBuilder;
 pub use harden::harden_process;
 use wheel_board::ListenAddr;
 
@@ -75,6 +77,17 @@ pub async fn serve_until(
 /// engine to pause delivery while it waits for quiet.
 pub async fn serve_until_with(
     cfg: Config,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    update: Option<Arc<dyn update::UpdateHook>>,
+) -> anyhow::Result<()> {
+    EngineBuilder::default()
+        .serve_until(cfg, shutdown, update)
+        .await
+}
+
+async fn serve_registered(
+    cfg: Config,
+    extensions: wheel_core::FrozenExtensions,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     update: Option<Arc<dyn update::UpdateHook>>,
 ) -> anyhow::Result<()> {
@@ -149,6 +162,7 @@ pub async fn serve_until_with(
         Arc::new(adapters::AddressOnlyListener::new(
             wheel_core::Address::new("engine", cfg.listen.client_url()),
         )),
+        extensions,
     ));
     let state = api::AppState {
         supervisor,

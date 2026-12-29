@@ -26,6 +26,7 @@
 //! has simply never been named as a socket.
 
 use std::sync::{Arc, Mutex};
+use wheel_core::{Extensions, FrozenExtensions, RegistryError};
 
 pub mod agents;
 pub mod contexts;
@@ -41,9 +42,20 @@ pub use contexts::{ContextDoc, ContextDocs};
 pub use databases::{Databases, TableDatabase};
 pub use endpoints::{AddressOnlyListener, Endpoints, NodeEndpoint};
 pub use messages::{AgentMessages, EngineCodes};
-pub use programs::{engine_extensions, program_for_language, ScriptProgram};
+pub use programs::{program_for_language, ScriptProgram};
 pub use secrets::{Secrets, VaultSecrets};
 pub use stores::{ChestStore, Stores};
+
+/// The codec and socket transports the engine carries, registered even when unused: a registry
+/// whose contents depend on whether something happened to need them is one a caller cannot reason
+/// about. Programs are not here because a `Program` bakes in its source, and a `script` node's
+/// source is per-node.
+pub(crate) fn standard_extensions(extensions: &mut Extensions) -> Result<(), RegistryError> {
+    extensions.register_codec("agent-prompt", Arc::new(EngineCodes))?;
+    extensions.register_dialer("tcp", Arc::new(DialerFor::tcp()))?;
+    extensions.register_dialer("unix", Arc::new(DialerFor::unix()))?;
+    Ok(())
+}
 
 /// Everything the engine exposes through the primitive traits, resolved over
 /// the board and the engine's own connections.
@@ -62,7 +74,7 @@ pub struct EngineComponents {
     /// The extension registry: every codec, socket dialer and listener this
     /// build carries, looked up by name rather than reached for as a concrete
     /// type. This is the "engine runs on extensions" seam.
-    pub extensions: wheel_core::Extensions,
+    pub extensions: FrozenExtensions,
 }
 
 impl EngineComponents {
@@ -74,14 +86,8 @@ impl EngineComponents {
         cfg: &crate::config::Config,
         vault_key: Option<crate::vault::VaultKey>,
         listener: Arc<dyn wheel_core::SocketListener>,
+        extensions: FrozenExtensions,
     ) -> Self {
-        let mut extensions = engine_extensions();
-        // The socket transports this build carries, registered so a caller
-        // looks one up by name. Registered even when unused: a registry whose
-        // contents depend on whether something happened to need them is a
-        // registry a caller cannot reason about.
-        extensions.register_dialer("tcp", Arc::new(DialerFor::tcp()));
-        extensions.register_dialer("unix", Arc::new(DialerFor::unix()));
         Self {
             databases: Arc::new(Databases::new(conn.clone(), cfg.db_path())),
             secrets: Arc::new(Secrets::new(conn.clone(), vault_key)),
@@ -92,6 +98,20 @@ impl EngineComponents {
         }
     }
 
+    /// The built-in script languages, and any an extension registered.
+    fn programs(&self) -> Vec<String> {
+        let mut languages = program_languages();
+        for name in self.extensions.program_names() {
+            if let Some(program) = self.extensions.program(&name) {
+                let language = program.language().to_string();
+                if !languages.contains(&language) {
+                    languages.push(language);
+                }
+            }
+        }
+        languages
+    }
+
     /// The primitive names this build carries, for discovery.
     pub fn summary(&self) -> PrimitiveSummary {
         PrimitiveSummary {
@@ -99,7 +119,7 @@ impl EngineComponents {
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
-            programs: program_languages(),
+            programs: self.programs(),
             codecs: self.extensions.codec_names(),
             dialers: vec!["tcp".into(), "unix".into()],
             databases: self.databases.all().len(),

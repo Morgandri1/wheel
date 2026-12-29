@@ -613,6 +613,9 @@ pub(crate) fn test_components(
         Arc::new(crate::adapters::AddressOnlyListener::new(
             wheel_core::Address::new("test", "engine"),
         )),
+        crate::EngineBuilder::default()
+            .registry()
+            .expect("the standard extensions register cleanly"),
     ))
 }
 
