@@ -144,6 +144,30 @@ describe("useZipTies", () => {
     expect(readTies("p2").map((t) => t.id)).toEqual(["theirs"]);
   });
 
+  it("keeps a project's ties when it is left and returned to before the other board loads", () => {
+    window.localStorage.setItem(KEY, serializeTies([tie("mine", ["a", "b"])]));
+    const { result, rerender } = renderHook(({ id, wires }) => useZipTies(id, wires), {
+      initialProps: { id: "p1", wires: live("a", "b") },
+    });
+    rerender({ id: "p2", wires: live("a", "b") });
+    rerender({ id: "p1", wires: live("a", "b") });
+    expect(result.current.ties.map((t) => t.id)).toEqual(["mine"]);
+    rerender({ id: "p1", wires: live("a", "b", "c") });
+    expect(result.current.ties.map((t) => t.id)).toEqual(["mine"]);
+    expect(readTies("p1").map((t) => t.id)).toEqual(["mine"]);
+  });
+
+  it("leaves out a project's wires on every later switch, not only the next one", () => {
+    window.localStorage.setItem("wheel.zipTies.p3", serializeTies([tie("third", ["x", "y"])]));
+    const { rerender } = renderHook(({ id, wires }) => useZipTies(id, wires), {
+      initialProps: { id: "p1", wires: live("a", "b") },
+    });
+    rerender({ id: "p2", wires: live("a", "b") });
+    rerender({ id: "p3", wires: live("a", "b") });
+    rerender({ id: "p3", wires: live("a", "b") });
+    expect(readTies("p3").map((t) => t.id)).toEqual(["third"]);
+  });
+
   it("goes A to B and back without either project losing its ties", () => {
     window.localStorage.setItem(KEY, serializeTies([tie("mine", ["a", "b"])]));
     window.localStorage.setItem("wheel.zipTies.p2", serializeTies([tie("theirs", ["x", "y"])]));
