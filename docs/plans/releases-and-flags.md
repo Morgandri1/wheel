@@ -382,6 +382,9 @@ turned off can be undone by an older "on" push, while the API reports success (Q
   10. Resolve with keep=host, against env-locked and `off`-stage host values, both with and without
      `confirm_experimental`: only values that pass the write checks are adopted, and each drop is audited. Resolve
      with keep=stored pushes the store under a new generation.
+  11. The store issues a generation the host already holds, with different contents (a write before the counter has
+     caught up): the host answers 409 `generation_conflict`, and the API marks the layer diverged with
+     `system:restore` rows and does not count it as pushed (adversary A1).
 
   The API's own counter has the same 1..2^53 bound: a checked add, where overflow is a 500 and never a wrap. Because
   every push first reads `GET /host/v1/flags`, a host outage makes every write answer `pushed: false` until the host is
