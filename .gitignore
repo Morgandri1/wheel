@@ -44,3 +44,4 @@ qa/artifacts/
 
 # Local agent credentials and preferences
 .claude/
+/redteam/
