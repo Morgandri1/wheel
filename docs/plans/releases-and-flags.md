@@ -157,8 +157,8 @@ Rules:
   - the docker arm's env allowlist gains exactly this one variable.
 - Resolution happens once per process start. **No hot reload in v1.** A flip takes effect on restart: of wheeld,
   of the host (which restarts its engines), or of one project's engine for project-scoped flags.
-- The startup log prints the resolved set, one line, flag names only. Changes from the previous boot go into
-  `host.db` / the wheeld state store as an audit row `{ts, flag, from, to, source}`.
+- The startup log prints the resolved set, one line, flag names only. That line is the audit trail; there is no
+  separate audit table.
 
 ### 2.4 Per-project override (PENDING Morgan; recommendation)
 Recommendation: allow it, narrowly.
@@ -200,22 +200,27 @@ Turning a flag off must never make an existing board unloadable or destroy data:
 
 ## 3. Process
 
-1. **Every new feature lands default-off.** "Feature" means new user- or agent-visible behaviour, a new node kind,
-   wire semantics, route, CLI command or harness behaviour. The flag ships at `stage: off` (or `beta` if it is
-   meant to be tried at once), with `introduced_in` = the next release. The PR template gains a line:
-   `Flag: <name> | none (fix / refactor / docs / security)`.
-2. **No flag is needed for:** bug fixes, security fixes, refactors without a behaviour change, docs, tests, CI.
+Morgan's addendum governs: flags only "if necessary". This is a lightweight convention, not a framework.
+
+1. **Flag only changes with real rollback risk.** Those are: a new feature or extension (node kind, harness,
+   wire semantics, route or CLI command that agents or users will start depending on), or a behaviour change to an
+   existing path (delivery, parking, spawn, auth flow, scheduling). The author decides, and a reviewer may ask for
+   a flag. A small additive change that is cheap to revert with `git revert` and a patch release does not need one.
+   A flagged change ships at `stage: off` (or `beta` if it is meant to be tried at once), with `introduced_in` =
+   the next release. The PR template gains one optional line: `Flag: <name>`.
+2. **Never flagged:** bug fixes, security fixes, refactors without a behaviour change, docs, tests, CI.
 3. **Graduation.**
    - `off → beta`: any release.
    - `beta → on`: only in a **minor** release, recorded in the CHANGELOG Flags section.
    - Removal: two minor releases after default-on, enforced by the registry test. The removal PR deletes the
      off-path and the flag variant. Removal is a minor bump.
 4. **The off state equals the previous behaviour.** Each flagged PR carries a test showing that with the flag off,
-   the changed boundary behaves byte-for-byte as before the PR: same routes, same `features`, same spawn argv/env.
+   the changed boundary behaves as before the PR (for example: the route is absent, the `features` id is absent,
+   the spawn argv/env is unchanged).
 5. **Both states are tested.** `wheel_core::flags::testing::with_flags(&[(Flag::X, bool)])` builds a `FlagSet` for
    unit tests. Every test touching flagged code runs in both states, via a `for_each_state(Flag::X, |fs| …)` helper.
-   - QA owns an integration matrix in which every non-`on` flag runs on and every `on` flag runs off. That is a
-     single extra CI job, not a power set.
+   - When the registry is non-empty, QA adds one CI job that runs the integration suite with every flag flipped
+     from its default. It is one job, not a power set, and it does not exist while there are no flags.
    - Web: a `withFlags()` test util. Vitest covers both branches.
    - Coverage rules are unchanged; both arms count toward the 90 % floor.
 6. **Kill switch runbook** (in `docs/operations/flags.md`, owned by sdk-runtime):
@@ -249,7 +254,7 @@ Turning a flag off must never make an existing board unloadable or destroy data:
 |---|---|---|---|
 | F1 workspace version + `version.workspace`, CHANGELOG.md seed, version-consistency check | sdk (Cargo.toml), QA (check) | `Cargo.toml`, `crates/*/Cargo.toml`, `CHANGELOG.md`, `qa/contract/` | — |
 | F2 registry, `FlagSet`, parser, test helpers, schema export | sdk-core | `crates/wheel-core/src/flags.rs`, `docs/schema/flags.json` | F1 |
-| F3 resolution in wheeld and host, spawn contract `WHEEL_FLAGS_RESOLVED`, docker allowlist, audit row, `/v1/engine` + board exposure, `features` filtering, child-env test, runbook | sdk-runtime | `crates/wheeld`, `crates/wheel-engine`, supervisor, `docs/operations/flags.md` | F2 |
+| F3 resolution in wheeld and host, spawn contract `WHEEL_FLAGS_RESOLVED`, docker allowlist, `/v1/engine` + board exposure, `features` filtering, child-env test, runbook | sdk-runtime | `crates/wheeld`, `crates/wheel-engine`, supervisor, `docs/operations/flags.md` | F2 |
 | F4 API `WHEEL_FLAGS`, `/v1/flags`, healthz version, (2.4) project override | api | `crates/wheel-api`, `docs/API.md` | F2 |
 | F5 UI gating from server flags, `withFlags` util | web | `web/` | F3, F4 |
 | F6 PR template line, CHANGELOG lint, flag matrix CI job | qa | `.github/`, `qa/` | F2 |
