@@ -50,6 +50,32 @@ pub enum BoardError {
     DuplicatePath(String),
 }
 
+/// Why a stored config could not be read, without any of it. A serde error
+/// quotes the value it refused, and a config holds env values and static tool
+/// fills, so only the error's category leaves here.
+#[derive(Debug, thiserror::Error)]
+#[error("node {id} config unreadable: {category}")]
+struct UnreadableConfig {
+    id: String,
+    category: &'static str,
+}
+
+impl UnreadableConfig {
+    fn new(id: &str, error: &serde_json::Error) -> Self {
+        use serde_json::error::Category;
+        let category = match error.classify() {
+            Category::Io => "io error",
+            Category::Syntax => "syntax error",
+            Category::Data => "data error",
+            Category::Eof => "eof error",
+        };
+        Self {
+            id: id.to_string(),
+            category,
+        }
+    }
+}
+
 fn row_to_node(row: &rusqlite::Row<'_>) -> rusqlite::Result<Node> {
     let id: String = row.get("id")?;
     let name: String = row.get("name")?;
@@ -59,10 +85,16 @@ fn row_to_node(row: &rusqlite::Row<'_>) -> rusqlite::Result<Node> {
     // `type` and `config` are stored in separate columns but are one value in
     // the domain, so they are rejoined through the canonical adjacently-tagged
     // representation rather than matched on by hand here.
-    let tagged = serde_json::json!({ "type": ty, "config": serde_json::from_str::<serde_json::Value>(&config).unwrap_or(serde_json::Value::Null) });
-    let config: NodeConfig = serde_json::from_value(tagged).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
-    })?;
+    let unreadable = |e: serde_json::Error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(UnreadableConfig::new(&id, &e)),
+        )
+    };
+    let stored: serde_json::Value = serde_json::from_str(&config).map_err(unreadable)?;
+    let tagged = serde_json::json!({ "type": ty, "config": stored });
+    let config: NodeConfig = serde_json::from_value(tagged).map_err(unreadable)?;
 
     Ok(Node {
         id: id.parse().map_err(|e| {
@@ -258,16 +290,20 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
     // worse failure than the row.
     //
     // This pass is a best-effort repair, so it reads only what it needs (table
-    // nodes' names and configs, never their ids) and skips what it cannot
-    // parse, loudly. A skipped node keeps its storage un-ensured; it does not
+    // nodes' names and configs, and the stored id only to name a bad row) and
+    // skips what it cannot parse, loudly. A skipped node keeps its storage un-ensured; it does not
     // take the project down with it.
-    let mut stmt = conn.prepare("SELECT name, config FROM nodes WHERE type = 'table'")?;
+    let mut stmt = conn.prepare("SELECT id, name, config FROM nodes WHERE type = 'table'")?;
     let rows = stmt.query_map([], |r| {
-        Ok((r.get::<_, String>("name")?, r.get::<_, String>("config")?))
+        Ok((
+            r.get::<_, String>("id").unwrap_or_default(),
+            r.get::<_, String>("name")?,
+            r.get::<_, String>("config")?,
+        ))
     })?;
 
     for row in rows {
-        let (name, config) = match row {
+        let (id, name, config) = match row {
             Ok(v) => v,
             Err(e) => {
                 tracing::error!(error = %e, "unreadable node row; skipping it rather than refusing to boot");
@@ -281,7 +317,8 @@ pub fn ensure_tables(conn: &Connection) -> Result<()> {
         let cfg: wheel_board::TableConfig = match serde_json::from_str(&config) {
             Ok(c) => c,
             Err(e) => {
-                tracing::error!(node = %parsed, error = %e, "table node has an unreadable config; skipping its storage");
+                let e = UnreadableConfig::new(&id, &e);
+                tracing::error!(node = %parsed, "{e}; skipping its storage");
                 continue;
             }
         };
@@ -998,6 +1035,80 @@ mod tests {
             vec!["after", "before"],
             "every readable node must still be served; only the unreadable row is left out"
         );
+    }
+
+    /// Everything logged on this thread, one line per event.
+    #[derive(Clone, Default)]
+    struct Logged(std::sync::Arc<std::sync::Mutex<String>>);
+
+    impl tracing::field::Visit for Logged {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write;
+            write!(self.0.lock().unwrap(), " {}={value:?}", field.name()).unwrap();
+        }
+    }
+
+    impl tracing::Subscriber for Logged {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            event.record(&mut self.clone());
+            self.0.lock().unwrap().push('\n');
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// A corrupt row must not copy its config into the log or into an error.
+    #[test]
+    fn an_unreadable_config_is_reported_without_its_values() {
+        const SECRET: &str = "sk-live-DO-NOT-LOG";
+        let config = format!(r#"{{"columns":"{SECRET}"}}"#);
+        // The control: the raw serde error does quote the value.
+        let raw = serde_json::from_str::<wheel_board::TableConfig>(&config).unwrap_err();
+        assert!(raw.to_string().contains(SECRET), "{raw}");
+
+        let conn = mem();
+        let id = Uuid::new_v4();
+        conn.execute(
+            "INSERT INTO nodes (id, name, type, config, x, y, created_at, updated_at)
+             VALUES (?1, 'broken', 'table', ?2, 0, 0, '', '')",
+            params![id.to_string(), config],
+        )
+        .unwrap();
+
+        let logged = Logged::default();
+        // With a second dispatcher alive, tracing cannot cache a callsite as
+        // unwanted because another test's thread reached it first.
+        let _second = tracing::Dispatch::new(Logged::default());
+        let errors = tracing::subscriber::with_default(logged.clone(), || {
+            assert!(list(&conn).unwrap().is_empty());
+            ensure_tables(&conn).unwrap();
+            [
+                get(&conn, id).unwrap_err(),
+                get_by_name(&conn, "broken").unwrap_err(),
+            ]
+        });
+
+        let expected = format!("node {id} config unreadable: data error");
+        for error in errors {
+            let shown = format!("{error:#} {error:?}");
+            assert!(shown.contains(&expected), "{shown}");
+            assert!(!shown.contains(SECRET), "{shown}");
+        }
+        let log = logged.0.lock().unwrap();
+        assert_eq!(
+            log.matches(&expected).count(),
+            2,
+            "list and restore:\n{log}"
+        );
+        assert!(!log.contains(SECRET), "{log}");
     }
 
     #[test]
