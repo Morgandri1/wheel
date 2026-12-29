@@ -250,21 +250,18 @@ step "qa:env-allowlist" "$PY" qa/contract/env_allowlist.py
 #
 # Not mine, deliberately left where its owner keeps it. A gate does not have to live in
 # qa/ to be worth running before a merge.
-if [ -f infra/tests/prune-probe-projects.test.sh ]; then
-  step "infra:prune-probe-projects" bash infra/tests/prune-probe-projects.test.sh
-else
-  skip_absent "infra:prune-probe-projects" "infra/tests/prune-probe-projects.test.sh not present"
-fi
-if [ -f infra/tests/verify-network-isolation.test.sh ]; then
-  step "infra:verify-network-isolation" bash infra/tests/verify-network-isolation.test.sh
-else
-  skip_absent "infra:verify-network-isolation" "infra/tests/verify-network-isolation.test.sh not present"
-fi
-if [ -f infra/tests/require-readable-mounts.test.sh ]; then
-  step "infra:require-readable-mounts" bash infra/tests/require-readable-mounts.test.sh
-else
-  skip_absent "infra:require-readable-mounts" "infra/tests/require-readable-mounts.test.sh not present"
-fi
+# Discovered by glob, so a renamed test still runs. A REQUIRED one that disappears fails the gate:
+# a skip is tolerated even under CHECK_STRICT, so "not present" would hide a deleted guard.
+# Run with bash, so the exec bit is irrelevant; -f, not -x.
+INFRA_TESTS_REQUIRED=(prune-probe-projects verify-network-isolation)
+missing_required_test() { echo "infra/tests/$1.test.sh is required and missing"; return 1; }
+for name in "${INFRA_TESTS_REQUIRED[@]}"; do
+  [ -f "infra/tests/$name.test.sh" ] || step "infra:$name" missing_required_test "$name"
+done
+for t in infra/tests/*.test.sh; do
+  [ -f "$t" ] || continue
+  step "infra:$(basename "$t" .test.sh)" bash "$t"
+done
 
 # The image must contain the binaries the contract depends on. BUG-010: the `wheel`
 # CLI was silently absent because the Dockerfile built a bin name that does not exist
