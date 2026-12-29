@@ -81,7 +81,7 @@ A vault wire from an agent, script or tool gains a **mode** (an mcp → vault wi
   The list applies to effective names in **both** modes. A `read` wire's raw key names count, because board
   apply or a third-party `wheel.toml` or template can carry mappings someone else chose.
   - Refused at wire create/update and apply, with a named reason. At vault `PUT`, a reserved raw key is refused
-    only while an agent, script or MCP server holds a `read` wire to that vault. A key that only a tool reads, or
+    only while an agent or script holds a `read` wire to that vault (MCP wires are inject-only). A key that only a tool reads, or
     that is injected under a safe name (e.g. `SSH_PRIVATE_KEY`, `GIT_TOKEN`), can be stored.
   - Re-checked at spawn: a reserved name that reached storage anyway is skipped there, and the inspector names it.
   - Engine-set variables are applied **after** vault variables at spawn, so the engine always wins even if the list
@@ -89,8 +89,9 @@ A vault wire from an agent, script or tool gains a **mode** (an mcp → vault wi
 
   Reserved:
   - **engine-set:** `PATH`, `HOME`, `USER`, `SHELL`, `TMPDIR`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `CARGO_HOME`,
-    `RUSTUP_HOME`, `IS_SANDBOX`, every name in the spawn's inherited-env allowlist (`spawn::INHERITED_ENV`), and
-    anything starting with `WHEEL_`;
+    `RUSTUP_HOME`, `IS_SANDBOX`, `CLAUDE_CODE_OAUTH_REFRESH_TOKEN`, `CLAUDE_CODE_OAUTH_SCOPES` (set on the
+    login-refresh child), every name in the spawn's inherited-env allowlist (`spawn::INHERITED_ENV`), every other
+    name any crate sets on a child (the 3c scan covers all of them), and anything starting with `WHEEL_`;
   - **code and config loading:**
     - anything starting with `LD_`, `DYLD_`, `NODE_`, `PYTHON`, `PERL5`, `GIT_`, `SSH_` or `MALLOC_`;
     - `PERLLIB`, `RUBYOPT`, `RUBYLIB`, `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `BASH_ENV`, `ENV`, `IFS`,
