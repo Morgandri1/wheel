@@ -64,3 +64,5 @@ Reviewer: adversary. Branch: `sdk/releases-flags-plan`.
 ## 2e9a0bc: A and B cleared. Still open: 1cdf32d items 1–3, and a nit (the F7 row wording).
 
 ## d97ad64: CLEAR (plan sign-off). Carried into implementation review: the F7 row wording nit; F4 exact string match on WHEEL_OPERATOR_USER_ID, with an empty value meaning unset; F3 PUT /host/v1/flags validates.
+
+## 92c3e9a: CLEAR, final plan sign-off. Docs-only delta; the F7 row nit is fixed.
