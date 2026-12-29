@@ -190,7 +190,8 @@ Rules:
 - Only an opt-in to `beta` or an opt-out of `on`. An `off`-stage flag stays host-operator-only.
 - Set only by the project **owner tier** through the authenticated API (`PATCH /v1/projects/:id {flags: {name: bool}}`)
   or by the wheeld operator token. Members and guests get 404, as on every owner route.
-- Every change writes an audit row `{ts, actor, project, flag, from, to}` next to the project record.
+- Every change is audited as `{ts, actor, project, flag, from, to}`. An entry in the API's existing request log
+  (or wheeld's operator log) is enough; no new table.
 - Stored with the project record: API Postgres → host `PUT` → host.db, or the wheeld state store. Never in the
   project's own `wheel.db`.
 - Applied when that project's engine starts.
@@ -233,19 +234,22 @@ Morgan's addendum governs: flags only "if necessary". This is a lightweight conv
 
 1. **Flag only changes with real rollback risk.** Those are: a new feature or extension (node kind, harness,
    wire semantics, route or CLI command that agents or users will start depending on), or a behaviour change to an
-   existing path (delivery, parking, spawn, auth flow, scheduling). The author decides, and a reviewer may ask for
+   existing path (delivery, parking, spawn, scheduling). The author decides, and a reviewer may ask for
    a flag. A small additive change that is cheap to revert with `git revert` and a patch release does not need one.
    A flagged change ships at `stage: off` (or `beta` if it is meant to be tried at once), with `introduced_in` =
    the next release. The PR template gains one optional line: `Flag: <name>`.
-2. **Never flagged:** bug fixes, security fixes, refactors without a behaviour change, docs, tests, CI.
+2. **Never flagged:** bug fixes, security fixes, refactors without a behaviour change, docs, tests, CI. Changes to
+   any §4.3 control are never flagged either: auth, wire enforcement, envelope escaping, secret redaction, sandbox
+   and uid isolation, SSRF policy and tokens. They ship as reviewed changes.
 3. **Graduation.**
    - `off → beta`: any release.
    - `beta → on`: only in a **minor** release, recorded in the CHANGELOG Flags section.
    - Removal: two minor releases after default-on, enforced by the registry test. The removal PR deletes the
      off-path and the flag variant. Removal is a minor bump.
 4. **The off state equals the previous behaviour.** Each flagged PR carries a test showing that with the flag off,
-   the changed boundary behaves as before the PR (for example: the route is absent, the `features` id is absent,
-   the spawn argv/env is unchanged). If the flag adds a config field or wire semantics, the test also shows that a
+   the changed boundary behaves as before the PR (for example: the route is absent, the `features` id is absent).
+   The spawn argv/env check is **exact**: with the flag off, the child's argv and env are identical to before the
+   PR, because that is where an off-path would leak a new capability. If the flag adds a config field or wire semantics, the test also shows that a
    node with the field set is inert and that an existing wire is denied by the wire check while the flag is off (2.7).
 5. **Both states are tested.** `wheel_core::flags::testing::with_flags(&[(Flag::X, bool)])` builds a `FlagSet` for
    unit tests. Every test touching flagged code runs in both states, via a `for_each_state(Flag::X, |fs| …)` helper.
