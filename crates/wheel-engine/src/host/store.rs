@@ -11,6 +11,7 @@
 use super::{uid_floor, Chmod};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
+use std::ops::Range;
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -18,6 +19,8 @@ pub struct Store {
     conn: tokio::sync::Mutex<Connection>,
     /// Where project-owned files are found; see [`Store::floor_uids_from`].
     uid_dirs: Vec<PathBuf>,
+    /// No allocation reaches this; see [`Store::floor_uids_from`].
+    uid_end: u32,
 }
 
 /// Note: `desired_running` is not a field here. It is a query predicate — `all_desired_running`
@@ -192,21 +195,24 @@ impl Store {
         Ok(Store {
             conn: tokio::sync::Mutex::new(conn),
             uid_dirs: Vec::new(),
+            uid_end: u32::MAX,
         })
     }
 
     /// Never hand out a uid at or below the owner of a top-level entry of `dirs`, now or at any
-    /// later allocation. Returns the watermark.
+    /// later allocation, and never one at or past `uids.end`: owners outside `uids` are ignored.
+    /// Returns the watermark.
     pub fn floor_uids_from(
         &mut self,
         dirs: Vec<PathBuf>,
-        range_start: u32,
+        uids: Range<u32>,
         stride: u32,
     ) -> Result<u32> {
         anyhow::ensure!(stride > 0, "uid stride must be at least 1");
         self.uid_dirs = dirs;
+        self.uid_end = uids.end;
         let tx = self.conn.get_mut().unchecked_transaction()?;
-        let next = raise_watermark(&tx, &self.uid_dirs, range_start, stride)?;
+        let next = raise_watermark(&tx, &self.uid_dirs, &uids, stride)?;
         tx.commit()?;
         Ok(next)
     }
@@ -308,8 +314,12 @@ impl Store {
             return Ok(base as u32);
         }
 
-        let base = raise_watermark(&tx, &self.uid_dirs, range_start, stride)?;
-        let next = base.checked_add(stride).context("uid range exhausted")?;
+        let uids = range_start..self.uid_end;
+        let base = raise_watermark(&tx, &self.uid_dirs, &uids, stride)?;
+        let next = base
+            .checked_add(stride)
+            .filter(|&next| next <= uids.end)
+            .context("uid range exhausted")?;
         tx.execute(
             "UPDATE uid_watermark SET next_uid = ?1 WHERE id = 1",
             rusqlite::params![next as i64],
@@ -407,8 +417,14 @@ impl Store {
 /// Seed the watermark on first use, lift it over what is on disk, and read it. Deliberately NOT
 /// `max(uid_base)`: deleting a project removes its uid_base, so the maximum falls back and the
 /// next project is handed a uid whose files may still be there. This row only ever climbs.
-fn raise_watermark(c: &Connection, dirs: &[PathBuf], range_start: u32, stride: u32) -> Result<u32> {
-    let floor = uid_floor::floor(dirs, range_start, stride)?.unwrap_or(range_start);
+fn raise_watermark(
+    c: &Connection,
+    dirs: &[PathBuf],
+    uids: &Range<u32>,
+    stride: u32,
+) -> Result<u32> {
+    let range_start = uids.start;
+    let floor = uid_floor::floor(dirs, uids, stride)?.unwrap_or(range_start);
     c.execute(
         "INSERT OR IGNORE INTO uid_watermark (id, next_uid) VALUES (1, ?1)",
         rusqlite::params![range_start as i64],
@@ -421,7 +437,8 @@ fn raise_watermark(c: &Connection, dirs: &[PathBuf], range_start: u32, stride: u
         tracing::error!(
             watermark = floor,
             "FILES ON DISK BELONG TO UIDS host.db NEVER HANDED OUT: it was lost, reset or \
-             replaced. The watermark is raised past them; find out what happened to host.db"
+             replaced, or something that is not a tenant owns a file in a shared temp directory \
+             as one of them. The watermark is raised past them; find out which"
         );
     }
     Ok(
@@ -460,6 +477,19 @@ mod tests {
     /// restart, with nothing naming the cause.
     ///
     /// A partial restore, a hand-edited row, or an older schema all produce this.
+    #[tokio::test]
+    async fn allocation_stops_at_the_end_of_the_range() {
+        let (mut s, _) = store();
+        s.floor_uids_from(Vec::new(), 20_000..20_128, 64).unwrap();
+        for base in [20_000, 20_064] {
+            let id = project(&s).await;
+            assert_eq!(s.allocate_uid(&id, 20_000, 64).await.unwrap(), base);
+        }
+        let id = project(&s).await;
+        let refusal = s.allocate_uid(&id, 20_000, 64).await.unwrap_err();
+        assert!(refusal.to_string().contains("exhausted"), "{refusal}");
+    }
+
     #[tokio::test]
     async fn one_unreadable_row_does_not_cost_the_others_their_restore() {
         let (s, path) = store();
@@ -623,7 +653,9 @@ mod tests {
         }
 
         let mut s = Store::open(&db).unwrap();
-        let next = s.floor_uids_from(vec![projects], start, 64).unwrap();
+        let next = s
+            .floor_uids_from(vec![projects], start..u32::MAX, 64)
+            .unwrap();
         let id = project(&s).await;
         let base = s.allocate_uid(&id, start, 64).await.unwrap();
 
@@ -648,7 +680,8 @@ mod tests {
         };
         let start = owner.saturating_sub(1_000).max(1);
         assert_eq!(
-            s.floor_uids_from(vec![watched.clone()], start, 64).unwrap(),
+            s.floor_uids_from(vec![watched.clone()], start..u32::MAX, 64)
+                .unwrap(),
             start
         );
 

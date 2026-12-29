@@ -387,7 +387,7 @@ pub fn build_state(cfg: config::Config) -> anyhow::Result<HostState> {
     if cfg.backend == config::Backend::Process {
         store.floor_uids_from(
             project_owned_dirs(&cfg),
-            cfg.uid_range_start,
+            cfg.uid_range_start..cfg.uid_range_end,
             cfg.uid_stride,
         )?;
     }
@@ -448,7 +448,7 @@ async fn clear_leftovers(state: &HostState) {
         match state.store.uid_bases().await {
             Ok(bases) => uid_floor::sweep_scratch(
                 state.cfg.scratch_dir.as_ref(),
-                state.cfg.uid_range_start,
+                &(state.cfg.uid_range_start..state.cfg.uid_range_end),
                 &bases,
                 state.cfg.uid_stride,
             ),

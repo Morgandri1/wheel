@@ -38,6 +38,7 @@ fn cfg(data_dir: &str, run_dir: &str) -> Config {
         start_timeout_secs: 2,
         uid_range_start: 20_000,
         uid_stride: 64,
+        uid_range_end: 60_000,
         run_dir: run_dir.into(),
         rlimit_nproc: 4096,
         rlimit_address_space_bytes: None,
