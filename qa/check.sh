@@ -250,17 +250,17 @@ step "qa:env-allowlist" "$PY" qa/contract/env_allowlist.py
 #
 # Not mine, deliberately left where its owner keeps it. A gate does not have to live in
 # qa/ to be worth running before a merge.
-if [ -x infra/tests/prune-probe-projects.test.sh ]; then
+if [ -f infra/tests/prune-probe-projects.test.sh ]; then
   step "infra:prune-probe-projects" bash infra/tests/prune-probe-projects.test.sh
 else
   skip_absent "infra:prune-probe-projects" "infra/tests/prune-probe-projects.test.sh not present"
 fi
-if [ -x infra/tests/verify-network-isolation.test.sh ]; then
+if [ -f infra/tests/verify-network-isolation.test.sh ]; then
   step "infra:verify-network-isolation" bash infra/tests/verify-network-isolation.test.sh
 else
   skip_absent "infra:verify-network-isolation" "infra/tests/verify-network-isolation.test.sh not present"
 fi
-if [ -x infra/tests/require-readable-mounts.test.sh ]; then
+if [ -f infra/tests/require-readable-mounts.test.sh ]; then
   step "infra:require-readable-mounts" bash infra/tests/require-readable-mounts.test.sh
 else
   skip_absent "infra:require-readable-mounts" "infra/tests/require-readable-mounts.test.sh not present"
