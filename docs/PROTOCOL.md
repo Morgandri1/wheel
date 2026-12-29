@@ -38,7 +38,7 @@ agent, script and MCP child runs as **its engine's own uid**. That means any chi
 
 The tenant boundary is the project (per-project uid, process backend). **Inside a project, containment between nodes is
 not a goal** (operator ruling, 2026-12-29): wires are the rules, and they bind every caller that goes through the engine.
-**Vaults are the exception, and today that exception is broken.** A vault value must be obtainable only through a wire to
+**Vaults are the isolation boundary inside a project (operator ruling 2026-12-29)**, and today that boundary is broken. A vault value must be obtainable only through a wire to
 that vault. But any child can take the vault key from the engine's environ and decrypt every vault in `wheel.db`, read a
 sibling's environ (vault values are exported there), or borrow a sibling's token. Measured in production 2026-09-07,
 reconfirmed in source 2026-12-29. Script execution stays gated — see `docs/proposals/script-execution-scope.md`.
