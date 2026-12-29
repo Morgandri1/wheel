@@ -13,6 +13,9 @@ use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
+#[path = "../src/test_sock.rs"]
+mod test_sock;
+
 const NOTICE: &str = r#"{"state":"available","running":"abc1234","target":"def5678","components":["engine","cli"],"commits":7}"#;
 const LINE: &str =
     "wheel: update available abc1234→def5678 (engine, cli; 7 commits) — run `wheel update` at a safe point";
@@ -30,12 +33,12 @@ impl Drop for Fixture {
 }
 
 fn fixture(name: &str) -> Fixture {
-    let dir = std::env::temp_dir().join(format!("wcn-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let sock = test_sock::socket_path(name);
+    let dir = sock.parent().unwrap().to_path_buf();
     let token = dir.join("token");
     std::fs::write(&token, "t").unwrap();
     Fixture {
-        sock: dir.join("e.sock"),
+        sock,
         dir,
         token,
     }

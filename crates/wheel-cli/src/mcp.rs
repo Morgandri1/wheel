@@ -613,8 +613,7 @@ mod tests {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixListener;
 
-        let sock = std::env::temp_dir().join(format!("wheel-mcp-nt-{}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&sock);
+        let sock = crate::test_sock::socket_path("mcp");
         let listener = UnixListener::bind(&sock).unwrap();
         let header = format!(
             "{}: {}",
@@ -651,7 +650,7 @@ mod tests {
         let mut out = Vec::new();
         serve(&Engine::on_socket(sock.clone()), input.as_bytes(), &mut out).unwrap();
         server.join().unwrap();
-        std::fs::remove_file(&sock).ok();
+        std::fs::remove_dir_all(sock.parent().unwrap()).ok();
 
         let replies: Vec<Value> = String::from_utf8(out)
             .unwrap()

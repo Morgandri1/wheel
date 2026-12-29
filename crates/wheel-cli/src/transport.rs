@@ -236,23 +236,9 @@ mod tests {
         })
     }
 
-    fn tmp_sock(name: &str) -> PathBuf {
-        // `/tmp` directly, not `std::env::temp_dir()`: a unix socket path is
-        // capped at `SUN_LEN` (~100 bytes on Linux), and a `TMPDIR` that is
-        // itself a long, project-scoped path (as it is under this sandbox)
-        // pushes the full name over that limit before the socket is ever
-        // bound, turning a network test into a path-length test.
-        static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let p =
-            PathBuf::from("/tmp").join(format!("wt-{name}-{}-{n}", std::process::id() % 100_000));
-        let _ = std::fs::remove_file(&p);
-        p
-    }
-
     #[test]
     fn a_unix_round_trip_parses_status_and_body() {
-        let sock = tmp_sock("ok");
+        let sock = crate::test_sock::socket_path("ok");
         let server = serve_once(
             &sock,
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"node\":\"notes\"}",
@@ -270,7 +256,7 @@ mod tests {
             "{sent:?}"
         );
         assert!(sent.contains("Connection: close"), "{sent:?}");
-        std::fs::remove_file(&sock).ok();
+        std::fs::remove_dir_all(sock.parent().unwrap()).ok();
     }
 
     /// A 4xx is an ANSWER — the CLI turns it into an exit code. Flattening it
@@ -278,7 +264,7 @@ mod tests {
     /// with it, so a wire denial would surface as "could not reach the engine".
     #[test]
     fn an_error_status_comes_back_as_a_reply_not_an_error() {
-        let sock = tmp_sock("denied");
+        let sock = crate::test_sock::socket_path("denied");
         let _server = serve_once(
             &sock,
             "HTTP/1.1 403 Forbidden\r\n\r\n{\"error\":{\"code\":\"wire_denied\",\"message\":\"no wire\"}}",
@@ -286,12 +272,12 @@ mod tests {
         let reply = engine_on(sock.clone()).get("/v1/cli/read").unwrap();
         assert_eq!(reply.status, 403);
         assert_eq!(reply.body["error"]["code"], "wire_denied");
-        std::fs::remove_file(&sock).ok();
+        std::fs::remove_dir_all(sock.parent().unwrap()).ok();
     }
 
     #[test]
     fn a_post_sends_a_content_length_and_the_json_body() {
-        let sock = tmp_sock("post");
+        let sock = crate::test_sock::socket_path("post");
         let server = serve_once(&sock, "HTTP/1.1 200 OK\r\n\r\n{\"ok\":true}");
         let reply = engine_on(sock.clone())
             .post("/v1/cli/msg", serde_json::json!({"to": "peer"}))
@@ -308,7 +294,7 @@ mod tests {
             sent.ends_with(payload),
             "body must be sent verbatim: {sent:?}"
         );
-        std::fs::remove_file(&sock).ok();
+        std::fs::remove_dir_all(sock.parent().unwrap()).ok();
     }
 
     /// An empty or non-JSON body is null, not a crash: the engine answers 204
@@ -316,26 +302,26 @@ mod tests {
     /// successful call into a failure.
     #[test]
     fn a_body_that_is_not_json_becomes_null_rather_than_panicking() {
-        let sock = tmp_sock("empty");
+        let sock = crate::test_sock::socket_path("empty");
         let _server = serve_once(&sock, "HTTP/1.1 204 No Content\r\n\r\n");
         let reply = engine_on(sock.clone()).get("/v1/cli/ls").unwrap();
         assert_eq!(reply.status, 204);
         assert_eq!(reply.body, serde_json::Value::Null);
-        std::fs::remove_file(&sock).ok();
+        std::fs::remove_dir_all(sock.parent().unwrap()).ok();
     }
 
     #[test]
     fn the_update_notice_header_is_handed_back_raw_and_only_when_sent() {
-        let sock = tmp_sock("nt");
+        let sock = crate::test_sock::socket_path("nt");
         let _server = serve_once(
             &sock,
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Wheel-Update: {\"state\":\"x\"}\r\n\r\n{}",
         );
         let reply = engine_on(sock.clone()).get("/v1/cli/whoami").unwrap();
         assert_eq!(reply.update.as_deref(), Some("{\"state\":\"x\"}"));
-        std::fs::remove_file(&sock).ok();
+        std::fs::remove_dir_all(sock.parent().unwrap()).ok();
 
-        let sock = tmp_sock("nn");
+        let sock = crate::test_sock::socket_path("nn");
         let _server = serve_once(&sock, "HTTP/1.1 200 OK\r\n\r\n{}");
         assert_eq!(
             engine_on(sock.clone())
@@ -344,15 +330,15 @@ mod tests {
                 .update,
             None
         );
-        std::fs::remove_file(&sock).ok();
+        std::fs::remove_dir_all(sock.parent().unwrap()).ok();
     }
 
     #[test]
     fn an_unparseable_status_line_is_an_error_not_a_guess() {
-        let sock = tmp_sock("garbage");
+        let sock = crate::test_sock::socket_path("garbage");
         let _server = serve_once(&sock, "not http at all\r\n\r\n");
         assert!(engine_on(sock.clone()).get("/v1/cli/ls").is_err());
-        std::fs::remove_file(&sock).ok();
+        std::fs::remove_dir_all(sock.parent().unwrap()).ok();
     }
 
     #[test]
