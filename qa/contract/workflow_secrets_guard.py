@@ -154,8 +154,9 @@ def violations(text: str, yaml=None):
 
 
 def local_actions(document, root):
-    """Action files for every local `uses: ./path` in a parsed workflow or action, inside `root` only."""
-    found = []
+    """Action files for every local `uses: ./path` in a parsed workflow or action, and the `uses`
+    values that resolve outside `root` (via `..` or a symlink), which no legitimate action does."""
+    found, escapes = [], []
 
     def walk(node):
         if isinstance(node, dict):
@@ -166,6 +167,8 @@ def local_actions(document, root):
                     for name in ("action.yml", "action.yaml"):
                         if os.path.isfile(os.path.join(base, name)):
                             found.append(os.path.join(base, name))
+                else:
+                    escapes.append(uses.strip())
             for v in node.values():
                 walk(v)
         elif isinstance(node, list):
@@ -173,7 +176,7 @@ def local_actions(document, root):
                 walk(v)
 
     walk(document)
-    return found
+    return found, escapes
 
 
 def in_ci():
@@ -212,7 +215,11 @@ def scan(directory: str, root: str = ROOT) -> int:
             failed += 1
         if yaml is not None:
             try:
-                queue += local_actions(yaml.safe_load(text), root)
+                actions, escapes = local_actions(yaml.safe_load(text), root)
+                queue += actions
+                for uses in escapes:
+                    print(f"FAIL CI-secrets-guard: {os.path.relpath(path, root)}: local action escapes the repository: {uses}")
+                    failed += 1
             except yaml.YAMLError:
                 pass
     if failed:
@@ -291,6 +298,24 @@ def local_action_selftest() -> int:
             if got != want:
                 print(f"SELFTEST FAIL {name}: rc {got}, want {want}")
                 bad += 1
+    with tempfile.TemporaryDirectory() as outside, tempfile.TemporaryDirectory() as root:
+        wf = os.path.join(root, ".github", "workflows")
+        os.makedirs(wf)
+        os.makedirs(os.path.join(outside, "x"))
+        with open(os.path.join(outside, "x", "action.yml"), "w") as f:
+            f.write("runs:\n  using: composite\n  steps:\n    - run: echo ok\n      shell: bash\n")
+        os.symlink(os.path.join(outside, "x"), os.path.join(root, "linked"))
+        rel = os.path.relpath(os.path.join(outside, "x"), root)
+        for name, uses in (("a local action reached through ..", f"./{rel}"),
+                           ("a local action reached through a symlink", "./linked")):
+            with open(os.path.join(wf, "ci.yml"), "w") as f:
+                f.write(f"on: push\njobs:\n  a:\n    runs-on: x\n    steps:\n      - uses: {uses}\n")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                got = scan(wf, root)
+            if got != 1 or "escapes the repository" not in out.getvalue():
+                print(f"SELFTEST FAIL {name}: rc {got}, want 1 naming the escape: {out.getvalue().strip()}")
+                bad += 1
     return bad
 
 
@@ -313,7 +338,7 @@ def selftest() -> int:
     bad += local_action_selftest()
     if bad:
         return 1
-    print(f"CI-secrets-guard selftest: {len(SELFTEST) + len(PARSED) + 2} cases ok")
+    print(f"CI-secrets-guard selftest: {len(SELFTEST) + len(PARSED) + 4} cases ok")
     return 0
 
 
