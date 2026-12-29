@@ -105,10 +105,10 @@ describe("Referrer-Policy on invite pages", () => {
     }
   });
 
-  it("is left alone on every other page", async () => {
+  it("is the default policy on every other page", async () => {
     for (const path of ["/app", "/app/9b1d-44", "/app/inviter", "/sign-in"]) {
       const res = await middleware(req(`https://wheel.test${path}`), ev);
-      expect(res.headers.get("referrer-policy"), path).toBeNull();
+      expect(res.headers.get("referrer-policy"), path).toBe("strict-origin-when-cross-origin");
     }
   });
 });
@@ -183,5 +183,18 @@ describe("the signed-out redirect, behind a proxy", () => {
       ev,
     );
     expect(locationOf(res)).toBe("http://localhost:3000/sign-in");
+  });
+});
+
+/** Vercel adds vercel.json headers alongside middleware's, and the last valid policy wins. */
+describe("Referrer-Policy has one source", () => {
+  it("is not set by vercel.json", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const config = JSON.parse(readFileSync(join(process.cwd(), "vercel.json"), "utf8")) as {
+      headers?: { headers: { key: string }[] }[];
+    };
+    const keys = (config.headers ?? []).flatMap((rule) => rule.headers.map((h) => h.key.toLowerCase()));
+    expect(keys).not.toContain("referrer-policy");
   });
 });

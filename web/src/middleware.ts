@@ -42,17 +42,18 @@ const clerkGuard = (): NextMiddleware =>
 
 /**
  * An invite URL carries a credential in its path (`/app/invite/wi_…`), and a signed-out visitor
- * carries that path on to sign-in as `?next=`. Say outright that neither is ever sent on as a
- * Referer, rather than relying on the browser's default policy, which only trims cross-origin
- * referrers and still sends the full URL on same-origin requests. Any `next` counts, not just one
- * that looks like an invite: an auth screen has nothing to gain from a Referer, and matching the
- * shape would miss an oddly encoded one.
+ * carries that path on to sign-in as `?next=`. Neither is ever sent on as a Referer: the default
+ * policy only trims cross-origin referrers and still sends the full URL on same-origin requests.
+ * Any `next` counts, not just one that looks like an invite: an auth screen has nothing to gain
+ * from a Referer, and matching the shape would miss an oddly encoded one.
+ *
+ * This is the ONLY place the web sets Referrer-Policy. A second source (vercel.json once had one)
+ * would add a second header, and browsers obey the last valid token, which can undo no-referrer.
  */
 function guardInviteReferrer(req: NextRequest, res: NextResponse): NextResponse {
   const { pathname, searchParams } = req.nextUrl;
-  if (pathname.startsWith("/app/invite/") || searchParams.has("next")) {
-    res.headers.set("referrer-policy", "no-referrer");
-  }
+  const carriesInvite = pathname.startsWith("/app/invite/") || searchParams.has("next");
+  res.headers.set("referrer-policy", carriesInvite ? "no-referrer" : "strict-origin-when-cross-origin");
   return res;
 }
 
