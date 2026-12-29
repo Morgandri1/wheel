@@ -38,12 +38,11 @@ pub fn import(raw: &str, format: Option<ToolFormat>) -> Result<Imported> {
         )?,
     };
     let (base_url, mut operations) = match format {
-        ToolFormat::Openapi => openapi3(&doc),
-        ToolFormat::Swagger2 => swagger2(&doc),
-        ToolFormat::Postman => postman(&doc),
-        ToolFormat::Insomnia => insomnia(&doc),
-        ToolFormat::Manual => (String::new(), Vec::new()),
-    };
+        ToolFormat::Openapi => openapi3,
+        ToolFormat::Swagger2 => swagger2,
+        ToolFormat::Postman => postman,
+        ToolFormat::Insomnia => insomnia,
+    }(&doc);
     if operations.is_empty() {
         bail!("no operations found in this document");
     }

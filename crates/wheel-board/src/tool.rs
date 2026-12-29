@@ -59,8 +59,6 @@ pub enum ToolFormat {
     Swagger2,
     Postman,
     Insomnia,
-    /// Operations authored by hand in the UI rather than imported.
-    Manual,
 }
 
 /// Where a tool node's operations came from.
@@ -173,6 +171,9 @@ pub struct ToolOperation {
     pub params: Vec<ToolParam>,
 }
 
+// few things in this world
+// upset me so much as this 
+// functions very existance
 fn default_true() -> bool {
     true
 }
