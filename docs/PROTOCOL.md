@@ -44,6 +44,7 @@ sibling's environ (vault values are exported there), or borrow a sibling's token
 reconfirmed in source 2026-12-29. Script execution stays gated — see `docs/proposals/script-execution-scope.md`.
 
 Fix in flight (`docs/plans/sandbox-drivers.md` §3 "Goal"):
+- first, the engine marks itself non-dumpable (`PR_SET_DUMPABLE 0`), which stops same-uid reads of its `/proc` environ and fds;
 - a per-child nested Landlock domain: no ptrace-mode access to the engine or to siblings, and no access to `wheel.db` or
   other nodes' token and credential files;
 - `RLIMIT_CORE=0`;

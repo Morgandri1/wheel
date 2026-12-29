@@ -69,24 +69,41 @@ are the rules, and containment between nodes is not a goal. **Vaults are the exc
 through a wire to that vault.** That is broken today. Every child runs as its engine's uid, so any agent can get every vault value,
 including vaults it has no wire to, by these paths:
 
-| # | Path to a vault value without a wire | Closed by |
+| # | Path to a vault value without a wire (P = path) | Closed by (V = adversary requirement, below) |
 |---|---|---|
-| V1 | read `/proc/<engine>/environ` → `WHEEL_VAULT_KEY`, then decrypt the ciphertext in `wheel.db` (or read `WHEEL_ENGINE_SECRET`, which bypasses every wire) | per-child nested Landlock domain: no ptrace-mode access to the engine (environ, mem, `process_vm_readv`, `pidfd_getfd`) **and** E1 below |
-| V2 | open `wheel.db`, `-wal`, `-shm` (vault ciphertext; also any echoed value in transcripts) | H1 allowlist excludes the db files |
-| V3 | read a **sibling's** `/proc/<pid>/environ`: vault keys are exported into a wired agent's env at spawn | each child gets **its own** nested layer, even with identical rules. Sibling domains are not ancestors of each other, so Landlock's ptrace hook refuses. This is why "one layer per child" is mandatory, not stylistic |
-| V4 | read a sibling's token file and call `wheel secret get` **as** that sibling (a wire bypass through the engine) | H1 allowlist: a child reads only its own token file and config dir. **So sibling tokens stay in scope**, because they are a vault path |
-| V5 | read a sibling's credential files (`CODEX_AUTH_JSON` written to its private HOME, harness config dirs holding vault-sourced tokens) | H1 allowlist: own config dir only |
-| V6 | make a sibling dump core and read the dump | `RLIMIT_CORE=0` for every child; dumps never land in a readable dir |
+| P1 | read `/proc/<engine>/environ` → `WHEEL_VAULT_KEY`, then decrypt the ciphertext in `wheel.db` (or read `WHEEL_ENGINE_SECRET`, which bypasses every wire) | **V1** (engine non-dumpable) now; the V3 nested domain; and E1 below |
+| P2 | open `wheel.db`, `-wal`, `-shm` (vault ciphertext; also any echoed value in transcripts) | V2 allowlist excludes `wheel.db*` |
+| P3 | read a **sibling's** `/proc/<pid>/environ`: vault keys are exported into a wired agent's env at spawn | **V3**: each child gets **its own** nested layer, even with identical rules. Sibling domains are not ancestors of each other, so Landlock's ptrace hook refuses. This is why "one layer per child" is mandatory, not stylistic |
+| P4 | read a sibling's token file and call `wheel secret get` **as** that sibling (a wire bypass through the engine) | V2: a child reads only its own token file and config dir. **So sibling tokens stay in scope**, because they are a vault path |
+| P5 | read a sibling's credential files (`CODEX_AUTH_JSON` written to its private HOME, harness config dirs holding vault-sourced tokens) | V2: own config dir only |
+| P6 | make a sibling dump core and read the dump | `RLIMIT_CORE=0` for the engine (V1) and every child |
 
-**E1, defence in depth for V1:** the host stops passing `WHEEL_VAULT_KEY` and `WHEEL_ENGINE_SECRET` in the engine's environment.
+**E1, defence in depth for P1:** the host stops passing `WHEEL_VAULT_KEY` and `WHEEL_ENGINE_SECRET` in the engine's environment.
 It hands them over on an inherited pipe fd that the engine reads once and closes. `/proc/<pid>/environ` shows the exec-time environment,
 so `unsetenv` would not remove them. Then a single Landlock bypass no longer yields the master key from environ (memory stays
 behind the ptrace rule).
 
+**Requirements (adversary's V1–V6, 2026-12-29; R2, R3, R5 and R6 from the earlier review stand; R1 becomes "per-node uid is out of scope"):**
+- **V1, now, in the engine itself:** `prctl(PR_SET_DUMPABLE, 0)` + `RLIMIT_CORE=0` at engine startup. It must be the engine calling
+  it, not the host's `pre_exec`, because `execve` resets dumpability. Adversary run-verified that it blocks same-uid reads of
+  `/proc/<engine>/environ` and `/proc/<engine>/fd`. It needs no Landlock and no ABI gate, so it ships **first**, on its own.
+  It can't protect children: their `execve` resets it too, which is why V3 exists.
+- **V2:** a Landlock filesystem allowlist per child, excluding `wheel.db*`, secret material, `chest/`, `scripts/`, and other nodes'
+  config dirs and token files.
+- **V3:** one nested `landlock_restrict_self` layer per child, even with identical rules. Adversary run-verified on ABI 7 that it
+  blocks sibling `/proc/<pid>/environ`. Named tests between siblings, each with a vault key exported into the target:
+  - `/proc/<pid>/environ` read;
+  - `process_vm_readv`;
+  - `ptrace(PTRACE_ATTACH)`;
+  - `pidfd_getfd`.
+- **V4:** every agent-controllable spawn (agents, scripts, MCP stdio, builder) goes through V2+V3, enforced by the scanner test (R3b).
+- **V5:** `CLOEXEC` on all of the engine's fds (R3d).
+- **V6:** `HardRequirement` everywhere (R3e), plus the zero-skip pinned-kernel CI gate (R6).
+
 **Not goals** (Morgan's ruling): siblings reading each other's workspaces, chest/scripts dirs, `/proc` listings or cmdlines.
 The H1 allowlist may still leave some of these out where that's free, but no test asserts it and no work is spent on it.
 
-**Script execution gate.** It was tied to F007. With F007 dropped, the natural condition is "vault isolation proven" (V1–V6 in force,
+**Script execution gate.** It was tied to F007. With F007 dropped, the natural condition is "vault isolation proven" (V1–V6 in force, closing P1–P6,
 reported by `isolation()`). That is a PM/adversary decision; this plan proposes it.
 
 **Where restrictions are applied (R3).** This applies to every layer.
@@ -122,7 +139,7 @@ Layer and ABI detail sit behind the host bearer, because the host becomes public
       (Landlock's ptrace hook, ABI 1+);
     - a child cannot open `wheel.db` (or `-wal`/`-shm`), another node's token file or another node's config dir;
     - a child cannot read a **sibling's** `/proc/<pid>/environ` (V3), with a vault key exported into the sibling;
-    - end to end: an agent with **no** wire to vault `v` cannot obtain any value of `v` by any of V1–V6;
+    - end to end: an agent with **no** wire to vault `v` cannot obtain any value of `v` by any of P1–P6;
     - test targets are made `0777`, so a pass proves Landlock blocked the access, not DAC (R6c).
 - **H2 Landlock network and scoping (R2, R4).**
   - **Decision on TCP connect:** CONNECT_TCP is left **unhandled**. Landlock has no per-port deny, and allowing 65k ports is fragile.
@@ -296,10 +313,12 @@ Morgan's local test is the acceptance gate for V4.
 
 PM ruling 2026-12-29: the per-child Landlock layer comes first. Everything else follows it.
 
+0. **V1 now** (engine `PR_SET_DUMPABLE 0` + `RLIMIT_CORE=0`): a small engine change, sdk-runtime, adversary + QA review. It closes the
+   engine-environ path (P1) on prod today and doesn't wait for the rest of this plan.
 1. **Adversary clears this plan (H1–H3 especially).** No code before that.
 2. **R6 ABI gate job** (§5): a pinned kernel at Landlock ABI ≥ 7 under KVM, zero skips. It must be green before H1 merges.
    sdk-runtime builds it, QA reviews it (it lives in CI config).
-3. **H1: vault isolation, V1–V6** (§3 "Goal"). A per-child nested Landlock domain + allowlist + `RLIMIT_CORE=0`, built per R2/R3,
+3. **H1: vault isolation, V2–V6** (§3 "Goal"). A per-child nested Landlock domain + allowlist + `RLIMIT_CORE=0`, built per R2/R3,
    plus Change 2 (`isolation()`, truthful, R7). sdk-runtime implements; adversary reviews. **Highest priority.**
 4. **E1** (secrets to the engine on a pipe fd, not env): sdk-runtime, host + engine, right after H1. F007 is **dropped** (Morgan's ruling).
    PM/adversary decide whether "vault isolation proven" replaces F007 as the script-gate condition.
