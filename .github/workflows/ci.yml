@@ -214,6 +214,13 @@ jobs:
       - name: Contract — image contents (qa:image-contents)
         run: python3 qa/contract/image_contents.py
 
+      # BACK-docker-prod-image-boots. The integration job boots engines through docker.rs, but
+      # with wheel-engine:test (`USER agent`), which never reaches entrypoint.sh's root-only
+      # setpriv. This boots the PRODUCTION image with the settings read from docker.rs
+      # (cap_drop ALL, no-new-privileges, its `user` if set) and requires /healthz 200 in 10s.
+      - name: Production image boots as docker.rs creates it (BACK-docker-prod-image-boots)
+        run: python3 qa/tools/docker_engine_boot.py wheel-engine:dev
+
       - name: Docker-backed sandbox tests
         env:
           WHEEL_CI_HAS_DOCKER: "1"

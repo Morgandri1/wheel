@@ -1268,6 +1268,7 @@ question is not "does it run" but "what can it reach".
 | ID | Criterion |
 |---|---|
 | `BACK-docker` | Full suite passes with `SANDBOX_BACKEND=docker`. |
+| `BACK-docker-prod-image-boots` | The **production** image (`wheel-engine:dev`, not the `:test` image the integration suite uses) boots under the container settings read from `docker.rs` — `--cap-drop ALL`, `no-new-privileges`, and its `user` if set — and `GET /healthz` answers 200 within 10 s. The settings are parsed from `docker.rs` so the check cannot drift from what the host creates; a missing `cap_drop ALL`/`no-new-privileges` fails it. `qa/tools/docker_engine_boot.py`, run in CI's docker-sandbox job. |
 | `BACK-process` | **The entire suite re-runs unchanged with `SANDBOX_BACKEND=process`** and passes. The suite is parameterised on this from day one, so M3 is a CI matrix flip, not a rewrite. *(M3)* |
 | `BACK-parity` | Any behaviour that legitimately differs between backends is documented and asserted as a difference, not quietly tolerated. *(M3)* |
 | `PERF-200-nodes` | A board of 200 nodes loads and renders; `GET /v1/board` stays within a documented budget. *(M3)* |
