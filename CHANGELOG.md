@@ -22,6 +22,9 @@ path, exploit or affected configuration. The release PR adds the detail when it 
   resolver and the exported `docs/schema/flags.json`. The registry is empty; nothing is gated yet.
 - CI checks that every crate and tag carries the workspace version, and that a PR changing `crates/` or `web/` adds a line here (or is labelled `no-changelog`).
 
+### Fixed
+- An agent's `TMPDIR` is now short enough for unix sockets (ssh-agent, gpg-agent, tmux, test runners) to bind under it.
+
 ## [0.1.0]
 
 Everything before release tagging began. There is no tag for 0.1.0; v0.2.0 is the first tag.
