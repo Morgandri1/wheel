@@ -55,7 +55,7 @@ by wrapping their current string and an `isolation()` that tells the truth. sdk-
 | `process` + **hardening layer** (this plan, H1–H4) | Railway prod | new | + Landlock + seccomp + per-project cgroup (if writable) |
 | `docker` | self-hosted (VPS compose) | exists; arm in #141/#149/#163/#165 | container + proxy-gated daemon |
 | `docker` + `runtime: runsc` or `kata` | self-hosted, where the daemon has the runtime registered | #141 M5 (measure first). **A runtime option on the docker driver, not a new driver.** Note: runsc blocks host unix sockets unless `--host-uds` is set, which the unix engine channel needs | + user-space kernel (gVisor) / guest kernel (Kata) |
-| `microvm` (Firecracker or Cloud Hypervisor) | self-hosted **with /dev/kvm** only | not started; gated on §6. Biggest costs: guest egress (tap + NAT + tenant firewall) and a kernel/rootfs build pipeline from `Dockerfile.host` | a separate guest kernel |
+| `firecracker` (opt-in, §6) | any host **with /dev/kvm**; Morgan's local box first | planned, V0–V4. Biggest costs: guest egress (tap + NAT + tenant firewall) and a kernel/rootfs build pipeline from `Dockerfile.host` | a separate guest kernel |
 | `external`, `embedded` | dev; wheeld | exist | none / uid |
 
 **The production critical path is the hardening layer.** It is the only stronger isolation Railway allows, and it is cheap.
@@ -94,8 +94,7 @@ route to gVisor (M5) on a host we control.
   path, so they can't be rebased. Once Morgan decides: **port by hand** into the docker driver under `crates/wheel-engine/src/host`
   and close the old PRs. Salvage: run-root validation and the exact-`Binds` check, the project ceiling (volumes counted, creates
   serialised), the unix-channel `DockerSandbox`, the run root inside `spec_hash`, and their tests. **On hold pending Morgan** (unchanged).
-- If Morgan picks the KVM-host move (§6), the docker arm and the microVM driver compete for that host, and this plan recommends microVM
-  (a separate kernel per project) over docker + runsc. The docker arm still serves cheap single-tenant VPS installs.
+- On a KVM-capable host this plan prefers the Firecracker driver (a separate kernel per project) over docker + runsc. The docker arm still serves cheap single-tenant VPS installs.
 
 ## 5. CI strategy per driver
 
@@ -106,16 +105,114 @@ route to gVisor (M5) on a host we control.
 | `process` | GitHub Actions Linux runner, root job (existing `WHEEL_CI_HAS_ROOT` pattern), every push | Conformance suite, existing per-project uid-drop tests, plus: H1 a child can't open another project's dir even when given its path; H2 can't connect to `:7100`, can't signal another project's pid; H3 `ptrace`/`unshare` return EPERM; H4 `memory.max` is set and an allocation past it is killed inside the project cgroup only. **Every test is mutation-checked**: remove the layer and a named test fails. Runner kernel ABI is probed; a missing ABI fails the job unless the test is marked `requires-abi=N` and the runner reports below N, so a skip is visible in the log, never a silent pass |
 | `docker` | existing fake-daemon harness every push; real docker on GH runners nightly | Conformance suite; #141's admission/refusal tables; M3 isolation script run from inside a tenant |
 | `docker` + `runsc` | nightly; runsc needs no KVM and installs on hosted runners | Conformance suite; one cargo build and one harness turn under runsc vs runc (wall time, RSS). A measurement, then a gate once adopted |
-| `microvm` | GitHub's x64 Linux runners may expose `/dev/kvm` (**verify before buying a self-hosted runner**) | Conformance suite; secrets absent from VMM argv (`/proc/<vmm>/cmdline` scan) and from the disk image. Gated on `/dev/kvm`, with `WHEEL_CI_HAS_KVM=1` turning its absence into a FAIL so a skip can't pass. **No VM driver lands without this job green** |
+| `firecracker` | Fake-VMM tests every push (no KVM). Real VMs behind `WHEEL_TEST_FIRECRACKER=1`; GitHub's x64 Linux runners may expose `/dev/kvm` (**verify before buying a self-hosted runner**) | Conformance suite; secrets absent from VMM argv (`/proc/<vmm>/cmdline` scan) and from the disk image. Gated on `/dev/kvm`, with `WHEEL_CI_HAS_KVM=1` turning its absence into a FAIL so a skip can't pass. **No VM driver lands without this job green** |
 | Prod | — | At boot the host logs `isolation()`; QA's Railway smoke asserts the expected layers in `/host/v1/healthz` |
 
-## 6. Decision for Morgan (via PM), out of this plan's code scope
+## 6. The optional VM driver (Morgan's ruling, 2026-12-29)
 
-Railway caps us at §3's hardening layer. **VM-grade isolation between projects requires moving wheel-host to a KVM-capable host**:
-bare metal, or a cloud family that documents nested virtualisation (to be verified per provider). The move is shaped like 048's migration.
-API and Postgres stay on Railway; the host becomes a separately hosted HTTPS service behind `WHEEL_HOST_SECRET`, and 048 closes by
-construction. New ownership comes with it: OS patching, TLS, backups, monitoring. The hardening layer is worth shipping either way,
-because it also hardens the guest side of a future VM.
+> "VM isolation being an optional component is the whole point. Build it, then i'll test it locally." (Morgan, via PM)
+
+The VM driver is therefore **optional and opt-in**. It sits beside the hardened process driver. Production stays on process + H1–H4 until
+someone deliberately runs a KVM-capable host. Moving wheel-host off Railway is no longer a precondition for building it, only for
+deploying it to production (that move is shaped like 048's, and it remains a separate decision).
+
+### 6.1 First backend: Firecracker
+
+| | Firecracker | Cloud Hypervisor | QEMU/KVM |
+|---|---|---|---|
+| Built for | multi-tenant serverless (AWS Lambda/Fargate) | general cloud VMs | everything |
+| Device model / attack surface | smallest: virtio-net, virtio-block, vsock, serial, balloon | small, but adds virtio-fs, PCI, hotplug, vhost-user | largest |
+| Host-side confinement shipped with it | **`jailer`**: chroot, its own uid/gid, cgroup, seccomp per VMM, new pid/net namespaces | none bundled (bring your own) | none bundled |
+| Host↔guest control channel | vsock as a host unix socket + `CONNECT <port>` (matches §2 Change 1) | the same scheme | `AF_VSOCK` (`vhost-vsock`) |
+| Boot / memory overhead | ~125 ms, a few MiB per VM | similar | slower, heavier |
+| What we'd give up | virtio-fs (not wanted, §2), memory hotplug, PCI passthrough | — | — |
+
+**Recommendation: Firecracker.**
+- It has the smallest device model of the three, and it was built for running mutually hostile tenants.
+- `jailer` provides the per-VMM uid, chroot, cgroup and seccomp that §2 asks for anyway, so we don't build that ourselves.
+- Its vsock-over-unix-socket scheme fits the single `connect()` from Change 1.
+- Fast boot and low overhead fit idle parking and the operator's compute-frugality directive.
+- Everything it lacks is something this plan has already declined: virtio-fs, hotplug, and snapshots (refused because of the secrets they would hold).
+
+Cloud Hypervisor is the fallback if a later requirement needs a device Firecracker lacks. The engine-side code (guest image, vsock
+forwarder, secrets push, conformance suite) carries over between them. Only the VMM control client is backend-specific.
+QEMU is not proposed.
+
+### 6.2 Shape of the driver (`SANDBOX_BACKEND=firecracker`)
+
+- **Selection by host config only.** At boot, the host **refuses to start** with a named reason if any requirement is missing:
+  - `/dev/kvm` openable read/write;
+  - the `firecracker` and `jailer` binaries at the configured paths;
+  - `WHEEL_VM_KERNEL` and `WHEEL_VM_ROOTFS` present and matching their recorded sha256;
+  - the tap/NAT prerequisites.
+
+  There is never a fallback to the process driver. A requirement missing at boot is a refusal, and `isolation()` reports `vm` only when a VM actually ran.
+- **Per project:** one jailed Firecracker VMM under its own uid (from `allocate_uid`). It has:
+  - one sparse ext4 data image (`/data/projects/<id>/disk.img`) for the guest's `/data`;
+  - the shared read-only rootfs and kernel;
+  - vCPU/RAM from the shared `ResourceLimits`.
+- **Guest:** PID 1 `tini` → a vsock→unix forwarder → `wheel-engine` listening on `unix:///run/wheel/engine.sock`. The engine does its
+  own node handling inside the guest; F007 is built in the engine (§7.6), so it applies here unchanged.
+- **Secrets:** pushed once over vsock right after boot to a guest-side receiver, which places them into the engine's environment on a tmpfs.
+  Never on the kernel cmdline or the rootfs, never through MMDS, never in a snapshot.
+- **Network:** one tap per VM, NAT out, and a host nftables table: the guest may reach global unicast only, and nothing on the
+  host or another tap (§3's H2 rules, enforced from outside).
+- **Guest image pipeline:** `make vm-guest` builds the guest image.
+  - The rootfs is `Dockerfile.host` exported into an ext4 image (`mkfs.ext4 -d`), with the forwarder and receiver added.
+  - The kernel is Firecracker's recommended guest config, pinned.
+  - Both get sha256s recorded for the boot check.
+- **Lifecycle:**
+  - `stop` = graceful guest shutdown over vsock, then kill the VMM.
+  - `destroy` = remove the jail and the data image.
+  - `list` = jailed VMMs found by their jail directories (re-adopt or kill).
+  - Spec drift (kernel, rootfs or limits hash changed) = recreate on the next start.
+
+### 6.3 Tests (Morgan's ruling: CI without KVM; real VMs behind a flag)
+
+- **CI, no KVM, every push:**
+  - unit tests for config/refusal paths (each missing requirement → its named refusal);
+  - the Firecracker API client against a **fake VMM**: Firecracker's API is HTTP over a unix socket, so a fake is a small axum server
+    that records calls;
+  - the vsock `CONNECT` handshake against a fake uds;
+  - the secrets receiver protocol;
+  - the generic conformance suite on the fake.
+- **Real VM, behind `WHEEL_TEST_FIRECRACKER=1`**, run by Morgan or locally on a KVM box:
+  - the full conformance suite against real VMs;
+  - no secret in `/proc/<vmm>/cmdline`, in the jail, or in the data image (`grep` the image for the secret's bytes);
+  - the guest can't reach the host's listeners or another VM's tap;
+  - the data image survives a restart.
+
+  On a runner flagged `WHEEL_CI_HAS_KVM=1`, a missing `/dev/kvm` is a FAIL.
+
+### 6.4 Local setup and smoke (for Morgan)
+
+Requires a **Linux machine with KVM**: bare metal, or a VM with nested virtualisation. On macOS, Firecracker cannot run natively;
+use a Linux VM with nested virt (Apple M3 or later on macOS 15+ through Virtualization.framework, e.g. Lima with nested
+virtualisation enabled). **Unverified; the M-series path gets checked when the driver lands.**
+
+1. Check KVM: `ls -l /dev/kvm` and `grep -cE 'vmx|svm' /proc/cpuinfo` (non-zero). Make sure your user can open `/dev/kvm` (the `kvm` group).
+2. Fetch the pinned VMM: `scripts/vm/fetch-firecracker.sh`. It downloads the pinned release of `firecracker` + `jailer` and verifies the sha256.
+3. Build the guest: `make vm-guest` → `target/vm/vmlinux`, `target/vm/rootfs.ext4`, `target/vm/SHA256SUMS`.
+4. Unit and fake-VMM tests: `cargo test -p wheel-engine firecracker`.
+5. Real-VM tests: `sudo -E WHEEL_TEST_FIRECRACKER=1 cargo test -p wheel-engine --test sandbox_firecracker -- --test-threads=1`.
+   They need root for the jailer, tap and nftables.
+6. End to end: `sudo -E SANDBOX_BACKEND=firecracker WHEEL_VM_KERNEL=target/vm/vmlinux WHEEL_VM_ROOTFS=target/vm/rootfs.ext4 wheeld`, then:
+   - create a project and start it;
+   - `curl` the host healthz and confirm `isolation` lists `vm`;
+   - place an agent and send it a message;
+   - `ps -o user,cmd -C firecracker` shows a jailed VMM under a project uid;
+   - `stop` → the VMM is gone; `start` → the data is still there; `destroy` → the jail and disk image are gone.
+7. Negative check: run the same command as a user who cannot open `/dev/kvm`. wheeld must exit at boot naming `/dev/kvm`. It must not start on the process driver.
+
+### 6.5 Milestones (each its own PR; adversary reviews each)
+
+- **V0:** §2 Changes 1–4 + the conformance suite (shared with the process work).
+- **V1:** guest image pipeline + vsock forwarder + secrets receiver (guest side).
+- **V2:** driver lifecycle + jailer + the boot refusals + the fake-VMM tests.
+- **V3:** tap/NAT/nftables egress.
+- **V4:** real-VM test suite + the §6.4 docs, verified on a KVM box.
+
+Morgan's local test is the acceptance gate for V4.
 
 ## 7. Order and ownership
 
@@ -125,4 +222,4 @@ because it also hardens the guest side of a future VM.
 4. H1–H3, then H4 if the probe allows. sdk-runtime, one layer per PR, each mutation-checked, each adversary-reviewed.
 5. #141/#163/#165: on hold for Morgan; once he decides, port #163/#165 by hand (§4).
 6. **F007 per-node uid drops in the engine**: a separate, prerequisite-grade item (sdk-runtime), its own plan and adversary review. It also lifts the script gate.
-7. microVM driver: not started until §6 is decided.
+7. Firecracker driver V0–V4 (§6.5): sdk-runtime owns the driver and host side, sdk-core owns the guest-side forwarder and receiver crates if split out, api owns the nftables/tap pieces with sdk-runtime. Starts after adversary clears this plan; V0 is shared with item 2.
