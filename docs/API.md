@@ -1023,7 +1023,8 @@ instantiate and the builder never set or clear it; a board asking for it lists t
 `asked_to_expose` instead.
 
 Every change is audited. The engine records each one with the actor the API stamped on the request
-(`system:migrate` for wires the upgrade exposed, `node:<id>` for anything done with a node token),
+(`system:migrate` for wires the upgrade exposed, `system:cascade` for a wire removed because its
+node was deleted, `node:<id>` for anything done with a node token),
 and the API copies the engine's log into its own store:
 
 - **When:** after any proxied request that can change a wire (non-GET `v1/wires…` or `v1/nodes…`),
@@ -1040,7 +1041,7 @@ and the API copies the engine's log into its own store:
 ### `GET /v1/projects/{id}/audit/expose` (project admin)
 `?limit=` (default 100, max 1000). `200` → `{events: [{event_id, at, from, to, expose, reason,
 actor, tier}], fresh}`, newest first. `from`/`to` are node ids. `reason` is `changed`, `migrated` or
-`removed`, recorded verbatim if the engine adds others. `fresh` is false when the engine could not be
+`removed` (the wire was deleted; `expose` is then false), recorded verbatim if the engine adds others. `fresh` is false when the engine could not be
 reached just now, so the list may be missing the latest changes. `404` to anyone below project admin,
 and for any other method.
 
