@@ -84,6 +84,9 @@ in §8 as preconditions.
 - An MCP config whose `env` resolves a vault key needs an exposed wire to that vault. The MCP server is a
   grandchild in the agent's domain, so a value in its env is a value the agent holds. A brokered key referenced in
   MCP env refuses the agent's start with a named reason.
+  - Today there is nothing to attach this to: MCP nodes are not attached to harnesses yet, and `McpConfig.env` is a
+    static map with no vault-reference syntax. So the rule, and test 12, land together with that syntax, not in M1.
+    Until then, a secret typed into MCP env is static config, not a vault value, and §6 does not cover it.
 - **Contract change:** §3's agent → vault row ("keys exported as env vars at spawn + `wheel secret get`") becomes
   "brokered use; export and `secret get` only on an exposed wire". PM owns that edit.
 - **Migration:**
@@ -232,7 +235,8 @@ a tool node or an exposed wire.
 10. **Placeholder token.** A wrong or another agent's token gets 401 and is rate-limited. The token never appears in
     proxy logs or error output.
 11. **git redirect.** A cross-host redirect from the git proxy's upstream carries no `Authorization`.
-12. **MCP env.** A brokered key referenced in MCP env refuses the agent start with a named reason.
+12. **MCP env.** A brokered key referenced in MCP env refuses the agent start with a named reason. Lands with MCP env's
+    vault-reference syntax (§4).
 13. **Short values and exposed values.** A value under 8 bytes is not scanned and is labelled in the UI. An exposed
     value does not trigger the filter.
 14. **Preconditions (task 26).** V1: `/proc/<engine>/environ`, `mem`, `fd` are EACCES to children. V2: no child
