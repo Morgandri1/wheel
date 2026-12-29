@@ -1,7 +1,7 @@
 # Task 30: extension-provided Script languages
 
-Owner of this plan: sdk. Status: adversary CLEAR for M0 at 9bda1c4, conditional on R1–R3. This revision folds in
-R1–R7 from that review (each is marked below with its milestone).
+Owner of this plan: sdk. Status: **M0 CLEARED** by adversary at 3e81f91. This revision adds the three M1 tightenings
+from that review (R3a–R3c). Earlier review items R1–R7 are marked below with their milestone.
 Base: `main` d976503. Related plans: task 26 `docs/plans/sandbox-drivers.md` (plan of record on
 `pm/task26-plan-final` 9d40feb) owns the script execution gate; task 28 `docs/plans/releases-and-flags.md` owns flags.
 
@@ -81,11 +81,22 @@ fact that nothing outside `wheel-engine` can add to the registry: `EngineCompone
 - **The interpreter's own lookup must not reach shared dirs (adversary R3).**
   - node resolves `node_modules` and `package.json` `"type"` from every ancestor of the script's dir. python3 puts the
     script's dir first on `sys.path`.
-  - Per-node uids (F007) are no longer the model (task 26). So the rule is enforced through task 26's Landlock profiles:
-    no child profile (agent, script, program, builder, git) may write the per-node scripts dir or any of its ancestors.
-    Agents reach `scripts/` only through the engine, and their workspaces are siblings of `scripts/`, never ancestors.
-  - The env allowlist is `wheel_kernel::spawn::INHERITED_ENV`. It must never contain `NODE_OPTIONS`, `NODE_PATH`,
-    `PYTHONPATH`, `PYTHONSTARTUP`, `PYTHONHOME`, `LD_PRELOAD` or `LD_LIBRARY_PATH`.
+  - Per-node uids (F007) are no longer the model (task 26). So the rule is enforced through task 26's Landlock profiles.
+  - **Every child (R3a).** Every non-engine process runs under some task 26 profile, and no profile may write the
+    per-node scripts dir or any of its ancestors. That includes `/data/projects/<id>` itself: `CARGO_HOME`, `ws/` and
+    tmp are siblings of `scripts/`, never the project root.
+    - The R3b scanner fails on any spawn site that has no profile. So stdio MCP servers, hooks and any profile added later
+      fall under this rule automatically, not through a list.
+    - Agents reach `scripts/` only through the engine.
+  - **No home-based lookup (R3b).** `INHERITED_ENV` has no `HOME`. python3 and node would therefore fall back to the
+    passwd home of the shared project uid, which the agent profile may write. python3 would then load user
+    site-packages and `usercustomize` from it, and node would load `~/.node_modules` and `~/.node_libraries`. So:
+    - the runner sets `HOME` for every script child to a fresh per-run dir that no profile can write, and sets
+      `PYTHONNOUSERSITE=1`;
+    - argv is unchanged, so the golden test still holds.
+  - **Env denylist by pattern (R3c).** No name in `wheel_kernel::spawn::INHERITED_ENV` may match `LD_*`, `NODE_*`,
+    `PYTHON*`, `BASH_ENV` or `ENV`, except reviewed exceptions named in the test. Today the only exception is
+    `NODE_EXTRA_CA_CERTS`, a CA path.
 - python/js/ts become three registrations in wheel-std-extensions, with today's exact argv (`python3`; `node`;
   `node --no-warnings --experimental-strip-types`). The match in `script_routes.rs`, the discovery list and
   `CommandProgram`'s table are **deleted**. The runner, `ScriptProgram` and `/v1/primitives` all read the registry.
@@ -100,8 +111,12 @@ fact that nothing outside `wheel-engine` can add to the registry: `EngineCompone
     pinned absolute path. An interpreter under a group-writable dir is refused at registration;
   - R2: golden test per registered language. The args `--`, `-e`, `--eval=x` and `-c x` arrive verbatim in the script's
     own argv;
-  - R3: under every child profile, the scripts dir and each ancestor up to `/` are not writable. The per-profile
-    behavioural test asserts that the R3 env names do not reach a script child even when set in the engine's env;
+  - R3/R3a: under every child profile, the scripts dir and each ancestor up to `/` are not writable, and that includes
+    `/data/projects/<id>`. The scanner fails on any spawn site that has no profile;
+  - R3b: a `usercustomize.py` and a `~/.node_modules/x` placed in the agent profile's writable home are not loaded by a
+    script run in either built-in language;
+  - R3c: the pattern denylist is checked against `INHERITED_ENV`, with `NODE_EXTRA_CA_CERTS` named as the only allowed
+    exception. Matching names set in the engine's env do not reach a script child;
   - R5: `main_file` refuses empty, NUL, control characters, over 64 bytes and engine-reserved names.
 - Owners: **sdk-core** (trait); **sdk-extensions** (built-in registrations, `program.rs` on the registry);
   **sdk-runtime** (runner and discovery on the registry).
