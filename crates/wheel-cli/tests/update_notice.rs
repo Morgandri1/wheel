@@ -37,11 +37,7 @@ fn fixture(name: &str) -> Fixture {
     let dir = sock.parent().unwrap().to_path_buf();
     let token = dir.join("token");
     std::fs::write(&token, "t").unwrap();
-    Fixture {
-        sock,
-        dir,
-        token,
-    }
+    Fixture { sock, dir, token }
 }
 
 /// One canned answer on the engine socket, then the wheel command against it.
