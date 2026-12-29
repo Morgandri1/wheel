@@ -1,6 +1,7 @@
 # Task 30: extension-provided Script languages
 
-Owner of this plan: sdk. Status: draft for adversary review. No code until it clears.
+Owner of this plan: sdk. Status: adversary CLEAR for M0 at 9bda1c4, conditional on R1–R3. This revision folds in
+R1–R7 from that review (each is marked below with its milestone).
 Base: `main` d976503. Related plans: task 26 `docs/plans/sandbox-drivers.md` (plan of record on
 `pm/task26-plan-final` 9d40feb) owns the script execution gate; task 28 `docs/plans/releases-and-flags.md` owns flags.
 
@@ -52,12 +53,39 @@ fact that nothing outside `wheel-engine` can add to the registry: `EngineCompone
   - `id() -> &str`, matching `^[a-z][a-z0-9-]{0,31}$`, checked at registration;
   - `main_file() -> &str`, a bare file name (no `/`, no `..`, not hidden), checked at registration;
   - `command(file: &Path) -> LanguageCommand { program, argv_before_file, argv_after_file }`, which returns **data only**.
-- `program` is an absolute path or a bare name resolved on the engine's `PATH` when the script runs.
-- The extension never sees a `Command` and can't set env, uid, cwd, rlimits or Landlock. The engine
-  appends the caller's args after the fixed argv, as it does today.
+- **The interpreter path is pinned when the registry freezes, never looked up on PATH at run time (adversary R1).**
+  - `wheel-kernel` `child_command` passes the engine's inherited `PATH` to the child (`spawn.rs:70-77`). On wheeld or
+    dev hosts that is the operator's shell `PATH`, and per-project tool dirs may join it later.
+  - So the engine resolves `program` once, at freeze. A bare name is searched only in the fixed trusted list
+    (`wheel_kernel::spawn::DEFAULT_PATH`), never the inherited `PATH`. The result is fully canonicalised, symlinks
+    included.
+  - The language is **refused at registration** unless the resolved file and every directory above it are root-owned
+    and not group- or other-writable. The refusal is logged loudly, and runs of that language get `502 spawn_failed`.
+  - The engine stores the absolute path and execs exactly that. The child's own `PATH` is unchanged, for whatever the
+    script itself execs.
+  - Bare names stay allowed as authoring sugar. They never survive past freeze.
+- **Caller args reach the script, never the interpreter (R2).**
+  - The engine appends caller args after `argv_after_file`, as today.
+  - Required by the trait docs and `docs/EXTENSIONS.md`: a language's fixed argv must end the interpreter's option
+    parsing at the file (with `--` or the equivalent).
+  - `python3 <file>` and `node [flags] <file>` already stop there.
+- **No env from extensions (R4).** `LanguageCommand` carries no env. Adding env would be a plan change, not a trait tweak.
+  If it ever happens, it is fixed registration data with a denylist (`LD_*`, `NODE_*`, `PYTHON*`, `PATH`, `TMPDIR`,
+  `HOME`, `WHEEL_*`), never caller-influenced.
+- **Validated main file names (R5).** `main_file` must also be non-empty, ≤ 64 bytes, free of NUL and control characters,
+  and must not be a name the engine itself writes in the scripts dir. This is on top of "no `/`, no `..`, not hidden".
+- The extension never sees a `Command` and can't set env, uid, cwd, rlimits or Landlock.
 - The **engine** spawns every language through the one spawn function (`child_command`, wheel-kernel `spawn.rs`) under the
   task 26 **script profile**, with env cleared to the allowlist, its own process group, the timeout (1..300 s), the
   output cap and the per-node scripts dir as cwd. These controls exist once, for all languages.
+- **The interpreter's own lookup must not reach shared dirs (adversary R3).**
+  - node resolves `node_modules` and `package.json` `"type"` from every ancestor of the script's dir. python3 puts the
+    script's dir first on `sys.path`.
+  - Per-node uids (F007) are no longer the model (task 26). So the rule is enforced through task 26's Landlock profiles:
+    no child profile (agent, script, program, builder, git) may write the per-node scripts dir or any of its ancestors.
+    Agents reach `scripts/` only through the engine, and their workspaces are siblings of `scripts/`, never ancestors.
+  - The env allowlist is `wheel_kernel::spawn::INHERITED_ENV`. It must never contain `NODE_OPTIONS`, `NODE_PATH`,
+    `PYTHONPATH`, `PYTHONSTARTUP`, `PYTHONHOME`, `LD_PRELOAD` or `LD_LIBRARY_PATH`.
 - python/js/ts become three registrations in wheel-std-extensions, with today's exact argv (`python3`; `node`;
   `node --no-warnings --experimental-strip-types`). The match in `script_routes.rs`, the discovery list and
   `CommandProgram`'s table are **deleted**. The runner, `ScriptProgram` and `/v1/primitives` all read the registry.
@@ -67,7 +95,14 @@ fact that nothing outside `wheel-engine` can add to the registry: `EngineCompone
   - the three built-ins produce byte-identical argv to today's (golden test);
   - a test language runs through the same spawn function and the same profile (task 26 R3b scanner and per-profile behavioural test);
   - an invalid `id` or `main_file` is refused at registration;
-  - a missing interpreter returns `502 spawn_failed` naming the program and never falls back to another language.
+  - a missing interpreter returns `502 spawn_failed` naming the program and never falls back to another language;
+  - R1: with a project-writable dir first on the engine's `PATH` holding a fake `python3`, the built-in still execs the
+    pinned absolute path. An interpreter under a group-writable dir is refused at registration;
+  - R2: golden test per registered language. The args `--`, `-e`, `--eval=x` and `-c x` arrive verbatim in the script's
+    own argv;
+  - R3: under every child profile, the scripts dir and each ancestor up to `/` are not writable. The per-profile
+    behavioural test asserts that the R3 env names do not reach a script child even when set in the engine's env;
+  - R5: `main_file` refuses empty, NUL, control characters, over 64 bytes and engine-reserved names.
 - Owners: **sdk-core** (trait); **sdk-extensions** (built-in registrations, `program.rs` on the registry);
   **sdk-runtime** (runner and discovery on the registry).
 
@@ -95,8 +130,13 @@ fact that nothing outside `wheel-engine` can add to the registry: `EngineCompone
   a string.
 - The API cannot know an engine's registry, so board apply can't reject an unknown language before it reaches the
   engine. Add an engine **validate-only** route, `POST /v1/board/validate`, which takes the same body as an apply.
-  It returns per-node errors and writes nothing. The API calls it through the host before committing an apply. The same
-  route will later cover extension node kinds.
+  It returns per-node errors. The API calls it through the host before committing an apply. The same route will later
+  cover extension node kinds.
+- **Validate is advisory (adversary R6).** The engine re-checks every node on the apply itself (M2), so an engine binary
+  swapped between validate and apply still cannot commit an unknown language. Nobody may drop the engine-side check
+  "because the API validated".
+  - validate has the same body-size limit as apply;
+  - it writes nothing: no board change, and no event or log row carrying board content.
 - Tests:
   - web lists a test language served by the engine;
   - validate returns `unknown_language` with no write (the board is unchanged before and after);
@@ -135,6 +175,11 @@ spawner. ObjScript therefore runs on a deployment exactly when python does.
 M0–M2 are refactors that keep today's behaviour for the three built-in languages. They introduce no new user-facing
 feature, so they are not flagged. A specific extension language (ObjScript) is a new feature in the sense of task 28
 §2 rule 1, so its registration is behind its own flag, owned by its extension, and off until it is promoted.
+- **The flag gates registration itself (adversary R7).** When the flag is off, the language is absent from the registry,
+  not merely hidden.
+- It is an `apply: Restart` flag, because the registry freezes at serve and `Live` flags read as off in the engine.
+- With the flag off, stored ObjScript nodes take the M2 path: they load normally and their runs get
+  `409 language_unavailable`.
 
 ## 8. Order and dependencies
 
