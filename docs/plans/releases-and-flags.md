@@ -289,16 +289,23 @@ turned off can be undone by an older "on" push, while the API reports success (Q
 - **A push carries a consistent snapshot.** The layer's full contents and its generation are read in ONE
   transaction and sent together:
   - `PUT /host/v1/flags {"generation": n, "settings": {…}}`;
-  - `PUT /host/v1/projects/:id {…, "flags": {…}, "flags_generation": n}`. The generation covers only the `flags`
-    field; the record's other fields are unaffected.
+  - `PUT /host/v1/projects/:id/flags {"generation": n, "settings": {…}}`: a dedicated route that updates the flags
+    layer of an EXISTING project record only. If no record exists it answers **404** and creates nothing. Flag
+    pushes never go through `PUT /host/v1/projects/:id`, which creates or updates and carries the engine secret and
+    vault key. A late flag push after a project's DELETE therefore cannot resurrect its record or its secrets, and
+    a flag write never re-sends secrets. The API treats a 404 as "project gone" and clears that layer's pending
+    push.
 - **The host is the arbiter.** It stores the last applied generation per layer in host.db, in the same transaction
   as the layer itself. For an incoming generation `n` against the stored `g`:
   - `n > g`: apply it, and answer 200 `{"generation": n}`;
-  - `n == g` with identical contents: an idempotent retry. Answer 200 `{"generation": g}` and change nothing;
+  - `n == g` with identical contents, compared canonically (as sorted maps, never as raw JSON bytes): an
+    idempotent retry. Answer 200 `{"generation": g}` and change nothing;
   - `n == g` with different contents: 409 `generation_conflict`, logged as an error, since it should be impossible;
   - `n < g`: 409 `stale_generation {"current": g}`, and change nothing.
 
-  A push without a generation is 400. There is no unversioned path.
+  A push without a generation is 400. There is no unversioned path. Generations are integers from 1 to 2^53 (safe
+  in JSON). The host rejects anything outside that range with 400, so a buggy API cannot wedge a layer at i64::MAX.
+  The API advances its counter with a checked add.
 - **The API marks a push done only on an echo.** A layer counts as pushed only when the host's 200 echoes a
   generation ≥ the one sent.
   - A 409 `stale_generation` means superseded, not failed. The API clears its pending mark for that generation and
@@ -306,10 +313,23 @@ turned off can be undone by an older "on" push, while the API reports success (Q
   - `pushed: true` in any API response means "the host acknowledged this generation or a newer one". Nothing weaker.
 - **The counter never goes backwards, even after a restore.** At boot, and before every push, the API reads the
   host's stored generations from `GET /host/v1/flags` (which returns `generation`, plus the per-project generations
-  it holds) and advances its counter past their maximum.
-  - Otherwise an API database restored from an old backup would have every push rejected as stale, forever.
-  - After advancing, the API re-pushes every layer from its own store. The store is the source of truth for
-    settings; the host's generation is only an ordering token.
+  it holds) and advances its counter past their maximum. Otherwise an API database restored from an old backup
+  would have every push rejected as stale, forever.
+- **A restore is detected and surfaced, never silently reverted.** A host generation for a layer that is newer
+  than anything in the API's store IS the restore signal: the store lost writes the host has. For each such layer
+  the API:
+  1. writes one audit row per flag that differs, with actor `system:restore`, `from` = the host's value and
+     `to` = the store's value;
+  2. logs one error-level line naming the layer;
+  3. marks the layer **diverged** on the admin page (host-wide) or the project panel (per-project), showing both
+     values;
+  4. does **not** push automatically. The host keeps its newer contents, which stay in effect. The operator (or
+     the project admin, for a project layer) chooses either "apply stored settings" or "keep the host's
+     settings", which adopts the host's values into the store. Either choice is an ordinary write with a NEW
+     generation from the advanced counter, never a resend of an old one, so the host accepts it.
+
+  Env-locked flags are unaffected by any of this: `WHEEL_FLAGS` stays the real kill switch (§4.4) and wins over
+  both stored layers.
 - **Tests (F3 and F4 each carry their side):**
   1. Two concurrent pushes of the same layer landing out of order: the older gets 409 and the host keeps the newer.
      The final state is the newer snapshot, and the API reports pushed only for the newer.
@@ -318,6 +338,10 @@ turned off can be undone by an older "on" push, while the API reports success (Q
   4. API counter behind the host (simulated restore): the API advances past the host's maximum and re-pushes, and
      the next write is accepted.
   5. The host persists generations across a restart. After a reboot it still rejects an older push.
+  6. Delete a project, then a late or retried flag push for it: 404, and no host record or secrets are recreated.
+  7. A simulated restore produces the `system:restore` audit rows, the error line and the diverged state, and
+     pushes nothing until a user chooses.
+  8. A generation of 0, 2^53 + 1 or a negative number gets 400 from the host.
 
 ### 2.5 Exposure to clients
 - `GET /v1/engine` (authenticated) gains `flags: [FlagState]`, the engine's resolved set. `/v1/board` includes the
