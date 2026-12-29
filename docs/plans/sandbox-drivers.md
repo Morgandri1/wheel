@@ -41,7 +41,7 @@ driver still has exactly that lifecycle. Taking each concern from the task brief
 | **Secrets delivery** | `Secrets` passed to `provision`/`start`; env for process (`process.rs:133`) and docker (`docker.rs:231`). Docker also **persists** it in the container config on disk | A one-shot push over vsock at boot into the engine's env/tmpfs. Never the rootfs, the kernel cmdline, or Firecracker MMDS (any guest process, agents included, can read MMDS, so the vault key would be exposed). No memory snapshots written to disk | Fits. A rule every driver states and tests: **no secret on any argv or in any at-rest driver artifact** (VMM cmdline, runsc spec, container create body, disk image) |
 | **Isolation reporting** | Missing. Nothing says what a driver actually enforced | — | **Change 2:** `fn isolation(&self) -> IsolationReport` lists the layers in force (`uid`, `landlock(abi)`, `seccomp`, `cgroup`, `gvisor`, `vm`). The host logs it at boot, bearer-gated host routes return the detail (the unauthenticated `/healthz` returns only `{ok, meets_minimum}`, R7), and boot **refuses** when the configured minimum isn't met. No silent downgrade (same rule as #141's "no fallback to embedded") |
 | **Shutdown of all** | `EmbeddedSandbox` has its own `shutdown_all` | Docker and VM drivers may let tenants outlive the host | **Change 3:** add an optional `async fn shutdown_all(&self)` with a no-op default, as #141's M1 already proposes. One definition, not two |
-| **Re-adoption** | Engines outlive a host restart. Docker lists its own containers (`list_project_containers`), but outside the trait | A VM driver has to re-adopt or kill its VMMs on boot | **Change 4:** `async fn list(&self) -> Vec<(Uuid, Status)>`, so reconcile-on-boot and orphan GC become generic |
+| **Re-adoption** | Engines outlive a host restart. Docker lists its own containers (`list_project_containers`), but outside the trait | A VM driver has to re-adopt or kill its VMMs on boot | **Change 4:** `async fn list(&self) -> Vec<(Uuid, Status)>`, so reconcile-on-boot and orphan GC become generic. **Adversary D:** it identifies engines by host-held facts only: `host.db` rows, and for process mode a pidfd + `/proc/<pid>` uid == the project uid + exe == the engine binary path. **Never** a pid file or marker inside the tenant's data dir; otherwise a tenant can name another tenant's (or the host's) process and reconcile adopts or kills it. Conformance test: "a forged pid file in the data dir is ignored" |
 | **Spec drift** | Docker hashes the full create spec, secrets included, and recreates on mismatch (`docker.rs:254`, `:375`) | Same requirement for kernel, rootfs and limits | A stated driver obligation, tested by the conformance suite (§5): restarting after a secret rotation must give the new secret |
 
 None of the four changes forces a migration. Today's four implementations (docker, process, external, embedded) gain `endpoint`
@@ -54,7 +54,7 @@ by wrapping their current string and an `isolation()` that tells the truth. sdk-
 | `process` | **Railway prod**; wheeld natively | exists | uid per project + rlimits |
 | `process` + **hardening layer** (this plan, H1–H4) | Railway prod | new | + Landlock + seccomp + per-project cgroup (if writable) |
 | `docker` | self-hosted (VPS compose) | exists; arm in #141/#149/#163/#165 | container + proxy-gated daemon |
-| `docker` + `runtime: runsc` or `kata` | self-hosted, where the daemon has the runtime registered | #141 M5 (measure first). **A runtime option on the docker driver, not a new driver.** Note: runsc blocks host unix sockets unless `--host-uds` is set, which the unix engine channel needs | + user-space kernel (gVisor) / guest kernel (Kata) |
+| `docker` + `runtime: runsc` or `kata` | self-hosted, where the daemon has the runtime registered | #141 M5 (measure first). **A runtime option on the docker driver, not a new driver.** runsc blocks host unix sockets unless `--host-uds` is set, which the unix engine channel needs. **Adversary H:** use `--host-uds=open` (connect only, never `all`), and mount only the engine's socket dir into the sandbox | + user-space kernel (gVisor) / guest kernel (Kata) |
 | `firecracker` (opt-in, §6) | any host **with /dev/kvm**; Morgan's local box first | planned, FC0–FC4. Biggest costs: guest egress (tap + NAT + tenant firewall) and a kernel/rootfs build pipeline from `Dockerfile.host` | a separate guest kernel |
 | `external`, `embedded` | dev; wheeld | exist | none / uid |
 
@@ -103,8 +103,8 @@ behind the ptrace rule).
 **Not goals** (Morgan's ruling): siblings reading each other's workspaces, chest/scripts dirs, `/proc` listings or cmdlines.
 The H1 allowlist may still leave some of these out where that's free, but no test asserts it and no work is spent on it.
 
-**Script execution gate.** It was tied to F007. With F007 dropped, the natural condition is "vault isolation proven" (V1–V6 in force, closing P1–P6,
-reported by `isolation()`). That is a PM/adversary decision; this plan proposes it.
+**Script execution gate.** It was tied to F007. With F007 dropped, the plan stops presenting F007 as the gate. The proposed condition is
+**V1–V4 in force for script children** (adversary), reported by `isolation()`. That is a PM/Morgan decision.
 
 **Where restrictions are applied (R3).** This applies to every layer.
 - (a) `landlock_restrict_self` and seccomp restrict only the calling thread, and ABI 7 has no TSYNC. So **nothing self-restricts at runtime**.
@@ -207,9 +207,9 @@ route to gVisor (M5) on a host we control.
 
 | Driver | CI | What proves it |
 |---|---|---|
-| **Conformance suite** (generic over `dyn Sandbox`) | every driver below runs it | Provision is idempotent; start means healthy; stop converges; destroy removes data; data survives restart; restart after secret rotation yields the new secret; no secret on disk or argv; the transport connects; orphans are re-adopted or killed. On a fake driver every PR |
+| **Conformance suite** (generic over `dyn Sandbox`). **Adversary G:** the existing docker driver persists `Secrets` in its container config today, so it will **fail** the "no secret in an at-rest artifact" case. Decision: documented exemption for docker until E1 lands, then docker gets the same fix (secrets over the run-root unix channel, never in the create body). The test is marked with that exemption by name, not skipped | every driver below runs it | Provision is idempotent; start means healthy; stop converges; destroy removes data; data survives restart; restart after secret rotation yields the new secret; no secret on disk or argv; the transport connects; orphans are re-adopted or killed. On a fake driver every PR |
 | Trait / `EngineEndpoint` / `isolation()` | unit, every push | Fake drivers already exist (`host_proxy*.rs`, `host_host_api.rs`). Table test: every endpoint variant goes through the single `connect`; boot refuses when the reported isolation is below the configured minimum |
-| `process` | GitHub Actions Linux runner, root job (existing `WHEEL_CI_HAS_ROOT` pattern), every push | Conformance suite and the existing per-project uid-drop tests, plus every H-layer's named tests. **Each test is mutation-checked**: remove the layer and a named test fails |
+| `process` | GitHub Actions Linux runner, root job (existing `WHEEL_CI_HAS_ROOT` pattern; in the gate job, **not running as root is a FAIL**, not a skip), every push | Conformance suite and the existing per-project uid-drop tests, plus every H-layer's named tests. **Each test is mutation-checked**: remove the layer and a named test fails |
 | **H-layer ABI gate (R6), required before the first H-layer merges** | every push. The runner boots a **pinned kernel at or above prod's Landlock ABI (7)** under KVM (virtme-ng or qemu; standard runners expose `/dev/kvm`, to be verified) | The H-tests run there with **zero skips allowed**: the job fails if the skip count is > 0. GitHub's own ubuntu-24.04 kernel is ABI 4–5, so without this job every ABI-6 scoping test would be skipped on every push and never fail. The ABI each test requires comes from **the same constant** as the boot-time isolation minimum, not from per-test annotations |
 | `docker` | existing fake-daemon harness every push; real docker on GH runners nightly | Conformance suite; #141's admission/refusal tables; M3 isolation script run from inside a tenant |
 | `docker` + `runsc` | nightly; runsc needs no KVM and installs on hosted runners | Conformance suite; one cargo build and one harness turn under runsc vs runc (wall time, RSS). A measurement, then a gate once adopted |
@@ -261,8 +261,13 @@ QEMU is not proposed.
   - vCPU/RAM from the shared `ResourceLimits`.
 - **Guest:** PID 1 `tini` → a vsock→unix forwarder → `wheel-engine` listening on `unix:///run/wheel/engine.sock`. The engine does its
   own node handling inside the guest, including the vault-isolation spawn path (§3), which applies here unchanged.
-- **Secrets:** pushed once over vsock right after boot to a guest-side receiver, which places them into the engine's environment on a tmpfs.
-  Never on the kernel cmdline or the rootfs, never through MMDS, never in a snapshot.
+- **Secrets (adversary E):**
+  - **Host-initiated** push to a vsock listener owned by guest init. The listener exists only before the engine and any agent start,
+    then closes. A guest-initiated pull, or a listener that outlives boot, could be dialled by agent code in the guest.
+  - In the guest, secrets reach **the engine only** (env/tmpfs 0700), never the kernel cmdline, the rootfs, MMDS or a snapshot.
+  - V1–V3 apply in-guest as well. The guest has no per-node uids either.
+- **The host never mounts a tenant's data image (adversary F).** Backup = copy the file; restore = attach it to a VM. Mounting a
+  tenant-crafted ext4 with the host kernel is a known escape class.
 - **Network:** one tap per VM, NAT out, and a host nftables table: the guest may reach global unicast only, and nothing on the
   host or another tap (§3's H2 rules, enforced from outside).
 - **Guest image pipeline:** `make vm-guest` builds the guest image.
