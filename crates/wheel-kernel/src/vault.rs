@@ -630,10 +630,18 @@ pub fn fallback_vault(conn: &Connection, agent: Uuid) -> Result<Option<(Uuid, St
 
 /// Keys a harness or its git needs in its environment to run at all. They reach
 /// the child over any wire until the engine can use them on its behalf.
-fn is_child_credential(key: &str) -> bool {
-    wheel_board::is_credential_key(key)
-        || matches!(key, "CODEX_AUTH_JSON" | "GITHUB_TOKEN" | "GH_TOKEN")
-}
+///
+/// Not [`wheel_board::CREDENTIAL_KEYS`], which says which values switch with the
+/// fallback account. A stored `CLAUDE_OAUTH_SESSION` passes too, as the
+/// `CLAUDE_CODE_OAUTH_TOKEN` it is exported as.
+pub const PROXY_PENDING_KEYS: [&str; 6] = [
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "CODEX_API_KEY",
+    "CODEX_AUTH_JSON",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+];
 
 /// The environment a CHILD process gets from its wired vaults at spawn: every
 /// key of a vault whose wire is exposed, and from any other wired vault only the
@@ -656,7 +664,7 @@ pub fn env_for_spawn(
         .map(|w| w.to)
         .collect();
     spawn_values(conn, vk, agent, fallback, use_fallback, |vault, key| {
-        exposed.contains(&vault) || is_child_credential(key)
+        exposed.contains(&vault) || PROXY_PENDING_KEYS.contains(&slot(key))
     })
 }
 
@@ -1488,14 +1496,10 @@ mod tests {
         for v in [&shared, &open] {
             board::add_wire(&c, a.id, v.id, WireType::Read, None).unwrap();
         }
-        let credentials = [
-            "ANTHROPIC_API_KEY",
-            "CODEX_API_KEY",
-            "CODEX_AUTH_JSON",
-            "GITHUB_TOKEN",
-            "GH_TOKEN",
-        ];
-        for k in credentials.iter().chain(&["DATABASE_URL"]) {
+        let credentials = PROXY_PENDING_KEYS;
+        // Names near the listed ones, and ones shaped like secrets, stay put.
+        let others = ["DATABASE_URL", "OPENAI_API_KEY", "GITHUB_TOKEN_2"];
+        for k in credentials.iter().chain(&others) {
             put(&c, &key(), shared.id, k, "v").unwrap();
         }
         put(&c, &key(), open.id, "STRIPE_KEY", "v").unwrap();
@@ -1521,7 +1525,35 @@ mod tests {
         assert_eq!(child(), sorted(&["STRIPE_KEY"]));
         assert_eq!(
             names(values_for_engine_use(&c, &key(), a.id, None, false).unwrap()),
-            sorted(&["DATABASE_URL", "STRIPE_KEY"])
+            sorted(&[
+                "DATABASE_URL",
+                "OPENAI_API_KEY",
+                "GITHUB_TOKEN_2",
+                "STRIPE_KEY"
+            ])
+        );
+    }
+
+    #[test]
+    fn a_child_gets_a_brokered_login_as_its_access_token() {
+        let c = crate::db::open_memory().unwrap();
+        let v = vault("creds", &[]);
+        let a = node("worker", NodeConfig::Agent(AgentConfig::default()));
+        board::create(&c, &v).unwrap();
+        board::create(&c, &a).unwrap();
+        board::add_wire(&c, a.id, v.id, WireType::Read, None).unwrap();
+        put_session(
+            &c,
+            v.id,
+            &session("sk-ant-oat01-access", "sk-ant-ort01-refresh"),
+        );
+
+        assert_eq!(
+            env_for_spawn(&c, &key(), a.id, None, false).unwrap(),
+            vec![(
+                "CLAUDE_CODE_OAUTH_TOKEN".to_string(),
+                "sk-ant-oat01-access".to_string()
+            )]
         );
     }
 }
