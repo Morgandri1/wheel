@@ -65,3 +65,84 @@ fn highest_owner(dir: &Path, range_start: u32) -> Result<Option<u32>> {
     }
     Ok(highest)
 }
+
+/// Remove the top-level entries of `scratch_root` owned by a project uid that no record holds.
+/// Scratch is disposable, so this needs no certainty about whose it was. Links are removed, never
+/// followed; a failure is logged and the sweep goes on.
+#[cfg(unix)]
+pub(crate) fn sweep_scratch(scratch_root: &Path, range_start: u32, bases: &[u32], stride: u32) {
+    use std::os::unix::fs::MetadataExt;
+    let entries = match std::fs::read_dir(scratch_root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            tracing::error!(dir = %scratch_root.display(), error = %e, "cannot sweep scratch");
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let owner = meta.uid();
+        let held = bases
+            .iter()
+            .any(|&base| owner >= base && owner - base < stride);
+        if owner < range_start || is_reserved(owner) || held {
+            continue;
+        }
+        let path = entry.path();
+        tracing::warn!(path = %path.display(), owner, "removing scratch no project holds");
+        if let Err(e) = remove(&path) {
+            tracing::error!(path = %path.display(), error = %e, "could not remove it");
+        }
+    }
+}
+
+/// Remove whatever is at `path`, without following it if it is a link. Nothing there is fine.
+pub(crate) fn remove(path: &Path) -> std::io::Result<()> {
+    let gone = std::fs::symlink_metadata(path).and_then(|meta| {
+        if meta.is_dir() {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_file(path)
+        }
+    });
+    match gone {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sweep_removes_only_what_no_record_holds_and_follows_no_link() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("wheel-sweep-{}", uuid::Uuid::new_v4()));
+        let (scratch, outside) = (dir.join("scratch"), dir.join("outside"));
+        std::fs::create_dir_all(scratch.join("left")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("kept"), "").unwrap();
+        std::os::unix::fs::symlink(&outside, scratch.join("link")).unwrap();
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            std::os::unix::fs::chown(scratch.join("left"), Some(30_000), None).unwrap();
+            std::os::unix::fs::lchown(scratch.join("link"), Some(30_000), None).unwrap();
+        }
+        let owner = std::fs::metadata(scratch.join("left")).unwrap().uid();
+
+        sweep_scratch(&scratch, 1, &[owner], 64);
+        assert!(
+            scratch.join("left").exists(),
+            "a held directory was removed"
+        );
+
+        sweep_scratch(&scratch, 1, &[], 64);
+        assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
+        assert!(outside.join("kept").exists(), "the link was followed");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
