@@ -36,7 +36,6 @@ import sys
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 WORKFLOWS = os.path.join(ROOT, ".github", "workflows")
-ACTIONS = os.path.join(ROOT, ".github", "actions")
 REMOTE_REUSABLE = re.compile(r"^[^./][^@\s]*/\.github/workflows/[^@\s]+@(\S+)$")
 FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 
@@ -154,17 +153,40 @@ def violations(text: str, yaml=None):
     return found
 
 
+def local_actions(document, root):
+    """Action files for every local `uses: ./path` in a parsed workflow or action, inside `root` only."""
+    found = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            uses = node.get("uses")
+            if isinstance(uses, str) and uses.strip().startswith("./"):
+                base = os.path.realpath(os.path.join(root, uses.strip().split("@")[0]))
+                if base == root or base.startswith(root + os.sep):
+                    for name in ("action.yml", "action.yaml"):
+                        if os.path.isfile(os.path.join(base, name)):
+                            found.append(os.path.join(base, name))
+            for v in node.values():
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+
+    walk(document)
+    return found
+
+
 def in_ci():
     return any(os.environ.get(k) for k in ("CI", "WHEEL_CI", "GITHUB_ACTIONS"))
 
 
-def files(directory: str):
+def files(directory: str, root: str = ROOT):
     paths = [os.path.join(directory, n) for n in sorted(os.listdir(directory)) if n.endswith((".yml", ".yaml"))]
-    paths += sorted(glob.glob(os.path.join(ACTIONS, "**", "action.y*ml"), recursive=True))
+    paths += sorted(glob.glob(os.path.join(root, ".github", "actions", "**", "action.y*ml"), recursive=True))
     return paths
 
 
-def scan(directory: str) -> int:
+def scan(directory: str, root: str = ROOT) -> int:
     if not os.path.isdir(directory):
         print(f"FAIL CI-secrets-guard: no {directory}")
         return 1
@@ -175,12 +197,24 @@ def scan(directory: str) -> int:
             return 1
         print("WARN CI-secrets-guard: PyYAML is missing; raw-text pass only ('make bootstrap')")
     failed = 0
-    paths = files(directory)
-    for path in paths:
+    root = os.path.realpath(root)
+    queue = [os.path.realpath(p) for p in files(directory, root)]
+    paths = []
+    while queue:
+        path = queue.pop(0)
+        if path in paths:
+            continue
+        paths.append(path)
         with open(path, encoding="utf-8") as f:
-            for line, why in violations(f.read(), yaml):
-                print(f"FAIL CI-secrets-guard: {os.path.relpath(path, ROOT)}:{line}: {why}")
-                failed += 1
+            text = f.read()
+        for line, why in violations(text, yaml):
+            print(f"FAIL CI-secrets-guard: {os.path.relpath(path, root)}:{line}: {why}")
+            failed += 1
+        if yaml is not None:
+            try:
+                queue += local_actions(yaml.safe_load(text), root)
+            except yaml.YAMLError:
+                pass
     if failed:
         return 1
     print(f"CI-secrets-guard: no workflow or action hands secrets to a script ({len(paths)} files)")
@@ -233,6 +267,33 @@ PARSED = [
 ]
 
 
+def local_action_selftest() -> int:
+    """A local action outside .github/actions is reached through the workflow that uses it."""
+    import contextlib
+    import io
+    import tempfile
+    bad = 0
+    with tempfile.TemporaryDirectory() as root:
+        wf = os.path.join(root, ".github", "workflows")
+        os.makedirs(wf)
+        os.makedirs(os.path.join(root, "tools", "x"))
+        with open(os.path.join(wf, "ci.yml"), "w") as f:
+            f.write("on: push\njobs:\n  a:\n    runs-on: x\n    steps:\n      - uses: ./tools/x\n")
+        for name, body, want in (
+            ("a clean local action", "runs:\n  using: composite\n  steps:\n    - run: echo ok\n      shell: bash\n", 0),
+            ("a local action outside .github/actions leaking a secret",
+             "runs:\n  using: composite\n  steps:\n    - run: echo ${{ secrets.A }}\n      shell: bash\n", 1),
+        ):
+            with open(os.path.join(root, "tools", "x", "action.yml"), "w") as f:
+                f.write(body)
+            with contextlib.redirect_stdout(io.StringIO()):
+                got = scan(wf, root)
+            if got != want:
+                print(f"SELFTEST FAIL {name}: rc {got}, want {want}")
+                bad += 1
+    return bad
+
+
 def selftest() -> int:
     bad = 0
     for name, text, want in SELFTEST:
@@ -249,9 +310,10 @@ def selftest() -> int:
         if len(got) != want:
             print(f"SELFTEST FAIL {name}: {len(got)} violations, want {want}: {got}")
             bad += 1
+    bad += local_action_selftest()
     if bad:
         return 1
-    print(f"CI-secrets-guard selftest: {len(SELFTEST) + len(PARSED)} cases ok")
+    print(f"CI-secrets-guard selftest: {len(SELFTEST) + len(PARSED) + 2} cases ok")
     return 0
 
 
