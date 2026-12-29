@@ -33,6 +33,8 @@ pub enum Status {
 pub struct Secrets {
     pub engine_secret: String,
     pub vault_key: String,
+    /// The `WHEEL_FLAGS_RESOLVED` this start is to use. Not secret; it travels with what is.
+    pub flags: String,
 }
 
 impl std::fmt::Debug for Secrets {
@@ -67,6 +69,7 @@ mod tests {
         let s = Secrets {
             engine_secret: "engine-secret-plaintext".into(),
             vault_key: "vault-key-plaintext".into(),
+            flags: String::new(),
         };
         let rendered = format!("{s:?} {:?}", Some(s.clone()));
         assert!(!rendered.contains("plaintext"), "leaked: {rendered}");

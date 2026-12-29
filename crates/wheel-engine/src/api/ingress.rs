@@ -933,6 +933,7 @@ mod tests {
                 builder: std::sync::Arc::new(crate::builder::Builder::default()),
                 update: None,
                 components,
+                flags: Default::default(),
             };
             let matched = MatchedEndpoint {
                 id: endpoint.id,
@@ -1032,6 +1033,7 @@ mod tests {
                     builder: std::sync::Arc::new(crate::builder::Builder::default()),
                     update: None,
                     components,
+                    flags: Default::default(),
                 };
                 let matched = MatchedEndpoint {
                     id: endpoint.id,

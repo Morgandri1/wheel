@@ -131,6 +131,7 @@ async fn harness(engine_base: &str) -> (Router, Uuid) {
         http: reqwest::Client::new(),
         auth_limiter: Arc::new(wheel_engine::host::auth_limit::AuthLimiter::new(30)),
         ready: wheel_engine::host::Readiness::serving_from_start(),
+        flags: Default::default(),
     };
     (build_router(state), id)
 }

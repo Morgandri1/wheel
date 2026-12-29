@@ -184,6 +184,7 @@ impl Sandbox for EmbeddedSandbox {
 
         let project = *id;
         let update = self.update.clone();
+        let flags = secrets.flags.clone();
         let (stop, stop_requested) = oneshot::channel::<()>();
         // A dropped sender resolves the receiver too, so an engine whose handle is lost stops
         // rather than running on unowned.
@@ -191,7 +192,7 @@ impl Sandbox for EmbeddedSandbox {
             let stopped = async move {
                 let _ = stop_requested.await;
             };
-            if let Err(e) = wheel_engine::serve_until_with(cfg, stopped, update).await {
+            if let Err(e) = wheel_engine::serve_resolved(cfg, &flags, stopped, update).await {
                 tracing::error!(project = %project, error = %format_args!("{e:#}"), "engine exited");
             }
         });

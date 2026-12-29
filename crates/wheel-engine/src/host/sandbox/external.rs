@@ -112,6 +112,7 @@ mod tests {
         let secrets = Secrets {
             engine_secret: "s".into(),
             vault_key: "k".into(),
+            flags: String::new(),
         };
         assert!(sb.provision(&id, &secrets).await.is_ok());
         assert!(sb.start(&id, &secrets).await.is_ok());

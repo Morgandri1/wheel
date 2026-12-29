@@ -1083,3 +1083,60 @@ fn from_operator_reports_status_and_records_a_request_exactly_when_asked() {
     std::env::remove_var(policy::ENV_MODE);
     std::fs::remove_dir_all(&data_dir).ok();
 }
+
+const NEWER: &str = "+from_a_newer_build";
+
+#[test]
+fn a_rollback_gives_the_restored_build_the_flags_it_last_started_with() {
+    let f = fixture(Mode::Prompt);
+    f.updater.record_start("-old_flag".into()).unwrap();
+    let readable = |v: &str| v != NEWER;
+
+    f.updater
+        .roll_back(&Pending {
+            from: RUNNING.into(),
+            to: TARGET.into(),
+            by: Requester::Operator,
+            components: Vec::new(),
+            attempts: 1,
+            at: 0,
+        })
+        .unwrap();
+    assert!(f.updater.store.read(|s| s.rolled_back_over.is_some()));
+    f.updater
+        .store
+        .update(|s| s.rolled_back_over = Some(NEWER.into()))
+        .unwrap();
+
+    assert_eq!(
+        f.updater.flags_after_rollback(NEWER, readable).as_deref(),
+        Some("-old_flag")
+    );
+    assert_eq!(
+        f.updater.flags_last_used_by(RUNNING).as_deref(),
+        Some("-old_flag")
+    );
+    assert_eq!(f.updater.flags_last_used_by(TARGET), None);
+    // A value the operator has changed since is theirs, and fails as typed.
+    assert_eq!(f.updater.flags_after_rollback("+typo", |_| false), None);
+    assert_eq!(f.updater.flags_after_rollback(NEWER, |_| true), None);
+}
+
+#[test]
+fn a_start_records_the_flags_and_the_build_and_nothing_else_of_the_environment() {
+    let f = fixture(Mode::Prompt);
+    f.updater.record_start("-old_flag".into()).unwrap();
+    let written = std::fs::read_to_string(f.dir.join("update/state.json")).unwrap();
+    let state: serde_json::Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(
+        state["last_start"],
+        serde_json::json!({"sha": RUNNING, "wheel_flags": "-old_flag"})
+    );
+    for (name, value) in std::env::vars() {
+        // Short values such as "1" occur in any JSON by chance.
+        assert!(
+            value.len() < 12 || !written.contains(&value),
+            "state.json holds the value of {name}"
+        );
+    }
+}

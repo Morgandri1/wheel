@@ -148,6 +148,7 @@ async fn harness() -> (Router, Uuid, Seen, std::path::PathBuf) {
         http: reqwest::Client::new(),
         auth_limiter: Arc::new(wheel_engine::host::auth_limit::AuthLimiter::new(1_000)),
         ready: wheel_engine::host::Readiness::serving_from_start(),
+        flags: Default::default(),
     };
     (build_router(state), id, seen, socket)
 }
@@ -277,6 +278,7 @@ async fn a_socket_with_nothing_listening_is_an_enveloped_502() {
         http: reqwest::Client::new(),
         auth_limiter: Arc::new(wheel_engine::host::auth_limit::AuthLimiter::new(1_000)),
         ready: wheel_engine::host::Readiness::serving_from_start(),
+        flags: Default::default(),
     };
     let app = build_router(state);
 

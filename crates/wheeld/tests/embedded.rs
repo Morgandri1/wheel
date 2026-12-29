@@ -29,6 +29,7 @@ fn secrets() -> Secrets {
     Secrets {
         engine_secret: "embedded-engine-secret-16+".into(),
         vault_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+        flags: String::new(),
     }
 }
 
@@ -182,5 +183,18 @@ async fn stopping_an_engine_that_was_never_started_is_not_an_error() {
     let sb = sandbox();
     let id = Uuid::new_v4();
     sb.stop(&id).await.expect("stop must be idempotent");
+    assert_eq!(sb.status(&id).await.unwrap(), Status::Stopped);
+}
+
+/// The engine decodes what it is handed as strictly as a standalone one does its environment.
+#[tokio::test]
+async fn an_engine_handed_flags_it_cannot_read_does_not_start() {
+    let sb = sandbox();
+    let id = Uuid::new_v4();
+    let unreadable = Secrets {
+        flags: "+not_in_this_build".into(),
+        ..secrets()
+    };
+    assert!(sb.start(&id, &unreadable).await.is_err());
     assert_eq!(sb.status(&id).await.unwrap(), Status::Stopped);
 }

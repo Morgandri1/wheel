@@ -156,6 +156,7 @@ impl ProcessSandbox {
             ("WHEEL_PROJECT_ID", id.to_string()),
             ("WHEEL_ENGINE_SECRET", secrets.engine_secret.clone()),
             ("WHEEL_VAULT_KEY", secrets.vault_key.clone()),
+            ("WHEEL_FLAGS_RESOLVED", secrets.flags.clone()),
             // wow-agent-brief task 4 / docs/proposals/wheeld-first-class-cloud-api-key-policy.md:
             // fail-secure per project, computed by wheel-host itself — never a value a project's
             // own owner can influence.
@@ -912,6 +913,7 @@ mod tests {
         let secrets = Secrets {
             engine_secret: "engine-secret-value".into(),
             vault_key: "dmF1bHQta2V5LTMyLWJ5dGVzLWV4YWN0bHkhIQ==".into(),
+            flags: String::new(),
         };
         let env: HashMap<_, _> = sb
             .engine_env(&id, &secrets, std::path::Path::new("/run/wheel/x.sock"))
@@ -947,6 +949,7 @@ mod tests {
         let secrets = Secrets {
             engine_secret: "s".into(),
             vault_key: "k".into(),
+            flags: String::new(),
         };
         let mut keys: Vec<_> = sb
             .engine_env(
@@ -966,6 +969,7 @@ mod tests {
                 "TMPDIR",
                 "WHEEL_DATA_DIR",
                 "WHEEL_ENGINE_SECRET",
+                "WHEEL_FLAGS_RESOLVED",
                 "WHEEL_HARNESS_AUTH",
                 "WHEEL_LISTEN",
                 "WHEEL_LOG",
@@ -992,6 +996,7 @@ mod tests {
         let secrets = Secrets {
             engine_secret: "s".into(),
             vault_key: "k".into(),
+            flags: String::new(),
         };
 
         let allowed_env: std::collections::HashMap<_, _> = sb
@@ -1249,6 +1254,7 @@ mod tests {
         let secrets = Secrets {
             engine_secret: "engine-secret-at-least-16-chars".into(),
             vault_key: "dmF1bHQta2V5".into(),
+            flags: String::new(),
         };
 
         let error = sb.start(&id, &secrets).await.unwrap_err();

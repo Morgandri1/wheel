@@ -74,6 +74,8 @@ pub struct AppState {
     /// than reaching for a concrete type, so a deployment's own implementation
     /// is reachable through the same trait object.
     pub components: Arc<crate::adapters::EngineComponents>,
+    /// The flag set this engine was started with.
+    pub flags: crate::flags::EngineFlags,
 }
 
 /// An error that renders as the uniform `{"error":{"code","message"}}` body.
@@ -545,6 +547,7 @@ pub(crate) fn test_state_on_disk() -> AppState {
         builder: Arc::new(crate::builder::Builder::default()),
         update: None,
         components,
+        flags: Default::default(),
     }
 }
 
@@ -595,6 +598,7 @@ pub(crate) fn test_state_with(
         builder: Arc::new(crate::builder::Builder::default()),
         update: None,
         components,
+        flags: Default::default(),
     }
 }
 

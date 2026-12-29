@@ -174,6 +174,7 @@ fn harness_closed(sandbox: FakeSandbox) -> (axum::Router, Arc<Mutex<Calls>>, Arc
         http: reqwest::Client::new(),
         auth_limiter: std::sync::Arc::new(wheel_engine::host::auth_limit::AuthLimiter::new(30)),
         ready: wheel_engine::host::Readiness::serving_after_reconcile(),
+        flags: Default::default(),
     };
     (build_router(state), calls, store)
 }
@@ -197,6 +198,7 @@ fn harness_at(
         http: reqwest::Client::new(),
         auth_limiter: std::sync::Arc::new(wheel_engine::host::auth_limit::AuthLimiter::new(30)),
         ready: wheel_engine::host::Readiness::serving_from_start(),
+        flags: Default::default(),
     };
     (build_router(state), calls, store, path)
 }
@@ -774,6 +776,7 @@ async fn boot_rewrites_a_stored_vault_key_the_engine_could_not_decode() {
         http: reqwest::Client::new(),
         auth_limiter: Arc::new(wheel_engine::host::auth_limit::AuthLimiter::new(30)),
         ready: wheel_engine::host::Readiness::serving_from_start(),
+        flags: Default::default(),
     };
     wheel_engine::host::reconcile_on_boot(&state).await;
 
@@ -804,6 +807,7 @@ async fn the_server_boots_and_serves_the_real_router() {
         http: reqwest::Client::new(),
         auth_limiter: Arc::new(wheel_engine::host::auth_limit::AuthLimiter::new(30)),
         ready: wheel_engine::host::Readiness::serving_from_start(),
+        flags: Default::default(),
     };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -905,6 +909,7 @@ async fn reconcile_survives_a_database_it_cannot_read() {
         http: reqwest::Client::new(),
         auth_limiter: Arc::new(wheel_engine::host::auth_limit::AuthLimiter::new(30)),
         ready: wheel_engine::host::Readiness::serving_from_start(),
+        flags: Default::default(),
     };
     break_the_database(&path);
 
@@ -933,6 +938,7 @@ async fn liveness_answers_while_still_starting_but_project_routes_do_not() {
         http: reqwest::Client::new(),
         auth_limiter: Arc::new(wheel_engine::host::auth_limit::AuthLimiter::new(30)),
         ready: wheel_engine::host::Readiness::serving_after_reconcile(),
+        flags: Default::default(),
     };
     let ready = state.ready.clone();
     let app = wheel_engine::host::build_router(state);
@@ -986,6 +992,7 @@ async fn starting_up_is_not_visible_to_an_unauthenticated_caller() {
         http: reqwest::Client::new(),
         auth_limiter: Arc::new(wheel_engine::host::auth_limit::AuthLimiter::new(30)),
         ready: wheel_engine::host::Readiness::serving_after_reconcile(),
+        flags: Default::default(),
     };
     let app = wheel_engine::host::build_router(state);
     let (status, _) = call(
@@ -1022,6 +1029,7 @@ async fn a_full_volume_refuses_the_start_and_says_it_is_the_disk() {
         http: reqwest::Client::new(),
         auth_limiter: std::sync::Arc::new(wheel_engine::host::auth_limit::AuthLimiter::new(30)),
         ready: wheel_engine::host::Readiness::serving_from_start(),
+        flags: Default::default(),
     };
     let app = build_router(state);
 
@@ -1090,6 +1098,7 @@ async fn reconcile_restores_projects_together_and_reports_how_far_it_got() {
         http: reqwest::Client::new(),
         auth_limiter: std::sync::Arc::new(wheel_engine::host::auth_limit::AuthLimiter::new(30)),
         ready: wheel_engine::host::Readiness::serving_after_reconcile(),
+        flags: Default::default(),
     };
 
     for _ in 0..8 {

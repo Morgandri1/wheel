@@ -31,6 +31,12 @@ use uuid::Uuid;
 pub const PROJECT_LABEL: &str = "wheel.project";
 /// Hash of the full create configuration; the host recreates a container whose label is stale.
 pub const SPEC_LABEL: &str = "wheel.spec";
+pub const FLAGS_LABEL: &str = "wheel.flags";
+
+/// Only what the engine itself would accept, so the value can carry nothing else.
+fn resolved_flags(value: &str) -> bool {
+    wheel_core::flags::decode_resolved(wheel_core::flags::REGISTRY, value).is_ok()
+}
 
 /// The list query the host uses to find its own containers, exactly as a client percent-encodes it.
 const LIST_FILTERS_ENCODED: &str = "%7B%22label%22%3A%5B%22wheel.project%22%5D%7D";
@@ -374,6 +380,7 @@ impl Policy {
                 "WHEEL_LISTEN" => val == listen,
                 "WHEEL_DATA_DIR" => val == "/data",
                 "WHEEL_LOG" => val == "json",
+                "WHEEL_FLAGS_RESOLVED" => resolved_flags(val),
                 "WHEEL_ROLE" => val == "engine",
                 _ => return deny(format!("Env key {k:?} is not permitted")),
             };
@@ -382,10 +389,11 @@ impl Policy {
             }
             found.push((k, val));
         }
-        const ORDER: [&str; 8] = [
+        const ORDER: [&str; 9] = [
             "WHEEL_PROJECT_ID",
             "WHEEL_ENGINE_SECRET",
             "WHEEL_VAULT_KEY",
+            "WHEEL_FLAGS_RESOLVED",
             "WHEEL_HARNESS_AUTH",
             "WHEEL_LISTEN",
             "WHEEL_DATA_DIR",
@@ -520,7 +528,7 @@ fn labels(labels: Option<&Value>, id: &Uuid, allow_spec: bool) -> Result<Value, 
     only_keys(
         map,
         if allow_spec {
-            &[PROJECT_LABEL, SPEC_LABEL]
+            &[PROJECT_LABEL, SPEC_LABEL, FLAGS_LABEL]
         } else {
             &[PROJECT_LABEL]
         },
@@ -544,6 +552,12 @@ fn labels(labels: Option<&Value>, id: &Uuid, allow_spec: bool) -> Result<Value, 
             _ => return deny("the spec label must be a lowercase sha256"),
         }
     }
+    if let Some(flags) = map.get(FLAGS_LABEL) {
+        if !flags.as_str().is_some_and(resolved_flags) {
+            return deny("the flags label is not a resolved flag set");
+        }
+        out.insert(FLAGS_LABEL.into(), flags.clone());
+    }
     Ok(Value::Object(out))
 }
 
@@ -557,7 +571,7 @@ pub fn project_inspect(raw: &[u8]) -> Option<Vec<u8>> {
         state.insert("Health".into(), json!({ "Status": h }));
     }
     let mut labels = serde_json::Map::new();
-    for key in [PROJECT_LABEL, SPEC_LABEL] {
+    for key in [PROJECT_LABEL, SPEC_LABEL, FLAGS_LABEL] {
         if let Some(l) = v
             .pointer("/Config/Labels")
             .and_then(|l| l.get(key))
@@ -585,7 +599,7 @@ pub fn project_list(raw: &[u8]) -> Option<Vec<u8>> {
             .filter(|n| container_id(n).is_ok());
         let Some(name) = name else { continue };
         let mut labels = serde_json::Map::new();
-        for key in [PROJECT_LABEL, SPEC_LABEL] {
+        for key in [PROJECT_LABEL, SPEC_LABEL, FLAGS_LABEL] {
             if let Some(l) = c
                 .pointer("/Labels")
                 .and_then(|l| l.get(key))
@@ -661,6 +675,7 @@ mod tests {
                 format!("WHEEL_PROJECT_ID={}", id()),
                 "WHEEL_ENGINE_SECRET=engine-secret",
                 "WHEEL_VAULT_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "WHEEL_FLAGS_RESOLVED=",
                 "WHEEL_HARNESS_AUTH=api-key-only",
                 "WHEEL_LISTEN=tcp://0.0.0.0:7000",
                 "WHEEL_DATA_DIR=/data",
@@ -934,6 +949,20 @@ mod tests {
                 "a spec label that is not a hash",
                 |b| b["Labels"]["wheel.spec"] = json!("latest"),
                 "spec",
+            ),
+            (
+                "a flags label that is not a resolved set",
+                |b| b["Labels"]["wheel.flags"] = json!("+not_in_this_build"),
+                "flags label",
+            ),
+            (
+                "flags this build does not carry",
+                |b| {
+                    let env = b["Env"].as_array_mut().unwrap();
+                    env.retain(|e| !e.as_str().unwrap().starts_with("WHEEL_FLAGS_RESOLVED="));
+                    env.push(json!("WHEEL_FLAGS_RESOLVED=+not_in_this_build"));
+                },
+                "WHEEL_FLAGS_RESOLVED",
             ),
             ("another image", |b| b["Image"] = json!("alpine"), "image"),
             ("a command", |b| b["Cmd"] = json!(["sh"]), "\"Cmd\""),
@@ -1251,7 +1280,7 @@ mod tests {
             .iter()
             .map(|e| e.as_str().unwrap())
             .collect();
-        assert!(env[0].starts_with("WHEEL_PROJECT_ID=") && env[7].starts_with("WHEEL_ROLE="));
+        assert!(env[0].starts_with("WHEEL_PROJECT_ID=") && env[8].starts_with("WHEEL_ROLE="));
     }
 
     #[test]

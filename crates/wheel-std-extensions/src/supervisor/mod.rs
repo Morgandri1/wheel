@@ -4938,6 +4938,26 @@ done
         );
     }
 
+    /// Flags are the operator's and the engine's. With the scan above, this covers every child:
+    /// harness, script, MCP program and builder.
+    #[test]
+    fn no_child_inherits_the_flag_variables() {
+        const NAMES: [&str; 2] = ["WHEEL_FLAGS", "WHEEL_FLAGS_RESOLVED"];
+        for name in NAMES {
+            std::env::set_var(name, "+anything");
+        }
+        let child = wheel_kernel::spawn::child_command("true");
+        for (name, _) in child.as_std().get_envs() {
+            assert!(
+                !NAMES.iter().any(|n| name == *n),
+                "{name:?} reached a child"
+            );
+        }
+        for name in NAMES {
+            std::env::remove_var(name);
+        }
+    }
+
     /// PM/Web: a lapsed credential must surface as `needs_auth`, cleanly.
     ///
     /// A session credential copied into a vault expires for every agent

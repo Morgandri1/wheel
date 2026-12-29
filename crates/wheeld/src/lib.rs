@@ -92,9 +92,6 @@ pub async fn run_with_updates(settings: Settings, lane: Option<Arc<update::Lane>
 /// The new binary proving itself, rather than anything outside deciding: what matters is that this
 /// process serves, and the honest test of that is a request it answers.
 fn confirm_health_when_serving(bind: &str, lane: Arc<update::Lane>) {
-    if !lane.on_probation() {
-        return;
-    }
     let port = bind.rsplit_once(':').map(|(_, p)| p.to_string());
     tokio::spawn(async move {
         let Some(port) = port else { return };
@@ -333,6 +330,7 @@ async fn build_host_state(
             .context("building the host http client")?,
         auth_limiter: Arc::new(wheel_engine::host::auth_limit::AuthLimiter::new(30)),
         ready: wheel_engine::host::Readiness::serving_from_start(),
+        flags: wheel_engine::host::flags::HostFlags::from_env()?,
     };
     Ok((state, embedded, docker))
 }

@@ -1366,6 +1366,7 @@ pub(crate) mod await_tests {
                 builder: Arc::new(crate::builder::Builder::default()),
                 update: None,
                 components,
+                flags: Default::default(),
             },
             dir,
         )

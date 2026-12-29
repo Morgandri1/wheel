@@ -54,6 +54,7 @@ fn secrets() -> Secrets {
     Secrets {
         engine_secret: "engine-secret-at-least-16-chars".into(),
         vault_key: "dmF1bHQta2V5LTMyLWJ5dGVzLWZvci10ZXN0cw==".into(),
+        flags: String::new(),
     }
 }
 

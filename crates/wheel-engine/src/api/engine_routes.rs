@@ -6,6 +6,7 @@
 
 use axum::{extract::State, Json};
 use wheel_board::{EngineInfo, Harness};
+use wheel_core::flags::FlagState;
 
 use super::AppState;
 use crate::adapters::PrimitiveSummary;
@@ -41,8 +42,16 @@ const FEATURES: &[&str] = &[
     "primitives",
 ];
 
-pub async fn engine_info(State(s): State<AppState>) -> Json<EngineInfo> {
-    Json(EngineInfo {
+/// The body of `GET /v1/engine`.
+#[derive(serde::Serialize)]
+pub struct EngineDocument {
+    #[serde(flatten)]
+    pub info: EngineInfo,
+    pub flags: Vec<FlagState>,
+}
+
+pub async fn engine_info(State(s): State<AppState>) -> Json<EngineDocument> {
+    let info = EngineInfo {
         node_kinds: Vec::new(),
         version: env!("CARGO_PKG_VERSION").into(),
         build: super::build_id().into(),
@@ -53,7 +62,14 @@ pub async fn engine_info(State(s): State<AppState>) -> Json<EngineInfo> {
             .map(|h| h.as_str().into())
             .collect(),
         profiles: vec!["sandboxed".into()],
-        features: features(s.cfg.harness_auth).map(String::from).collect(),
+        features: features(s.cfg.harness_auth)
+            .filter(|f| !s.flags.gates_off(f))
+            .map(String::from)
+            .collect(),
+    };
+    Json(EngineDocument {
+        info,
+        flags: s.flags.states(),
     })
 }
 
@@ -184,6 +200,19 @@ mod tests {
         }
     }
 
+    /// The registry is empty, so the lists are; what they hold is `crate::flags`' to test.
+    #[tokio::test]
+    async fn discovery_and_the_board_report_the_running_flags() {
+        let engine = Engine::new();
+        let secret = Some(engine.secret.as_str());
+        for (uri, at) in [("/v1/engine", "/flags"), ("/v1/board", "/project/flags")] {
+            let (status, body) = engine.call("GET", uri, secret, None).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body.pointer(at), Some(&json!([])), "{uri}");
+        }
+    }
+
     #[tokio::test]
     async fn discovery_describes_this_build() {
         let engine = Engine::new();
@@ -204,6 +233,7 @@ mod tests {
                 "api_version",
                 "build",
                 "features",
+                "flags",
                 "harnesses",
                 "node_kinds",
                 "profiles",
