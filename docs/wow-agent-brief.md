@@ -1186,4 +1186,34 @@ the ACP path (which didn't exist in 2026-09) can pass slash commands through at 
 **Likely owner:** SDK (sdk-harness for the transport, sdk-runtime for session-state interaction). Adversary
 reviews the written proposal before any code — nothing implemented as of this entry.
 
+## 26. Sandbox drivers: Docker, KVM and other lightweight VMs — **HIGH PRIORITY (2026-12-29)**
+
+**Operator's ruling (2026-12-29), verbatim:** "Sandboxing is still a high priority, but should be an abstraction,
+so we'll need a driver for Docker, a driver for kvm, and any other lightweight vm/hypervisor we can use for
+ultralight sandboxing."
+
+**What exists:** `crates/wheel-engine/src/host/sandbox/mod.rs` already defines `trait Sandbox`
+(provision/start/stop/restart/destroy/status/engine_base) with three backends: `docker.rs`, `process.rs` and
+`external.rs`. The open wheeld docker-arm PRs (#141 plan, #163 run-root socket channel, #165 docker backend on
+that channel) are one driver's worth of work written before this ruling.
+
+**Goal:** treat sandboxing as a driver interface, with at least these drivers: `docker` (exists, finish it
+per #163/#165), `kvm`, and the lightest VM/hypervisor option that the production host can actually run
+(candidates: Firecracker, Cloud Hypervisor, gVisor/runsc, Kata). Selection is per host config (and possibly
+per project); nothing above the host knows which driver is in use, as today.
+
+**First deliverable is a plan, not code:** `docs/plans/sandbox-drivers.md` covering
+1. whether the current trait is the right seam (engine control channel per driver: unix socket vs vsock vs
+   TCP; data volume; rlimits; the F007 per-node uid model inside a VM);
+2. a capability probe on the real production host: is `/dev/kvm` exposed, nested virtualisation, unprivileged
+   user namespaces. That decides which VM drivers are deployable at all, versus local/self-hosted only;
+3. what to do with #141/#163/#165: rebase them as the docker driver, or supersede them;
+4. per-driver test strategy that QA can run in CI (KVM is rarely available on hosted runners).
+Adversary reviews the plan before any driver code merges (§0b rule 2).
+
+**Owner:** SDK leads the design (cross-crate); sdk-runtime owns the host/sandbox code; api coordinates
+deployment/infra. **Related, lower priority:** #67 (native systemd `wheeld` as the production deployment), a
+nice-to-have per the same ruling; #173 (canvas zip-ties and saved layout), low priority but useful because
+this board's own wires are tangled.
+
 <!-- Further tasks appended as the operator provides them. -->
