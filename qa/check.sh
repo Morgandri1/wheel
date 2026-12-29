@@ -253,7 +253,7 @@ step "qa:env-allowlist" "$PY" qa/contract/env_allowlist.py
 # Discovered by glob, so a renamed test still runs. A REQUIRED one that disappears fails the gate:
 # a skip is tolerated even under CHECK_STRICT, so "not present" would hide a deleted guard.
 # Run with bash, so the exec bit is irrelevant; -f, not -x.
-INFRA_TESTS_REQUIRED=(prune-probe-projects verify-network-isolation)
+INFRA_TESTS_REQUIRED=(prune-probe-projects require-readable-mounts verify-network-isolation)
 missing_required_test() { echo "infra/tests/$1.test.sh is required and missing"; return 1; }
 for name in "${INFRA_TESTS_REQUIRED[@]}"; do
   [ -f "infra/tests/$name.test.sh" ] || step "infra:$name" missing_required_test "$name"
