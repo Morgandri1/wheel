@@ -1069,46 +1069,54 @@ mod tests {
     #[test]
     fn an_unreadable_config_is_reported_without_its_values() {
         const SECRET: &str = "sk-live-DO-NOT-LOG";
-        let config = format!(r#"{{"columns":"{SECRET}"}}"#);
+        let wrong_type = format!(r#"{{"columns":"{SECRET}"}}"#);
         // The control: the raw serde error does quote the value.
-        let raw = serde_json::from_str::<wheel_board::TableConfig>(&config).unwrap_err();
+        let raw = serde_json::from_str::<wheel_board::TableConfig>(&wrong_type).unwrap_err();
         assert!(raw.to_string().contains(SECRET), "{raw}");
 
-        let conn = mem();
-        let id = Uuid::new_v4();
-        conn.execute(
-            "INSERT INTO nodes (id, name, type, config, x, y, created_at, updated_at)
-             VALUES (?1, 'broken', 'table', ?2, 0, 0, '', '')",
-            params![id.to_string(), config],
-        )
-        .unwrap();
+        let truncated = format!(r#"{{"columns": "{SECRET}"#);
+        let unquoted = format!(r#"{{"columns": {SECRET}}}"#);
+        for (config, category) in [
+            (wrong_type, "data error"),
+            (truncated, "eof error"),
+            (unquoted, "syntax error"),
+        ] {
+            let conn = mem();
+            let id = Uuid::new_v4();
+            conn.execute(
+                "INSERT INTO nodes (id, name, type, config, x, y, created_at, updated_at)
+                 VALUES (?1, 'broken', 'table', ?2, 0, 0, '', '')",
+                params![id.to_string(), config],
+            )
+            .unwrap();
 
-        let logged = Logged::default();
-        // With a second dispatcher alive, tracing cannot cache a callsite as
-        // unwanted because another test's thread reached it first.
-        let _second = tracing::Dispatch::new(Logged::default());
-        let errors = tracing::subscriber::with_default(logged.clone(), || {
-            assert!(list(&conn).unwrap().is_empty());
-            ensure_tables(&conn).unwrap();
-            [
-                get(&conn, id).unwrap_err(),
-                get_by_name(&conn, "broken").unwrap_err(),
-            ]
-        });
+            let logged = Logged::default();
+            // With a second dispatcher alive, tracing cannot cache a callsite as
+            // unwanted because another test's thread reached it first.
+            let _second = tracing::Dispatch::new(Logged::default());
+            let errors = tracing::subscriber::with_default(logged.clone(), || {
+                assert!(list(&conn).unwrap().is_empty());
+                ensure_tables(&conn).unwrap();
+                [
+                    get(&conn, id).unwrap_err(),
+                    get_by_name(&conn, "broken").unwrap_err(),
+                ]
+            });
 
-        let expected = format!("node {id} config unreadable: data error");
-        for error in errors {
-            let shown = format!("{error:#} {error:?}");
-            assert!(shown.contains(&expected), "{shown}");
-            assert!(!shown.contains(SECRET), "{shown}");
+            let expected = format!("node {id} config unreadable: {category}");
+            for error in errors {
+                let shown = format!("{error:#} {error:?}");
+                assert!(shown.contains(&expected), "{shown}");
+                assert!(!shown.contains(SECRET), "{shown}");
+            }
+            let log = logged.0.lock().unwrap();
+            assert_eq!(
+                log.matches(&expected).count(),
+                2,
+                "list and restore:\n{log}"
+            );
+            assert!(!log.contains(SECRET), "{log}");
         }
-        let log = logged.0.lock().unwrap();
-        assert_eq!(
-            log.matches(&expected).count(),
-            2,
-            "list and restore:\n{log}"
-        );
-        assert!(!log.contains(SECRET), "{log}");
     }
 
     #[test]
