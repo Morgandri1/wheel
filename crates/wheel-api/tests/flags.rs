@@ -1266,3 +1266,153 @@ async fn a_member_granted_admin_may_set_project_flags_too() {
     let (_, me) = call(&w.app, "GET", "/v1/auth/me", admin, None).await;
     assert_eq!(find(&list, "trial")["history"][0]["actor"], me["id"]);
 }
+
+// ------------------------------------------------------- the token-only arm stays unreachable
+
+/// The operator check's second arm is "a token-only account". Only `bootstrap_owner` makes one,
+/// and only on an empty store. This drives every route that writes a password with the sentinel
+/// itself as the password, and requires that the store still holds exactly the one bootstrap row.
+#[tokio::test]
+async fn no_route_can_produce_a_token_only_account() {
+    const SENTINEL: &str = wheel_api::auth::local::TOKEN_ONLY;
+    let url = store();
+    let (host_url, _host) = recording_host().await;
+    let (app, state) = replica(&url, &host_url, None, Duration::from_secs(1)).await;
+    let owner =
+        wheel_api::auth::api_token::bootstrap_owner(&state.db, "op@example.test", "operator")
+            .await
+            .unwrap()
+            .expect("an empty store bootstraps");
+    assert!(
+        wheel_api::auth::api_token::bootstrap_owner(&state.db, "again@example.test", "x")
+            .await
+            .unwrap()
+            .is_none(),
+        "a second bootstrap on a populated store"
+    );
+
+    // Signup, and the owner's account creation, with the sentinel (and padded forms) as password.
+    let mut sessions = Vec::new();
+    for (i, password) in [SENTINEL.to_string(), format!("{SENTINEL}{SENTINEL}")]
+        .iter()
+        .enumerate()
+    {
+        for route in ["/v1/auth/signup", "/v1/auth/users"] {
+            let email = format!("u{i}-{}@example.test", route.len());
+            let token = (route == "/v1/auth/users").then_some(owner.token.as_str());
+            let (status, _) = call(
+                &app,
+                "POST",
+                route,
+                token,
+                Some(json!({"email": email, "password": password})),
+            )
+            .await;
+            if status.is_success() {
+                let (status, body) = call(
+                    &app,
+                    "POST",
+                    "/v1/auth/login",
+                    None,
+                    Some(json!({"email": email, "password": password})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{route}: {body}");
+                sessions.push((
+                    body["token"].as_str().unwrap().to_string(),
+                    password.clone(),
+                ));
+            }
+        }
+    }
+
+    // A password change to the sentinel.
+    let (user, _) = signup(&app, "changer").await;
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/auth/password",
+        Some(&user),
+        Some(json!({"current_password": "Correct-Horse-9!", "new_password": format!("{SENTINEL}{SENTINEL}")})),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+
+    let rows: i64 = wheel_api::db_scalar!(
+        &state.db,
+        "SELECT COUNT(*) FROM users WHERE password_hash = $1",
+        SENTINEL
+    )
+    .unwrap();
+    assert_eq!(rows, 1, "only the bootstrap owner may hold the sentinel");
+    for (token, password) in &sessions {
+        let (status, _) = call(&app, "GET", "/v1/admin/flags", Some(token), None).await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "an account made with password {password:?} is the operator"
+        );
+    }
+}
+
+/// The same property, pinned in the source: the sentinel is written by exactly one function, and
+/// that function has exactly one caller. A new route that wrote it would fail here.
+#[test]
+fn only_bootstrap_owner_writes_the_token_only_sentinel() {
+    fn walk(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push((
+                    path.display().to_string(),
+                    std::fs::read_to_string(&path).unwrap(),
+                ));
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    walk(&root.join("src"), &mut files);
+    walk(&root.join("../wheeld/src"), &mut files);
+
+    let holding = |needle: &str| -> Vec<String> {
+        files
+            .iter()
+            .filter(|(_, src)| src.contains(needle))
+            .map(|(p, _)| p.rsplit("crates/").next().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(
+        holding("\"!token-only\""),
+        ["wheel-api/src/auth/local.rs"],
+        "the literal"
+    );
+    let local = &files
+        .iter()
+        .find(|(p, _)| p.ends_with("auth/local.rs"))
+        .unwrap()
+        .1;
+    let writes: Vec<&str> = local
+        .lines()
+        .filter(|l| l.contains("insert_user(") && l.contains("TOKEN_ONLY"))
+        .collect();
+    assert_eq!(writes.len(), 1, "one insert of the sentinel: {writes:?}");
+    let mut callers = holding("create_token_only_user(");
+    callers.sort();
+    assert_eq!(
+        callers,
+        [
+            "wheel-api/src/auth/api_token.rs",
+            "wheel-api/src/auth/local.rs"
+        ],
+        "the definition, and bootstrap_owner"
+    );
+    let api_token = &files
+        .iter()
+        .find(|(p, _)| p.ends_with("auth/api_token.rs"))
+        .unwrap()
+        .1;
+    assert_eq!(api_token.matches("create_token_only_user(").count(), 1);
+}

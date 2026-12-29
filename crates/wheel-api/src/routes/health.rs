@@ -10,8 +10,8 @@ use serde_json::json;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The commit this binary was built from: the image passes `WHEEL_BUILD_SHA`, a plain cargo
-/// build does not and says so.
+/// The commit this binary was built from, as `EngineInfo.build` spells it: the image passes
+/// `WHEEL_BUILD_SHA`, a plain cargo build does not and says so.
 pub const BUILD: &str = match option_env!("WHEEL_BUILD_SHA") {
     Some(sha) => sha,
     None => "unknown",
@@ -35,7 +35,7 @@ pub async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(json!({
         "status": "ok",
         "auth_mode": state.cfg.auth_mode.as_str(),
-        "version": wheel_core::flags::Version::current().to_string(),
+        "version": env!("CARGO_PKG_VERSION"),
         "build": BUILD,
     }))
 }
