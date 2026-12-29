@@ -263,7 +263,7 @@ It reports them on its bearer-gated health/status route. The host's `isolation()
   - **Never chown** the cgroup dir or its `cgroup.procs` to the project uid. Test: a child writing to `../cgroup.procs` gets `EACCES`.
   - If the cgroupfs isn't writable, `isolation()` says `cgroup: unavailable` and 060 stays open with that reason.
 
-**Order:** see §7. PM ruled (2026-12-29): V1 first, inside a normal dev range (not a hotfix); then the gate job and V2–V6; VM drivers after V1–V6.
+**Order:** see §7. PM ruled (2026-12-29): V1 first, as a prod hotfix off `main` (then cherry-picked onto `sdk/dev-reconciled`); then the gate job and V2–V6; VM drivers after V1–V6.
 
 ## 4. Disposition of #141, #163, #165
 
@@ -459,9 +459,10 @@ Morgan's local test is the acceptance gate for FC4.
 
 ## 7. Order and ownership
 
-PM rulings, 2026-12-29: the scope is vault isolation (V1–V6); V1 ships first in a normal dev range; VM drivers come after V1–V6.
+PM rulings, 2026-12-29: the scope is vault isolation (V1–V6); V1 ships first as a prod hotfix off `main`; VM drivers come after V1–V6.
 
-0. **V1** (engine `PR_SET_DUMPABLE 0` + `RLIMIT_CORE=0` at startup): sdk-runtime, on `sdk/dev-reconciled`, adversary + QA review.
+0. **V1** (engine `PR_SET_DUMPABLE 0` + `RLIMIT_CORE=0` at startup): sdk-runtime, a **prod hotfix off `main`** (alongside the host.db fix,
+   finding 066), adversary + QA review the exact SHA, PM PRs it to `main`, then it is cherry-picked onto `sdk/dev-reconciled`.
    It closes P1 on prod at the next redeploy. PM picks the window. It doesn't wait for the rest of this plan.
 1. **Adversary clears this plan.** No V2+ code before that.
 2. **R6/V6 ABI gate job** (§5): a pinned kernel at Landlock ABI ≥ 7 under KVM, zero skips. It must be green before V2/V3 merge.
