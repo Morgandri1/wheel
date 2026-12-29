@@ -139,8 +139,8 @@ function expectRedirect(res: Reply, want: string, label: string) {
   expect(res.headers["location"], `${label}: Location`).toBe(want);
   expect(res.headers["content-security-policy"], `${label}: the redirect must still carry a CSP`).toMatch(/^default-src 'self'/);
   expect(res.headers["set-cookie"], `${label}: nothing may be minted before sign-in`).toBeUndefined();
-  const cache = res.headers["cache-control"];
-  expect(cache === undefined || /no-store/.test(String(cache)), `${label}: cache-control absent or no-store, got ${cache}`).toBe(true);
+  // The answer depends on the Cookie header but is served on a URL alone (#158): never cacheable.
+  expect(res.headers["cache-control"], `${label}: the signed-out redirect must be Cache-Control: no-store`).toBe("no-store");
 }
 
 const fwd = (host: string, proto: string) => ({ host, "x-forwarded-host": host, "x-forwarded-proto": proto });
