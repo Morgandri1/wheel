@@ -49,6 +49,7 @@
 
 pub mod agent;
 pub mod digest;
+pub mod flags;
 pub mod packet;
 pub mod program;
 pub mod registry;
@@ -63,6 +64,7 @@ pub use agent::{
     Usage,
 };
 pub use digest::{sha256, sha256_hex};
+pub use flags::{Flag, FlagDef, FlagSet, FlagState};
 pub use packet::{Address, AddressKind, CodecError, EncodedPacket, Packet, PacketCodec};
 pub use program::{Program, ProgramError, ProgramInput, ProgramOutcome, ProgramSource};
 pub use registry::Extensions;
