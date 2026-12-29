@@ -8,11 +8,16 @@ does not count.
 
   changelog_lint.py --base <ref> [--event $GITHUB_EVENT_PATH]
 
+A Security line under [Unreleased] stays generic until its release (no finding number, path, exploit or
+affected configuration; the CHANGELOG header says why). A script cannot judge "generic", so a Security
+line that looks specific is a WARNING, never a failure.
+
 The diff is `<base>...HEAD` (what the PR adds over the merge base). Labels come from the pull_request
 event payload; locally, pass none and the label escape does not apply.
 """
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -23,6 +28,14 @@ WATCHED = ("crates/", "web/")
 UNRELEASED = re.compile(r"^## \[Unreleased\]\s*$")
 SECTION = re.compile(r"^## \[")
 ENTRY = re.compile(r"^\s*- \S")
+SUBSECTION = re.compile(r"^### +(\S.*?)\s*$")
+SPECIFIC = [
+    (re.compile(r"\bfinding\s*#?\d+|\bF\d{3}\b|\b0\d{2}\b", re.I), "a finding number"),
+    (re.compile(r"\bCVE-\d{4}-\d+|\bGHSA-", re.I), "an advisory id"),
+    (re.compile(r"[\w.-]+/[\w.-]+/|\b[\w-]+\.(?:rs|ts|tsx|js|py|sh|ya?ml|toml|db|sock)\b"), "a path"),
+    (re.compile(r"\b(?:exploit|PoC|proof of concept|bypass(?:es|ed)? via|payload)\b", re.I), "exploit detail"),
+    (re.compile(r"\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\b|\bwhen\s+\S+\s*=", 0), "a configuration"),
+]
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
@@ -43,6 +56,31 @@ def added_line_numbers(unified_zero_diff):
             first, count = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
             numbers += range(first, first + count)
     return numbers
+
+
+def security_warnings(changelog_text, added):
+    """Added Security lines under [Unreleased] that look specific: (line number, text, why)."""
+    if changelog_text is None:
+        return []
+    lines = changelog_text.splitlines()
+    span = unreleased_span(lines)
+    if span is None:
+        return []
+    heading_at = {}
+    current = None
+    for n in range(span[0], span[1]):
+        m = SUBSECTION.match(lines[n - 1])
+        if m:
+            current = m.group(1).lower()
+        heading_at[n] = current
+    warnings = []
+    for n in added:
+        if heading_at.get(n) != "security" or not ENTRY.match(lines[n - 1]):
+            continue
+        hits = [why for pattern, why in SPECIFIC if pattern.search(lines[n - 1])]
+        if hits:
+            warnings.append((n, lines[n - 1].strip(), ", ".join(hits)))
+    return warnings
 
 
 def verdict(changed, labels, changelog_text, added, bumped_to=None):
@@ -121,6 +159,27 @@ def selftest():
         ("no CHANGELOG at all", verdict(crates, set(), None, []), False),
         ("a path merely containing crates/", verdict(["docs/crates/x.md"], set(), log, []), True),
     ]
+    sec = ("## [Unreleased]\n\n### Security\n- Hardened host file permissions.\n"
+           "- Fixed finding 066: /data/host.db was 0644 when WHEEL_RUN_DIR is set.\n"
+           "### Fixed\n- Closed crates/wheel-engine/src/host/store.rs race.\n\n## [0.1.0]\n\n### Security\n- F066 old\n")
+    sec_lines = sec.splitlines()
+    generic, specific, fixed, old = (sec_lines.index(l) + 1 for l in (
+        "- Hardened host file permissions.",
+        "- Fixed finding 066: /data/host.db was 0644 when WHEEL_RUN_DIR is set.",
+        "- Closed crates/wheel-engine/src/host/store.rs race.",
+        "- F066 old"))
+    warning_cases = [
+        ("a generic Security line", security_warnings(sec, [generic]), 0),
+        ("a specific Security line", security_warnings(sec, [specific]), 1),
+        ("a path under Fixed is not a Security line", security_warnings(sec, [fixed]), 0),
+        ("a released Security line is not checked", security_warnings(sec, [old]), 0),
+    ]
+    for name, got, want in warning_cases:
+        cases.append((name, (len(got) == want, f"{got}"), True))
+    specific_hits = security_warnings(sec, [specific])
+    if not specific_hits or not all(k in specific_hits[0][2] for k in ("finding", "path", "configuration")):
+        print(f"SELFTEST FAIL the specific line names what it found: {specific_hits}")
+        cases.append(("why", (False, ""), True))
     hunks = added_line_numbers("@@ -5,0 +6,2 @@\n+a\n+b\n@@ -9 +11 @@\n-x\n+y\n@@ -20,3 +23,0 @@\n")
     failed = 0
     for name, (ok, reason), want in cases:
@@ -155,6 +214,11 @@ def main():
     head_version = workspace_version_at("HEAD")
     bumped_to = head_version if head_version and head_version != workspace_version_at(merge_base) else None
     ok, reason = verdict(changed, labels_from(args.event), changelog, added, bumped_to)
+    annotate = os.environ.get("GITHUB_ACTIONS") == "true"
+    for n, text, why in security_warnings(changelog, added):
+        message = (f"CHANGELOG.md:{n}: this Security line may be too specific before release ({why}); "
+                   f"keep it generic until the release PR: {text}")
+        print(f"::warning file=CHANGELOG.md,line={n}::{message}" if annotate else f"WARN REL-changelog-line: {message}")
     print(f"{'REL-changelog-line' if ok else 'FAIL REL-changelog-line'}: {reason}")
     return 0 if ok else 1
 
