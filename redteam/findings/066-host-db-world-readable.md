@@ -50,7 +50,7 @@ the engines) and every `vault_key` with re-encryption of its vault values; upstr
 4. **Boot refuses** if any of those paths is group/other-readable (or a sidecar is), naming the path. That's the same "no silent downgrade" rule as task 26.
 5. Mutation-checked tests: a fresh store's db and sidecars are 0600; a pre-existing 0644 db is 0600 after open; the parent dirs are 0711; boot refuses a 0644 db. Removing each fix fails its test.
 
-## Rotation (after the fix and chmod, never before; otherwise the new secrets leak the same way)
+## Rotation detail (multi-tenant hosts only; cancelled on the current deployment). After the fix and chmod, never before
 - `engine_secret`: rotate for every project (host.db + API's encrypted copy, then restart each engine). Cheap.
 - `vault_key`: rotate with re-encryption of every vault value. That needs an engine rekey path. If none exists, it's a blocker to schedule, not a reason to skip. Until then, the keys count as disclosed.
 - Vault **values** (the upstream credentials): cross-tenant exposure of a value needs the other project's ciphertext too, which this finding doesn't give. Rotating upstream credentials is belt-and-braces, Morgan's call. For our own project, the same-uid P1/P2 paths already exposed them to our own agents.
