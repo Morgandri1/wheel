@@ -130,6 +130,11 @@
       "from": "tool",
       "to": "vault",
       "type": "read"
+    },
+    {
+      "from": "extension",
+      "to": "agent",
+      "type": "send"
     }
   ],
   "node_types": [
@@ -141,7 +146,8 @@
     "mcp",
     "vault",
     "chest",
-    "tool"
+    "tool",
+    "extension"
   ],
   "wire_types": [
     "read",

@@ -84,6 +84,7 @@ describe("plate memo signature", () => {
       { id: "m", name: "m", type: "mcp", position: { x: 0, y: 0 }, wires: [], config: { transport: "stdio", command: "npx" } },
       { id: "h", name: "h", type: "chest", position: { x: 0, y: 0 }, wires: [], config: {} },
       { id: "o", name: "o", type: "tool", position: { x: 0, y: 0 }, wires: [], config: { kind: "http", base_url: "https://x.dev", operations: [], source: { format: "manual", imported_at: "2026-01-01T00:00:00Z" } } },
+      { id: "x", name: "x", type: "extension", position: { x: 0, y: 0 }, wires: [], config: { extension: "wheel.std", kind: "loop", version: 1 } },
     ] as WheelNode[];
 
     for (const n of nodes) {

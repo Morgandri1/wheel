@@ -19,6 +19,9 @@ use wheel_board::{
 
 #[derive(Debug, thiserror::Error)]
 pub enum BoardError {
+    /// No engine registers extension node kinds yet, so none may be wired or created.
+    #[error("extension node kind {0} is not registered on this engine")]
+    UnregisteredKind(String),
     /// Two vaults an agent can read supply the same key. Refused rather than
     /// resolved: choosing one silently bills a real person's account.
     #[error("{0}")]
@@ -542,6 +545,12 @@ pub fn add_wire(
         .ok_or_else(|| BoardError::NotFound(to.to_string()))?;
 
     check_wire(from, from_node.node_type(), to, to_node.node_type(), ty)?;
+    if let NodeConfig::Extension(c) = &from_node.config {
+        return Err(BoardError::UnregisteredKind(format!(
+            "{}/{}",
+            c.extension, c.kind
+        )));
+    }
 
     let is_vault_read = from_node.node_type() == NodeType::Agent
         && to_node.node_type() == NodeType::Vault
@@ -1649,5 +1658,43 @@ mod tests {
             2,
             "a requeued message must count as queued again"
         );
+    }
+}
+
+#[cfg(test)]
+mod extension_tests {
+    use super::*;
+    use wheel_board::{AgentConfig, ExtensionConfig};
+
+    #[test]
+    fn an_unregistered_kind_loads_but_cannot_be_wired() {
+        let c = crate::db::open_memory().unwrap();
+        let node = |name: &str, config| {
+            Node::new(
+                Uuid::new_v4(),
+                name.parse().unwrap(),
+                Position::default(),
+                config,
+            )
+        };
+        let looper = node(
+            "looper",
+            NodeConfig::Extension(ExtensionConfig {
+                extension: "wheel.std".parse().unwrap(),
+                kind: "loop".parse().unwrap(),
+                version: 1,
+                settings: Default::default(),
+            }),
+        );
+        let worker = node("worker", NodeConfig::Agent(AgentConfig::default()));
+        create(&c, &looper).unwrap();
+        create(&c, &worker).unwrap();
+
+        let refused = add_wire(&c, looper.id, worker.id, WireType::Send, None);
+
+        assert!(matches!(refused, Err(BoardError::UnregisteredKind(_))));
+        let loaded = get(&c, looper.id).unwrap().unwrap();
+        assert_eq!(loaded.config, looper.config);
+        assert!(loaded.wires.is_empty());
     }
 }

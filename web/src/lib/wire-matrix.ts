@@ -293,6 +293,22 @@ export const WIRE_MATRIX: readonly WireRule[] = [
     incoming: "its vault-mode fills resolve from you at call time",
     commands: ['(fills with {mode:"vault"}; values never reach the agent or /v1/board)'],
   },
+
+  // ── extension ─────────────────────────────────────────────────────────────
+  // The only cell in or out of an extension node (wheel-board's wire.rs). Not user-wireable —
+  // extension nodes are never placed through the palette, only emitted by a registered kind — but
+  // the matrix still needs the cell so the conformance test against docs/schema/wire-matrix.json
+  // has something to agree with, and so this node type never silently reads as "cannot wire
+  // anything at all" if a future UI ever needs to describe it.
+  {
+    from: "extension",
+    to: "agent",
+    type: "send",
+    label: "Send messages",
+    outgoing: "its registered kind can prompt this agent",
+    incoming: "an extension node can prompt you",
+    commands: ["(delivered the same way any send wire is — no CLI surface of its own)"],
+  },
 ] as const;
 
 /**

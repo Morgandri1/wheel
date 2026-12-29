@@ -45,6 +45,8 @@ const EXPECTED_ALLOWED: &[(N, W, N)] = &[
     // visible on the board instead of hidden inside an operation's config)
     (N::Script, W::Read, N::Tool),
     (N::Tool, W::Read, N::Vault),
+    // extension → (the only cell in or out of an extension node)
+    (N::Extension, W::Send, N::Agent),
 ];
 
 fn is_expected(from: N, to: N, ty: W) -> bool {
@@ -54,7 +56,7 @@ fn is_expected(from: N, to: N, ty: W) -> bool {
 }
 
 #[test]
-fn every_one_of_the_192_cells_matches_the_contract() {
+fn every_cell_matches_the_contract() {
     let mut checked = 0;
     for from in N::ALL {
         for to in N::ALL {
@@ -68,13 +70,13 @@ fn every_one_of_the_192_cells_matches_the_contract() {
             }
         }
     }
-    assert_eq!(checked, 243, "expected to cover 9*9*3 cells");
+    assert_eq!(checked, 300, "expected to cover 10*10*3 cells");
 }
 
 #[test]
 fn allowed_count_is_exactly_the_documented_set() {
     assert_eq!(allowed_wires().len(), EXPECTED_ALLOWED.len());
-    assert_eq!(EXPECTED_ALLOWED.len(), 26);
+    assert_eq!(EXPECTED_ALLOWED.len(), 27);
 }
 
 #[test]

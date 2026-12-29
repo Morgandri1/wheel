@@ -165,6 +165,24 @@
           ]
         }
       }
+    },
+    {
+      "type": "object",
+      "required": [
+        "config",
+        "type"
+      ],
+      "properties": {
+        "config": {
+          "$ref": "#/definitions/ExtensionConfig"
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "extension"
+          ]
+        }
+      }
     }
   ],
   "required": [
@@ -530,6 +548,39 @@
       },
       "additionalProperties": false
     },
+    "ExtensionConfig": {
+      "description": "Config of an `extension` node. `extension`, `kind` and `version` are fixed at creation.",
+      "type": "object",
+      "required": [
+        "extension",
+        "kind",
+        "version"
+      ],
+      "properties": {
+        "extension": {
+          "$ref": "#/definitions/ExtensionId"
+        },
+        "kind": {
+          "$ref": "#/definitions/KindId"
+        },
+        "settings": {
+          "default": {},
+          "type": "object",
+          "additionalProperties": true
+        },
+        "version": {
+          "description": "Version of this kind's settings, from 1.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "ExtensionId": {
+      "description": "Which extension provides a kind, e.g. `wheel.std`.",
+      "type": "string"
+    },
     "Fill": {
       "description": "How one field is filled. `value`/`vault_ref` are meaningful only for their corresponding mode; [`crate::validate::validate_config`] enforces that.",
       "type": "object",
@@ -640,6 +691,10 @@
       "maxLength": 63,
       "minLength": 1,
       "pattern": "^[a-z0-9][a-z0-9_]{0,62}$"
+    },
+    "KindId": {
+      "description": "A node kind within an extension, e.g. `loop`.",
+      "type": "string"
     },
     "McpConfig": {
       "description": "MCP server config, tagged by transport.\n\nModelled as an enum rather than a struct of optionals so that \"stdio requires command\", \"http requires url\" and \"never both\" are *structural* — they hold in the exported JSON Schema and in the Rust type, not only in a runtime check the API might forget to call. The JSON shape is unchanged: `{\"transport\":\"stdio\",\"command\":...}`.",

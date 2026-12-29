@@ -29,7 +29,7 @@ import { ChestPanel } from "@/components/inspector/chest-panel";
 import { useBoardStore } from "@/store/board";
 import { CollapseButton, SidebarRail } from "@/components/board/sidebar-rail";
 import type { EngineApi } from "@/lib/api";
-import type { AgentNode, Project, WheelNode } from "@/lib/schema";
+import type { AgentNode, ExtensionNode, Project, WheelNode } from "@/lib/schema";
 
 export function Inspector({
   node,
@@ -129,6 +129,8 @@ export function Inspector({
           <McpPanel node={node} api={api} onChanged={onChanged} />
         ) : node.type === "vault" ? (
           <VaultPanel node={node} api={api} onChanged={onChanged} />
+        ) : node.type === "extension" ? (
+          <ExtensionPanel node={node} />
         ) : (
           <ChestPanel node={node} api={api} projectId={projectId} />
         )}
@@ -332,6 +334,35 @@ function BudgetUsage({ node }: { node: AgentNode }) {
           </span>
         </div>
       ))}
+    </div>
+  );
+}
+
+/**
+ * Step 1 of the extension node type (docs/wow-agent-brief.md #9): read-only, because nothing is
+ * editable here that would mean anything yet. `extension`/`kind`/`version` are fixed at creation
+ * by whichever registered kind placed this node; `settings` is opaque to the core (the engine
+ * cannot tell which fields are sensitive, so a guest never sees it at all — wheel-board's own
+ * `RedactCredentials` impl). No engine has registered a kind yet, so a board can't even create one
+ * of these today; this panel exists so a node that DOES appear — once one can — has somewhere to
+ * land instead of falling into the chest panel's "Blob store" default.
+ */
+function ExtensionPanel({ node }: { node: ExtensionNode }) {
+  return (
+    <div className="flex flex-col gap-3">
+      <Field label="Extension" hint="Fixed at creation. Only the kind that placed this node can change it.">
+        <p className="ident text-micro text-ink" data-testid="extension-id">
+          {node.config.extension}
+        </p>
+      </Field>
+      <Field label="Kind">
+        <p className="ident text-micro text-ink" data-testid="extension-kind">
+          {node.config.kind} (v{node.config.version})
+        </p>
+      </Field>
+      <p className="text-micro text-ink-faint">
+        Its settings are managed by the extension, not from here.
+      </p>
     </div>
   );
 }

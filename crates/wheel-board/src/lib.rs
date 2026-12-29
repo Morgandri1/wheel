@@ -24,6 +24,7 @@
 pub mod client_ip;
 pub mod engine;
 pub mod event;
+pub mod extension;
 pub mod host;
 pub mod identity_mask;
 pub mod message;
@@ -45,6 +46,10 @@ pub use wheel_core::{sha256, sha256_hex, Timestamp};
 
 pub use engine::EngineInfo;
 pub use event::{Event, LogLine, LogStream, WireDenial, LAGGED_HINT};
+pub use extension::{
+    ExtensionConfig, ExtensionId, IdError, KindId, KindWire, NodeKindSpec, Settings,
+    MAX_EXTENSION_SETTINGS_BYTES,
+};
 pub use host::{
     Capabilities, ErrorBody, ErrorDetail, HostHealth, SandboxInfo, SandboxUpsert, UidIsolation,
     ENV_ALLOW_SHARED_UID, SHARED_UID_WARNING,

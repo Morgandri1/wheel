@@ -109,7 +109,7 @@ pub struct WireSpec {
 /// **The wire matrix.** `true` iff a wire `from -> to` of type `ty` may exist.
 ///
 /// This is a pure function of the three node/wire types — no board state, no
-/// I/O — so it can be tested exhaustively over all 8×8×3 = 192 cells and
+/// I/O — so it can be tested exhaustively over all 10×10×3 = 300 cells and
 /// mirrored exactly in the UI. Anything not listed here is denied.
 ///
 /// Transcribed from ARCHITECTURE.md §3 "Wire semantics matrix".
@@ -169,6 +169,11 @@ pub const fn wire_allowed(from: NodeType, to: NodeType, ty: WireType) -> bool {
         (N::Script, N::Vault, W::Read) => true,
         // "script → tool | same as agent" (§3).
         (N::Script, N::Tool, W::Read) => true,
+
+        // --- extension outgoing ----------------------------------------------
+        // The only cell in or out of an extension node. No node may wire to one, so no node
+        // token can read or change it. Widening this needs a security review.
+        (N::Extension, N::Agent, W::Send) => true,
 
         // --- everything else is denied --------------------------------------
         // In particular: table, vault, chest and mcp have NO outgoing wires;
