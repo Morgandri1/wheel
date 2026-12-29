@@ -527,7 +527,8 @@ Per-type `config`:
 | agent → mcp          | MCP server is attached to the agent's harness config at next start | —           | —                                                          |
 | agent → tool         | `wheel tool ls <tool>` / `wheel tool call <tool> <op> '<json>'`; every enabled op also appears as MCP tool `<tool>__<op>` | — | —                                     |
 | script → tool        | same as agent                               | —                                      | —                                                          |
-| tool → vault         | tool may resolve `{mode:"vault"}` fills from that vault at call time | —             | —                                                          |
+| tool → vault         | mode `read`: `{mode:"vault"}` fills may name any key of that vault, resolved at call time; mode `inject`: fills may name only the selected keys (no env) | —             | —                                                          |
+| mcp → vault          | mode `inject` only: the selected keys, under validated env names, go into the MCP server's env when it is attached. The server runs under the agent's harness, so this limits what the server gets; it does not hide the value from the agent | — | — |
 | endpoint → agent     | —                                           | —                                      | each HTTP hit is delivered as a message (method, path, headers subset, body) |
 | endpoint → vault     | resolve the endpoint's `auth.vault_ref` bearer secret | —                            | —                                                          |
 | endpoint → table     | —                                           | JSON body inserted as a row            | —                                                          |
@@ -536,7 +537,7 @@ Per-type `config`:
 | script → table/chest/vault/ctx | same as agent                     | same as agent                          | —                                                          |
 | extension → agent    | —                                           | —                                      | the only wire cell an extension node may use; a registered kind delivers into the wired agent's inbox, same as `endpoint`/`script` → agent — inert today since no kind is registered, so the engine refuses to create, reconfigure or wire an extension node at all |
 
-ctx, table, vault, chest, mcp have no other outgoing wires; tool's and endpoint's only outgoing `read` wire is → vault. Agents may **only** act on nodes they are wired to; the
+ctx, table, vault, chest have no other outgoing wires; mcp's only outgoing wire is → vault (`inject`); tool's and endpoint's only outgoing `read` wire is → vault. Agents may **only** act on nodes they are wired to; the
 engine checks this on every CLI call using the per-process token — a node's wire set is its capability set.
 
 
