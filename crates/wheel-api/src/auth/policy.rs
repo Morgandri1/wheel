@@ -329,6 +329,9 @@ mod tests {
         // `routes::builder::turns`: a dedicated route (the shared client's timeout would cut a
         // turn short), gated by `AdminScope` in its own signature.
         ("POST", "v1/builder/turns"),
+        // `expose_audit::pull`: the API reads the expose log server-to-server and serves the audit
+        // from its own store (task 31). Never proxied, so no client reads the engine's copy.
+        ("GET", "v1/wires/expose-events"),
     ];
 
     /// One engine route, as registered: the method set and the path with every `{name}` reduced
@@ -725,6 +728,7 @@ mod tests {
     fn structure_and_credentials_are_admin() {
         assert_eq!(tier("POST", "v1/wires"), Some(Tier::Admin));
         assert_eq!(tier("DELETE", "v1/wires"), Some(Tier::Admin));
+        assert_eq!(tier("GET", "v1/wires/expose-events"), None);
         assert_eq!(tier("GET", &format!("v1/vault/{AGENT}")), Some(Tier::Admin));
         assert_eq!(
             tier("PUT", &format!("v1/vault/{AGENT}/KEY")),

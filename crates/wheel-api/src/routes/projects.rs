@@ -383,6 +383,7 @@ async fn start_and_observe(state: &AppState, id: &Uuid) -> ApiResult<ProjectStat
         }
     };
     set_status(state, id, observed).await?;
+    crate::expose_audit::pull_soon(state, *id);
     Ok(observed)
 }
 
@@ -427,6 +428,7 @@ pub async fn restart(
         }
     };
     set_status(&state, &scope.project.id, observed).await?;
+    crate::expose_audit::pull_soon(&state, scope.project.id);
     reload(&state, &scope).await
 }
 

@@ -66,8 +66,14 @@ const AMBIGUOUS: &[(&str, &str)] = &[
 struct HostLog(Arc<Mutex<Vec<String>>>);
 
 impl HostLog {
+    /// Every request but the expose audit's own pull (task 31), which a project start triggers in
+    /// the background for that project's id. It is not a client's request, so a client path can't
+    /// steer it; counting it would race every "exactly this reached the host" assertion here.
     fn take(&self) -> Vec<String> {
         std::mem::take(&mut *self.0.lock().unwrap())
+            .into_iter()
+            .filter(|target| !target.contains("/engine/v1/wires/expose-events?since="))
+            .collect()
     }
 }
 

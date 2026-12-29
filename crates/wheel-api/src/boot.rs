@@ -123,6 +123,7 @@ pub async fn build_state(cfg: Config, db: Db, http: reqwest::Client) -> AppState
         engine_base_override: None,
     });
     start_flags(&state).await;
+    start_expose_audit(&state);
     state
 }
 
@@ -137,6 +138,13 @@ async fn start_flags(state: &AppState) {
     }
     let state = state.clone();
     tokio::spawn(async move { crate::flags::sync_all(&state).await });
+}
+
+/// Catch the expose audit up for every running project, so a pull nobody triggered (an engine
+/// upgraded while this API was down, say) is still recorded.
+fn start_expose_audit(state: &AppState) {
+    let state = state.clone();
+    tokio::spawn(async move { crate::expose_audit::pull_running(&state).await });
 }
 
 /// Reclaim expired rate-limit windows and spent websocket tickets.

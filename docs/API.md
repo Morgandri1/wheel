@@ -1013,6 +1013,37 @@ Failure cases:
 Counting happens only after the project is known to exist, so traffic aimed at random UUIDs cannot
 make us write unbounded counter rows.
 
+## Vault wire exposure audit (task 31)
+
+An agent → vault (or script → vault) `read` wire is brokered by default: the engine uses the
+vault's keys for the node but never gives the values to the agent. `expose: true` on one wire gives
+the agent the values, as before task 31. Only an explicit `POST /v1/projects/{id}/engine/v1/wires`
+with `expose` changes it, one wire per call, at project admin tier. Board apply, templates,
+instantiate and the builder never set or clear it; a board asking for it lists the wires in
+`asked_to_expose` instead.
+
+Every change is audited. The engine records each one with the actor the API stamped on the request
+(`system:migrate` for wires the upgrade exposed, `node:<id>` for anything done with a node token),
+and the API copies the engine's log into its own store:
+
+- **When:** after any proxied request that can change a wire (non-GET `v1/wires…` or `v1/nodes…`),
+  after board apply and template instantiation, after a project starts or restarts, at API boot for
+  every running project, and before the audit is read.
+- **How:** `GET v1/wires/expose-events?since=<cursor>` on the engine, server-to-server. The generic
+  proxy never forwards that path, so no client reads the engine's copy.
+- **Restore:** if the engine's `last_id` is below the API's cursor, the engine's database was
+  restored from a backup. The API logs it at error, re-reads the log from the start, keeps what it
+  already had, and records new events even where they reuse an id (an event is identified by its id,
+  time and wire, not its id alone).
+- The audit outlives the project it belongs to.
+
+### `GET /v1/projects/{id}/audit/expose` (project admin)
+`?limit=` (default 100, max 1000). `200` → `{events: [{event_id, at, from, to, expose, reason,
+actor, tier}], fresh}`, newest first. `from`/`to` are node ids. `reason` is `changed`, `migrated` or
+`removed`, recorded verbatim if the engine adds others. `fresh` is false when the engine could not be
+reached just now, so the list may be missing the latest changes. `404` to anyone below project admin,
+and for any other method.
+
 ## Feature flags
 
 The design is `docs/plans/releases-and-flags.md` §2.3–§2.5. Resolution, in order, later wins: the

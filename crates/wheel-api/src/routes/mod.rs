@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod board_apply;
 pub mod builder;
+pub mod expose_audit;
 pub mod external_identities;
 pub mod flags;
 pub mod health;

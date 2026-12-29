@@ -43,8 +43,17 @@ struct Seen {
 }
 
 impl Seen {
+    /// Every call but the expose audit's pull, which a project start triggers in the background on
+    /// the API's own authority (task 31). It is not a caller's request, and counting it would race
+    /// every "the engine was not reached" assertion here.
     fn calls(&self) -> Vec<Call> {
-        self.calls.lock().unwrap().clone()
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, path, _, _)| !path.contains("/v1/wires/expose-events"))
+            .cloned()
+            .collect()
     }
     fn last(&self) -> Call {
         self.calls().last().cloned().expect("the engine was called")

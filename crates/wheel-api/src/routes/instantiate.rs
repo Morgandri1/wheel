@@ -112,6 +112,7 @@ pub async fn instantiate(
     let (_, tier) = crate::auth::extractor::load_member(&state, &project.id, user.id()).await?;
     let client = HttpBoardClient::new(&state, &project.id, &user, tier);
     let report = execute(&plan, &ExistingBoard::default(), &client).await;
+    crate::expose_audit::pull_soon(&state, project.id);
 
     if report.is_complete() {
         return Ok((

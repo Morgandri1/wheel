@@ -82,7 +82,14 @@ pub async fn engine_proxy(
             .map_err(|_| ApiError::BadRequest("malformed websocket upgrade".into()))?;
         bridge_websocket(state, upgrade, upstream, scope).await
     } else {
-        forward_http(state, req, upstream, &scope.user, scope.tier).await
+        let changes_exposure = crate::expose_audit::may_change_exposure(req.method(), &segments);
+        let project = scope.project.id;
+        let audit_state = state.clone();
+        let response = forward_http(state, req, upstream, &scope.user, scope.tier).await?;
+        if changes_exposure && response.status().is_success() {
+            crate::expose_audit::pull_soon(&audit_state, project);
+        }
+        Ok(response)
     }
 }
 

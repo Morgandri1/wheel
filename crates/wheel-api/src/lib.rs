@@ -11,6 +11,7 @@ pub mod create_limits;
 pub mod crypto;
 pub mod db;
 pub mod error;
+pub mod expose_audit;
 pub mod flags;
 pub mod http;
 pub mod membership;
@@ -130,6 +131,11 @@ pub fn build_router(state: AppState, allowed_origins: &[String]) -> Router {
         .route(
             "/v1/admin/flags/{name}",
             put(routes::flags::admin_set).fallback(routes::flags::no_such_route),
+        )
+        // Task 31: the audit of every change to a vault wire's `expose`. Project admin, 404 below.
+        .route(
+            "/v1/projects/{id}/audit/expose",
+            get(routes::expose_audit::project_audit).fallback(routes::flags::no_such_route),
         )
         .route(
             "/v1/projects/{id}/flags",

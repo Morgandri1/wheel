@@ -43,8 +43,14 @@ use wheel_api::state::{AppState, Inner};
 struct EngineLog(Arc<Mutex<Vec<(String, HeaderMap)>>>);
 
 impl EngineLog {
+    /// Every request but the expose audit's pull, which project starts and board applies trigger in
+    /// the background on the API's own authority (task 31). It is not the caller's request, and
+    /// counting it would race every "exactly what the caller sent" assertion here.
     fn take(&self) -> Vec<(String, HeaderMap)> {
         std::mem::take(&mut *self.0.lock().unwrap())
+            .into_iter()
+            .filter(|(target, _)| !target.contains("/v1/wires/expose-events"))
+            .collect()
     }
 
     /// The single request the engine saw, or a panic naming how many it saw instead.

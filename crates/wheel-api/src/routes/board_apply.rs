@@ -599,6 +599,7 @@ pub async fn apply_board(
     }
 
     let report: ApplyReport = execute(&plan, &existing, &client).await;
+    crate::expose_audit::pull_soon(&state, scope.project.id);
     let complete = report.is_complete();
     let status = if complete {
         StatusCode::OK
