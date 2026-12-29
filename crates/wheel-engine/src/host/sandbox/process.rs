@@ -204,7 +204,22 @@ impl ProcessSandbox {
         self.run_dir(id).join("engine.sock")
     }
 
+    /// A project about to get its uid has used nothing yet, so whatever sits under its scratch
+    /// and socket names was left by someone else. Its data directory is not touched: after a lost
+    /// `host.db` that is the tenant's work. Before the allocation, so a failure is retried.
+    async fn wipe_before_first_use(&self, id: &Uuid) -> Result<()> {
+        if self.store.get(id).await?.and_then(|r| r.uid_base).is_some() {
+            return Ok(());
+        }
+        for dir in [self.scratch_dir(id), self.run_dir(id)] {
+            crate::host::uid_floor::remove(&dir)
+                .with_context(|| format!("clearing {}", dir.display()))?;
+        }
+        Ok(())
+    }
+
     async fn uid_for(&self, id: &Uuid) -> Result<u32> {
+        self.wipe_before_first_use(id).await?;
         self.store
             .allocate_uid(id, self.cfg.uid_range_start, self.cfg.uid_stride)
             .await
@@ -846,6 +861,30 @@ mod tests {
         let cfg = Config::for_tests(&dir.display().to_string());
         let store = Arc::new(Store::open(&dir.join("host.db").display().to_string()).unwrap());
         ProcessSandbox::new(cfg, store)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_was_left_under_a_new_projects_names_is_cleared_once() {
+        let dir = tempdir();
+        let sb = sandbox_in(&dir);
+        let id = Uuid::new_v4();
+        sb.store.upsert(&id, "s", "k").await.unwrap();
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("kept"), "").unwrap();
+        let planted = sb.scratch_dir(&id);
+        std::fs::create_dir_all(&planted).unwrap();
+        std::os::unix::fs::symlink(&outside, planted.join("link")).unwrap();
+
+        sb.uid_for(&id).await.unwrap();
+        assert!(!planted.exists());
+        assert!(outside.join("kept").exists(), "the link was followed");
+
+        std::fs::create_dir_all(&planted).unwrap();
+        sb.uid_for(&id).await.unwrap();
+        assert!(planted.exists(), "a project's own scratch was wiped");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[cfg(unix)]

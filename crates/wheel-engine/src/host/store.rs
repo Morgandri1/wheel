@@ -211,6 +211,17 @@ impl Store {
         Ok(next)
     }
 
+    /// The base uid of every project that has one.
+    pub(crate) async fn uid_bases(&self) -> Result<Vec<u32>> {
+        let c = self.conn.lock().await;
+        let mut stmt = c.prepare("SELECT uid_base FROM projects WHERE uid_base IS NOT NULL")?;
+        let bases = stmt
+            .query_map([], |r| r.get::<_, i64>(0))?
+            .map(|base| base.map(|b| b as u32))
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(bases)
+    }
+
     /// Every uid below this may have been given out.
     pub(crate) async fn watermark(&self, range_start: u32) -> Result<u32> {
         let c = self.conn.lock().await;
@@ -388,10 +399,17 @@ fn raise_watermark(c: &Connection, dirs: &[PathBuf], range_start: u32, stride: u
         "INSERT OR IGNORE INTO uid_watermark (id, next_uid) VALUES (1, ?1)",
         rusqlite::params![range_start as i64],
     )?;
-    c.execute(
+    let raised = c.execute(
         "UPDATE uid_watermark SET next_uid = ?1 WHERE id = 1 AND next_uid < ?1",
         rusqlite::params![floor as i64],
     )?;
+    if raised > 0 {
+        tracing::error!(
+            watermark = floor,
+            "FILES ON DISK BELONG TO UIDS host.db NEVER HANDED OUT: it was lost, reset or \
+             replaced. The watermark is raised past them; find out what happened to host.db"
+        );
+    }
     Ok(
         c.query_row("SELECT next_uid FROM uid_watermark WHERE id = 1", [], |r| {
             r.get::<_, i64>(0)
