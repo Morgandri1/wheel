@@ -161,3 +161,36 @@ the proxy.
 runs longer than a few minutes, and what the account or settings calls would change if answered.
 `io_uring` traffic is invisible to the tracer, as in §5.
 
+
+## 7. Codex: fake claims, resume and refresh (no credential)
+
+Script: `task31/codex_claims_resume.py`, a fake backend and token endpoint. Not the real backend.
+
+**Claims.** `id_token` must be JWT-shaped (§1), but no claim in it was required: `exp`, `email`,
+`chatgpt_plan_type`, `chatgpt_account_id`, the whole `https://api.openai.com/auth` block, all
+together (empty payload), and `tokens.account_id` could each be left out and the turn completed. The
+`ChatGPT-Account-Id` header comes from `tokens.account_id`, not from the claim; without the field it
+is not sent. A real backend needs it, so the proxy must set it either way. Keep minting the four
+claims of §1: that is the shape run against the real backend.
+
+**Resume.** A second adapter process did `session/load` and a prompt through the proxy: it succeeded,
+sent the placeholder, and carried the first turn's text. Real-backend resume was not run.
+
+**Refresh.** With an opaque `access_token`:
+
+| Case | Result |
+|---|---|
+| `id_token` `exp` in the past | no refresh, turn completes |
+| Model call answers 401 once | retried, turn completes, no refresh |
+| Model call answers 401 every time | one refresh, sent to `CODEX_REFRESH_TOKEN_URL_OVERRIDE`, then the turn fails |
+
+An **expired JWT as `access_token`** made Codex refresh four times and fail with no model call, even
+though the fake endpoint answered 200. So the placeholder access token must be opaque, or a JWT with a
+far-future `exp`. The proxy should answer model calls itself after refreshing upstream, not pass 401
+through.
+
+## 8. Not done: Codex baseline with the real login and no proxy
+
+The one run with the real credential (§6) was proxied, and the CLI never held the login. A baseline
+with the real `auth.json` in `CODEX_HOME` was not run. It would show what a directly logged-in Codex
+contacts, which M2 does not do.
