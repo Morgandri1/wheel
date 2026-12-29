@@ -418,20 +418,38 @@ fn project_owned_dirs(cfg: &config::Config) -> Vec<std::path::PathBuf> {
     ]
 }
 
+/// Before any engine starts: end the processes no project accounts for, then remove their
+/// scratch.
+async fn clear_leftovers(state: &HostState) {
+    #[cfg(unix)]
+    if state.cfg.backend == config::Backend::Process {
+        // Only root can have left processes under project uids, and only root may end them.
+        // Anyone else's own uid can sit inside the range.
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            if let Err(e) = sandbox::process::kill_strays(&state.cfg, &state.store).await {
+                tracing::error!(error = ?e, "could not clear processes left under project uids");
+            }
+        }
+        match state.store.uid_bases().await {
+            Ok(bases) => uid_floor::sweep_scratch(
+                state.cfg.scratch_dir.as_ref(),
+                state.cfg.uid_range_start,
+                &bases,
+                state.cfg.uid_stride,
+            ),
+            // Not knowing who holds what, nothing is removed.
+            Err(e) => tracing::error!(error = ?e, "could not read uids; scratch not swept"),
+        }
+    }
+}
+
 /// Restart whatever was running before we went down.
 ///
 /// The host is deliberately a single instance, so nothing else will notice that a project's engine
 /// died with us. Without this, a host restart silently stops every tenant's agents.
 pub async fn reconcile_on_boot(state: &HostState) {
-    // Only root can have left processes under project uids, and only root may end them. Anyone
-    // else's own uid can sit inside the range.
-    #[cfg(unix)]
-    // SAFETY: geteuid takes no arguments and cannot fail.
-    if state.cfg.backend == config::Backend::Process && unsafe { libc::geteuid() } == 0 {
-        if let Err(e) = sandbox::process::kill_strays(&state.cfg, &state.store).await {
-            tracing::error!(error = ?e, "could not clear processes left under project uids");
-        }
-    }
+    clear_leftovers(state).await;
     let wanted = match state.store.all_desired_running().await {
         Ok(w) => w,
         Err(e) => {
