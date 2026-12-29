@@ -87,6 +87,10 @@ pub const REGISTRY: &[FlagDef] = &[];
 /// `WHEEL_FLAGS` still starts.
 pub const RETIRED: &[&str] = &[];
 
+/// Names no flag may take. The API has `POST .../flags/apply` routes, which a
+/// flag called `apply` would collide with: writing it answers 405.
+pub const RESERVED: &[&str] = &["apply"];
+
 /// A release version, without pre-release or build metadata.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Version {
@@ -491,6 +495,13 @@ mod tests {
         }
     }
 
+    // Well formed and unused, so only the reservation can refuse it.
+    flag_enum! {
+        enum Colliding {
+            Apply => "apply",
+        }
+    }
+
     const V: Version = Version::new(0, 1, 0);
 
     const fn def(flag: Fixture, stage: Stage, scope: Scope) -> FlagDef<Fixture> {
@@ -540,6 +551,9 @@ mod tests {
             }
             if registry[..i].iter().any(|o| o.flag.name() == name) || retired.contains(&name) {
                 errors.push(format!("{name}: name already used"));
+            }
+            if RESERVED.contains(&name) {
+                errors.push(format!("{name}: name is reserved"));
             }
             // A flagged change ships before the release that introduces it.
             let next = Version::new(current.major, current.minor + 1, 0);
@@ -643,6 +657,23 @@ mod tests {
             errors.iter().any(|e| e.contains("already used")),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn a_reserved_name_is_refused() {
+        let registry = [FlagDef {
+            flag: Colliding::Apply,
+            introduced_in: V,
+            stage: Stage::Beta,
+            default_on_in: None,
+            owner: "api",
+            scope: Scope::Host,
+            apply: Apply::Restart,
+            gates_features: &[],
+            summary: "a fixture",
+        }];
+        let errors = registry_errors(&registry, GONE, V);
+        assert_bites(&errors, "apply: name is reserved");
     }
 
     #[test]
