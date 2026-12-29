@@ -97,11 +97,11 @@ describe("useZipTies", () => {
 
   it("loads the other project's ties when the project changes", () => {
     window.localStorage.setItem("wheel.zipTies.p2", serializeTies([tie("other", ["x", "y"])]));
-    const { result, rerender } = renderHook(({ id }) => useZipTies(id, live("a", "b", "x", "y")), {
-      initialProps: { id: "p1" },
+    const { result, rerender } = renderHook(({ id, wires }) => useZipTies(id, wires), {
+      initialProps: { id: "p1", wires: live("a", "b") },
     });
     expect(result.current.ties).toEqual([]);
-    rerender({ id: "p2" });
+    rerender({ id: "p2", wires: live("x", "y") });
     expect(result.current.ties.map((t) => t.id)).toEqual(["other"]);
   });
 
@@ -125,6 +125,19 @@ describe("useZipTies", () => {
       initialProps: { id: "p1", wires: wiresOfP1 },
     });
     rerender({ id: "p2", wires: wiresOfP1 });
+    expect(readTies("p2").map((t) => t.id)).toEqual(["theirs"]);
+    rerender({ id: "p2", wires: live("x", "y") });
+    expect(result.current.ties.map((t) => t.id)).toEqual(["theirs"]);
+    expect(readTies("p2").map((t) => t.id)).toEqual(["theirs"]);
+  });
+
+  it("keeps the next project's ties while the board re-emits the previous project's wires", () => {
+    window.localStorage.setItem("wheel.zipTies.p2", serializeTies([tie("theirs", ["x", "y"])]));
+    const { result, rerender } = renderHook(({ id, wires }) => useZipTies(id, wires), {
+      initialProps: { id: "p1", wires: live("a", "b") },
+    });
+    rerender({ id: "p2", wires: live("a", "b") });
+    rerender({ id: "p2", wires: live("a", "b") });
     expect(readTies("p2").map((t) => t.id)).toEqual(["theirs"]);
     rerender({ id: "p2", wires: live("x", "y") });
     expect(result.current.ties.map((t) => t.id)).toEqual(["theirs"]);
