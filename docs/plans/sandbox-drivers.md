@@ -115,7 +115,8 @@ The H1 allowlist may still leave some of these out where that's free, but no tes
   applies each child's nested domain in that child's `pre_exec`.
 - (b) **One spawn function** in the engine. Reconcile-on-boot, restart, crash-restart, script exec, MCP children, workspace git clones and
   harness auth probes all go through it. A scanner test, in the route-scanner style, fails on any `Command::new` /
-  `tokio::process::Command` in wheel-engine and wheel-std-extensions that bypasses it, unless the site is on an allowlist naming a reason.
+  `tokio::process::Command` in wheel-engine, wheel-std-extensions and **wheel-kernel** (home of the spawn helper `child_command`,
+  `spawn.rs:63`) that bypasses it, unless the site is on an allowlist naming a reason.
 - (c) **Async-signal safety.** The Landlock ruleset fd and the BPF program are built **before** fork. `pre_exec` only calls
   `prctl(NO_NEW_PRIVS)`, `landlock_restrict_self` and `seccomp(SET_MODE_FILTER)`. The ruleset fd is `CLOEXEC`.
 - (d) **Inherited fds bypass Landlock.** The engine's sqlite, listener and token-file fds must be `O_CLOEXEC` before any spawn.
@@ -138,7 +139,10 @@ It reports them on its bearer-gated health/status route. The host's `isolation()
   - *Child domain, nested under the engine's, always its own layer even when the rules are identical:*
     - read-only: the image paths;
     - read/write: its own config dir, its own and shared workspaces, its own tmp dir, and the project `CARGO_HOME`;
-    - devices: `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/tty` and `/dev/pts`;
+    - read-only: **its own** run dir, `<data_dir>/run/<node>` (`prompt.txt`, token, `mcp.json`; `supervisor/mod.rs:946-964`,
+      wheel-kernel `config.rs:240`). Without it no harness can start. Never another node's run dir;
+    - a script child: read-only on **its own** script file, even though `scripts/` as a whole is excluded;
+    - devices: `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/tty`, `/dev/pts` and `/dev/fd`;
     - `/proc` read-only. Tools need `/proc/self`. Another process's `environ`/`mem` stays closed by V1 (engine) and V3 (siblings),
       because those are ptrace-mode checks, not filesystem rules;
     - `/tmp` read/write, for compatibility. Each child's `TMPDIR` points at its own tmp dir, so well-behaved tools stay private. Making
@@ -159,7 +163,9 @@ It reports them on its bearer-gated health/status route. The host's `isolation()
 - **H2 Landlock network and scoping (R2, R4).**
   - **Decision on TCP connect:** CONNECT_TCP is left **unhandled**. Landlock has no per-port deny, and allowing 65k ports is fragile.
     The host's `:7100` stays bearer-gated, and 048 removes the host from the shared network.
-  - **BIND_TCP is handled** with a per-project port range, so one tenant can't squat a port another tenant's agent expects.
+  - **BIND_TCP is handled** with a per-project port range, so one tenant can't squat a port another tenant's agent expects. Port `0`
+    (ephemeral) is always allowed, because cargo and node tests bind `:0`. Fixed dev ports outside the range (3000, 5173, …) **will
+    fail**. The R4 compatibility gate tests a dev server, and the agent preamble tells agents which range to use.
   - **Abstract unix-socket scoping (ABI 6) is kept.** Abstract sockets bypass DAC entirely today.
   - **Signal scoping (ABI 6):** its value is *same-uid within a project*, i.e. a node signalling its engine or a sibling.
     Cross-uid `kill` already fails without `CAP_KILL`; the fa1d196 claim about that was overstated.
