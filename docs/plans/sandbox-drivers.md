@@ -334,9 +334,8 @@ QEMU is not proposed.
 
 ### 6.4 Local setup and smoke (for Morgan)
 
-Requires a **Linux machine with KVM**: bare metal, or a VM with nested virtualisation. On macOS, Firecracker cannot run natively;
-use a Linux VM with nested virt (Apple M3 or later on macOS 15+ through Virtualization.framework, e.g. Lima with nested
-virtualisation enabled). **Unverified; the M-series path gets checked when the driver lands.**
+Morgan's test box is **plain Linux with `/dev/kvm`** (PM, 2026-12-29), and these steps assume exactly that. macOS, including
+nested virtualisation inside a Linux VM on a Mac, is out of scope and unverified.
 
 1. Check KVM: `ls -l /dev/kvm` and `grep -cE 'vmx|svm' /proc/cpuinfo` (non-zero). Make sure your user can open `/dev/kvm` (the `kvm` group).
 2. Fetch the pinned VMM: `scripts/vm/fetch-firecracker.sh`. It downloads the pinned release of `firecracker` + `jailer` and verifies the sha256.
