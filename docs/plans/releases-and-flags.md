@@ -71,12 +71,14 @@ feature PRs ──► sdk/dev-reconciled (dev, integration) ──release PR─�
 
   Adversary and QA sign off on the exact tip, as now. Morgan merges. PM then pushes an **annotated tag `vX.Y.Z` on
   the merge commit on main**. Tags exist only on main. The release notes print the tag's commit SHA.
-- **Tag protection (prerequisite for the first tag; Morgan configures it).** `origin/main` has no branch protection
-  and the repo has no rulesets today, so anyone who can push can create a `v*` tag. Before v0.2.0:
-  - a repository ruleset that restricts creating, moving and deleting `refs/tags/v*` to Morgan (and PM's identity
-    if Morgan chooses);
-  - recommended: signed annotated tags, with the public key pinned in wheeld (F7);
-  - recommended, as a separate item for Morgan: branch protection on main.
+- **Repository rulesets (in place; Morgan approved, PM created them):**
+  - `release-tags`: only repo admins may create, update or delete `v*` tags.
+  - `protect-main`: a PR is required, with no force-push and no deletion. Required checks: `make check`,
+    `integration (docker + fake harness)`, `docker sandbox (wheel-host)`, `e2e (playwright)`,
+    `packaged board (npx wheel-web)`. 0 approvals.
+  - Renaming a required CI job needs PM told first, so the required list can follow. Otherwise main becomes
+    unmergeable, or the check silently stops being required.
+  - Still recommended: signed annotated tags, with the public key pinned in wheeld (F7).
 - **Hotfix.** A hotfix branches off the tag or main, follows the existing hotfix flow, gets tagged `vX.Y.(Z+1)`,
   and is cherry-picked onto dev together with its CHANGELOG entry.
 - Not every merge to main needs a tag. Untagged main commits are "X.Y.Z+main.<sha>" in `--version` output (build stamp).
@@ -101,7 +103,8 @@ needed. Git tags are mutable and `--locked` does not change that, so the release
      for good if it later points elsewhere;
   4. if signed tags are adopted, verifies against the pinned key.
 
-  `tags` mode is refused at startup until the tag ruleset above exists, which the operator asserts by configuration.
+  The `release-tags` ruleset is the server-side half of this. wheeld's checks are the client-side half, because a
+  ruleset can be edited later by any admin.
   All existing gates (CI-green, `--locked`, smoke, drain, rollback) apply unchanged.
 
 ## 2. Runtime flags
@@ -344,8 +347,7 @@ Morgan's addendum governs: flags only "if necessary". This is a lightweight conv
 | F4 API: stored host-wide + per-project settings, `/v1/admin/flags` (operator), project `flags` PATCH (owner tier), audit table, `Live` flag cache, `/v1/flags`, healthz version, push to host | api | `crates/wheel-api`, `docs/API.md` | F2, F3's host route |
 | F5 UI: flags page (operator) and project flags panel (owner) with stage, apply mode, env lock, saved vs running, history; gating from server flags; `withFlags` util | web | `web/` | F3, F4 |
 | F6 PR template line, CHANGELOG lint, flag matrix CI job | qa | `.github/`, `qa/` | F2 |
-| F7 `WHEEL_UPDATE_TRACK=tags` (reachable-from-main, tag→SHA pinning, optional signature check), rollback with last-start env | sdk-runtime | `crates/wheeld/src/update/` | F1, tag ruleset |
-| Tag ruleset on `refs/tags/v*`; branch protection on main (recommended) | Morgan (PM asks) | GitHub settings | before v0.2.0 |
+| F7 `WHEEL_UPDATE_TRACK=tags` (reachable-from-main, tag→SHA pinning, optional signature check), rollback with last-start env | sdk-runtime | `crates/wheeld/src/update/` | F1 |
 | PROTOCOL.md sections for flags and versioning | sdk | `docs/PROTOCOL.md` | F3 |
 | Tagging and release PRs | pm | tags, `pm/release-*` | F1 |
 
@@ -363,6 +365,7 @@ Decided:
 - Removal window: 2 minor releases after default-on (PM).
 - The repo is public, so `cargo install --git` needs no credentials (PM, verified via the API).
 
+- Rulesets `release-tags` and `protect-main` are in place (1.3).
+
 Open:
-1. **(Morgan)** The `v*` tag ruleset (1.3) is required before the first tag. Signed tags and branch protection on
-   main are recommended.
+1. **(Morgan, optional)** Signed release tags, with the key pinned in wheeld.
