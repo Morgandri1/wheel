@@ -885,6 +885,25 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// The layout the supervisor puts under the directory this names, `tmp/<12 hex>`, and a
+    /// tool's socket name still have to fit in a socket path.
+    #[test]
+    fn a_socket_in_an_agents_tmpdir_fits_under_the_default_root() {
+        let dir = tempdir();
+        let mut sb = sandbox_in(&dir);
+        sb.cfg.scratch_dir = crate::supervisor::DEFAULT_HOST_SCRATCH_ROOT.into();
+
+        let socket = sb
+            .scratch_dir(u32::MAX)
+            .join("tmp")
+            .join("0123456789ab")
+            .join("s".repeat(40));
+
+        let len = socket.as_os_str().len();
+        assert!(len <= 107, "a socket path of {len} bytes does not fit");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_project_directory_is_private_whether_it_is_new_or_was_left_open() {
