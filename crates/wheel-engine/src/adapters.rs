@@ -59,9 +59,8 @@ pub struct EngineComponents {
     pub contexts: Arc<ContextDocs>,
     pub stores: Arc<Stores>,
     pub endpoints: Arc<Endpoints>,
-    /// The extension registry: every codec, socket dialer and listener this
-    /// build carries, looked up by name rather than reached for as a concrete
-    /// type. This is the "engine runs on extensions" seam.
+    /// The extension registry: every codec and program this build carries,
+    /// looked up by name rather than reached for as a concrete type. This is the "engine runs on extensions" seam.
     pub extensions: wheel_core::Extensions,
 }
 
@@ -75,13 +74,7 @@ impl EngineComponents {
         vault_key: Option<crate::vault::VaultKey>,
         listener: Arc<dyn wheel_core::SocketListener>,
     ) -> Self {
-        let mut extensions = engine_extensions();
-        // The socket transports this build carries, registered so a caller
-        // looks one up by name. Registered even when unused: a registry whose
-        // contents depend on whether something happened to need them is a
-        // registry a caller cannot reason about.
-        extensions.register_dialer("tcp", Arc::new(DialerFor::tcp()));
-        extensions.register_dialer("unix", Arc::new(DialerFor::unix()));
+        let extensions = engine_extensions();
         Self {
             databases: Arc::new(Databases::new(conn.clone(), cfg.db_path())),
             secrets: Arc::new(Secrets::new(conn.clone(), vault_key)),
@@ -101,7 +94,7 @@ impl EngineComponents {
                 .collect(),
             programs: program_languages(),
             codecs: self.extensions.codec_names(),
-            dialers: vec!["tcp".into(), "unix".into()],
+            dialers: Vec::new(),
             databases: self.databases.all().len(),
             secrets: self.secrets.all().len(),
             contexts: self.contexts.all().len(),
@@ -123,42 +116,6 @@ pub struct PrimitiveSummary {
     pub contexts: usize,
     pub stores: usize,
     pub endpoints: usize,
-}
-
-/// A named socket dialer, so the registry's contents are values rather than
-/// ad-hoc closures at each call site.
-enum DialerFor {
-    Tcp(wheel_std_extensions::adapters::socket::TcpDialer),
-    Unix(wheel_std_extensions::adapters::socket::UnixDialer),
-}
-
-impl DialerFor {
-    fn tcp() -> Self {
-        DialerFor::Tcp(Default::default())
-    }
-    fn unix() -> Self {
-        DialerFor::Unix(Default::default())
-    }
-}
-
-impl wheel_core::SocketDialer for DialerFor {
-    fn kind(&self) -> &str {
-        match self {
-            DialerFor::Tcp(d) => wheel_core::SocketDialer::kind(d),
-            DialerFor::Unix(d) => wheel_core::SocketDialer::kind(d),
-        }
-    }
-
-    fn dial<'a>(
-        &'a self,
-        to: &'a wheel_core::Address,
-    ) -> wheel_core::BoxFuture<'a, Result<Box<dyn wheel_core::Socket>, wheel_core::SocketError>>
-    {
-        match self {
-            DialerFor::Tcp(d) => wheel_core::SocketDialer::dial(d, to),
-            DialerFor::Unix(d) => wheel_core::SocketDialer::dial(d, to),
-        }
-    }
 }
 
 /// The script languages this build can run, for discovery.

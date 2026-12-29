@@ -62,7 +62,7 @@ pub async fn engine_info(State(s): State<AppState>) -> Json<EngineInfo> {
 ///
 /// Where `/v1/engine` names the *protocol* capabilities this deployment
 /// honours, this names the *implementations* it holds: which agent sources,
-/// which program languages, which codecs and socket dialers, and how many of
+/// which program languages, which codecs, and how many of
 /// each derived node. The engine runs on extensions, so an operator client can
 /// see what a build actually carries rather than assuming a fixed set.
 pub async fn primitives(State(s): State<AppState>) -> Json<PrimitiveSummary> {
@@ -279,17 +279,14 @@ mod tests {
             );
         }
 
-        // The codecs and dialers come from the registry.
+        // The codecs come from the registry.
         assert!(summary["codecs"]
             .as_array()
             .unwrap()
             .iter()
             .any(|c| c == "vec" || c == "agent-prompt"));
-        assert!(summary["dialers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|d| d == "tcp"));
+        // No socket transport is bundled.
+        assert_eq!(summary["dialers"], serde_json::json!([]));
     }
 
     /// A client that sends a harness it saw advertised must not be refused for

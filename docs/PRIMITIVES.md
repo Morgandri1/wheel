@@ -10,6 +10,9 @@ the derivation is in the type system rather than in a convention:
 | **Packet** | any finite, addressable piece of data | `wheel_core::Packet` | `wheel-core` |
 | **Program** | any deterministic, authored compute object | `wheel_core::Program` | `wheel-core` |
 
+`Socket` is a trait only: no network transport is bundled. The engine's own
+implementation is an agent's message queue (`AgentMessages`, below).
+
 The derived elements live behind the `full` feature (and its `derived`
 sub-feature), so a build that only wants to move a `Packet` drags in no HTTP
 client, no process spawner and no network stack:
