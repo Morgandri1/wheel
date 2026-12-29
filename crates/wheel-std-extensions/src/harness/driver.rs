@@ -18,6 +18,7 @@ use std::future::Future;
 use std::pin::Pin;
 use tokio::io::AsyncBufReadExt;
 
+use super::provider::ProviderEndpoint;
 use super::{SpawnSpec, StartupFailure};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -479,6 +480,41 @@ pub trait HarnessDriver: Send + Sync {
         cmd: tokio::process::Command,
         spec: &'a SpawnSpec,
     ) -> BoxFuture<'a, std::io::Result<Box<dyn DriverSession>>>;
+
+    /// Put a provider proxy's settings into `cmd`, replacing real credentials.
+    ///
+    /// A driver that does not know how refuses: starting it anyway would hand
+    /// the child the real credential the proxy exists to withhold.
+    fn apply_provider(
+        &self,
+        _cmd: &mut tokio::process::Command,
+        _endpoint: &ProviderEndpoint,
+        _spec: &SpawnSpec,
+    ) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!(
+                "the {} harness cannot run behind the provider proxy yet",
+                self.kind().as_str()
+            ),
+        ))
+    }
+
+    /// [`launch`](Self::launch), behind the provider proxy when there is one.
+    /// With `None` it IS `launch`. Call it with `cmd`'s environment complete.
+    fn launch_behind<'a>(
+        &'a self,
+        mut cmd: tokio::process::Command,
+        spec: &'a SpawnSpec,
+        endpoint: Option<ProviderEndpoint>,
+    ) -> BoxFuture<'a, std::io::Result<Box<dyn DriverSession>>> {
+        if let Some(endpoint) = endpoint {
+            if let Err(error) = self.apply_provider(&mut cmd, &endpoint, spec) {
+                return Box::pin(async move { Err(error) });
+            }
+        }
+        self.launch(cmd, spec)
+    }
 }
 
 /// F008, made a property every driver proves rather than one `ClaudeDriver`

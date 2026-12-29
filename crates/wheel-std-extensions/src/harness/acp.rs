@@ -202,6 +202,21 @@ impl AcpDriver {
 }
 
 impl HarnessDriver for AcpDriver {
+    fn apply_provider(
+        &self,
+        cmd: &mut tokio::process::Command,
+        endpoint: &super::provider::ProviderEndpoint,
+        spec: &SpawnSpec,
+    ) -> std::io::Result<()> {
+        match self.adapter {
+            AcpAdapter::Claude => super::provider::apply_claude(cmd, endpoint, &spec.config_dir),
+            AcpAdapter::Codex => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "the codex harness cannot run behind the provider proxy yet",
+            )),
+        }
+    }
+
     fn kind(&self) -> wheel_board::Harness {
         self.adapter.harness()
     }
@@ -708,5 +723,128 @@ for line in sys.stdin:
         assert!(events
             .iter()
             .any(|e| matches!(e, DriverEvent::RateLimited { .. })));
+    }
+
+    /// Writes what it was given, then exits.
+    const ENV_DUMP: &str = r#"
+import json, os, sys
+json.dump({'argv': sys.argv, 'env': dict(os.environ)}, open('seen.json.tmp', 'w'))
+os.rename('seen.json.tmp', 'seen.json')
+"#;
+
+    fn dump_spec(dir: &std::path::Path) -> SpawnSpec {
+        SpawnSpec {
+            node_id: uuid::Uuid::new_v4(),
+            node_name: "test".into(),
+            model: None,
+            prompt_file: dir.join("prompt"),
+            mcp_config: None,
+            resume: None,
+            config_dir: dir.to_path_buf(),
+            cwd: dir.to_path_buf(),
+        }
+    }
+
+    /// The argv and environment an adapter is started with.
+    async fn started_with(
+        endpoint: Option<crate::harness::provider::ProviderEndpoint>,
+    ) -> serde_json::Value {
+        let dir = std::env::temp_dir().join(format!("wheel-acp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let driver = AcpDriver::with_program(
+            AcpAdapter::Claude,
+            "python3",
+            vec!["-c".into(), ENV_DUMP.into()],
+        );
+        let mut cmd = wheel_kernel::spawn::child_command(driver.program());
+        cmd.current_dir(&dir)
+            .env("ANTHROPIC_AUTH_TOKEN", "real")
+            .env("ANTHROPIC_API_KEY", "real");
+        let spec = dump_spec(&dir);
+        let mut session = driver.launch_behind(cmd, &spec, endpoint).await.unwrap();
+        let seen = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(dir.join("seen.json")) {
+                    return serde_json::from_str(&text).unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the adapter must start");
+        session.interrupt().await;
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
+        seen
+    }
+
+    #[tokio::test]
+    async fn the_placeholder_reaches_the_adapter_by_environment_and_not_argv() {
+        use crate::harness::provider::tests::{endpoint, PLACEHOLDER};
+        use crate::harness::provider::CredentialKind;
+        let seen = started_with(Some(endpoint(CredentialKind::OAuthBearer))).await;
+        assert_eq!(seen["env"]["CLAUDE_CODE_OAUTH_TOKEN"], PLACEHOLDER);
+        assert!(seen["env"].get("ANTHROPIC_API_KEY").is_none());
+        assert!(seen["env"].get("ANTHROPIC_AUTH_TOKEN").is_none());
+        assert_eq!(seen["env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1");
+        assert!(!seen["argv"].to_string().contains(PLACEHOLDER));
+    }
+
+    #[tokio::test]
+    async fn without_an_endpoint_the_environment_is_left_as_it_was() {
+        let seen = started_with(None).await;
+        assert_eq!(seen["env"]["ANTHROPIC_API_KEY"], "real");
+        assert_eq!(seen["env"]["ANTHROPIC_AUTH_TOKEN"], "real");
+        assert!(seen["env"].get("ANTHROPIC_BASE_URL").is_none());
+        assert!(seen["env"]
+            .get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+            .is_none());
+    }
+
+    /// Codex, and any driver that has not said how it uses a proxy.
+    #[tokio::test]
+    async fn a_driver_that_cannot_use_the_proxy_refuses_to_start() {
+        use crate::harness::driver::HarnessDriverAdapter;
+        use crate::harness::provider::tests::endpoint;
+        use crate::harness::provider::CredentialKind;
+        let spec = dump_spec(&std::env::temp_dir());
+        let drivers: [Box<dyn HarnessDriver>; 2] = [
+            Box::new(AcpDriver::new(AcpAdapter::Codex)),
+            Box::new(HarnessDriverAdapter::new(std::sync::Arc::new(
+                crate::harness::claude::ClaudeDriver,
+            ))),
+        ];
+        for driver in drivers {
+            let cmd = wheel_kernel::spawn::child_command("true");
+            let error = driver
+                .launch_behind(cmd, &spec, Some(endpoint(CredentialKind::ApiKey)))
+                .await
+                .err()
+                .expect("must refuse");
+            assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_native_login_file_stops_the_adapter_from_starting() {
+        use crate::harness::provider::tests::endpoint;
+        use crate::harness::provider::{CredentialKind, NATIVE_LOGIN_PRESENT};
+        let dir = std::env::temp_dir().join(format!("wheel-acp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".credentials.json"), "{}").unwrap();
+        let driver = AcpDriver::new(AcpAdapter::Claude);
+        // A program that could not start: reaching spawn would say so instead.
+        let cmd = wheel_kernel::spawn::child_command("/nonexistent/adapter");
+        let error = driver
+            .launch_behind(
+                cmd,
+                &dump_spec(&dir),
+                Some(endpoint(CredentialKind::ApiKey)),
+            )
+            .await
+            .err()
+            .expect("must refuse");
+        assert_eq!(error.to_string(), NATIVE_LOGIN_PRESENT);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -494,6 +494,15 @@ impl ProgramArgv<'_> {
 }
 
 impl HarnessDriver for ClaudeDriver {
+    fn apply_provider(
+        &self,
+        cmd: &mut tokio::process::Command,
+        endpoint: &super::provider::ProviderEndpoint,
+        spec: &SpawnSpec,
+    ) -> std::io::Result<()> {
+        super::provider::apply_claude(cmd, endpoint, &spec.config_dir)
+    }
+
     fn kind(&self) -> wheel_board::Harness {
         wheel_board::Harness::Claude
     }
@@ -521,6 +530,15 @@ impl HarnessDriver for ClaudeDriver {
 
 #[cfg(any(test, feature = "test-support"))]
 impl HarnessDriver for ProgramDriver {
+    fn apply_provider(
+        &self,
+        cmd: &mut tokio::process::Command,
+        endpoint: &super::provider::ProviderEndpoint,
+        spec: &SpawnSpec,
+    ) -> std::io::Result<()> {
+        super::provider::apply_claude(cmd, endpoint, &spec.config_dir)
+    }
+
     fn kind(&self) -> wheel_board::Harness {
         wheel_board::Harness::Claude
     }

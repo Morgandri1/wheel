@@ -17,6 +17,7 @@ pub mod acp;
 #[cfg(feature = "harness-claude")]
 pub mod claude;
 pub mod driver;
+pub mod provider;
 
 /// The harnesses this build can drive, and the driver for each.
 ///
