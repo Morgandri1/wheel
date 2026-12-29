@@ -133,9 +133,9 @@ async fn mock_engine(behaviour: Engine) -> String {
                                 for node in nodes.iter_mut() {
                                     if node["id"].as_str() == Some(from.as_str()) {
                                         if let Some(wires) = node["wires"].as_array_mut() {
-                                            wires.push(
-                                                json!({"to": body["to"], "type": body["type"]}),
-                                            );
+                                            let mut wire = body.clone();
+                                            wire.as_object_mut().unwrap().remove("from");
+                                            wires.push(wire);
                                         }
                                     }
                                 }
@@ -775,4 +775,66 @@ async fn a_codex_board_applies_when_the_target_engine_advertises_it() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["applied"], true);
+}
+
+/// Task 31 (plan §4): `expose` makes a vault's values readable by the agent, and only the explicit,
+/// audited `POST /v1/wires` call may set it. A board reaches apply from the builder as often as from
+/// a person, so apply never forwards it: an `expose: true` wire in either of the board's wire shapes
+/// lands as an ordinary brokered wire.
+#[tokio::test]
+async fn a_vault_wire_asking_to_be_exposed_lands_brokered() {
+    let app = app(Engine::Accepts).await;
+    let (token, id) = project(&app).await;
+
+    let (status, body) = apply(
+        &app,
+        &token,
+        &id,
+        json!({"board": {
+            "nodes": [
+                {"id": "11111111-1111-4111-8111-111111111111", "name": "worker", "type": "agent",
+                 "config": {"harness": "claude", "system_prompt": "work"},
+                 "wires": [{"to": "22222222-2222-4222-8222-222222222222", "type": "read",
+                            "expose": true}]},
+                {"id": "22222222-2222-4222-8222-222222222222", "name": "keys", "type": "vault",
+                 "config": {"keys": ["GITHUB_TOKEN"]}},
+                {"name": "helper", "type": "agent",
+                 "config": {"harness": "claude", "system_prompt": "help"}}
+            ],
+            "wires": [{"from": "helper", "to": "keys", "type": "read", "expose": true}]
+        }}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["report"]["created_wires"].as_array().unwrap().len(),
+        2,
+        "{body}"
+    );
+
+    let (status, board) = call(
+        &app,
+        Request::builder()
+            .uri(format!("/v1/projects/{id}/engine/v1/board"))
+            .header("x-auth-token", &token)
+            .header("x-project-id", &id)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{board}");
+    let wires: Vec<&serde_json::Value> = board["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|n| n["wires"].as_array().unwrap())
+        .collect();
+    assert_eq!(wires.len(), 2, "{board}");
+    for wire in wires {
+        assert_eq!(wire["type"], "read");
+        assert!(
+            wire.get("expose").is_none(),
+            "apply forwarded expose to the engine: {wire}"
+        );
+    }
 }
