@@ -105,8 +105,9 @@ A vault wire from an agent, script or tool gains a **mode** (an mcp → vault wi
     wire), with a 409 naming both vaults and the name. That extends the existing `ambiguous_credential` 409 to every
     name.
   - A start that finds one anyway is refused with that reason; this is the backstop.
-  - Separate processes (an agent and its MCP server) have separate envs, so no cross-node rule is needed. This extends today's ambiguity rule for credential keys, which
-  now applies to the *effective* env name: a key injected as `CLAUDE_CODE_OAUTH_TOKEN` counts as that credential.
+  - Separate processes (an agent and its MCP server) have separate envs, so no cross-node rule is needed.
+  - This extends today's ambiguity rule for credential keys to the *effective* env name: a key injected as
+    `CLAUDE_CODE_OAUTH_TOKEN` counts as that credential.
 - **Session conversion keys on the vault key.** A `CLAUDE_OAUTH_SESSION` vault key always becomes its access token,
   whatever env name it is injected under (default `CLAUDE_CODE_OAUTH_TOKEN`). The whole session, refresh token
   included, never lands in env.
@@ -168,6 +169,11 @@ A vault wire from an agent, script or tool gains a **mode** (an mcp → vault wi
     script tokens.
   - `place`, `wheel.toml` import, board apply and the builder all go through the same validation as a direct wire
     create. None of them can produce a wire stronger than its caller's authority allows.
+
+- **Release note (behaviour change to `read`).** Reserved names are now refused as `read`-mode raw keys at vault
+  PUT, and skipped at spawn if already stored. This includes loader and traffic names such as `HTTPS_PROXY` and
+  `NODE_EXTRA_CA_CERTS`. An operator who set a proxy or CA through a vault loses it on upgrade. The inspector names
+  each skipped key, and the CHANGELOG `Changed` section says so.
 
 ## 4b. Scope (what "per node" means)
 
