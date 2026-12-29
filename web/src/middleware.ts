@@ -41,12 +41,18 @@ const clerkGuard = (): NextMiddleware =>
   }));
 
 /**
- * An invite URL carries a credential in its path (`/app/invite/wi_…`). Say outright that it is
- * never sent on as a Referer, rather than relying on the browser's default policy, which only
- * trims cross-origin referrers and still sends the full URL on same-origin requests.
+ * An invite URL carries a credential in its path (`/app/invite/wi_…`), and a signed-out visitor
+ * carries that path on to sign-in as `?next=`. Say outright that neither is ever sent on as a
+ * Referer, rather than relying on the browser's default policy, which only trims cross-origin
+ * referrers and still sends the full URL on same-origin requests. Any `next` counts, not just one
+ * that looks like an invite: an auth screen has nothing to gain from a Referer, and matching the
+ * shape would miss an oddly encoded one.
  */
 function guardInviteReferrer(req: NextRequest, res: NextResponse): NextResponse {
-  if (req.nextUrl.pathname.startsWith("/app/invite/")) res.headers.set("referrer-policy", "no-referrer");
+  const { pathname, searchParams } = req.nextUrl;
+  if (pathname.startsWith("/app/invite/") || searchParams.has("next")) {
+    res.headers.set("referrer-policy", "no-referrer");
+  }
   return res;
 }
 

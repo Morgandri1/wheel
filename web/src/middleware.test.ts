@@ -98,6 +98,13 @@ describe("Referrer-Policy on invite pages", () => {
     expect(res.headers.get("referrer-policy")).toBe("no-referrer");
   });
 
+  it("is no-referrer on an auth screen carrying an invite on to after sign-in", async () => {
+    for (const path of ["/sign-in", "/sign-up"]) {
+      const res = await middleware(req(`https://wheel.test${path}?next=%2Fapp%2Finvite%2Fwi_abc`), ev);
+      expect(res.headers.get("referrer-policy"), path).toBe("no-referrer");
+    }
+  });
+
   it("is left alone on every other page", async () => {
     for (const path of ["/app", "/app/9b1d-44", "/app/inviter", "/sign-in"]) {
       const res = await middleware(req(`https://wheel.test${path}`), ev);
