@@ -302,7 +302,8 @@ pub async fn project_apply(
 }
 
 /// `null`, or the host's copy of a layer that diverged from the store: both sides are shown so a
-/// person can choose which to keep. `host_settings` is `null` if the host cannot be asked now.
+/// person can choose which to keep. `host_settings` is `null` if the host cannot be asked now, or
+/// no longer holds that copy (`host_copy_changed`; keeping the host's is then refused).
 async fn diverged(
     state: &AppState,
     target: &str,
@@ -312,9 +313,11 @@ async fn diverged(
         return Ok(serde_json::Value::Null);
     };
     let held = view.and_then(|v| flags::held_layer(v, target));
+    let same = held.as_ref().is_some_and(|h| h.generation == at);
     Ok(serde_json::json!({
-        "host_generation": held.as_ref().map_or(at, |h| h.generation),
-        "host_settings": held.map(|h| h.settings),
+        "host_generation": at,
+        "host_settings": held.filter(|_| same).map(|h| h.settings),
+        "host_copy_changed": view.is_some() && !same,
     }))
 }
 

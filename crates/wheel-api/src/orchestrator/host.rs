@@ -284,8 +284,8 @@ impl Orchestrator for HostClient {
 
 /// How the host answered a flag push (§2.4a). `409 stale_generation` means it already holds a newer
 /// generation, `current`: this push was overtaken, which is not a failure. A success counts only if
-/// it echoes a generation at least as new as the one sent; anything else is an error, so the layer
-/// stays pending and is pushed again.
+/// it echoes the generation sent; a newer echo is read as overtaken, and anything else is an error,
+/// so the layer stays pending and is pushed again.
 async fn flag_push_outcome(r: reqwest::Response, sent: i64) -> Result<super::Pushed> {
     let status = r.status();
     if status == reqwest::StatusCode::CONFLICT {
@@ -311,7 +311,10 @@ async fn flag_push_outcome(r: reqwest::Response, sent: i64) -> Result<super::Pus
     }
     let body: serde_json::Value = r.json().await.unwrap_or_default();
     match body["generation"].as_i64() {
-        Some(echo) if echo >= sent => Ok(super::Pushed::Applied(echo)),
+        Some(echo) if echo == sent => Ok(super::Pushed::Applied(echo)),
+        // Holds something newer than we sent, yet said 200: not proof of what it holds. Treat it
+        // as overtaken, so a fresh read of the host decides.
+        Some(echo) if echo > sent => Ok(super::Pushed::Stale { current: echo }),
         _ => bail!("host acknowledged a flag push without echoing generation {sent} or newer"),
     }
 }

@@ -1008,17 +1008,21 @@ replace. The ordering contract is the plan's §2.4a:
   (`PUT /host/v1/projects/{id}`) never carries flags.
 - **The host is the arbiter.** It applies a newer generation, accepts the same generation with the
   same settings as a retry, and answers an older one `409 stale_generation {"current": g}`. A layer
-  counts as pushed only when the host's `200` echoes the generation sent or a newer one; a stale
-  answer means the push was overtaken, not failed. `"pushed": true` therefore means "the host holds
+  counts as pushed only when the host's `200` echoes the generation sent, or a fresh read of the host
+  shows it holding that generation with the same settings. A stale answer (or a `200` echoing a
+  newer generation) means the push was overtaken, not failed: the API reads the host again. `"pushed": true` therefore means "the host holds
   this change or a newer one".
 - **The counter never goes backwards.** At boot and before every push the API reads
   `GET /host/v1/flags` and moves the counter past every generation the host holds.
 - **A restore is surfaced, never silently reverted.** If the host holds a newer generation for a
-  layer than this store has, the store lost writes the host has (restored from a backup). The API
+  layer than this store has, the store lost writes the host has (restored from a backup). So does
+  the **same** generation with different settings: a restored store that took a write before its
+  counter caught up with the host reissued a number the host already holds. The API
   writes one audit row per differing flag with actor `system:restore` (`from` = the host's value,
   `to` = the store's), logs one error line naming the layer, marks it **diverged**, and pushes
   nothing. The host's copy stays in effect. Ordinary writes to that layer answer `409 diverged`
-  until someone resolves it (below). If the host instead holds an *older* generation than it once
+  until someone resolves it (below). During that window `WHEEL_FLAGS` (env) is the kill switch: it
+  wins over both stored layers and is untouched by any of this. If the host instead holds an *older* generation than it once
   acknowledged (its volume was rebuilt), the layer is simply pushed again.
 
 The host re-checks names, the narrow form and the host-off cap when it resolves, so the validation
@@ -1099,6 +1103,7 @@ only).
 | 409 | `disabled_by_operator` | A project opt-in while the host-wide setting is an explicit `false`. |
 | 409 | `diverged` | The layer has diverged from the host (a restore); resolve it first. |
 | 409 | `not_diverged` | Resolve only: there is nothing to resolve. |
+| 409 | `host_copy_changed` | Resolve with `keep: "host"`: the host no longer holds the copy the layer diverged at. |
 | 422 | — | Missing `enabled`, a non-boolean value, or an unknown field (axum's plain-text rejection; malformed JSON is a plain-text 400). |
 | 502 | `bad_gateway` | Apply-now: the host refused or was unreachable. Resolve: the host could not be read. |
 
@@ -1119,9 +1124,12 @@ only).
 - `history`: the 20 most recent host-wide changes to that flag, newest first. An `AuditEntry` is
   `{ts, actor, scope, project_id, flag, from, to, apply}`, with `from`/`to` `null` for "unset".
 - `pending_push`: the host-wide layer has a change the host has not acknowledged yet.
-- `diverged`: `null`, or `{"host_generation": 9, "host_settings": {"<name>": bool, …}}` when the
-  layer diverged from the host. Shown beside `saved` so the operator can see both sides;
-  `host_settings` is `null` if the host cannot be asked right now.
+- `diverged`: `null`, or `{"host_generation": 9, "host_settings": {"<name>": bool, …},
+  "host_copy_changed": false}` when the layer diverged from the host. Shown beside `saved` so the
+  operator can see both sides. `host_settings` is `null` if the host cannot be asked right now, or no
+  longer holds the copy it diverged at (`host_copy_changed: true`, e.g. the host lost the layer). If
+  the host moves on to a newer generation, the divergence is re-marked at it, with new
+  `system:restore` rows.
 
 ### `PUT /v1/admin/flags/{name}` (operator)
 Body, response and errors above.
@@ -1138,7 +1146,8 @@ set today: an unknown name, an env-locked flag, or (for a project) a setting out
 or an opt-in under a host-wide off is not adopted. Each of those keeps the store's value, is listed
 in `dropped` with the reason, logged and audited. Either way it is an ordinary write: audited under the caller, at a new generation past
 the host's, then pushed. `200 {"keep", "differing": ["<name>", …], "dropped": [{"flag", "reason"}, …], "pushed": true}`; `409
-not_diverged` if there is nothing to settle; `502` if the host cannot be read. `resolve` (like
+not_diverged` if there is nothing to settle; `409 host_copy_changed` for `keep: "host"` when the
+host no longer holds the copy that was shown (look again, or keep the store's); `502` if the host cannot be read. `resolve` (like
 `apply`) is a reserved flag name, since the static route shadows `PUT …/flags/{name}`.
 
 ### `GET /v1/projects/{id}/flags` (project admin)

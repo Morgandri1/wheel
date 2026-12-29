@@ -202,4 +202,42 @@ mod tests {
         noop.provision(&id, &secrets).await.unwrap();
         assert_eq!(noop.status(&id).await.unwrap(), ProjectStatus::Running);
     }
+
+    /// The host's `GET /host/v1/flags` body (plan §2.4a; `env_locked` is the host's `Settings`
+    /// map). A shape mismatch would make the API's host view `None` and silently drop the host's
+    /// env lock, so both the §2.4a body and the pre-§2.4a one must read.
+    #[test]
+    fn the_hosts_flags_body_reads_in_both_shapes() {
+        let id = Uuid::new_v4().to_string();
+        let full: HostFlags = serde_json::from_value(serde_json::json!({
+            "generation": 7,
+            "settings": {"trial": true},
+            "env_locked": {"pinned": false},
+            "projects": {id.clone(): {"generation": 9, "settings": {"trial": false}}},
+        }))
+        .unwrap();
+        assert_eq!(full.generation, 7);
+        assert_eq!(full.env_locked.get("pinned"), Some(&false));
+        assert_eq!(full.projects[&id].generation, 9);
+        assert_eq!(full.max_generation(), 9);
+        assert_eq!(
+            full.host_layer(),
+            HostLayer {
+                generation: 7,
+                settings: BTreeMap::from([("trial".to_string(), true)]),
+            }
+        );
+
+        let before: HostFlags = serde_json::from_value(serde_json::json!({
+            "settings": {"trial": true},
+            "env_locked": {"pinned": true},
+        }))
+        .unwrap();
+        assert_eq!(
+            before.generation, 0,
+            "a layer never pushed reads generation 0"
+        );
+        assert!(before.projects.is_empty());
+        assert!(before.env_locked.contains_key("pinned"));
+    }
 }
