@@ -42,10 +42,23 @@ CREATE TABLE IF NOT EXISTS flag_audit (
 CREATE INDEX IF NOT EXISTS flag_audit_flag_idx ON flag_audit (flag, ts);
 CREATE INDEX IF NOT EXISTS flag_audit_project_idx ON flag_audit (project_id, ts);
 
--- Pushes to the host not yet known to have landed. `target` is 'host' or a project id. Every write
--- bumps `generation`; a push clears its row only if no write happened since it read what it sent,
--- so two replicas pushing out of order still end with the latest state on the host.
-CREATE TABLE IF NOT EXISTS flag_push_pending (
-    target     text PRIMARY KEY,
-    generation bigint NOT NULL
+-- The flag generation counter (docs/plans/releases-and-flags.md §2.4a): one for every layer, strictly
+-- increasing, never reset. Every flag change takes the next value in the same transaction as the
+-- change, and boot moves it past anything the host already holds, so a restored store cannot reuse
+-- a generation the host has seen.
+CREATE TABLE IF NOT EXISTS flag_counter (
+    id    bigint PRIMARY KEY CHECK (id = 1),
+    value bigint NOT NULL
+);
+INSERT INTO flag_counter (id, value) VALUES (1, 0) ON CONFLICT (id) DO NOTHING;
+
+-- Each layer's push state. `target` is 'host' or a project id. `generation` is the counter value of
+-- the last change to the layer; `pushed_generation` the highest the host acknowledged (pending
+-- while it trails). `diverged_generation` is set when the host holds a newer generation than this
+-- store has (a restore): the layer is then not pushed until a person chooses which side to keep.
+CREATE TABLE IF NOT EXISTS flag_layers (
+    target              text PRIMARY KEY,
+    generation          bigint NOT NULL,
+    pushed_generation   bigint NOT NULL DEFAULT 0,
+    diverged_generation bigint
 );

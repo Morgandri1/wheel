@@ -16,6 +16,7 @@
 use crate::config::Config;
 use crate::db::Db;
 use crate::error::{ApiError, ApiResult};
+use crate::orchestrator::{HostFlags, HostLayer, Pushed};
 use crate::state::AppState;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -297,9 +298,10 @@ pub async fn load_project(db: &Db, project_id: &Uuid) -> ApiResult<BTreeMap<Stri
 
 // ---------------------------------------------------------------------------------------- save
 
-/// One setting change, whole: the new value, its audit row and the pending-push mark commit
+/// One setting change, whole: the new value, its audit row and the layer's new generation commit
 /// together or not at all, so a change can never stand unaudited or unmarked for the host.
-/// Returns what the setting was. A write that changes nothing touches nothing.
+/// Returns what the setting was. A write that changes nothing touches nothing. A layer that has
+/// diverged from the host takes no ordinary writes until someone resolves it.
 async fn save(
     db: &Db,
     actor: &str,
@@ -307,41 +309,12 @@ async fn save(
     info: &FlagInfo,
     value: Option<bool>,
 ) -> ApiResult<Option<bool>> {
-    let pg = matches!(db.dialect(), crate::db::Dialect::Postgres);
-    // Row-locks the existing setting on Postgres, so two writers to one flag serialise and each
-    // audits the value it really replaced. SQLite has one writer at a time anyway.
+    let pg = is_pg(db);
+    let sql = layer_sql(project_id.is_some(), pg);
     let lock = if pg { " FOR UPDATE" } else { "" };
-    // SQLite: take the write lock at BEGIN. A deferred transaction that reads first and then writes
-    // cannot wait for a concurrent writer (upgrading would deadlock), so it fails at once with
-    // SQLITE_BUSY; IMMEDIATE waits under the busy timeout like any other write.
-    let begin = if pg { "BEGIN" } else { "BEGIN IMMEDIATE" };
-    let now = if pg {
-        "now()"
-    } else {
-        "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
-    };
-    let (read, upsert, clear) = match project_id {
-        None => (
-            format!("SELECT enabled FROM flag_host_settings WHERE name = $1{lock}"),
-            format!(
-                "INSERT INTO flag_host_settings (name, enabled, updated_by) VALUES ($1, $2, $3) \
-                 ON CONFLICT (name) DO UPDATE SET enabled = excluded.enabled, \
-                 updated_by = excluded.updated_by, updated_at = {now}"
-            ),
-            "DELETE FROM flag_host_settings WHERE name = $1".to_string(),
-        ),
-        Some(_) => (
-            format!(
-                "SELECT enabled FROM flag_project_settings WHERE name = $1 AND project_id = $2{lock}"
-            ),
-            format!(
-                "INSERT INTO flag_project_settings (name, enabled, updated_by, project_id) \
-                 VALUES ($1, $2, $3, $4) ON CONFLICT (project_id, name) DO UPDATE SET \
-                 enabled = excluded.enabled, updated_by = excluded.updated_by, updated_at = {now}"
-            ),
-            "DELETE FROM flag_project_settings WHERE name = $1 AND project_id = $2".to_string(),
-        ),
-    };
+    // Locks the layer's row first on Postgres: one writer per layer at a time, and none while a
+    // divergence is being marked or resolved.
+    let layer_lock = format!("SELECT diverged_generation FROM flag_layers WHERE target = $1{lock}");
     let scope = if project_id.is_some() {
         "project"
     } else {
@@ -350,10 +323,17 @@ async fn save(
     let target = project_id.map_or_else(|| HOST_TARGET.to_string(), Uuid::to_string);
 
     let previous: Option<bool> = crate::db_dispatch!(db, pool => {
-        let mut tx = pool.begin_with(begin).await?;
+        let mut tx = pool.begin_with(begin_write(pg)).await?;
+        let diverged: Option<Option<i64>> = sqlx::query_scalar(&layer_lock)
+            .bind(&target)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if diverged.flatten().is_some() {
+            return Err(diverged_error());
+        }
         let previous: Option<bool> = match project_id {
-            None => sqlx::query_scalar(&read).bind(info.name).fetch_optional(&mut *tx).await?,
-            Some(p) => sqlx::query_scalar(&read)
+            None => sqlx::query_scalar(&sql.read).bind(info.name).fetch_optional(&mut *tx).await?,
+            Some(p) => sqlx::query_scalar(&sql.read)
                 .bind(info.name)
                 .bind(p)
                 .fetch_optional(&mut *tx)
@@ -362,10 +342,10 @@ async fn save(
         if previous != value {
             match (value, project_id) {
                 (Some(on), None) => {
-                    sqlx::query(&upsert).bind(info.name).bind(on).bind(actor).execute(&mut *tx).await?;
+                    sqlx::query(&sql.upsert).bind(info.name).bind(on).bind(actor).execute(&mut *tx).await?;
                 }
                 (Some(on), Some(p)) => {
-                    sqlx::query(&upsert)
+                    sqlx::query(&sql.upsert)
                         .bind(info.name)
                         .bind(on)
                         .bind(actor)
@@ -374,10 +354,10 @@ async fn save(
                         .await?;
                 }
                 (None, None) => {
-                    sqlx::query(&clear).bind(info.name).execute(&mut *tx).await?;
+                    sqlx::query(sql.clear).bind(info.name).execute(&mut *tx).await?;
                 }
                 (None, Some(p)) => {
-                    sqlx::query(&clear)
+                    sqlx::query(sql.clear)
                         .bind(info.name)
                         .bind(p)
                         .execute(&mut *tx)
@@ -397,13 +377,14 @@ async fn save(
             .bind(apply_str(info.apply))
             .execute(&mut *tx)
             .await?;
-            sqlx::query(
-                "INSERT INTO flag_push_pending (target, generation) VALUES ($1, 1) \
-                 ON CONFLICT (target) DO UPDATE SET generation = flag_push_pending.generation + 1",
-            )
-            .bind(&target)
-            .execute(&mut *tx)
-            .await?;
+            let generation: Option<i64> =
+                sqlx::query_scalar(BUMP).fetch_optional(&mut *tx).await?;
+            let generation = generation.ok_or_else(counter_exhausted)?;
+            sqlx::query(SET_LAYER_GENERATION)
+                .bind(&target)
+                .bind(generation)
+                .execute(&mut *tx)
+                .await?;
         }
         tx.commit().await?;
         previous
@@ -469,40 +450,434 @@ pub async fn history(db: &Db, flag: &str, project_id: Option<&Uuid>) -> ApiResul
 }
 
 // ----------------------------------------------------------------------------------------- push
+//
+// The ordering contract with the host is docs/plans/releases-and-flags.md §2.4a. Every change takes
+// the next value of one counter that only grows; a push carries a layer's whole contents with its
+// generation; the host keeps the newest and answers anything older `409 stale_generation`. A layer
+// counts as pushed only once the host has echoed its generation or a newer one.
 
-async fn pending_generation(db: &Db, target: &str) -> ApiResult<Option<i64>> {
-    let row: Option<(i64,)> = crate::db_fetch_optional!(
-        db,
-        "SELECT generation FROM flag_push_pending WHERE target = $1",
-        target
-    )?;
-    Ok(row.map(|(g,)| g))
+/// Take the next generation. Generations stay within 1..=2^53 so they are exact in JSON; the host
+/// refuses anything outside that, so the counter refuses to pass it rather than wedge a layer.
+const BUMP: &str = "UPDATE flag_counter SET value = value + 1 \
+                    WHERE id = 1 AND value < 9007199254740992 RETURNING value";
+
+/// The largest generation the contract allows (2^53).
+const MAX_GENERATION: i64 = 1 << 53;
+
+/// Give a layer its new generation, creating its row on the layer's first change. Never moves a
+/// layer's generation backwards.
+const SET_LAYER_GENERATION: &str = "INSERT INTO flag_layers (target, generation) VALUES ($1, $2) \
+     ON CONFLICT (target) DO UPDATE SET generation = CASE \
+     WHEN excluded.generation > flag_layers.generation THEN excluded.generation \
+     ELSE flag_layers.generation END";
+
+fn counter_exhausted() -> ApiError {
+    ApiError::Internal(anyhow::anyhow!("flag generation counter exhausted"))
 }
 
-/// Clear `target` only if nothing was written since `generation` was read.
-async fn clear_if_unchanged(db: &Db, target: &str, generation: i64) -> ApiResult<bool> {
-    let n = crate::db_execute!(
+fn diverged_error() -> ApiError {
+    ApiError::ConflictCode(
+        "diverged",
+        "the host holds newer flag settings than this store (was it restored from a backup?); \
+         resolve that first by keeping the stored settings or the host's"
+            .to_string(),
+    )
+}
+
+/// `None` for the host-wide layer, else the project a layer belongs to.
+fn project_of(target: &str) -> ApiResult<Option<Uuid>> {
+    if target == HOST_TARGET {
+        return Ok(None);
+    }
+    Uuid::parse_str(target)
+        .map(Some)
+        .map_err(|e| ApiError::Internal(anyhow::anyhow!("bad flag layer {target:?}: {e}")))
+}
+
+/// The statements that read and change one setting in a layer.
+struct LayerSql {
+    read: String,
+    upsert: String,
+    clear: &'static str,
+}
+
+fn layer_sql(project: bool, pg: bool) -> LayerSql {
+    // Row-locks the existing setting on Postgres, so two writers to one flag serialise and each
+    // audits the value it really replaced. SQLite has one writer at a time anyway.
+    let lock = if pg { " FOR UPDATE" } else { "" };
+    let now = if pg {
+        "now()"
+    } else {
+        "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
+    };
+    if project {
+        LayerSql {
+            read: format!(
+                "SELECT enabled FROM flag_project_settings WHERE name = $1 AND project_id = $2{lock}"
+            ),
+            upsert: format!(
+                "INSERT INTO flag_project_settings (name, enabled, updated_by, project_id) \
+                 VALUES ($1, $2, $3, $4) ON CONFLICT (project_id, name) DO UPDATE SET \
+                 enabled = excluded.enabled, updated_by = excluded.updated_by, updated_at = {now}"
+            ),
+            clear: "DELETE FROM flag_project_settings WHERE name = $1 AND project_id = $2",
+        }
+    } else {
+        LayerSql {
+            read: format!("SELECT enabled FROM flag_host_settings WHERE name = $1{lock}"),
+            upsert: format!(
+                "INSERT INTO flag_host_settings (name, enabled, updated_by) VALUES ($1, $2, $3) \
+                 ON CONFLICT (name) DO UPDATE SET enabled = excluded.enabled, \
+                 updated_by = excluded.updated_by, updated_at = {now}"
+            ),
+            clear: "DELETE FROM flag_host_settings WHERE name = $1",
+        }
+    }
+}
+
+/// SQLite: take the write lock at BEGIN. A deferred transaction that reads first and then writes
+/// cannot wait for a concurrent writer (upgrading would deadlock), so it fails at once with
+/// SQLITE_BUSY; IMMEDIATE waits under the busy timeout like any other write.
+fn begin_write(pg: bool) -> &'static str {
+    if pg {
+        "BEGIN"
+    } else {
+        "BEGIN IMMEDIATE"
+    }
+}
+
+fn is_pg(db: &Db) -> bool {
+    matches!(db.dialect(), crate::db::Dialect::Postgres)
+}
+
+/// One layer's push state and contents, read in one transaction so the settings sent are exactly
+/// the ones at `generation`.
+struct Snapshot {
+    generation: i64,
+    pushed: i64,
+    diverged: Option<i64>,
+    settings: BTreeMap<String, bool>,
+}
+
+async fn snapshot(db: &Db, target: &str) -> ApiResult<Option<Snapshot>> {
+    let project = project_of(target)?;
+    let begin = if is_pg(db) {
+        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
+    } else {
+        "BEGIN"
+    };
+    let snap = crate::db_dispatch!(db, pool => {
+        let mut tx = pool.begin_with(begin).await?;
+        let row: Option<(i64, i64, Option<i64>)> = sqlx::query_as(
+            "SELECT generation, pushed_generation, diverged_generation FROM flag_layers \
+             WHERE target = $1",
+        )
+        .bind(target)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((generation, pushed, diverged)) = row else {
+            return Ok(None);
+        };
+        let rows: Vec<(String, bool)> = match project {
+            None => sqlx::query_as("SELECT name, enabled FROM flag_host_settings")
+                .fetch_all(&mut *tx)
+                .await?,
+            Some(p) => sqlx::query_as(
+                "SELECT name, enabled FROM flag_project_settings WHERE project_id = $1",
+            )
+            .bind(p)
+            .fetch_all(&mut *tx)
+            .await?,
+        };
+        tx.commit().await?;
+        Snapshot {
+            generation,
+            pushed,
+            diverged,
+            settings: rows.into_iter().collect(),
+        }
+    });
+    Ok(Some(snap))
+}
+
+/// Record that the host acknowledged `generation`. Never moves backwards, so a late
+/// acknowledgement of an older push cannot mark a newer change as delivered.
+async fn record_pushed(db: &Db, target: &str, generation: i64) -> ApiResult<()> {
+    crate::db_execute!(
         db,
-        "DELETE FROM flag_push_pending WHERE target = $1 AND generation = $2",
+        "UPDATE flag_layers SET pushed_generation = $2 \
+         WHERE target = $1 AND pushed_generation < $2",
         target,
         generation
     )?;
-    Ok(n == 1)
+    Ok(())
 }
 
-/// Every target still waiting to reach the host.
-async fn pending_targets(db: &Db) -> ApiResult<Vec<String>> {
+/// The host holds an older generation than it once acknowledged: it lost data (a host volume
+/// rebuilt, a record re-provisioned). The layer is pending again.
+async fn forget_pushed(db: &Db, target: &str, held: i64) -> ApiResult<()> {
+    crate::db_execute!(
+        db,
+        "UPDATE flag_layers SET pushed_generation = $2 \
+         WHERE target = $1 AND pushed_generation > $2",
+        target,
+        held
+    )?;
+    Ok(())
+}
+
+/// Move the counter past `at_least`, so the next change outranks anything the host holds.
+async fn advance_counter(db: &Db, at_least: i64) -> ApiResult<()> {
+    if (1..=MAX_GENERATION).contains(&at_least) {
+        crate::db_execute!(
+            db,
+            "UPDATE flag_counter SET value = $1 WHERE id = 1 AND value < $1",
+            at_least
+        )?;
+    }
+    Ok(())
+}
+
+async fn project_exists(db: &Db, id: &Uuid) -> ApiResult<bool> {
+    let row: Option<(i32,)> =
+        crate::db_fetch_optional!(db, "SELECT 1 FROM projects WHERE id = $1", id)?;
+    Ok(row.is_some())
+}
+
+/// Every layer this store has a row for.
+async fn layer_targets(db: &Db) -> ApiResult<Vec<String>> {
     let rows: Vec<(String,)> =
-        crate::db_fetch_all!(db, "SELECT target FROM flag_push_pending ORDER BY target")?;
+        crate::db_fetch_all!(db, "SELECT target FROM flag_layers ORDER BY target")?;
     Ok(rows.into_iter().map(|(t,)| t).collect())
 }
 
-/// Push `target`'s current layer to the host. `true` once the host holds the latest.
+/// Every layer still waiting to reach the host. A diverged layer is waiting for a person instead.
+async fn pending_targets(db: &Db) -> ApiResult<Vec<String>> {
+    let rows: Vec<(String,)> = crate::db_fetch_all!(
+        db,
+        "SELECT target FROM flag_layers \
+         WHERE pushed_generation < generation AND diverged_generation IS NULL ORDER BY target"
+    )?;
+    Ok(rows.into_iter().map(|(t,)| t).collect())
+}
+
+/// Whether `target` still has a push waiting.
+pub async fn is_pending(db: &Db, target: &str) -> ApiResult<bool> {
+    let row: Option<(i64,)> = crate::db_fetch_optional!(
+        db,
+        "SELECT generation FROM flag_layers \
+         WHERE target = $1 AND pushed_generation < generation AND diverged_generation IS NULL",
+        target
+    )?;
+    Ok(row.is_some())
+}
+
+/// The host generation `target` diverged at, if it has.
+pub async fn divergence(db: &Db, target: &str) -> ApiResult<Option<i64>> {
+    let row: Option<(Option<i64>,)> = crate::db_fetch_optional!(
+        db,
+        "SELECT diverged_generation FROM flag_layers WHERE target = $1",
+        target
+    )?;
+    Ok(row.and_then(|(d,)| d))
+}
+
+/// The host's copy of one layer, from its view.
+pub fn held_layer(view: &HostFlags, target: &str) -> Option<HostLayer> {
+    if target == HOST_TARGET {
+        Some(view.host_layer())
+    } else {
+        view.projects.get(target).cloned()
+    }
+}
+
+/// Read the host's layers and move the counter past every generation it holds. Done before every
+/// push, so a store restored from an old backup never pushes a generation the host already passed.
+async fn read_view(state: &AppState) -> anyhow::Result<Option<HostFlags>> {
+    let view = state.orch.host_flags().await?;
+    if let Some(v) = &view {
+        advance_counter(&state.db, v.max_generation()).await?;
+    }
+    Ok(view)
+}
+
+/// What one attempt at a layer came to.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    /// The host holds the layer's latest generation (or there is nothing to send).
+    Done,
+    /// Not delivered, and another attempt now would not help: the layer has diverged, or the host
+    /// has no record for a project that still exists here.
+    Waiting,
+    /// Overtaken by a newer write or a stale answer; go round with a fresh view.
+    Again,
+}
+
+/// One attempt at bringing the host's copy of `target` up to date. `view` is the host's layers, read
+/// just before; `None` when there is no host to ask.
+async fn step(state: &AppState, target: &str, view: Option<&HostFlags>) -> anyhow::Result<Step> {
+    let db = &state.db;
+    let project = project_of(target)?;
+    let held = view.and_then(|v| held_layer(v, target));
+    let Some(snap) = snapshot(db, target).await? else {
+        // Never changed here, yet the host has generations for it: this store predates them.
+        return match held {
+            Some(h) if h.generation > 0 => {
+                diverge(state, target, 0, &BTreeMap::new(), &h).await?;
+                Ok(Step::Waiting)
+            }
+            _ => Ok(Step::Done),
+        };
+    };
+    if snap.diverged.is_some() {
+        return Ok(Step::Waiting);
+    }
+    match &held {
+        // The host has writes this store does not: a restore. Surface it; push nothing.
+        Some(h) if h.generation > snap.generation => {
+            diverge(state, target, snap.generation, &snap.settings, h).await?;
+            return Ok(Step::Waiting);
+        }
+        Some(h) if h.generation == snap.generation => {
+            record_pushed(db, target, h.generation).await?;
+            return Ok(Step::Done);
+        }
+        Some(h) => forget_pushed(db, target, h.generation).await?,
+        None if view.is_none() && snap.pushed >= snap.generation => return Ok(Step::Done),
+        None => {}
+    }
+    let outcome = match project {
+        None => {
+            state
+                .orch
+                .put_host_flags(&snap.settings, snap.generation)
+                .await?
+        }
+        Some(id) => {
+            state
+                .orch
+                .put_project_flags(&id, &snap.settings, snap.generation)
+                .await?
+        }
+    };
+    match outcome {
+        Pushed::Applied(echo) => {
+            record_pushed(db, target, echo).await?;
+            Ok(if is_pending(db, target).await? {
+                Step::Again
+            } else {
+                Step::Done
+            })
+        }
+        // The host holds something newer. Whether that is a later write of ours (then we are
+        // done, or the next round sends our latest) or a restore, the next view tells.
+        Pushed::Stale { .. } => Ok(Step::Again),
+        Pushed::Gone => match project {
+            Some(id) if project_exists(db, &id).await? => Ok(Step::Waiting),
+            _ => {
+                // The project is gone here too: nothing will ever hold this layer.
+                crate::db_execute!(db, "DELETE FROM flag_layers WHERE target = $1", target)?;
+                Ok(Step::Waiting)
+            }
+        },
+    }
+}
+
+/// Mark `target` diverged from the host's newer copy `held`, audit each flag that differs as a
+/// `system:restore` change (from the host's value to the store's), and log it as an error. Once
+/// per divergence: a layer already marked is left as it is.
+async fn diverge(
+    state: &AppState,
+    target: &str,
+    store_generation: i64,
+    stored: &BTreeMap<String, bool>,
+    held: &HostLayer,
+) -> anyhow::Result<()> {
+    let db = &state.db;
+    let project = project_of(target)?;
+    if let Some(id) = project {
+        if !project_exists(db, &id).await? {
+            return Ok(());
+        }
+    }
+    let differing = differing(stored, &held.settings);
+    let scope = if project.is_some() { "project" } else { "host" };
+    let registry = state.flags().registry();
+    let apply_of = |name: &str| {
+        registry
+            .find(name)
+            .map_or("restart", |i| apply_str(i.apply))
+    };
+    let begin = begin_write(is_pg(db));
+    let marked = crate::db_dispatch!(db, pool => {
+        let mut tx = pool.begin_with(begin).await?;
+        let marked = sqlx::query(
+            "INSERT INTO flag_layers (target, generation, diverged_generation) VALUES ($1, 0, $2) \
+             ON CONFLICT (target) DO UPDATE SET diverged_generation = excluded.diverged_generation \
+             WHERE flag_layers.diverged_generation IS NULL",
+        )
+        .bind(target)
+        .bind(held.generation)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        if marked {
+            for (name, store, host) in &differing {
+                sqlx::query(
+                    "INSERT INTO flag_audit (actor, scope, project_id, flag, from_value, to_value, apply) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                )
+                .bind(RESTORE_ACTOR)
+                .bind(scope)
+                .bind(project)
+                .bind(name)
+                .bind(*host)
+                .bind(*store)
+                .bind(apply_of(name))
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        marked
+    });
+    if marked {
+        tracing::error!(
+            target_layer = target,
+            host_generation = held.generation,
+            store_generation,
+            differing = differing.len(),
+            "flag layer diverged: the host holds a newer generation than this store has \
+             (restored from a backup?); nothing is pushed until someone keeps one side"
+        );
+    }
+    Ok(())
+}
+
+/// The actor of the audit rows a detected restore writes.
+pub const RESTORE_ACTOR: &str = "system:restore";
+
+/// Each flag whose value differs between two layers: `(name, a's value, b's value)`.
+fn differing(
+    a: &BTreeMap<String, bool>,
+    b: &BTreeMap<String, bool>,
+) -> Vec<(String, Option<bool>, Option<bool>)> {
+    let names: std::collections::BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+    names
+        .into_iter()
+        .filter_map(|n| {
+            let (x, y) = (a.get(n).copied(), b.get(n).copied());
+            (x != y).then(|| (n.clone(), x, y))
+        })
+        .collect()
+}
+
+/// Push `target`'s layer to the host. `true` once the host has acknowledged its latest generation.
 ///
-/// Reads the generation, pushes the layer as it stands, and clears the marker only if the
-/// generation is unchanged. A write that landed meanwhile is pushed by going round again, so two
-/// replicas whose pushes reach the host in the wrong order still leave it on the latest state.
-/// A failure leaves the marker for the next write, or the next boot, to retry.
+/// Each round reads the host's view, then the layer and its generation together, and sends them.
+/// A write that lands meanwhile, or a push that loses the race at the host, goes round again. A
+/// failure leaves the layer pending for the next write, or the next boot, to retry.
 pub async fn sync(state: &AppState, target: &str) -> bool {
     match sync_inner(state, target).await {
         Ok(done) => done,
@@ -515,66 +890,262 @@ pub async fn sync(state: &AppState, target: &str) -> bool {
 
 async fn sync_inner(state: &AppState, target: &str) -> anyhow::Result<bool> {
     for _ in 0..3 {
-        let Some(generation) = pending_generation(&state.db, target).await? else {
-            return Ok(true);
-        };
-        if target == HOST_TARGET {
-            let layer = load_host(&state.db).await?;
-            state.orch.put_host_flags(&layer).await?;
-        } else {
-            let project_id = Uuid::parse_str(target)?;
-            let Some(capabilities) = project_capabilities(&state.db, &project_id).await? else {
-                // Gone, and its sandbox with it: nothing left to tell the host.
-                crate::db_execute!(
-                    &state.db,
-                    "DELETE FROM flag_push_pending WHERE target = $1",
-                    target
-                )?;
-                return Ok(true);
-            };
-            let secrets = crate::routes::projects::load_secrets(state, &project_id).await?;
-            let layer = load_project(&state.db, &project_id).await?;
-            state
-                .orch
-                .put_project_flags(&project_id, &secrets, &capabilities, &layer)
-                .await?;
-        }
-        if clear_if_unchanged(&state.db, target, generation).await? {
-            return Ok(true);
+        let view = read_view(state).await?;
+        match step(state, target, view.as_ref()).await? {
+            Step::Done => return Ok(true),
+            Step::Waiting => return Ok(false),
+            Step::Again => {}
         }
     }
-    Ok(false)
+    Ok(!is_pending(&state.db, target).await?)
 }
 
-/// The project's current capabilities, or `None` if it no longer exists. A malformed blob fails
-/// closed, as `models::Project` reads it.
-async fn project_capabilities(
-    db: &Db,
-    project_id: &Uuid,
-) -> ApiResult<Option<crate::models::Capabilities>> {
-    let row: Option<(serde_json::Value,)> = crate::db_fetch_optional!(
-        db,
-        "SELECT capabilities FROM projects WHERE id = $1",
-        project_id
-    )?;
-    Ok(row.map(|(c,)| serde_json::from_value(c).unwrap_or_default()))
-}
-
-/// Retry every push still pending. Run at boot and after each write.
+/// Bring every layer up to date with the host. Run at boot and after each write. With a host to
+/// ask, every layer either side holds is checked, so a restore on either side is noticed: a host
+/// newer than the store diverges, a host behind it is pushed again.
 pub async fn sync_all(state: &AppState) {
-    match pending_targets(&state.db).await {
-        Ok(targets) => {
-            for target in targets {
+    if let Err(e) = sync_all_inner(state).await {
+        tracing::warn!(error = ?e, "flag layers not reconciled with the host; will retry");
+    }
+}
+
+async fn sync_all_inner(state: &AppState) -> anyhow::Result<()> {
+    let view = read_view(state).await?;
+    let mut targets: std::collections::BTreeSet<String> = match &view {
+        None => pending_targets(&state.db).await?.into_iter().collect(),
+        Some(v) => layer_targets(&state.db)
+            .await?
+            .into_iter()
+            .chain(v.projects.keys().cloned())
+            .chain([HOST_TARGET.to_string()])
+            .collect(),
+    };
+    targets.retain(|t| project_of(t).is_ok());
+    for target in targets {
+        match step(state, &target, view.as_ref()).await {
+            Ok(Step::Again) => {
                 sync(state, &target).await;
             }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(target_layer = %target, error = ?e, "flag push did not complete; will retry")
+            }
         }
-        Err(e) => tracing::warn!(error = ?e, "could not list pending flag pushes"),
     }
+    Ok(())
 }
 
-/// Whether `target` still has a push waiting.
-pub async fn is_pending(db: &Db, target: &str) -> ApiResult<bool> {
-    Ok(pending_generation(db, target).await?.is_some())
+// -------------------------------------------------------------------------------------- resolve
+
+/// Which side a diverged layer keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Keep {
+    /// Push the store's settings, overwriting the host's newer copy.
+    Stored,
+    /// Adopt the host's settings into the store.
+    Host,
+}
+
+/// A host setting resolve did not adopt, and why.
+#[derive(Debug, Serialize)]
+pub struct Dropped {
+    pub flag: String,
+    pub reason: &'static str,
+}
+
+/// What resolving a diverged layer did.
+#[derive(Debug, Serialize)]
+pub struct Resolved {
+    pub keep: Keep,
+    /// The flags whose value the host and the store disagreed on.
+    pub differing: Vec<String>,
+    /// Keeping the host's: settings not adopted because an ordinary write could not set them
+    /// today. The store's value is kept for each, and pushed over the host's.
+    pub dropped: Vec<Dropped>,
+    /// Whether the host already holds the result (see [`Written::pushed`]).
+    pub pushed: bool,
+}
+
+/// Settle a diverged layer by keeping one side. Either way it is an ordinary, audited write at a
+/// NEW generation from the advanced counter, so the host accepts it over the copy it holds.
+/// `409 not_diverged` if there is nothing to settle.
+pub async fn resolve(
+    state: &AppState,
+    actor: &str,
+    project_id: Option<&Uuid>,
+    keep: Keep,
+) -> ApiResult<Resolved> {
+    let db = &state.db;
+    let target = project_id.map_or_else(|| HOST_TARGET.to_string(), Uuid::to_string);
+    // The host's copy, and the counter moved past it, before anything is decided.
+    let view = read_view(state).await.map_err(|e| {
+        tracing::warn!(error = ?e, "host flags unavailable while resolving a diverged layer");
+        ApiError::BadGateway("the host cannot be reached to resolve this flag layer")
+    })?;
+    let held = view
+        .as_ref()
+        .and_then(|v| held_layer(v, &target))
+        .unwrap_or_default();
+    let registry = state.flags().registry();
+    let apply_of = |name: &str| {
+        registry
+            .find(name)
+            .map_or("restart", |i| apply_str(i.apply))
+    };
+    let pg = is_pg(db);
+    let sql = layer_sql(project_id.is_some(), pg);
+    let lock = if pg { " FOR UPDATE" } else { "" };
+    let layer_lock = format!("SELECT diverged_generation FROM flag_layers WHERE target = $1{lock}");
+    let scope = if project_id.is_some() {
+        "project"
+    } else {
+        "host"
+    };
+
+    // What an ordinary write could set today: a known flag, not env-locked, and for a project the
+    // narrow form under the host-wide off cap (adversary, plan acc6bc1). The host's copy came from
+    // earlier pushes, but the registry or a stage may have changed since.
+    let host_wide = match project_id {
+        Some(_) => load_host(db).await?,
+        None => BTreeMap::new(),
+    };
+    let host_locked = view
+        .as_ref()
+        .map(|v| v.env_locked.clone())
+        .unwrap_or_default();
+    let adoptable = |name: &str, value: Option<bool>| -> Result<(), &'static str> {
+        let info = registry.find(name).ok_or("unknown flag")?;
+        if registry.env_locked().contains_key(name) || host_locked.contains_key(name) {
+            return Err("env-locked");
+        }
+        if project_id.is_some() {
+            if !info.project_may_set(value) {
+                return Err("outside the narrow form for a project");
+            }
+            if value == Some(true) && host_wide.get(name) == Some(&false) {
+                return Err("disabled_by_operator");
+            }
+        }
+        Ok(())
+    };
+
+    let (changes, dropped) = crate::db_dispatch!(db, pool => {
+        let mut tx = pool.begin_with(begin_write(pg)).await?;
+        let diverged: Option<Option<i64>> = sqlx::query_scalar(&layer_lock)
+            .bind(&target)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if diverged.flatten().is_none() {
+            return Err(ApiError::ConflictCode(
+                "not_diverged",
+                "this flag layer agrees with the host; there is nothing to resolve".to_string(),
+            ));
+        }
+        let rows: Vec<(String, bool)> = match project_id {
+            None => sqlx::query_as("SELECT name, enabled FROM flag_host_settings")
+                .fetch_all(&mut *tx)
+                .await?,
+            Some(p) => sqlx::query_as(
+                "SELECT name, enabled FROM flag_project_settings WHERE project_id = $1",
+            )
+            .bind(p)
+            .fetch_all(&mut *tx)
+            .await?,
+        };
+        let stored: BTreeMap<String, bool> = rows.into_iter().collect();
+        // Each flag the two sides disagree on: (name, from, to, written to the store?). Keeping
+        // the store's sends its values over the host's; keeping the host's adopts each value only
+        // if an ordinary write could set it today, else keeps the store's and says why.
+        let mut changes: Vec<(String, Option<bool>, Option<bool>, bool)> = Vec::new();
+        let mut dropped: Vec<Dropped> = Vec::new();
+        for (name, store_value, host_value) in differing(&stored, &held.settings) {
+            match keep {
+                Keep::Stored => changes.push((name, host_value, store_value, false)),
+                Keep::Host => match adoptable(&name, host_value) {
+                    Ok(()) => changes.push((name, store_value, host_value, true)),
+                    Err(reason) => {
+                        tracing::warn!(
+                            target_layer = %target,
+                            flag = %name,
+                            reason,
+                            "host's flag setting not adopted; the stored setting is kept"
+                        );
+                        dropped.push(Dropped { flag: name.clone(), reason });
+                        changes.push((name, host_value, store_value, false));
+                    }
+                },
+            }
+        }
+        for (name, from, to, write) in &changes {
+            if *write {
+                match (*to, project_id) {
+                    (Some(on), None) => {
+                        sqlx::query(&sql.upsert).bind(name).bind(on).bind(actor).execute(&mut *tx).await?;
+                    }
+                    (Some(on), Some(p)) => {
+                        sqlx::query(&sql.upsert)
+                            .bind(name)
+                            .bind(on)
+                            .bind(actor)
+                            .bind(p)
+                            .execute(&mut *tx)
+                            .await?;
+                    }
+                    (None, None) => {
+                        sqlx::query(sql.clear).bind(name).execute(&mut *tx).await?;
+                    }
+                    (None, Some(p)) => {
+                        sqlx::query(sql.clear).bind(name).bind(p).execute(&mut *tx).await?;
+                    }
+                }
+            }
+            sqlx::query(
+                "INSERT INTO flag_audit (actor, scope, project_id, flag, from_value, to_value, apply) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            )
+            .bind(actor)
+            .bind(scope)
+            .bind(project_id.copied())
+            .bind(name)
+            .bind(*from)
+            .bind(*to)
+            .bind(apply_of(name))
+            .execute(&mut *tx)
+            .await?;
+        }
+        let generation: Option<i64> = sqlx::query_scalar(BUMP).fetch_optional(&mut *tx).await?;
+        let generation = generation.ok_or_else(counter_exhausted)?;
+        sqlx::query(SET_LAYER_GENERATION)
+            .bind(&target)
+            .bind(generation)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE flag_layers SET diverged_generation = NULL WHERE target = $1")
+            .bind(&target)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        (changes, dropped)
+    });
+    tracing::info!(
+        actor,
+        target_layer = %target,
+        keep = ?keep,
+        differing = changes.len(),
+        dropped = dropped.len(),
+        "diverged flag layer resolved"
+    );
+    if project_id.is_none() {
+        state.flags().invalidate();
+    }
+    let pushed = sync(state, &target).await;
+    Ok(Resolved {
+        keep,
+        differing: changes.into_iter().map(|(n, _, _, _)| n).collect(),
+        dropped,
+        pushed,
+    })
 }
 
 // ---------------------------------------------------------------------------------------- write
@@ -698,17 +1269,19 @@ pub async fn env_locked(state: &AppState, name: &str) -> bool {
     if state.flags().registry().env_locked().contains_key(name) {
         return true;
     }
-    host_env_locked(state).await.iter().any(|n| n == name)
+    host_view(state)
+        .await
+        .is_some_and(|h| h.env_locked.contains_key(name))
 }
 
-/// The host's env-locked names, or none if it cannot say.
-pub async fn host_env_locked(state: &AppState) -> Vec<String> {
+/// The host's view of every flag layer, or `None` if there is no host or it cannot say. Best
+/// effort, for display and the env-lock check; a push reads it strictly instead.
+pub async fn host_view(state: &AppState) -> Option<HostFlags> {
     match state.orch.host_flags().await {
-        Ok(Some(h)) => h.env_locked,
-        Ok(None) => Vec::new(),
+        Ok(view) => view,
         Err(e) => {
-            tracing::debug!(error = ?e, "host flags unavailable; using this process's env lock only");
-            Vec::new()
+            tracing::debug!(error = ?e, "host flags unavailable; using this process's view only");
+            None
         }
     }
 }

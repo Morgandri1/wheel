@@ -107,18 +107,40 @@ pub fn build_router(state: AppState, allowed_origins: &[String]) -> Router {
         )
         // Feature flags (docs/plans/releases-and-flags.md §2.4–§2.5). Every write route here
         // answers 404 to anyone who may not write it.
+        // A static segment under …/flags/ shadows a flag of that name, so it must be listed in
+        // wheel_core::flags::RESERVED (today: "apply"; "resolve" requested).
         .route("/v1/flags", get(routes::flags::served))
-        .route("/v1/admin/flags", get(routes::flags::admin_list))
-        .route("/v1/admin/flags/apply", post(routes::flags::admin_apply))
-        .route("/v1/admin/flags/{name}", put(routes::flags::admin_set))
-        .route("/v1/projects/{id}/flags", get(routes::flags::project_list))
+        .route(
+            "/v1/admin/flags",
+            get(routes::flags::admin_list).fallback(routes::flags::no_such_route),
+        )
+        .route(
+            "/v1/admin/flags/apply",
+            post(routes::flags::admin_apply).fallback(routes::flags::no_such_route),
+        )
+        .route(
+            "/v1/admin/flags/resolve",
+            post(routes::flags::admin_resolve).fallback(routes::flags::no_such_route),
+        )
+        .route(
+            "/v1/admin/flags/{name}",
+            put(routes::flags::admin_set).fallback(routes::flags::no_such_route),
+        )
+        .route(
+            "/v1/projects/{id}/flags",
+            get(routes::flags::project_list).fallback(routes::flags::no_such_route),
+        )
         .route(
             "/v1/projects/{id}/flags/apply",
-            post(routes::flags::project_apply),
+            post(routes::flags::project_apply).fallback(routes::flags::no_such_route),
+        )
+        .route(
+            "/v1/projects/{id}/flags/resolve",
+            post(routes::flags::project_resolve).fallback(routes::flags::no_such_route),
         )
         .route(
             "/v1/projects/{id}/flags/{name}",
-            put(routes::flags::project_set),
+            put(routes::flags::project_set).fallback(routes::flags::no_such_route),
         )
         .route("/v1/projects", post(routes::projects::create))
         .route("/v1/projects", get(routes::projects::list))

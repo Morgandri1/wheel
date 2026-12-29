@@ -321,7 +321,10 @@ async fn reprovision(state: &AppState, id: &Uuid) -> ApiResult<()> {
         .orch
         .provision(id, &secrets)
         .await
-        .map_err(ApiError::Internal)
+        .map_err(ApiError::Internal)?;
+    // A record the host rebuilt holds no flags; send the project's layer back before it starts.
+    crate::flags::sync(state, &id.to_string()).await;
+    Ok(())
 }
 
 /// Project lifecycle is admin (operator ruling, 2026-09-11) — distinct from *agent* start/stop,

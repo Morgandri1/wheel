@@ -157,6 +157,17 @@ struct HostInner {
     log: Mutex<Vec<(String, String, Value)>>,
     fail_flags: AtomicBool,
     env_locked: Mutex<Vec<String>>,
+    /// Each flag layer the host holds, by target ("host" or a project id): its generation and
+    /// settings. The §2.4a arbiter: newer wins, equal must match, older is `409 stale_generation`.
+    held: Mutex<std::collections::BTreeMap<String, (i64, Value)>>,
+    /// Project records, as provisioned and deleted.
+    projects: Mutex<std::collections::BTreeSet<String>>,
+    /// Hold the next flag push this long before applying it, so a later one can overtake it.
+    delay_next_ms: std::sync::atomic::AtomicU64,
+    /// Apply the next flag push, then answer 503 as if the response were lost on the way back.
+    lose_next_response: AtomicBool,
+    /// Every flag push the host ruled on: (target, generation, status), in the order decided.
+    decided: Mutex<Vec<(String, i64, u16)>>,
 }
 
 #[derive(Clone, Default)]
@@ -165,6 +176,18 @@ struct Host(Arc<HostInner>);
 impl Host {
     fn take(&self) -> Vec<(String, String, Value)> {
         std::mem::take(&mut *self.0.log.lock().unwrap())
+    }
+    /// The layer the host holds for `target`, and its generation.
+    fn holds(&self, target: &str) -> Option<(i64, Value)> {
+        self.0.held.lock().unwrap().get(target).cloned()
+    }
+    /// Put a layer on the host directly, as if pushed from a store that has since been lost.
+    fn seed(&self, target: &str, generation: i64, settings: Value) {
+        self.0
+            .held
+            .lock()
+            .unwrap()
+            .insert(target.to_string(), (generation, settings));
     }
     fn last(&self, method: &str, path: &str) -> Option<Value> {
         self.0
@@ -176,6 +199,39 @@ impl Host {
             .find(|(m, p, _)| m == method && p == path)
             .map(|(_, _, b)| b.clone())
     }
+    fn count(&self, method: &str, path: &str) -> usize {
+        self.0
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p, _)| m == method && p == path)
+            .count()
+    }
+    fn decided(&self, target: &str) -> Vec<(i64, u16)> {
+        self.0
+            .decided
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, _, _)| t == target)
+            .map(|(_, g, s)| (*g, *s))
+            .collect()
+    }
+    fn layer(&self, target: &str) -> Value {
+        let (generation, settings) = self.holds(target).unwrap_or((0, json!({})));
+        json!({"generation": generation, "settings": settings})
+    }
+}
+
+/// The flag layer a host path names: "host", or the project id of `/host/v1/projects/{id}/flags`.
+fn flag_target(path: &str) -> Option<String> {
+    if path == "/host/v1/flags" {
+        return Some("host".into());
+    }
+    path.strip_prefix("/host/v1/projects/")?
+        .strip_suffix("/flags")
+        .map(str::to_string)
 }
 
 async fn recording_host() -> (String, Host) {
@@ -192,29 +248,128 @@ async fn recording_host() -> (String, Host) {
                 .await
                 .unwrap();
             let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-            let carries_flags = path.starts_with("/host/v1/flags") || body.get("flags").is_some();
             host.0
                 .log
                 .lock()
                 .unwrap()
-                .push((method.clone(), path.clone(), body));
-            if carries_flags && host.0.fail_flags.load(Ordering::SeqCst) {
+                .push((method.clone(), path.clone(), body.clone()));
+            let target = flag_target(&path);
+            if (target.is_some() || path.starts_with("/host/v1/flags"))
+                && host.0.fail_flags.load(Ordering::SeqCst)
+            {
                 return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({})))
                     .into_response_pair();
             }
-            if method == "GET" && path == "/host/v1/flags" {
-                let locked = host.0.env_locked.lock().unwrap().clone();
-                return (
-                    StatusCode::OK,
-                    axum::Json(json!({"settings": {}, "env_locked": locked})),
-                )
-                    .into_response_pair();
+            let reply =
+                |status: StatusCode, body: Value| (status, axum::Json(body)).into_response_pair();
+            match (method.as_str(), target) {
+                ("PUT", Some(target)) => {
+                    let delay = host.0.delay_next_ms.swap(0, Ordering::SeqCst);
+                    if delay > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                    }
+                    if target != "host" && !host.0.projects.lock().unwrap().contains(&target) {
+                        return reply(
+                            StatusCode::NOT_FOUND,
+                            json!({"error": {"code": "not_found"}}),
+                        );
+                    }
+                    let Some(n) = body["generation"]
+                        .as_i64()
+                        .filter(|n| (1..=1i64 << 53).contains(n))
+                    else {
+                        return reply(
+                            StatusCode::BAD_REQUEST,
+                            json!({"error": {"code": "bad_generation"}}),
+                        );
+                    };
+                    let settings = body["settings"].clone();
+                    let decide = |status: StatusCode| {
+                        host.0
+                            .decided
+                            .lock()
+                            .unwrap()
+                            .push((target.clone(), n, status.as_u16()));
+                    };
+                    let mut held = host.0.held.lock().unwrap();
+                    let g = held.get(&target).map_or(0, |(g, _)| *g);
+                    if n < g {
+                        decide(StatusCode::CONFLICT);
+                        return reply(
+                            StatusCode::CONFLICT,
+                            json!({"error": {"code": "stale_generation"}, "current": g}),
+                        );
+                    }
+                    if n == g && held.get(&target).map(|(_, s)| s) != Some(&settings) {
+                        decide(StatusCode::CONFLICT);
+                        return reply(
+                            StatusCode::CONFLICT,
+                            json!({"error": {"code": "generation_conflict"}}),
+                        );
+                    }
+                    decide(StatusCode::OK);
+                    held.insert(target.clone(), (n, settings));
+                    drop(held);
+                    if host.0.lose_next_response.swap(false, Ordering::SeqCst) {
+                        return reply(StatusCode::SERVICE_UNAVAILABLE, json!({}));
+                    }
+                    reply(StatusCode::OK, json!({"generation": n}))
+                }
+                ("GET", Some(target)) if target == "host" => {
+                    let locked: serde_json::Map<String, Value> = host
+                        .0
+                        .env_locked
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|n| (n.clone(), Value::Bool(true)))
+                        .collect();
+                    let projects: serde_json::Map<String, Value> = host
+                        .0
+                        .projects
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .into_iter()
+                        .map(|p| {
+                            let layer = host.layer(&p);
+                            (p, layer)
+                        })
+                        .collect();
+                    let mut answer = host.layer("host");
+                    answer["env_locked"] = Value::Object(locked);
+                    answer["projects"] = Value::Object(projects);
+                    reply(StatusCode::OK, answer)
+                }
+                ("GET", Some(target)) => {
+                    if host.0.projects.lock().unwrap().contains(&target) {
+                        reply(StatusCode::OK, host.layer(&target))
+                    } else {
+                        reply(StatusCode::NOT_FOUND, json!({}))
+                    }
+                }
+                _ => {
+                    if let Some(id) = path
+                        .strip_prefix("/host/v1/projects/")
+                        .filter(|r| !r.contains('/'))
+                    {
+                        match method.as_str() {
+                            "PUT" => {
+                                host.0.projects.lock().unwrap().insert(id.to_string());
+                            }
+                            "DELETE" => {
+                                host.0.projects.lock().unwrap().remove(id);
+                                host.0.held.lock().unwrap().remove(id);
+                            }
+                            _ => {}
+                        }
+                    }
+                    if method == "GET" && path.starts_with("/host/v1/projects/") {
+                        return reply(StatusCode::OK, json!({"status": "running"}));
+                    }
+                    reply(StatusCode::OK, json!({"ok": true}))
+                }
             }
-            if method == "GET" && path.starts_with("/host/v1/projects/") {
-                return (StatusCode::OK, axum::Json(json!({"status": "running"})))
-                    .into_response_pair();
-            }
-            (StatusCode::OK, axum::Json(json!({"ok": true}))).into_response_pair()
         })
         .with_state(host.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -464,6 +619,12 @@ async fn every_flag_write_route_is_404_to_anyone_who_may_not_write_it() {
         ("PUT", "/v1/admin/flags/trial".to_string(), body.clone()),
         ("PUT", "/v1/admin/flags/trial".to_string(), junk.clone()),
         ("POST", "/v1/admin/flags/apply".to_string(), None),
+        (
+            "POST",
+            "/v1/admin/flags/resolve".to_string(),
+            Some(json!({"keep": "stored"})),
+        ),
+        ("POST", "/v1/admin/flags/resolve".to_string(), junk.clone()),
     ];
     let not_operator = [
         ("nobody", None),
@@ -486,6 +647,16 @@ async fn every_flag_write_route_is_404_to_anyone_who_may_not_write_it() {
         ("PUT", format!("/v1/projects/{p}/flags/trial"), body.clone()),
         ("PUT", format!("/v1/projects/{p}/flags/trial"), junk.clone()),
         ("POST", format!("/v1/projects/{p}/flags/apply"), None),
+        (
+            "POST",
+            format!("/v1/projects/{p}/flags/resolve"),
+            Some(json!({"keep": "host"})),
+        ),
+        (
+            "POST",
+            format!("/v1/projects/{p}/flags/resolve"),
+            junk.clone(),
+        ),
     ];
     let below_admin = [
         ("nobody", None),
@@ -501,6 +672,25 @@ async fn every_flag_write_route_is_404_to_anyone_who_may_not_write_it() {
             assert_eq!(status, StatusCode::NOT_FOUND, "{who} {method} {uri}: {got}");
         }
     }
+    // A wrong method is a 404 too, never a 405 that would confirm the route to anyone.
+    for (method, uri) in [
+        ("PUT", "/v1/admin/flags".to_string()),
+        ("DELETE", "/v1/admin/flags".to_string()),
+        ("GET", "/v1/admin/flags/trial".to_string()),
+        ("PUT", "/v1/admin/flags/apply".to_string()),
+        ("GET", "/v1/admin/flags/apply".to_string()),
+        ("GET", "/v1/admin/flags/resolve".to_string()),
+        ("PUT", format!("/v1/projects/{p}/flags/resolve")),
+        ("POST", format!("/v1/projects/{p}/flags")),
+        ("GET", format!("/v1/projects/{p}/flags/trial")),
+        ("PUT", format!("/v1/projects/{p}/flags/apply")),
+    ] {
+        for token in [None, Some(w.operator.as_str()), Some(w.owner.as_str())] {
+            let (status, _) = call(&w.app, method, &uri, token, body.clone()).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
+        }
+    }
+
     let unknown = uuid::Uuid::new_v4();
     let (status, _) = call(
         &w.app,
@@ -600,8 +790,8 @@ async fn the_operator_saves_audits_and_pushes_host_wide_settings() {
     assert_eq!(got["previous"], Value::Null);
     assert_eq!(got["apply"], "restart");
     assert_eq!(
-        w.host.last("PUT", "/host/v1/flags").unwrap(),
-        json!({"settings": {"trial": true}}),
+        w.host.last("PUT", "/host/v1/flags").unwrap()["settings"],
+        json!({"trial": true}),
         "a full replace of the host-wide layer"
     );
 
@@ -615,8 +805,8 @@ async fn the_operator_saves_audits_and_pushes_host_wide_settings() {
     .await;
     assert_eq!(status, StatusCode::OK, "{got}");
     assert_eq!(
-        w.host.last("PUT", "/host/v1/flags").unwrap(),
-        json!({"settings": {"kill_switch": false, "trial": true}})
+        w.host.last("PUT", "/host/v1/flags").unwrap()["settings"],
+        json!({"kill_switch": false, "trial": true})
     );
 
     let (status, list) = call(&w.app, "GET", "/v1/admin/flags", op, None).await;
@@ -663,8 +853,8 @@ async fn the_operator_saves_audits_and_pushes_host_wide_settings() {
     assert_eq!(status, StatusCode::OK, "{got}");
     assert_eq!(got["previous"], true);
     assert_eq!(
-        w.host.last("PUT", "/host/v1/flags").unwrap(),
-        json!({"settings": {"kill_switch": false}}),
+        w.host.last("PUT", "/host/v1/flags").unwrap()["settings"],
+        json!({"kill_switch": false}),
         "null clears"
     );
 
@@ -856,14 +1046,12 @@ async fn the_owner_sets_project_flags_in_the_narrow_form_only() {
     .await;
     assert_eq!(status, StatusCode::OK, "opt in to beta: {got}");
     assert_eq!(got["pushed"], true);
-    let pushed = w
-        .host
-        .last("PUT", &format!("/host/v1/projects/{p}"))
-        .unwrap();
-    assert_eq!(pushed["flags"], json!({"trial": true}));
-    assert!(
-        pushed["engine_secret"].is_string(),
-        "the full project record is replaced"
+    assert_eq!(
+        w.host
+            .last("PUT", &format!("/host/v1/projects/{p}/flags"))
+            .unwrap()["settings"],
+        json!({"trial": true}),
+        "a full replace of the project's layer"
     );
 
     let (status, got) = call(
@@ -877,8 +1065,8 @@ async fn the_owner_sets_project_flags_in_the_narrow_form_only() {
     assert_eq!(status, StatusCode::OK, "opt out of on: {got}");
     assert_eq!(
         w.host
-            .last("PUT", &format!("/host/v1/projects/{p}"))
-            .unwrap()["flags"],
+            .last("PUT", &format!("/host/v1/projects/{p}/flags"))
+            .unwrap()["settings"],
         json!({"shipped": false, "trial": true})
     );
 
@@ -971,8 +1159,8 @@ async fn the_owner_sets_project_flags_in_the_narrow_form_only() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         w.host
-            .last("PUT", &format!("/host/v1/projects/{p}"))
-            .unwrap()["flags"],
+            .last("PUT", &format!("/host/v1/projects/{p}/flags"))
+            .unwrap()["settings"],
         json!({"shipped": false})
     );
 }
@@ -1028,30 +1216,21 @@ async fn a_failed_push_keeps_the_write_and_the_next_one_converges() {
         (StatusCode::OK, json!(true))
     );
     assert_eq!(
-        w.host.last("PUT", "/host/v1/flags").unwrap(),
-        json!({"settings": {"api_restart": true, "trial": true}}),
+        w.host.last("PUT", "/host/v1/flags").unwrap()["settings"],
+        json!({"api_restart": true, "trial": true}),
         "the push carries the earlier, unpushed write"
     );
 
     // The project layer is retried in the background after any write; at boot, by sync_all.
     let deadline = Instant::now() + Duration::from_secs(5);
-    while w
-        .host
-        .last("PUT", &format!("/host/v1/projects/{p}"))
-        .is_none()
-    {
+    while w.host.holds(p).is_none() {
         assert!(
             Instant::now() < deadline,
             "the pending project layer was never retried"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(
-        w.host
-            .last("PUT", &format!("/host/v1/projects/{p}"))
-            .unwrap()["flags"],
-        json!({"trial": true})
-    );
+    assert_eq!(w.host.holds(p).unwrap().1, json!({"trial": true}));
     let (_, list) = call(&w.app, "GET", "/v1/admin/flags", op, None).await;
     assert_eq!(list["pending_push"], false);
 }
@@ -1076,8 +1255,8 @@ async fn boot_retries_every_push_an_earlier_process_left_pending() {
     let (_, fresh) = replica(&w.url, &w.host_url, None, Duration::from_secs(1)).await;
     wheel_api::flags::sync_all(&fresh).await;
     assert_eq!(
-        w.host.last("PUT", "/host/v1/flags").unwrap(),
-        json!({"settings": {"trial": true}})
+        w.host.last("PUT", "/host/v1/flags").unwrap()["settings"],
+        json!({"trial": true})
     );
     assert!(
         !wheel_api::flags::is_pending(&w.state.db, wheel_api::flags::HOST_TARGET)
@@ -1117,6 +1296,10 @@ async fn a_deleted_projects_pending_push_is_dropped() {
         .host
         .last("PUT", &format!("/host/v1/projects/{p}"))
         .is_none());
+    assert!(
+        w.host.holds(p).is_none(),
+        "a deleted project's flags reached the host"
+    );
     assert!(!wheel_api::flags::is_pending(&w.state.db, p).await.unwrap());
 }
 
@@ -1543,20 +1726,13 @@ async fn an_idp_subject_equal_to_the_owners_uuid_is_not_the_operator() {
 
 /// Adversary F4 nit: the record a flag push sends carries the project's real capabilities, so a
 /// host that honours them can never have a flag write switch a project's ingress off.
+/// §2.4a: a flag push goes to the project's own flags route with the layer and its generation,
+/// and never re-sends the project's secrets or record.
 #[tokio::test]
-async fn a_flag_push_carries_the_projects_real_capabilities() {
+async fn a_project_flag_push_carries_only_its_layer_and_generation() {
     let w = world().await;
     let p = &w.project;
-    let (status, body) = call(
-        &w.app,
-        "PATCH",
-        &format!("/v1/projects/{p}"),
-        Some(&w.owner),
-        Some(json!({"capabilities": {"http": true}})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, _) = call(
+    let (status, got) = call(
         &w.app,
         "PUT",
         &format!("/v1/projects/{p}/flags/trial"),
@@ -1564,13 +1740,23 @@ async fn a_flag_push_carries_the_projects_real_capabilities() {
         Some(json!({"enabled": true})),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    let record = w
+    assert_eq!(
+        (status, got["pushed"].clone()),
+        (StatusCode::OK, json!(true)),
+        "{got}"
+    );
+    let body = w
         .host
-        .last("PUT", &format!("/host/v1/projects/{p}"))
-        .unwrap();
-    assert_eq!(record["capabilities"], json!({"http": true}));
-    assert_eq!(record["flags"], json!({"trial": true}));
+        .last("PUT", &format!("/host/v1/projects/{p}/flags"))
+        .expect("pushed on the flags route");
+    let keys: Vec<&String> = body.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["generation", "settings"]);
+    assert_eq!(body["settings"], json!({"trial": true}));
+    assert_eq!(
+        w.host.count("PUT", &format!("/host/v1/projects/{p}")),
+        0,
+        "a flag write re-sent the project record"
+    );
 }
 
 /// Adversary F4 Low 1: the setting, its audit row and the push mark commit together. With the
@@ -1606,5 +1792,665 @@ async fn a_change_that_cannot_be_audited_does_not_happen() {
             .iter()
             .all(|(method, path, _)| !(method == "PUT" && path == "/host/v1/flags")),
         "an unaudited change reached the host"
+    );
+}
+
+// ------------------------------------------------------------------ push ordering (plan §2.4a)
+
+/// Make a write whose push the host holds back, then a second write whose push overtakes it.
+/// Returns both answers once the host has gone quiet.
+async fn overtaken(
+    w: &World,
+    uri: &str,
+    host_path: &str,
+    token: &str,
+    first: Option<bool>,
+    second: Option<bool>,
+) -> (Value, Value) {
+    settle(&w.host).await;
+    let before = w.host.count("PUT", host_path);
+    w.host.0.delay_next_ms.store(800, Ordering::SeqCst);
+    let (app, held_uri, held_token) = (w.app.clone(), uri.to_string(), token.to_string());
+    let held_back = tokio::spawn(async move {
+        call(
+            &app,
+            "PUT",
+            &held_uri,
+            Some(&held_token),
+            Some(json!({"enabled": first})),
+        )
+        .await
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while w.host.count("PUT", host_path) == before {
+        assert!(
+            Instant::now() < deadline,
+            "the first push never reached the host"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (status, second_got) = call(
+        &w.app,
+        "PUT",
+        uri,
+        Some(token),
+        Some(json!({"enabled": second})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second_got}");
+    let (status, first_got) = held_back.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{first_got}");
+    settle(&w.host).await;
+    (first_got, second_got)
+}
+
+/// Test 1 (QA's F4 blocker): a slow push overtaken by a newer one is refused by the host, which
+/// keeps the newer layer. `pushed: true` on the older write means what the contract says: the
+/// host acknowledged that generation or a newer one.
+#[tokio::test]
+async fn pushes_that_land_out_of_order_leave_the_latest_layer() {
+    let w = world().await;
+    let (first, second) = overtaken(
+        &w,
+        "/v1/admin/flags/kill_switch",
+        "/host/v1/flags",
+        &w.operator,
+        Some(false),
+        None,
+    )
+    .await;
+    assert_eq!(second["pushed"], true, "{second}");
+    assert_eq!(first["pushed"], true, "{first}");
+    assert_eq!(
+        w.host.decided("host"),
+        [(2, 200), (1, 409)],
+        "the late, older push was refused"
+    );
+    assert_eq!(
+        w.host.holds("host"),
+        Some((2, json!({}))),
+        "the stale off came back"
+    );
+    assert!(
+        !wheel_api::flags::is_pending(&w.state.db, wheel_api::flags::HOST_TARGET)
+            .await
+            .unwrap()
+    );
+}
+
+/// Test 2: clear-then-set and set-then-clear, each with the later write's push landing first.
+/// The later generation wins either way, for the host-wide layer and a project's.
+#[tokio::test]
+async fn a_clear_and_a_set_in_either_order_end_on_the_later_write() {
+    let w = world().await;
+    let op = w.operator.clone();
+    let (status, _) = call(
+        &w.app,
+        "PUT",
+        "/v1/admin/flags/trial",
+        Some(&op),
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    overtaken(
+        &w,
+        "/v1/admin/flags/trial",
+        "/host/v1/flags",
+        &op,
+        None,
+        Some(true),
+    )
+    .await;
+    assert_eq!(
+        w.host.holds("host"),
+        Some((3, json!({"trial": true}))),
+        "clear, then set"
+    );
+
+    overtaken(
+        &w,
+        "/v1/admin/flags/trial",
+        "/host/v1/flags",
+        &op,
+        Some(false),
+        None,
+    )
+    .await;
+    assert_eq!(
+        w.host.holds("host"),
+        Some((5, json!({}))),
+        "set, then clear"
+    );
+    assert_eq!(
+        w.host.decided("host"),
+        [(1, 200), (3, 200), (2, 409), (5, 200), (4, 409)]
+    );
+
+    let p = w.project.clone();
+    let owner = w.owner.clone();
+    let uri = format!("/v1/projects/{p}/flags/trial");
+    let host_path = format!("/host/v1/projects/{p}/flags");
+    overtaken(&w, &uri, &host_path, &owner, Some(true), None).await;
+    assert_eq!(w.host.holds(&p), Some((7, json!({}))));
+    overtaken(&w, &uri, &host_path, &owner, Some(true), None).await;
+    assert_eq!(w.host.holds(&p), Some((9, json!({}))));
+    assert!(!wheel_api::flags::is_pending(&w.state.db, &p).await.unwrap());
+}
+
+/// Test 3: the host applied a push but its answer was lost. The retry carries the same
+/// generation and contents, and the host takes it as the same push.
+#[tokio::test]
+async fn a_push_whose_answer_was_lost_is_retried_as_the_same_generation() {
+    let w = world().await;
+    w.host.0.lose_next_response.store(true, Ordering::SeqCst);
+    let (status, got) = call(
+        &w.app,
+        "PUT",
+        "/v1/admin/flags/trial",
+        Some(&w.operator),
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["pushed"], true, "{got}");
+    assert_eq!(w.host.decided("host"), [(1, 200), (1, 200)]);
+    assert_eq!(w.host.holds("host"), Some((1, json!({"trial": true}))));
+}
+
+/// Test 4: the host holds generations past this store's counter (here, a project layer this store
+/// has no row for). Boot moves the counter past them and pushes what was pending; every later
+/// write outranks anything the host holds, including what it gained since boot.
+#[tokio::test]
+async fn a_counter_behind_the_host_is_moved_past_it() {
+    let w = world().await;
+    let op = Some(w.operator.as_str());
+    w.host.0.fail_flags.store(true, Ordering::SeqCst);
+    let (status, got) = call(
+        &w.app,
+        "PUT",
+        "/v1/admin/flags/trial",
+        op,
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(
+        (status, got["pushed"].clone()),
+        (StatusCode::OK, json!(false))
+    );
+    settle(&w.host).await;
+
+    let stray = uuid::Uuid::new_v4().to_string();
+    w.host.0.projects.lock().unwrap().insert(stray.clone());
+    w.host.seed(&stray, 50, json!({"trial": true}));
+    w.host.0.fail_flags.store(false, Ordering::SeqCst);
+
+    let (_, fresh) = replica(&w.url, &w.host_url, None, Duration::from_secs(1)).await;
+    wheel_api::flags::sync_all(&fresh).await;
+    assert_eq!(
+        w.host.holds("host"),
+        Some((1, json!({"trial": true}))),
+        "the pending layer"
+    );
+
+    let (status, got) = call(
+        &w.app,
+        "PUT",
+        "/v1/admin/flags/kill_switch",
+        op,
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(
+        (status, got["pushed"].clone()),
+        (StatusCode::OK, json!(true)),
+        "{got}"
+    );
+    assert_eq!(
+        w.host.holds("host"),
+        Some((51, json!({"kill_switch": false, "trial": true})))
+    );
+
+    // Generations are taken at write time; the host gaining one since then still loses to the
+    // next write, because every push first moves the counter past what the host holds.
+    settle(&w.host).await;
+    w.host.seed(&stray, 80, json!({}));
+    let (status, got) = call(
+        &w.app,
+        "PUT",
+        "/v1/admin/flags/kill_switch",
+        op,
+        Some(json!({"enabled": null})),
+    )
+    .await;
+    assert_eq!(
+        (status, got["pushed"].clone()),
+        (StatusCode::OK, json!(true)),
+        "{got}"
+    );
+    assert_eq!(w.host.holds("host"), Some((52, json!({"trial": true}))));
+    let (status, got) = call(
+        &w.app,
+        "PUT",
+        "/v1/admin/flags/trial",
+        op,
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(
+        (status, got["pushed"].clone()),
+        (StatusCode::OK, json!(true)),
+        "{got}"
+    );
+    assert_eq!(w.host.holds("host"), Some((81, json!({"trial": false}))));
+}
+
+/// Test 6: a project deleted while its flag push is in flight. The push lands on the project's
+/// flags route, which answers 404 and creates nothing: no record, no secrets, no layer.
+#[tokio::test]
+async fn a_flag_push_that_lands_after_its_project_was_deleted_recreates_nothing() {
+    let w = world().await;
+    let p = w.project.clone();
+    let flags_path = format!("/host/v1/projects/{p}/flags");
+    w.host.0.delay_next_ms.store(800, Ordering::SeqCst);
+    let (app, owner, uri) = (
+        w.app.clone(),
+        w.owner.clone(),
+        format!("/v1/projects/{p}/flags/trial"),
+    );
+    let write = tokio::spawn(async move {
+        call(
+            &app,
+            "PUT",
+            &uri,
+            Some(&owner),
+            Some(json!({"enabled": true})),
+        )
+        .await
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while w.host.count("PUT", &flags_path) == 0 {
+        assert!(Instant::now() < deadline, "the push never reached the host");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (status, _) = call(
+        &w.app,
+        "DELETE",
+        &format!("/v1/projects/{p}"),
+        Some(&w.owner),
+        None,
+    )
+    .await;
+    assert!(status.is_success(), "{status}");
+
+    let (status, got) = write.await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the write stood when it was made: {got}"
+    );
+    assert_eq!(got["pushed"], false, "{got}");
+    settle(&w.host).await;
+    wheel_api::flags::sync_all(&w.state).await;
+
+    assert!(
+        w.host.decided(&p).is_empty(),
+        "the host applied a deleted project's flags"
+    );
+    assert!(w.host.holds(&p).is_none());
+    assert!(
+        !w.host.0.projects.lock().unwrap().contains(&p),
+        "the record came back"
+    );
+    assert_eq!(
+        w.host.count("PUT", &format!("/host/v1/projects/{p}")),
+        0,
+        "secrets were re-sent"
+    );
+    assert!(!wheel_api::flags::is_pending(&w.state.db, &p).await.unwrap());
+}
+
+/// Every log line at ERROR, for asserting a test produced one.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Captured;
+    fn make_writer(&'a self) -> Captured {
+        self.clone()
+    }
+}
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+/// Test 7: the store is restored from a backup older than what the host holds. Boot notices,
+/// audits each differing flag as `system:restore`, logs an error, marks the layer diverged and
+/// pushes nothing; ordinary writes wait. The operator keeps the host's settings, which is an
+/// ordinary write at a new generation; a project admin keeps the store's for a project layer.
+#[tokio::test]
+async fn a_restored_store_diverges_and_nothing_is_pushed_until_someone_chooses() {
+    let w = world().await;
+    let op = Some(w.operator.as_str());
+    let (status, _) = call(
+        &w.app,
+        "PUT",
+        "/v1/admin/flags/trial",
+        op,
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    settle(&w.host).await;
+    w.host
+        .seed("host", 9, json!({"trial": false, "dark": true}));
+    w.host.take();
+
+    let errors = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(errors.clone())
+        .with_max_level(tracing::Level::ERROR)
+        .with_ansi(false)
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    let (_, fresh) = replica(
+        &w.url,
+        &w.host_url,
+        Some(&w.operator_id),
+        Duration::from_secs(1),
+    )
+    .await;
+    wheel_api::flags::sync_all(&fresh).await;
+    wheel_api::flags::sync_all(&fresh).await;
+    drop(guard);
+    let log = errors.text();
+    assert_eq!(log.matches("flag layer diverged").count(), 1, "{log}");
+    assert!(
+        log.contains("target_layer=\"host\"") || log.contains("target_layer=host"),
+        "{log}"
+    );
+
+    assert!(
+        w.host.take().iter().all(|(m, _, _)| m != "PUT"),
+        "a diverged layer was pushed"
+    );
+    assert_eq!(
+        w.host.holds("host"),
+        Some((9, json!({"trial": false, "dark": true})))
+    );
+
+    let (_, list) = call(&w.app, "GET", "/v1/admin/flags", op, None).await;
+    assert_eq!(
+        list["diverged"],
+        json!({"host_generation": 9, "host_settings": {"dark": true, "trial": false}})
+    );
+    assert_eq!(list["pending_push"], false);
+    let trial = &find(&list, "trial")["history"];
+    assert_eq!(trial.as_array().unwrap().len(), 2, "audited once: {trial}");
+    assert_eq!(
+        (
+            trial[0]["actor"].clone(),
+            trial[0]["from"].clone(),
+            trial[0]["to"].clone()
+        ),
+        (json!("system:restore"), json!(false), json!(true))
+    );
+    let dark = &find(&list, "dark")["history"][0];
+    assert_eq!(
+        (
+            dark["actor"].clone(),
+            dark["from"].clone(),
+            dark["to"].clone()
+        ),
+        (json!("system:restore"), json!(true), Value::Null)
+    );
+
+    let (status, got) = call(
+        &w.app,
+        "PUT",
+        "/v1/admin/flags/kill_switch",
+        op,
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(
+        (status, got["error"]["code"].clone()),
+        (StatusCode::CONFLICT, json!("diverged"))
+    );
+
+    let (status, got) = call(
+        &w.app,
+        "POST",
+        "/v1/admin/flags/resolve",
+        op,
+        Some(json!({"keep": "host"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["pushed"], true);
+    assert_eq!(got["differing"], json!(["dark", "trial"]));
+    assert_eq!(
+        w.host.holds("host"),
+        Some((10, json!({"dark": true, "trial": false})))
+    );
+    let (_, list) = call(&w.app, "GET", "/v1/admin/flags", op, None).await;
+    assert_eq!(list["diverged"], Value::Null);
+    assert_eq!(find(&list, "trial")["saved"], false);
+    assert_eq!(find(&list, "dark")["saved"], true);
+    assert_eq!(find(&list, "trial")["history"][0]["actor"], w.operator_id);
+    let (status, got) = call(
+        &w.app,
+        "POST",
+        "/v1/admin/flags/resolve",
+        op,
+        Some(json!({"keep": "host"})),
+    )
+    .await;
+    assert_eq!(
+        (status, got["error"]["code"].clone()),
+        (StatusCode::CONFLICT, json!("not_diverged"))
+    );
+
+    // A project layer: the admin keeps the store's settings, sent at a generation past the host's.
+    // (Keeping the host's turned trial off host-wide, which would cap a project opt-in; clear it.)
+    let (status, _) = call(
+        &w.app,
+        "PUT",
+        "/v1/admin/flags/trial",
+        op,
+        Some(json!({"enabled": null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let p = w.project.clone();
+    let (status, _) = call(
+        &w.app,
+        "PUT",
+        &format!("/v1/projects/{p}/flags/trial"),
+        Some(&w.owner),
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    settle(&w.host).await;
+    w.host.seed(&p, 30, json!({}));
+    wheel_api::flags::sync_all(&fresh).await;
+    let (_, panel) = call(
+        &w.app,
+        "GET",
+        &format!("/v1/projects/{p}/flags"),
+        Some(&w.owner),
+        None,
+    )
+    .await;
+    assert_eq!(
+        panel["diverged"],
+        json!({"host_generation": 30, "host_settings": {}})
+    );
+    let (status, got) = call(
+        &w.app,
+        "POST",
+        &format!("/v1/projects/{p}/flags/resolve"),
+        Some(&w.owner),
+        Some(json!({"keep": "stored"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["pushed"], true);
+    assert_eq!(w.host.holds(&p), Some((31, json!({"trial": true}))));
+    let (_, panel) = call(
+        &w.app,
+        "GET",
+        &format!("/v1/projects/{p}/flags"),
+        Some(&w.owner),
+        None,
+    )
+    .await;
+    assert_eq!(panel["diverged"], Value::Null);
+    let history = &find(&panel, "trial")["history"];
+    assert_ne!(history[0]["actor"], "system:restore", "{history}");
+    assert_eq!(
+        (history[0]["from"].clone(), history[0]["to"].clone()),
+        (Value::Null, json!(true))
+    );
+
+    // Keeping the host's adopts only what an ordinary write could set today: not an unknown
+    // name, not an env-locked flag, not a project opt-in to an `on` flag. Those keep the store's.
+    w.host.seed(
+        &p,
+        40,
+        json!({"nope": true, "pinned": false, "shipped": true}),
+    );
+    wheel_api::flags::sync_all(&fresh).await;
+    let (status, got) = call(
+        &w.app,
+        "POST",
+        &format!("/v1/projects/{p}/flags/resolve"),
+        Some(&w.owner),
+        Some(json!({"keep": "host"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    let dropped: Vec<&str> = got["dropped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["flag"].as_str().unwrap())
+        .collect();
+    assert_eq!(dropped, ["nope", "pinned", "shipped"], "{got}");
+    assert_eq!(
+        got["differing"],
+        json!(["nope", "pinned", "shipped", "trial"])
+    );
+    assert_eq!(
+        w.host.holds(&p),
+        Some((41, json!({}))),
+        "trial's clear was adopted; nothing dropped reached the store"
+    );
+    assert!(
+        wheel_api::flags::load_project(&w.state.db, &uuid::Uuid::parse_str(&p).unwrap())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// PM's case: set, clear, set again. A clear is just another generation, so the host ends on the
+/// final setting, and the host's `409 stale_generation` for a replay is read as overtaken.
+#[tokio::test]
+async fn set_clear_set_ends_on_the_last_and_a_stale_answer_is_not_a_failure() {
+    let w = world().await;
+    let op = Some(w.operator.as_str());
+    for on in [Some(true), None, Some(true)] {
+        let (status, got) = call(
+            &w.app,
+            "PUT",
+            "/v1/admin/flags/trial",
+            op,
+            Some(json!({"enabled": on})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{got}");
+        assert_eq!(got["pushed"], true, "{on:?}: {got}");
+    }
+    settle(&w.host).await;
+    assert_eq!(w.host.holds("host"), Some((3, json!({"trial": true}))));
+
+    let http = reqwest::Client::new();
+    let client = HostClient::new(http, w.host_url.clone(), Secret::new("host-secret"));
+    let outcome = client
+        .put_host_flags(&std::collections::BTreeMap::new(), 2)
+        .await
+        .expect("a stale push is not an error");
+    assert_eq!(
+        outcome,
+        wheel_api::orchestrator::Pushed::Stale { current: 3 }
+    );
+    assert_eq!(
+        w.host.holds("host"),
+        Some((3, json!({"trial": true}))),
+        "unchanged"
+    );
+    let conflict = client
+        .put_host_flags(&std::collections::BTreeMap::new(), 3)
+        .await;
+    assert!(
+        conflict.is_err(),
+        "the same generation with other contents is an error"
+    );
+    let gone = client
+        .put_project_flags(&uuid::Uuid::new_v4(), &std::collections::BTreeMap::new(), 4)
+        .await
+        .unwrap();
+    assert_eq!(gone, wheel_api::orchestrator::Pushed::Gone);
+}
+
+/// A push answered `409 stale_generation` is overtaken, not delivered: the API looks again. Here
+/// the host jumped ahead of this store while the push was in flight (a restore elsewhere), so the
+/// write is reported as not pushed and the layer diverges, rather than being taken as acknowledged.
+#[tokio::test]
+async fn a_stale_answer_from_a_host_ahead_of_the_store_is_not_a_delivery() {
+    let w = world().await;
+    w.host.0.delay_next_ms.store(600, Ordering::SeqCst);
+    let (app, op) = (w.app.clone(), w.operator.clone());
+    let write = tokio::spawn(async move {
+        call(
+            &app,
+            "PUT",
+            "/v1/admin/flags/trial",
+            Some(&op),
+            Some(json!({"enabled": true})),
+        )
+        .await
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while w.host.count("PUT", "/host/v1/flags") == 0 {
+        assert!(Instant::now() < deadline, "the push never reached the host");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    w.host.seed("host", 100, json!({"trial": false}));
+    let (status, got) = write.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["pushed"], false, "{got}");
+    assert_eq!(w.host.decided("host"), [(1, 409)]);
+    assert_eq!(
+        wheel_api::flags::divergence(&w.state.db, wheel_api::flags::HOST_TARGET)
+            .await
+            .unwrap(),
+        Some(100)
     );
 }

@@ -177,8 +177,7 @@ pub async fn create_account(
     Json(body): Json<Credentials>,
 ) -> ApiResult<(axum::http::StatusCode, Json<local::User>)> {
     require_local(&state)?;
-    let caller = Uuid::parse_str(user.id()).map_err(|_| ApiError::Forbidden("not the owner"))?;
-    if !local::is_token_only(&state.db, &caller).await? {
+    if !local::is_token_only_principal(&state.db, &user).await? {
         return Err(ApiError::Forbidden("only the owner creates accounts"));
     }
     let created = local::create_user(&state.db, &body.email, &body.password).await?;
