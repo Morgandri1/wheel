@@ -1,6 +1,6 @@
 [package]
 name = "wheel-core"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "Wheel's primitives: Agents, Sockets, Packets and Programs, plus the derived elements behind the `full` feature. The lowest crate in the workspace — it depends on no other Wheel crate."
