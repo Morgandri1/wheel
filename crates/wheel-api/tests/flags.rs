@@ -168,6 +168,9 @@ struct HostInner {
     lose_next_response: AtomicBool,
     /// Every flag push the host ruled on: (target, generation, status), in the order decided.
     decided: Mutex<Vec<(String, i64, u16)>>,
+    /// While set, apply each flag push but answer 200 with this body instead of the honest echo:
+    /// a host that misreports what it applied.
+    misecho: Mutex<Option<Value>>,
 }
 
 #[derive(Clone, Default)]
@@ -297,7 +300,7 @@ async fn recording_host() -> (String, Host) {
                         decide(StatusCode::CONFLICT);
                         return reply(
                             StatusCode::CONFLICT,
-                            json!({"error": {"code": "stale_generation"}, "current": g}),
+                            json!({"error": {"code": "stale_generation", "message": "older than held", "current": g}}),
                         );
                     }
                     if n == g && held.get(&target).map(|(_, s)| s) != Some(&settings) {
@@ -312,6 +315,9 @@ async fn recording_host() -> (String, Host) {
                     drop(held);
                     if host.0.lose_next_response.swap(false, Ordering::SeqCst) {
                         return reply(StatusCode::SERVICE_UNAVAILABLE, json!({}));
+                    }
+                    if let Some(body) = host.0.misecho.lock().unwrap().clone() {
+                        return reply(StatusCode::OK, body);
                     }
                     reply(StatusCode::OK, json!({"generation": n}))
                 }
@@ -2196,7 +2202,8 @@ async fn a_restored_store_diverges_and_nothing_is_pushed_until_someone_chooses()
     let (_, list) = call(&w.app, "GET", "/v1/admin/flags", op, None).await;
     assert_eq!(
         list["diverged"],
-        json!({"host_generation": 9, "host_settings": {"dark": true, "trial": false}})
+        json!({"host_generation": 9, "host_settings": {"dark": true, "trial": false},
+               "host_copy_changed": false})
     );
     assert_eq!(list["pending_push"], false);
     let trial = &find(&list, "trial")["history"];
@@ -2299,7 +2306,7 @@ async fn a_restored_store_diverges_and_nothing_is_pushed_until_someone_chooses()
     .await;
     assert_eq!(
         panel["diverged"],
-        json!({"host_generation": 30, "host_settings": {}})
+        json!({"host_generation": 30, "host_settings": {}, "host_copy_changed": false})
     );
     let (status, got) = call(
         &w.app,
@@ -2453,4 +2460,214 @@ async fn a_stale_answer_from_a_host_ahead_of_the_store_is_not_a_delivery() {
             .unwrap(),
         Some(100)
     );
+}
+
+/// The generation the store records as acknowledged for a layer.
+async fn pushed_generation(state: &AppState, target: &str) -> i64 {
+    let (g,): (i64,) = wheel_api::db_fetch_one!(
+        &state.db,
+        "SELECT pushed_generation FROM flag_layers WHERE target = $1",
+        target
+    )
+    .unwrap();
+    g
+}
+
+/// Test 1, one process: a write's own push and a background retry of the same layer race. The
+/// retry carries the older generation and is held at the host until the write's newer push has
+/// landed. The host ends on the newer layer, and the store never marks the older as delivered.
+#[tokio::test]
+async fn a_writes_push_and_a_background_retry_of_one_layer_race_in_one_process() {
+    let w = world().await;
+    let op = Some(w.operator.as_str());
+    w.host.0.fail_flags.store(true, Ordering::SeqCst);
+    let (status, got) = call(
+        &w.app,
+        "PUT",
+        "/v1/admin/flags/trial",
+        op,
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(
+        (status, got["pushed"].clone()),
+        (StatusCode::OK, json!(false))
+    );
+    settle(&w.host).await;
+    w.host.0.fail_flags.store(false, Ordering::SeqCst);
+    w.host.take();
+
+    w.host.0.delay_next_ms.store(800, Ordering::SeqCst);
+    let state = w.state.clone();
+    let retry = tokio::spawn(async move { wheel_api::flags::sync_all(&state).await });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while w.host.count("PUT", "/host/v1/flags") == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the retry never reached the host"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(pushed_generation(&w.state, "host").await, 0);
+
+    let (status, got) = call(
+        &w.app,
+        "PUT",
+        "/v1/admin/flags/kill_switch",
+        op,
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(
+        (status, got["pushed"].clone()),
+        (StatusCode::OK, json!(true)),
+        "{got}"
+    );
+    assert_eq!(
+        pushed_generation(&w.state, "host").await,
+        2,
+        "the write's own echo"
+    );
+    retry.await.unwrap();
+    settle(&w.host).await;
+
+    assert_eq!(w.host.decided("host"), [(2, 200), (1, 409)]);
+    assert_eq!(
+        w.host.holds("host"),
+        Some((2, json!({"kill_switch": false, "trial": true})))
+    );
+    assert_eq!(
+        pushed_generation(&w.state, "host").await,
+        2,
+        "never back to the older one"
+    );
+    assert!(!wheel_api::flags::is_pending(&w.state.db, "host")
+        .await
+        .unwrap());
+}
+
+/// A write is reported `pushed: true` only when the host's 200 echoes its generation or a newer
+/// one. A 200 that echoes an older generation, none, or a non-number is not a delivery, and the
+/// response says `pushed: false`. (A later honest read of the host may still find the layer there
+/// and record it; that is the host's state, not this answer.)
+#[tokio::test]
+async fn pushed_is_true_only_on_an_echo_of_the_generation_sent_or_newer() {
+    let w = world().await;
+    let op = Some(w.operator.as_str());
+    for (round, misecho) in [
+        json!({"generation": 0}),
+        json!({}),
+        json!({"generation": "1"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        *w.host.0.misecho.lock().unwrap() = Some(misecho);
+        let (status, got) = call(
+            &w.app,
+            "PUT",
+            "/v1/admin/flags/trial",
+            op,
+            Some(json!({"enabled": round % 2 == 0})),
+        )
+        .await;
+        settle(&w.host).await;
+        *w.host.0.misecho.lock().unwrap() = None;
+        assert_eq!(status, StatusCode::OK, "{got}");
+        assert_eq!(got["pushed"], false, "round {round}: {got}");
+    }
+    // An honest echo: the same layer is now delivered, at its latest generation.
+    let (status, got) = call(
+        &w.app,
+        "PUT",
+        "/v1/admin/flags/kill_switch",
+        op,
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(
+        (status, got["pushed"].clone()),
+        (StatusCode::OK, json!(true)),
+        "{got}"
+    );
+    assert_eq!(pushed_generation(&w.state, "host").await, 4);
+}
+
+/// Adversary A1: a store restored with its counter behind the host takes a write before any sync,
+/// so the write reissues a generation the host already holds, for other contents. Same number,
+/// different layer: that is a restore, surfaced as diverged, never recorded as delivered. Also N2:
+/// keeping the host's copy is refused once the host no longer holds the copy that was shown.
+#[tokio::test]
+async fn a_reissued_generation_with_other_contents_is_a_restore_not_a_delivery() {
+    let w = world().await;
+    let op = Some(w.operator.as_str());
+    // The host holds generation 1 from a write this (restored) store no longer has.
+    w.host.seed("host", 1, json!({"trial": false}));
+
+    let (status, got) = call(
+        &w.app,
+        "PUT",
+        "/v1/admin/flags/trial",
+        op,
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["pushed"], false, "{got}");
+    settle(&w.host).await;
+    assert_eq!(
+        w.host.holds("host"),
+        Some((1, json!({"trial": false}))),
+        "nothing pushed over it"
+    );
+    assert_eq!(
+        wheel_api::flags::divergence(&w.state.db, wheel_api::flags::HOST_TARGET)
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    let (_, list) = call(&w.app, "GET", "/v1/admin/flags", op, None).await;
+    assert_eq!(list["pending_push"], false);
+    let restore = &find(&list, "trial")["history"][0];
+    assert_eq!(
+        (
+            restore["actor"].clone(),
+            restore["from"].clone(),
+            restore["to"].clone()
+        ),
+        (json!("system:restore"), json!(false), json!(true))
+    );
+
+    // The host loses the layer before anyone decides: what was shown is gone.
+    w.host.0.held.lock().unwrap().remove("host");
+    let (_, list) = call(&w.app, "GET", "/v1/admin/flags", op, None).await;
+    assert_eq!(
+        list["diverged"],
+        json!({"host_generation": 1, "host_settings": null, "host_copy_changed": true})
+    );
+    let (status, got) = call(
+        &w.app,
+        "POST",
+        "/v1/admin/flags/resolve",
+        op,
+        Some(json!({"keep": "host"})),
+    )
+    .await;
+    assert_eq!(
+        (status, got["error"]["code"].clone()),
+        (StatusCode::CONFLICT, json!("host_copy_changed"))
+    );
+    let (status, got) = call(
+        &w.app,
+        "POST",
+        "/v1/admin/flags/resolve",
+        op,
+        Some(json!({"keep": "stored"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["pushed"], true, "{got}");
+    let (generation, layer) = w.host.holds("host").unwrap();
+    assert!(generation > 1, "{generation}");
+    assert_eq!(layer, json!({"trial": true}));
 }

@@ -729,7 +729,11 @@ async fn step(state: &AppState, target: &str, view: Option<&HostFlags>) -> anyho
             _ => Ok(Step::Done),
         };
     };
-    if snap.diverged.is_some() {
+    if let Some(at) = snap.diverged {
+        // Already waiting for a person. If the host has moved further since, show them that.
+        if let Some(h) = held.as_ref().filter(|h| h.generation > at) {
+            diverge(state, target, snap.generation, &snap.settings, h).await?;
+        }
         return Ok(Step::Waiting);
     }
     match &held {
@@ -738,7 +742,14 @@ async fn step(state: &AppState, target: &str, view: Option<&HostFlags>) -> anyho
             diverge(state, target, snap.generation, &snap.settings, h).await?;
             return Ok(Step::Waiting);
         }
+        // The same generation is only the same layer if the contents agree. They differ when a
+        // restored store reissued a generation the host already holds (a write that landed before
+        // the counter caught up with the host), so that is a restore too, never a delivery.
         Some(h) if h.generation == snap.generation => {
+            if !differing(&snap.settings, &h.settings).is_empty() {
+                diverge(state, target, snap.generation, &snap.settings, h).await?;
+                return Ok(Step::Waiting);
+            }
             record_pushed(db, target, h.generation).await?;
             return Ok(Step::Done);
         }
@@ -783,9 +794,9 @@ async fn step(state: &AppState, target: &str, view: Option<&HostFlags>) -> anyho
     }
 }
 
-/// Mark `target` diverged from the host's newer copy `held`, audit each flag that differs as a
+/// Mark `target` diverged from the host's copy `held`, audit each flag that differs as a
 /// `system:restore` change (from the host's value to the store's), and log it as an error. Once
-/// per divergence: a layer already marked is left as it is.
+/// per host generation: a layer already marked at that generation or a newer one is left as it is.
 async fn diverge(
     state: &AppState,
     target: &str,
@@ -814,7 +825,8 @@ async fn diverge(
         let marked = sqlx::query(
             "INSERT INTO flag_layers (target, generation, diverged_generation) VALUES ($1, 0, $2) \
              ON CONFLICT (target) DO UPDATE SET diverged_generation = excluded.diverged_generation \
-             WHERE flag_layers.diverged_generation IS NULL",
+             WHERE flag_layers.diverged_generation IS NULL \
+             OR flag_layers.diverged_generation < excluded.diverged_generation",
         )
         .bind(target)
         .bind(held.generation)
@@ -1036,10 +1048,21 @@ pub async fn resolve(
             .bind(&target)
             .fetch_optional(&mut *tx)
             .await?;
-        if diverged.flatten().is_none() {
+        let Some(at) = diverged.flatten() else {
             return Err(ApiError::ConflictCode(
                 "not_diverged",
                 "this flag layer agrees with the host; there is nothing to resolve".to_string(),
+            ));
+        };
+        // Keeping the host's adopts the copy the divergence showed, or nothing: if the host now
+        // holds another (it lost the layer, or moved on), the person has not seen what they would
+        // adopt.
+        if keep == Keep::Host && held.generation != at {
+            return Err(ApiError::ConflictCode(
+                "host_copy_changed",
+                "the host no longer holds the copy this layer diverged from; look again before \
+                 keeping it"
+                    .to_string(),
             ));
         }
         let rows: Vec<(String, bool)> = match project_id {
