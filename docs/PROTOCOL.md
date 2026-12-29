@@ -29,9 +29,19 @@ too — this is the index, not the only warning.
 | Size ceilings for the two above | `MAX_BLOB_BYTES` and `MAX_SCRIPT_OUTPUT_BYTES` are constants with no call sites. | with the above |
 
 **Isolation gap, stated because it is load-bearing for everything above.** One uid per project, not per node
-(§2's `base+1+n` is not built). Each node's token is distinct and its file is 0600, but a shared uid makes every
-sibling's token file readable, so any node can present as any other. Measured in production 2026-09-07. This
-gates script execution — see `docs/proposals/script-execution-scope.md`.
+(F007, §2's `base+1+n`, is **not built**: nothing in the engine calls setuid/setgid or `pre_exec` for a child). Every
+agent, script and MCP child runs as **its engine's own uid**. That means any child can:
+- read every sibling's 0600 token file, and so present as any other node;
+- read `wheel.db`, and with it every node's messages, tables and wires;
+- read `/proc/<engine pid>/environ`, which holds `WHEEL_ENGINE_SECRET` and `WHEEL_VAULT_KEY` (the key that decrypts
+  every vault in the project).
+
+The tenant boundary is the project (per-project uid, process backend), **not** the node. Inside a project, wires
+are enforced against honest callers only: a hostile child can step around them. Measured in production 2026-09-07,
+reconfirmed in source 2026-12-29. This gates script execution — see `docs/proposals/script-execution-scope.md`.
+
+Mitigation in flight: a per-child nested Landlock domain, which denies a child ptrace-mode access to its engine and any open of
+`wheel.db` or other nodes' files. Then F007 itself. See `docs/plans/sandbox-drivers.md` §3 and §7.
 
 ---
 
@@ -1056,10 +1066,10 @@ other child's authority. Paired with a **per-node uid** (each child gets its own
 the engine holds ambient `CAP_SETUID`/`CAP_SETGID` only; credential dirs are `0700`; shared workspaces are
 setgid), a file only the token's own uid can read is the real boundary.
 
-**Gap, stated deliberately:** per-node uid separation lands in **M2** for the docker backend and **M3** for the
-process backend. Until then all of a project's children share one uid, so the token file is a defence in depth
-rather than a boundary, and a compromised child can reach its siblings' tokens. This is a known, accepted,
-time-boxed gap — not an oversight.
+**Gap, stated deliberately:** per-node uid separation is **not built on any backend** (the M2/M3 dates this page used
+to give have passed without it). All of a project's children share the engine's uid, so the token file is not a
+boundary. A compromised child can reach its siblings' tokens, `wheel.db`, and the engine's environment (engine
+secret and vault key). See the isolation gap at the top of this page for the mitigation order.
 
 ### Forged harness events (ADVERSARY finding 008)
 

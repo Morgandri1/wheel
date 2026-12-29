@@ -132,14 +132,9 @@ Layer and ABI detail sit behind the host bearer, because the host becomes public
   - **Never chown** the cgroup dir or its `cgroup.procs` to the project uid. Test: a child writing to `../cgroup.procs` gets `EACCES`.
   - If the cgroupfs isn't writable, `isolation()` says `cgroup: unavailable` and 060 stays open with that reason.
 
-**Order (adversary's, adopted):**
-1. Correct the F007 row (done at b8cea3b).
-2. Seam Changes 1–4.
-3. **The R6 gate job (§5) before any H-layer merges.**
-4. H1, with R1, R2 and R3 built in.
-5. H2, with the R4 decisions.
-6. H3.
-7. H4.
+**Order:** see §7. PM ruled (2026-12-29) that H1's per-child layer goes **first**, ahead of the seam changes and the VM
+driver, because it is the closest thing to an S1 fix on prod. Its only predecessor is the R6 gate job. H1 needs just the
+`isolation()` report (Change 2), and lands that part with it.
 
 ## 4. Disposition of #141, #163, #165
 
@@ -277,10 +272,20 @@ Morgan's local test is the acceptance gate for V4.
 
 ## 7. Order and ownership
 
-1. **Adversary reviews this plan.** Nothing below starts before that.
-2. Changes 1–4 (trait: `EngineEndpoint` + one `connect`, `isolation()`, `shutdown_all`, `list`) and the generic conformance suite. sdk-runtime implements; sdk-core reviews types; api told (host owner for the proxy edit).
-3. H4 probe: one root-only read on prod (`cgroup.controllers`, `cgroup.subtree_control`, mount rw/ro), run by Morgan or logged by the host at boot. No writes.
-4. The R6 ABI gate job, then H1 → H2 → H3 → H4 (H4 only if the probe allows): sdk-runtime, one layer per PR, each mutation-checked, each adversary-reviewed (§3 order).
-5. #141/#163/#165: on hold for Morgan; once he decides, port #163/#165 by hand (§4).
-6. **F007 per-node uid drops in the engine**: a separate, prerequisite-grade item (sdk-runtime), with its own plan and adversary review. It also lifts the script gate. H1's child layer is the interim separation until then and stays afterwards as permanent defence in depth.
-7. Firecracker driver V0–V4 (§6.5): sdk-runtime owns the driver and host side, sdk-core owns the guest-side forwarder and receiver crates if split out, api owns the nftables/tap pieces with sdk-runtime. Starts after adversary clears this plan; V0 is shared with item 2.
+PM ruling 2026-12-29: the per-child Landlock layer comes first. Everything else follows it.
+
+1. **Adversary clears this plan (H1–H3 especially).** No code before that.
+2. **R6 ABI gate job** (§5): a pinned kernel at Landlock ABI ≥ 7 under KVM, zero skips. It must be green before H1 merges.
+   sdk-runtime builds it, QA reviews it (it lives in CI config).
+3. **H1: Landlock filesystem with the per-child nested domain** (R1, R2, R3), plus Change 2 (`isolation()`, truthful, R7).
+   It covers the engine-environ, `wheel.db` and sibling-token exposure on prod. sdk-runtime implements; adversary reviews. **Highest priority.**
+4. **F007 per-node uid drops in the engine.** Its plan is written in parallel with item 3 (sdk-runtime drafts, adversary reviews);
+   implementation follows H1. It also lifts the script gate. H1's child layer stays afterwards as permanent defence in depth.
+5. H2 (R2/R4 decisions), then H3 (R5). One PR each, each mutation-checked, each adversary-reviewed.
+6. H4 probe: one root-only read on prod (`cgroup.controllers`, `cgroup.subtree_control`, mount rw/ro), run by Morgan or logged by the
+   host at boot, no writes. Then H4 (R8) if the probe allows it.
+7. Seam Changes 1, 3 and 4 (`EngineEndpoint` + one `connect`, `shutdown_all`, `list`) and the generic conformance suite. sdk-runtime
+   implements; sdk-core reviews the types; api is told about the proxy edit.
+8. Firecracker driver V0–V4 (§6.5; V0 = item 7). sdk-runtime owns the driver and host side; sdk-core owns the guest-side forwarder and
+   receiver if split into a crate; api owns tap/nftables with sdk-runtime. Morgan's local run is V4's gate.
+9. #141/#163/#165: on hold for Morgan; once he decides, port #163/#165 by hand (§4).
