@@ -521,7 +521,7 @@ Per-type `config`:
 | agent → ctx          | `wheel read <ctx>` returns the markdown     | `wheel write <ctx> "…"\|--file f.md`  | —                                                          |
 | ctx → agent          | —                                           | —                                      | **INJECTION**: ctx markdown is prepended to the agent's prompt on start and after every context clear |
 | agent → table        | `wheel read <t>/<row>`, `wheel ls <t>`, `wheel query <t> "<SELECT…>"` (read-only SQL) | + `wheel write <t>/<row> '<json>'` upsert, `wheel rm <t>/<row>` (`write` implies `read`) | — |
-| agent → vault        | brokered use: the engine uses the keys for the node (provider auth, git, tool fills); env export + `wheel secret get <vault>/<key>` only when the wire has `expose: true` ("readable by the AI provider"; default false; harness credential keys never exported behind the provider proxy) | —              | —                                                          |
+| agent → vault        | keys exported as env vars at spawn + `wheel secret get <vault>/<key>` | —              | —                                                          |
 | agent → chest        | `wheel read <chest>/<path>` (`--out f`), `wheel ls <chest> [prefix]` | + `wheel write <chest>/<path> --file f`, `wheel rm <chest>/<path>` (`write` implies `read`) | — |
 | agent → script       | `wheel run <script> [args…]` (stdout/stderr/exit code returned) | —                   | —                                                          |
 | agent → mcp          | MCP server is attached to the agent's harness config at next start | —           | —                                                          |
