@@ -38,6 +38,8 @@ pub struct Config {
     pub uid_range_start: u32,
     /// How many consecutive uids each project owns: the engine at `base`, its nodes above it.
     pub uid_stride: u32,
+    /// Project uids are below this. Files owned at or above it are not a tenant's.
+    pub uid_range_end: u32,
     /// Where per-project engine sockets live. One 0700 directory per project underneath.
     pub run_dir: String,
     // Per-child rlimits. Defaults are sized so a cargo/pnpm build inside a sandbox completes;
@@ -184,6 +186,20 @@ impl Config {
             );
         }
 
+        let uid_range_start = parse_or("UID_RANGE_START", 20_000u32)?;
+        let uid_stride = parse_or("UID_STRIDE", 64u32)?;
+        let uid_range_end = parse_or("UID_RANGE_END", 60_000u32)?;
+        if backend == Backend::Process
+            && uid_range_start
+                .checked_add(uid_stride)
+                .is_none_or(|first_block_end| uid_range_end <= first_block_end)
+        {
+            bail!(
+                "UID_RANGE_END ({uid_range_end}) must be greater than UID_RANGE_START + \
+                 UID_STRIDE ({uid_range_start} + {uid_stride})"
+            );
+        }
+
         Ok(Config {
             // BIND_ADDR wins if set; otherwise $PORT, which is what the platform's health
             // checker probes. Binding 7100 while the platform checks $PORT means every probe
@@ -204,8 +220,9 @@ impl Config {
             nano_cpus: (parse_or("CONTAINER_CPUS", 1.0f64)? * 1e9) as i64,
             pids_limit: parse_or("CONTAINER_PIDS_LIMIT", 512i64)?,
             start_timeout_secs: parse_or("START_TIMEOUT_SECS", 30u64)?,
-            uid_range_start: parse_or("UID_RANGE_START", 20_000u32)?,
-            uid_stride: parse_or("UID_STRIDE", 64u32)?,
+            uid_range_start,
+            uid_stride,
+            uid_range_end,
             run_dir: var_or("WHEEL_RUN_DIR", DEFAULT_RUN_DIR),
             rlimit_nproc: parse_or("RLIMIT_NPROC", 4096u64)?,
             // 0 means unlimited, which is the default: a virtual-address-space cap is what kills
@@ -247,6 +264,7 @@ impl Config {
             start_timeout_secs: 30,
             uid_range_start: 20_000,
             uid_stride: 64,
+            uid_range_end: 60_000,
             run_dir: format!("{data_dir}/run"),
             rlimit_nproc: 4096,
             rlimit_address_space_bytes: None,
