@@ -295,6 +295,15 @@ mod shared_dir_tests {
     }
 
     #[test]
+    fn the_uid_floor_looks_wherever_a_tenant_can_leave_a_file() {
+        let cfg = config::Config::for_tests("/srv/wheel");
+        let dirs = project_owned_dirs(&cfg);
+        for dir in ["/tmp", "/var/tmp", "/dev/shm", "/srv/wheel/projects"] {
+            assert!(dirs.contains(&dir.into()), "{dir} is not floored from");
+        }
+    }
+
+    #[test]
     fn a_listable_shared_directory_is_refused_and_named() {
         let dir = std::env::temp_dir().join(format!("wheel-host-dirs-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -409,13 +418,18 @@ pub fn build_state(cfg: config::Config) -> anyhow::Result<HostState> {
     })
 }
 
+/// World-writable directories: a tenant can leave files here that outlive `host.db`.
+const SHARED_TEMP_DIRS: [&str; 3] = ["/tmp", "/var/tmp", "/dev/shm"];
+
 /// Where the process backend leaves things owned by a project's uid.
 fn project_owned_dirs(cfg: &config::Config) -> Vec<std::path::PathBuf> {
-    vec![
+    let mut dirs: Vec<std::path::PathBuf> = vec![
         cfg.scratch_dir.clone().into(),
         std::path::Path::new(&cfg.data_dir).join("projects"),
         cfg.run_dir.clone().into(),
-    ]
+    ];
+    dirs.extend(SHARED_TEMP_DIRS.map(std::path::PathBuf::from));
+    dirs
 }
 
 /// Before any engine starts: end the processes no project accounts for, then remove their
