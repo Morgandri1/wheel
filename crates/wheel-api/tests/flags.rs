@@ -2671,3 +2671,28 @@ async fn a_reissued_generation_with_other_contents_is_a_restore_not_a_delivery()
     assert!(generation > 1, "{generation}");
     assert_eq!(layer, json!({"trial": true}));
 }
+
+/// A host that lost a layer it had acknowledged (a rebuilt volume) gets it again from the next
+/// reconcile, though the store already counts it delivered.
+#[tokio::test]
+async fn a_host_that_lost_an_acknowledged_layer_is_sent_it_again() {
+    let w = world().await;
+    let (status, got) = call(
+        &w.app,
+        "PUT",
+        "/v1/admin/flags/trial",
+        Some(&w.operator),
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(
+        (status, got["pushed"].clone()),
+        (StatusCode::OK, json!(true))
+    );
+    settle(&w.host).await;
+    w.host.0.held.lock().unwrap().remove("host");
+
+    wheel_api::flags::sync_all(&w.state).await;
+    assert_eq!(w.host.holds("host"), Some((1, json!({"trial": true}))));
+    assert_eq!(pushed_generation(&w.state, "host").await, 1);
+}

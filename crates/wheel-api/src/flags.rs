@@ -613,19 +613,6 @@ async fn record_pushed(db: &Db, target: &str, generation: i64) -> ApiResult<()> 
     Ok(())
 }
 
-/// The host holds an older generation than it once acknowledged: it lost data (a host volume
-/// rebuilt, a record re-provisioned). The layer is pending again.
-async fn forget_pushed(db: &Db, target: &str, held: i64) -> ApiResult<()> {
-    crate::db_execute!(
-        db,
-        "UPDATE flag_layers SET pushed_generation = $2 \
-         WHERE target = $1 AND pushed_generation > $2",
-        target,
-        held
-    )?;
-    Ok(())
-}
-
 /// Move the counter past `at_least`, so the next change outranks anything the host holds.
 async fn advance_counter(db: &Db, at_least: i64) -> ApiResult<()> {
     if (1..=MAX_GENERATION).contains(&at_least) {
@@ -753,7 +740,11 @@ async fn step(state: &AppState, target: &str, view: Option<&HostFlags>) -> anyho
             record_pushed(db, target, h.generation).await?;
             return Ok(Step::Done);
         }
-        Some(h) => forget_pushed(db, target, h.generation).await?,
+        // The host is behind: it lost data (a rebuilt volume, a re-provisioned record), or this
+        // view is older than a push that has since landed. Either way send the layer; the host
+        // takes it or answers that it holds it. The acknowledged mark is never moved back on a
+        // view that may be stale.
+        Some(_) => {}
         None if view.is_none() && snap.pushed >= snap.generation => return Ok(Step::Done),
         None => {}
     }
