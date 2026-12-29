@@ -2149,4 +2149,119 @@ mod expose_tests {
         set_exposed_credentials(&conn, agent, &[]).unwrap();
         assert!(names().is_empty());
     }
+
+    /// A node carrying exposed wires, as a paste, a builder board or an
+    /// imported board would hand one over.
+    fn claiming(name: &str, vault: Uuid) -> Node {
+        let mut node = Node::new(
+            Uuid::new_v4(),
+            name.parse().unwrap(),
+            Position::default(),
+            NodeConfig::Agent(AgentConfig::default()),
+        );
+        let mut wire = Wire::new(vault, WireType::Read);
+        wire.expose = true;
+        node.wires.push(wire);
+        node
+    }
+
+    /// Every way the kernel writes a node, by name. None writes its wires.
+    #[test]
+    fn create_and_create_with_make_no_wire_from_a_node_that_claims_one() {
+        let conn = crate::db::open_memory().unwrap();
+        let vault = vault_node(&conn, "v");
+
+        let by_create = claiming("one", vault);
+        create(&conn, &by_create).unwrap();
+        let by_create_with = claiming("two", vault);
+        create_with(&conn, &by_create_with, &[]).unwrap();
+
+        for id in [by_create.id, by_create_with.id] {
+            assert!(wires_from(&conn, id).unwrap().is_empty());
+        }
+        assert!(expose_events_since(&conn, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn update_and_update_with_leave_an_existing_wire_unexposed() {
+        let conn = crate::db::open_memory().unwrap();
+        let vault = vault_node(&conn, "v");
+        let node = claiming("a", vault);
+        create(&conn, &node).unwrap();
+        add_wire(&conn, node.id, vault, WireType::Read, None).unwrap();
+
+        update(&conn, &node).unwrap();
+        assert!(!exposes(&conn, node.id), "update");
+        update_with(&conn, &node, &[]).unwrap();
+        assert!(!exposes(&conn, node.id), "update_with");
+        assert!(expose_events_since(&conn, 0).unwrap().is_empty());
+    }
+
+    /// `add_wire` serves the operator's POST, a grant, and every apply of a
+    /// board that came from elsewhere.
+    #[test]
+    fn add_wire_makes_an_unexposed_wire_with_and_without_a_grantor() {
+        let conn = crate::db::open_memory().unwrap();
+        let vault = vault_node(&conn, "v");
+        let operator_made = agent_node(&conn, "a");
+        let granted = agent_node(&conn, "b");
+
+        add_wire(&conn, operator_made, vault, WireType::Read, None).unwrap();
+        add_wire(&conn, granted, vault, WireType::Read, Some(operator_made)).unwrap();
+
+        assert!(!exposes(&conn, operator_made));
+        assert!(!exposes(&conn, granted));
+        assert!(expose_events_since(&conn, 0).unwrap().is_empty());
+    }
+
+    /// A reader's cursor must stay good across a restart: ids carry on, none
+    /// is used twice, and a change that was rolled back leaves no hole.
+    #[test]
+    fn the_expose_event_cursor_survives_reopening_the_database() {
+        let dir = std::env::temp_dir().join(format!("wheel-cursor-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wheel.db");
+        let ids = |events: &[ExposeEvent]| events.iter().map(|e| e.id).collect::<Vec<_>>();
+
+        let (agent, vault, before);
+        {
+            let conn = crate::db::open(&path).unwrap();
+            agent = agent_node(&conn, "a");
+            vault = vault_node(&conn, "v");
+            add_wire(&conn, agent, vault, WireType::Read, None).unwrap();
+            set_wire_expose(&conn, agent, vault, WireType::Read, true).unwrap();
+            set_wire_expose(&conn, agent, vault, WireType::Read, false).unwrap();
+            before = expose_events_since(&conn, 0).unwrap();
+        }
+        let cursor = before.last().unwrap().id;
+
+        {
+            let conn = crate::db::open(&path).unwrap();
+            assert_eq!(expose_events_since(&conn, 0).unwrap(), before);
+            assert!(expose_events_since(&conn, cursor).unwrap().is_empty());
+
+            let tx = conn.unchecked_transaction().unwrap();
+            set_wire_expose(&tx, agent, vault, WireType::Read, true).unwrap();
+            tx.rollback().unwrap();
+            set_wire_expose(&conn, agent, vault, WireType::Read, true).unwrap();
+            assert_eq!(
+                ids(&expose_events_since(&conn, cursor).unwrap()),
+                [cursor + 1]
+            );
+
+            // Even with the newest row gone, its id is not handed out again.
+            conn.execute("DELETE FROM expose_events WHERE id = ?1", [cursor + 1])
+                .unwrap();
+        }
+
+        let conn = crate::db::open(&path).unwrap();
+        set_wire_expose(&conn, agent, vault, WireType::Read, false).unwrap();
+        assert_eq!(
+            ids(&expose_events_since(&conn, cursor).unwrap()),
+            [cursor + 2]
+        );
+
+        drop(conn);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
