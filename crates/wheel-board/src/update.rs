@@ -78,7 +78,8 @@ impl BlockReason {
             BlockReason::CiPending => "waiting for CI on the target",
             BlockReason::CiFailed => "CI failed on the target",
             BlockReason::CiUnverifiable => {
-                "the CI gate cannot be verified (operator: set WHEEL_UPDATE_GITHUB_TOKEN)"
+                "CI status could not be verified (rate-limited or unreachable; operator: \
+                 WHEEL_UPDATE_GITHUB_TOKEN raises the limit)"
             }
             BlockReason::NotFastForward => {
                 "the target is not a fast-forward of the running build (operator must reconcile)"

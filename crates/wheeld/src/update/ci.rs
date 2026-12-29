@@ -8,12 +8,20 @@
 //! ignored entirely — any token with `repo:status` can post one — and so is a
 //! check-run from any other app, since an app with `checks:write` could post a
 //! green one for any commit (proposal T1c). Unverifiable is never green.
+//!
+//! The token is optional: a public repository's check-runs can be read without
+//! one, within GitHub's anonymous limit of 60 requests an hour per address.
 
 use async_trait::async_trait;
+use reqwest::{header::HeaderMap, StatusCode};
 use serde::Deserialize;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const ACTIONS_APP: &str = "github-actions";
 const PAGE: usize = 100;
+/// The longest one rate-limit answer can keep the gate from asking again.
+const MAX_BACKOFF: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
@@ -95,6 +103,8 @@ pub struct GithubChecks {
     repo: Option<String>,
     token: Option<String>,
     required: Vec<String>,
+    /// Set by a rate-limit answer: nothing is asked again before this.
+    limited_until: Mutex<Option<Instant>>,
 }
 
 impl GithubChecks {
@@ -105,6 +115,7 @@ impl GithubChecks {
             repo,
             token,
             required,
+            limited_until: Mutex::new(None),
         }
     }
 
@@ -112,14 +123,43 @@ impl GithubChecks {
         self.api = api.into();
         self
     }
+
+    fn rate_limited(&self, wait: Duration) -> Verdict {
+        let hint = match self.token {
+            Some(_) => String::new(),
+            None => format!("; set {} to raise the limit", super::policy::ENV_TOKEN),
+        };
+        Verdict::Unverifiable(format!(
+            "GitHub's rate limit is spent, asking again in {}s{hint}",
+            wait.as_secs()
+        ))
+    }
+}
+
+/// How long GitHub asks us to stay away, when `status` and `headers` are a rate limit. A `403` is
+/// also how GitHub refuses access, and every answer carries `x-ratelimit-reset`, so the reset
+/// counts only once nothing remains.
+fn backoff(status: StatusCode, headers: &HeaderMap) -> Option<Duration> {
+    if status != StatusCode::FORBIDDEN && status != StatusCode::TOO_MANY_REQUESTS {
+        return None;
+    }
+    let number = |name: &str| -> Option<u64> { headers.get(name)?.to_str().ok()?.parse().ok() };
+    let wait = if let Some(secs) = number("retry-after") {
+        secs
+    } else if number("x-ratelimit-remaining") == Some(0) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+        number("x-ratelimit-reset")?.saturating_sub(now)
+    } else if status == StatusCode::TOO_MANY_REQUESTS {
+        60
+    } else {
+        return None;
+    };
+    Some(Duration::from_secs(wait).min(MAX_BACKOFF))
 }
 
 #[async_trait]
 impl CiGate for GithubChecks {
     async fn verdict(&self, sha: &str) -> Verdict {
-        let Some(token) = &self.token else {
-            return Verdict::Unverifiable(format!("{} is not set", super::policy::ENV_TOKEN));
-        };
         let Some(repo) = &self.repo else {
             return Verdict::Unverifiable(format!(
                 "origin is not a github.com repository and {} is unset",
@@ -133,18 +173,29 @@ impl CiGate for GithubChecks {
             "{}/repos/{repo}/commits/{sha}/check-runs?per_page={PAGE}",
             self.api
         );
-        let resp = self
+        let limited = *self.limited_until.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(wait) = limited.and_then(|until| until.checked_duration_since(Instant::now())) {
+            return self.rate_limited(wait);
+        }
+        let mut request = self
             .client
             .get(&url)
-            .bearer_auth(token)
             .header("accept", "application/vnd.github+json")
             .header("user-agent", "wheeld-auto-update")
-            .header("x-github-api-version", "2022-11-28")
-            .send()
-            .await;
-        let resp = match resp {
+            .header("x-github-api-version", "2022-11-28");
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        let resp = match request.send().await {
             Ok(r) if r.status().is_success() => r,
-            Ok(r) => return Verdict::Unverifiable(format!("GitHub answered {}", r.status())),
+            Ok(r) => {
+                if let Some(wait) = backoff(r.status(), r.headers()) {
+                    *self.limited_until.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(Instant::now() + wait);
+                    return self.rate_limited(wait);
+                }
+                return Verdict::Unverifiable(format!("GitHub answered {}", r.status()));
+            }
             Err(e) => return Verdict::Unverifiable(format!("GitHub unreachable: {e}")),
         };
         match resp.json::<Page>().await {
@@ -287,6 +338,14 @@ mod tests {
 
     /// A GitHub API stand-in that records what it was asked.
     async fn github(status: u16, body: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+        github_with(status, &[], body).await
+    }
+
+    async fn github_with(
+        status: u16,
+        headers: &'static [(&'static str, &'static str)],
+        body: &'static str,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
         use axum::{extract::Request, response::IntoResponse, routing::get, Router};
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
@@ -302,12 +361,16 @@ mod tests {
                         .unwrap_or_default()
                         .to_string();
                     log.lock().unwrap().push(format!("{} {auth}", req.uri()));
-                    (
+                    let mut response = (
                         axum::http::StatusCode::from_u16(status).unwrap(),
                         [("content-type", "application/json")],
                         body,
                     )
-                        .into_response()
+                        .into_response();
+                    for (name, value) in headers {
+                        response.headers_mut().insert(*name, value.parse().unwrap());
+                    }
+                    response
                 }
             }),
         );
@@ -338,25 +401,83 @@ mod tests {
         assert!(seen[0].ends_with("Bearer tok"), "{seen:?}");
     }
 
-    /// Never silently skipped: with no token nothing is asked and nothing is green.
     #[tokio::test]
-    async fn no_token_is_unverifiable_and_asks_nothing() {
-        let (api, seen) = github(200, r#"{"total_count":0,"check_runs":[]}"#).await;
-        let v = gate(&api, None).verdict(SHA).await;
-        assert!(
-            matches!(&v, Verdict::Unverifiable(why) if why.contains("WHEEL_UPDATE_GITHUB_TOKEN")),
-            "{v:?}"
-        );
-        assert!(seen.lock().unwrap().is_empty());
+    async fn with_no_token_the_gate_asks_anonymously_and_reaches_a_verdict() {
+        let (api, seen) = github(
+            200,
+            r#"{"total_count":1,"check_runs":[{"name":"make check","status":"completed","conclusion":"success","app":{"slug":"github-actions"}}]}"#,
+        )
+        .await;
+        assert_eq!(gate(&api, None).verdict(SHA).await, Verdict::Green);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].ends_with(' '), "no authorization header: {seen:?}");
+    }
 
-        let no_repo = GithubChecks::new(None, Some("tok".into()), required()).with_api(&api);
+    #[tokio::test]
+    async fn a_missing_repo_or_a_bad_commit_id_asks_nothing() {
+        let (api, seen) = github(200, r#"{"total_count":0,"check_runs":[]}"#).await;
+        let no_repo = GithubChecks::new(None, None, required()).with_api(&api);
         assert!(
             matches!(no_repo.verdict(SHA).await, Verdict::Unverifiable(w) if w.contains("WHEEL_UPDATE_GITHUB_REPO"))
         );
         assert!(matches!(
-            gate(&api, Some("t")).verdict("HEAD~1").await,
+            gate(&api, None).verdict("HEAD~1").await,
             Verdict::Unverifiable(_)
         ));
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_is_unverifiable_and_is_not_asked_into_again() {
+        for (status, headers) in [
+            (403, &[("retry-after", "120")][..]),
+            (
+                403,
+                &[
+                    ("x-ratelimit-remaining", "0"),
+                    ("x-ratelimit-reset", "99999999999"),
+                ][..],
+            ),
+            (429, &[][..]),
+        ] {
+            let (api, seen) = github_with(status, headers, r#"{"message":"rate limit"}"#).await;
+            let gate = gate(&api, None);
+            for _ in 0..2 {
+                let verdict = gate.verdict(SHA).await;
+                assert!(
+                    matches!(&verdict, Verdict::Unverifiable(w) if w.contains("rate limit") && w.contains("WHEEL_UPDATE_GITHUB_TOKEN")),
+                    "{status} {headers:?}: {verdict:?}"
+                );
+            }
+            assert_eq!(seen.lock().unwrap().len(), 1, "{status} {headers:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_is_not_a_rate_limit_is_asked_again() {
+        let headers = &[
+            ("x-ratelimit-remaining", "41"),
+            ("x-ratelimit-reset", "99999999999"),
+        ];
+        let (api, seen) = github_with(403, headers, r#"{"message":"forbidden"}"#).await;
+        let gate = gate(&api, None);
+        for _ in 0..2 {
+            assert!(
+                matches!(gate.verdict(SHA).await, Verdict::Unverifiable(w) if w.contains("403"))
+            );
+        }
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_wait_is_capped() {
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", "999999".parse().unwrap());
+        assert_eq!(
+            backoff(StatusCode::TOO_MANY_REQUESTS, &headers),
+            Some(MAX_BACKOFF)
+        );
     }
 
     #[tokio::test]
