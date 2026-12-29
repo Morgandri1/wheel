@@ -11,7 +11,7 @@
 use std::{
     collections::HashMap,
     ffi::CString,
-    io::Read,
+    io::{Read, Write},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     path::Path,
     sync::{Arc, Mutex},
@@ -177,7 +177,8 @@ fn store(conn: &Connection, vk: &VaultKey, node: Uuid, login: &NativeLogin) -> R
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(node_id) DO UPDATE SET
              kind = excluded.kind, ciphertext = excluded.ciphertext, nonce = excluded.nonce,
-             expires_at = excluded.expires_at, updated_at = excluded.updated_at",
+             expires_at = excluded.expires_at, updated_at = excluded.updated_at,
+             handed_back = 0",
         params![
             node.to_string(),
             login.tag(),
@@ -265,6 +266,7 @@ pub enum Migration {
 
 const STORE_FILE: &str = ".credentials.json";
 const TOKEN_FILE: &str = "wheel-token";
+const CONFIG_FILE: &str = ".claude.json";
 const MAX_BYTES: u64 = 64 * 1024;
 
 /// Move a Claude node's login out of its config dir into engine storage and
@@ -286,6 +288,7 @@ pub fn migrate_native_login(
     import: Import,
 ) -> Result<Migration> {
     let Some(top) = Dir::open(config_dir)? else {
+        keep_engine_copy(conn, node)?;
         return Ok(Migration::NoFiles);
     };
     let nested = top.subdir(".claude")?;
@@ -298,10 +301,14 @@ pub fn migrate_native_login(
         sessions.extend(dir.read(STORE_FILE)?);
     }
     if token.is_none() && sessions.is_empty() {
+        keep_engine_copy(conn, node)?;
         return Ok(Migration::NoFiles);
     }
 
-    let outcome = if import == Import::IfNone && native_login_status(conn, node)?.is_some() {
+    // A login an export already wrote out is the file's from then on: the CLI
+    // may have rotated its refresh token since.
+    let keep = import == Import::IfNone && handed_back(conn, node)? == Some(false);
+    let outcome = if keep {
         Migration::Discarded
     } else {
         let login = match token {
@@ -318,6 +325,92 @@ pub fn migrate_native_login(
         dir.remove(STORE_FILE)?;
     }
     Ok(outcome)
+}
+
+/// `None` when the engine holds no login for the node.
+fn handed_back(conn: &Connection, node: Uuid) -> Result<Option<bool>> {
+    Ok(conn
+        .query_row(
+            "SELECT handed_back FROM native_logins WHERE node_id = ?1",
+            params![node.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+fn set_handed_back(conn: &Connection, node: Uuid, yes: bool) -> Result<()> {
+    conn.execute(
+        "UPDATE native_logins SET handed_back = ?2 WHERE node_id = ?1",
+        params![node.to_string(), yes],
+    )?;
+    Ok(())
+}
+
+/// No files, so an export that began never wrote them.
+fn keep_engine_copy(conn: &Connection, node: Uuid) -> Result<()> {
+    set_handed_back(conn, node, false)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Export {
+    /// Written to the node's config dir and dropped from engine storage.
+    Written,
+    /// The node already has a login file, which was left alone.
+    FilePresent,
+    NothingStored,
+}
+
+/// The way back when the provider proxy is off: put the login the engine holds
+/// where the CLI looks for it, mode 0600. Call before the harness starts.
+///
+/// The engine's copy goes only once the file is durably written. A login file
+/// already there is never overwritten; after an operator signs in with the
+/// proxy off, drop the old copy with [`delete_native_login`].
+pub fn export_native_login(
+    conn: &Connection,
+    vk: &VaultKey,
+    node: Uuid,
+    config_dir: &Path,
+) -> Result<Export> {
+    let Some(login) = load(conn, vk, node)? else {
+        return Ok(Export::NothingStored);
+    };
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(config_dir)?;
+    }
+    let dir = Dir::open(config_dir)?.context("the node's config dir is gone")?;
+    let nested = dir.subdir(".claude")?;
+    let present = dir.has(TOKEN_FILE)?
+        || dir.has(STORE_FILE)?
+        || nested.map_or(Ok(false), |d| d.has(STORE_FILE))?;
+    if present {
+        // An export that stopped between its write and its delete.
+        if handed_back(conn, node)? == Some(true) {
+            delete_native_login(conn, node)?;
+        }
+        return Ok(Export::FilePresent);
+    }
+
+    set_handed_back(conn, node, true)?;
+    match &login {
+        NativeLogin::ApiKey(v) | NativeLogin::OauthToken(v) => dir.write(TOKEN_FILE, v.expose())?,
+        NativeLogin::Session(s) => {
+            let mut doc: serde_json::Value = serde_json::from_str(&s.to_vault_value())?;
+            let account = doc.as_object_mut().and_then(|d| d.remove("oauthAccount"));
+            // First, so that the credential file's presence means all is there.
+            if let Some(account) = account.filter(|_| !dir.has(CONFIG_FILE).unwrap_or(true)) {
+                let config = serde_json::json!({ "oauthAccount": account });
+                dir.write(CONFIG_FILE, &config.to_string())?;
+            }
+            dir.write(STORE_FILE, &doc.to_string())?;
+        }
+    }
+    delete_native_login(conn, node)?;
+    Ok(Export::Written)
 }
 
 fn pasted(token: &str) -> NativeLogin {
@@ -338,7 +431,7 @@ fn newest_session(mut found: Vec<(String, SystemTime)>, top: &Dir) -> Result<Nat
         serde_json::from_str(&raw).context("the node's .credentials.json is not JSON")?;
     // Whose login it is lives beside it, in the CLI's own config file.
     if let Some(account) = top
-        .read_capped(".claude.json", 4 * 1024 * 1024)
+        .read_capped(CONFIG_FILE, 4 * 1024 * 1024)
         .ok()
         .flatten()
         .and_then(|(c, _)| serde_json::from_str::<serde_json::Value>(&c).ok())
@@ -404,6 +497,51 @@ impl Dir {
         let mut out = String::new();
         file.take(cap).read_to_string(&mut out)?;
         Ok(Some((out, meta.modified()?)))
+    }
+
+    /// Whether anything, a symlink included, is at `name`.
+    fn has(&self, name: &str) -> Result<bool> {
+        let c = CString::new(name)?;
+        // SAFETY: an all-zero `stat` is a valid value for the call to fill.
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        let flags = libc::AT_SYMLINK_NOFOLLOW;
+        // SAFETY: `c` is NUL-terminated and `stat` is writable for the call.
+        if unsafe { libc::fstatat(self.0.as_raw_fd(), c.as_ptr(), &mut stat, flags) } == 0 {
+            return Ok(true);
+        }
+        let found = none_if_missing::<()>(std::io::Error::last_os_error())
+            .with_context(|| format!("looking for {name}"))?;
+        Ok(found.is_some())
+    }
+
+    /// Replace `name` with `contents`, mode 0600, durable on return.
+    fn write(&self, name: &str, contents: &str) -> Result<()> {
+        let tmp_name = format!("{name}.wheel-tmp");
+        self.remove(&tmp_name)?;
+        let tmp = CString::new(tmp_name)?;
+        let target = CString::new(name)?;
+        let flags =
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let mode: libc::c_uint = 0o600;
+        // SAFETY: `tmp` is NUL-terminated and outlives the call.
+        let fd = unsafe { libc::openat(self.0.as_raw_fd(), tmp.as_ptr(), flags, mode) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| format!("writing {name}"));
+        }
+        // SAFETY: a descriptor this call just opened and nothing else owns.
+        let mut file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        // The umask may have narrowed the mode.
+        file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        let at = self.0.as_raw_fd();
+        // SAFETY: both names are NUL-terminated and outlive the call.
+        if unsafe { libc::renameat(at, tmp.as_ptr(), at, target.as_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("installing {name}"));
+        }
+        std::fs::File::from(self.0.try_clone()?).sync_all()?;
+        Ok(())
     }
 
     /// Removing a symlink removes the link, never what it points at.

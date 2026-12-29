@@ -408,6 +408,8 @@ pub async fn refresh_via_cli(
     };
     let mut cmd = crate::spawn::child_command(program);
     cmd.args(["auth", "login"])
+        // Not the engine's own, where the CLI would look for project settings.
+        .current_dir(dir)
         .env("CLAUDE_CONFIG_DIR", dir)
         .env("HOME", dir)
         .env("CLAUDE_CODE_OAUTH_REFRESH_TOKEN", refresh_token)

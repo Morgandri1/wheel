@@ -486,3 +486,123 @@ fn a_refresh_token_never_reaches_debug_or_display() {
         assert!(!said.contains("sk-ant-o"), "{said}");
     }
 }
+
+fn mode(path: &Path) -> u32 {
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[test]
+fn a_login_goes_out_and_back_in_with_the_proxy_flag() {
+    let c = crate::db::open_memory().unwrap();
+    let a = agent(&c, "a");
+    let dir = tmp();
+    let file = dir.0.join(".credentials.json");
+    write(&file, &store_json("sk-ant-oat01-mine"));
+    write(
+        &dir.0.join(".claude.json"),
+        r#"{"oauthAccount":{"accountUuid":"acct-9"}}"#,
+    );
+    let on = || migrate_native_login(&c, &key(), a, &dir.0, Import::IfNone).unwrap();
+    let off = || export_native_login(&c, &key(), a, &dir.0).unwrap();
+
+    for _ in 0..2 {
+        assert_eq!(on(), Migration::Imported);
+        assert_eq!(on(), Migration::NoFiles);
+        assert_eq!(off(), Export::Written);
+        assert_eq!(mode(&file), 0o600);
+        assert!(native_login_status(&c, a).unwrap().is_none());
+        assert_eq!(off(), Export::NothingStored);
+
+        let s = auth::read_session(&dir.0).unwrap();
+        assert_eq!(s.access_token(), Some("sk-ant-oat01-mine"));
+        assert_eq!(s.refresh_token(), Some("sk-ant-ort01-REFRESH"));
+        assert_eq!(s.account().account_uuid.as_deref(), Some("acct-9"));
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert!(!written.contains("oauthAccount"), "the CLI's own shape");
+    }
+}
+
+#[test]
+fn an_export_restores_the_account_and_each_kind_of_login() {
+    let c = crate::db::open_memory().unwrap();
+    let dir = tmp();
+    let fresh = dir.0.join("made-on-export");
+    let a = agent(&c, "a");
+    let login = NativeLogin::Session(session("sk-ant-oat01-s", HOUR_MS));
+    store(&c, &key(), a, &login).unwrap();
+    export_native_login(&c, &key(), a, &fresh).unwrap();
+    let back = auth::read_session(&fresh).unwrap();
+    assert_eq!(back.account().account_uuid.as_deref(), Some("acct-A"));
+    assert_eq!(mode(&fresh), 0o700);
+
+    for (name, token) in [("b", "sk-ant-api03-k"), ("c", "sk-ant-oat01-t")] {
+        let node = agent(&c, name);
+        let dir = tmp();
+        store(&c, &key(), node, &pasted(token)).unwrap();
+        export_native_login(&c, &key(), node, &dir.0).unwrap();
+        assert_eq!(auth::read_token(&dir.0).as_deref(), Some(token));
+        assert_eq!(mode(&dir.0.join("wheel-token")), 0o600);
+    }
+}
+
+#[test]
+fn an_export_never_overwrites_a_file_or_follows_a_link() {
+    let c = crate::db::open_memory().unwrap();
+    let a = agent(&c, "a");
+    store(&c, &key(), a, &pasted("sk-ant-api03-k")).unwrap();
+    let (dir, sibling) = (tmp(), tmp());
+    let theirs = sibling.0.join("theirs");
+    write(&theirs, "untouched");
+    let export = || export_native_login(&c, &key(), a, &dir.0).unwrap();
+
+    std::os::unix::fs::symlink(&theirs, dir.0.join("wheel-token")).unwrap();
+    assert_eq!(export(), Export::FilePresent);
+    std::fs::remove_file(dir.0.join("wheel-token")).unwrap();
+
+    // A link waiting at the temporary name is removed, not written through.
+    std::os::unix::fs::symlink(&theirs, dir.0.join("wheel-token.wheel-tmp")).unwrap();
+    assert_eq!(export(), Export::Written);
+    assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "untouched");
+}
+
+#[test]
+fn a_failed_export_keeps_the_engines_copy() {
+    let c = crate::db::open_memory().unwrap();
+    let a = agent(&c, "a");
+    store(&c, &key(), a, &pasted("sk-ant-api03-k")).unwrap();
+    let dir = tmp();
+    // A directory in the way of the temporary file cannot be removed.
+    std::fs::create_dir(dir.0.join("wheel-token.wheel-tmp")).unwrap();
+    assert!(export_native_login(&c, &key(), a, &dir.0).is_err());
+    assert!(native_login_status(&c, a).unwrap().is_some());
+
+    // Back on: nothing was written, so the copy still outranks a later file.
+    let run = || migrate_native_login(&c, &key(), a, &dir.0, Import::IfNone).unwrap();
+    assert_eq!(run(), Migration::NoFiles);
+    write(&dir.0.join("wheel-token"), "sk-ant-api03-planted");
+    assert_eq!(run(), Migration::Discarded);
+    assert_eq!(resolved(&c, a, false).unwrap().1, "sk-ant-api03-k");
+}
+
+/// A crash between the write and the delete leaves both. The CLI then rotates
+/// the file's token, so the file is the one that counts.
+#[test]
+fn an_interrupted_export_leaves_the_file_in_charge() {
+    for proxy_back_on_first in [true, false] {
+        let c = crate::db::open_memory().unwrap();
+        let a = agent(&c, "a");
+        store(&c, &key(), a, &pasted("sk-ant-api03-old")).unwrap();
+        set_handed_back(&c, a, true).unwrap();
+        let dir = tmp();
+        write(&dir.0.join("wheel-token"), "sk-ant-api03-rotated");
+        if proxy_back_on_first {
+            let got = migrate_native_login(&c, &key(), a, &dir.0, Import::IfNone).unwrap();
+            assert_eq!(got, Migration::Imported);
+            assert_eq!(resolved(&c, a, false).unwrap().1, "sk-ant-api03-rotated");
+        } else {
+            let got = export_native_login(&c, &key(), a, &dir.0).unwrap();
+            assert_eq!(got, Export::FilePresent);
+            assert!(native_login_status(&c, a).unwrap().is_none());
+        }
+    }
+}

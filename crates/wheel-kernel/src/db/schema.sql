@@ -111,7 +111,8 @@ CREATE TABLE IF NOT EXISTS native_logins (
     ciphertext BLOB NOT NULL,
     nonce      BLOB NOT NULL,
     expires_at TEXT,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    handed_back INTEGER NOT NULL DEFAULT 0  -- an export began writing it out
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS chest_index (
