@@ -1575,6 +1575,42 @@ this job's own disposable test branch needs and nothing else does.
 **Status:** merged (`89ceb67`). Filed as its own entry per PM's ask, so it does not get
 re-litigated as a fresh mystery the next time someone hits it.
 
+### 044 — the per-agent `TMPDIR` is too deep for unix sockets: every agent tool that binds one under `$TMPDIR` can fail (S2, SDK-runtime (layout) + owners of the socket tests, **open**)
+
+**Supersedes 043's "does not affect production".** Since #186 deployed, the engine gives every
+agent `TMPDIR=/var/lib/wheel/scratch/<36-char project uuid>/tmp/<12 hex>`: about 77 bytes before
+any file name. `sun_path` holds 108 bytes including the NUL, so anything that binds an `AF_UNIX`
+socket under `$TMPDIR` with a name over ~30 bytes fails with `EINVAL` / "path must be shorter
+than SUN_LEN". That covers ssh-agent, gpg-agent, tmux, language servers and test runners, as well
+as our own tests. It is a product defect, not only a test-harness one: an agent doing ordinary
+developer work on this board hits it.
+
+**Seen on this board (QA, 2026-12-30, next-range 10376a1):** `cargo test --workspace` under the
+engine-provided `TMPDIR` fails two `wheel-cli` tests, `tests::commands_address_the_routes_they_are_documented_to`
+(`crates/wheel-cli/src/main.rs:1174`) and `tests::await_commands_address_their_routes_with_their_flags`
+(`:1340`), both `UnixListener::bind(...).unwrap()` on "path must be shorter than SUN_LEN". With
+`TMPDIR=/tmp` they pass (1977 passed, 1 known docker-socket failure). CI passes them because the
+runner's `TMPDIR` is short, so CI cannot see this.
+
+**Two fixes, both needed:**
+1. **Product (sdk-runtime):** a shorter per-agent layout, e.g. `/var/lib/wheel/s/<8-hex project short id>/<8-hex agent>`,
+   keeping the root-owned 0711 parent and the per-project 0700/owner checks from 066/068 (adversary
+   reviews). Test: `TMPDIR` plus a 40-byte socket name fits in `sun_path`, asserted against the
+   real layout function, not a constant, for the longest possible ids.
+2. **Tests (owners of each):** any test binding a unix socket builds its path under a short
+   dedicated dir (`/tmp/<short prefix>-<8 hex>`, as #186's `short_run_dir()` does), never under
+   `std::env::temp_dir()`. Known: `wheel-cli` `src/main.rs` tests above and `src/transport.rs`
+   (`transport::tests::*`, from 043), `wheel-host`/`wheel-engine` `unix_transport::*` (from 043).
+   Search the workspace for `UnixListener::bind` / `UnixStream` under `temp_dir()` for the rest.
+
+**Why S2:** silent, environment-dependent failure of common agent tooling on every hosted
+project, with no workaround an agent would think of; CI is structurally blind to it.
+
+**Reproduced by QA on this board (2026-12-30):** `TMPDIR` + a 40-byte name is 117 bytes, and the bind below fails with `OSError: AF_UNIX path too long`.
+
+**Verify (after the fix):** on a board agent, `python3 -c "import socket,os; s=socket.socket(socket.AF_UNIX); s.bind(os.path.join(os.environ['TMPDIR'], 'x'*40))"`
+must succeed, and `cargo test -p wheel-cli` must pass with the engine-provided `TMPDIR`.
+
 ### 043 — a deep sandbox `TMPDIR` breaks any test that binds a real unix socket (S3, QA + API, **open**)
 
 **Numbered 043, not 042** — `qa/vitest-coverage-include-gap` (PR #36) already claims 042 and is
@@ -1598,6 +1634,8 @@ files) do not have, which is why only the socket tests fail.
 failure identically on a clean `main` checkout via `git stash` before/after my own change. API
 did the same for wheel-host around PR #40 (copyright headers there too). Both pass clean with
 `TMPDIR=/tmp`.
+
+**Update 2026-12-30:** the production half is now false; see 044, which tracks both halves.
 
 **Why S3:** does not affect CI (GitHub Actions' runner `TMPDIR` is short), does not affect
 production (nothing here runs with a `/tmp/wheel-scratch/...`-style `TMPDIR`), and has a known
