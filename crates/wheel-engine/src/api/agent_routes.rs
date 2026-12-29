@@ -79,6 +79,8 @@ fn require_agent(s: &AppState, id: Uuid) -> ApiResult<()> {
 
 /// The whole error chain, except for a serde data error: those quote the value they choked on,
 /// and a stored node config can hold secrets (MCP env, static tool fills).
+/// Any new start-path error that formats child stderr, a URL or an env value must be handled
+/// here or redacted at its source: the chain goes to the caller and the log.
 fn safe_chain(conn: &rusqlite::Connection, error: &anyhow::Error) -> String {
     let quotes_a_value = error
         .chain()
