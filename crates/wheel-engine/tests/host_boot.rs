@@ -94,6 +94,66 @@ async fn build_state_opens_its_store_under_the_data_dir() {
     assert!(state.store.get(&id).await.unwrap().is_some());
 }
 
+#[cfg(unix)]
+fn mode_of(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+#[cfg(unix)]
+#[test]
+fn boot_closes_a_database_an_earlier_host_left_readable() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("wheel-host-boot-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let files = ["host.db", "host.db-wal", "host.db-shm"].map(|name| dir.join(name));
+
+    // Held open across the boot, as a host that died without checkpointing would leave the WAL.
+    let earlier = rusqlite::Connection::open(&files[0]).unwrap();
+    earlier.pragma_update(None, "journal_mode", "WAL").unwrap();
+    earlier.execute_batch("CREATE TABLE kept (a TEXT)").unwrap();
+    let chmod = |path: &std::path::Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    chmod(&dir, 0o755);
+    for file in &files {
+        chmod(file, 0o644);
+    }
+
+    wheel_engine::host::build_state(cfg(Backend::External, dir.to_str().unwrap()))
+        .expect("state assembles");
+
+    for file in &files {
+        assert_eq!(mode_of(file), 0o600, "{}", file.display());
+    }
+    assert_eq!(mode_of(&dir), 0o711);
+    drop(earlier);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_first_boot_creates_the_database_closed() {
+    // A umask that would leave new files readable, so it is the host that closes them.
+    // SAFETY: umask only swaps a process attribute; it cannot fail.
+    unsafe { libc::umask(0o022) };
+    let dir = std::env::temp_dir().join(format!("wheel-host-boot-{}", uuid::Uuid::new_v4()));
+
+    let state = wheel_engine::host::build_state(cfg(Backend::External, dir.to_str().unwrap()))
+        .expect("state assembles");
+    state
+        .store
+        .upsert(&uuid::Uuid::new_v4(), "engine-secret", "vault")
+        .await
+        .unwrap();
+
+    for name in ["host.db", "host.db-wal", "host.db-shm"] {
+        assert_eq!(mode_of(&dir.join(name)), 0o600, "{name}");
+    }
+    assert_eq!(mode_of(&dir), 0o711);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn an_unwritable_data_dir_fails_loudly() {
     let err = wheel_engine::host::build_state(cfg(Backend::External, "/proc/nonexistent/nope"));
