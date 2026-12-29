@@ -72,7 +72,8 @@ feature PRs ──► sdk/dev-reconciled (dev, integration) ──release PR─�
   Adversary and QA sign off on the exact tip, as now. Morgan merges. PM then pushes an **annotated tag `vX.Y.Z` on
   the merge commit on main**. Tags exist only on main. The release notes print the tag's commit SHA.
 - **Repository rulesets (in place; Morgan approved, PM created them):**
-  - `release-tags`: only repo admins may create, update or delete `v*` tags.
+  - `release-tags`: only the repo admin role may create, update, delete or force-move `v*` tags. Adversary read
+    both rulesets back through the API; protect-main has no bypass.
   - `protect-main`: a PR is required, with no force-push and no deletion. Required checks: `make check`,
     `integration (docker + fake harness)`, `docker sandbox (wheel-host)`, `e2e (playwright)`,
     `packaged board (npx wheel-web)`. 0 approvals.
@@ -103,8 +104,10 @@ needed. Git tags are mutable and `--locked` does not change that, so the release
      for good if it later points elsewhere;
   4. if signed tags are adopted, verifies against the pinned key.
 
-  The `release-tags` ruleset is the server-side half of this. wheeld's checks are the client-side half, because a
-  ruleset can be edited later by any admin.
+  The `release-tags` ruleset is the server-side half of this, and checks 1–3 are the client-side half. **Checks 1–3
+  are required, not optional.** Board agents currently push with Morgan's admin token, so "admins only" does not yet
+  keep agents away from tags. Until that token is split (PM is raising it with Morgan; adversary residual R1),
+  reachable-from-main and tag→SHA pinning are the real control. Signing (4) remains recommended.
   All existing gates (CI-green, `--locked`, smoke, drain, rollback) apply unchanged.
 
 ## 2. Runtime flags
@@ -178,8 +181,10 @@ Rules:
   - the registry keeps `RETIRED` names (removed flags) for at least one major. A retired name is accepted with a
     startup warning and has no effect;
   - **a name introduced later than this binary** is the downgrade case. The registry cannot know it, so wheeld's
-    auto-update rollback starts the previous binary with the exact env that binary last started with, recorded in
-    its state store at each successful start. A test covers rollback with a newer-flag env;
+    auto-update rollback starts the previous binary with the `WHEEL_FLAGS` value that binary last started with. At
+    each successful start, the state store records only that value and the binary's SHA, never any other env (the
+    env carries the operator token and vault/engine keys). The rest of the env is rebuilt exactly as rollback does
+    today. Tests cover rollback with a newer-flag env and assert that the state store holds no other env value;
   - for a manual downgrade, the runbook says to edit `WHEEL_FLAGS` first;
   - a typo of a live name stays fatal.
 - An `off`-stage flag *can* be enabled with `+`, so a feature can be tried on one deployment before it reaches beta.
