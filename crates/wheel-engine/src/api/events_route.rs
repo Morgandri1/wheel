@@ -437,6 +437,10 @@ mod tests {
             reconcile_concurrency: 1,
             engine_base_url: "http://127.0.0.1:1".into(),
             oauth_allowed_projects: Vec::new(),
+            scratch_dir: std::env::temp_dir()
+                .join(format!("wheel-scratch-test-{}", uuid::Uuid::new_v4()))
+                .display()
+                .to_string(),
         };
         let path = std::env::temp_dir().join(format!("wheel-relay-{}.db", uuid::Uuid::new_v4()));
         let store = Arc::new(crate::host::store::Store::open(path.to_str().unwrap()).unwrap());

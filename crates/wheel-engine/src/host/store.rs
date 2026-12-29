@@ -8,6 +8,7 @@
 //! This is what makes reconciliation-on-boot possible. The host is a single instance by design, so
 //! if it restarts, the only record that project X should be running is here.
 
+use super::Chmod;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
 use uuid::Uuid;
@@ -37,8 +38,8 @@ const DB_FILES: [&str; 4] = ["", "-wal", "-shm", "-journal"];
 /// database's own mode, so a database that is 0600 before the first open stays that way, without a
 /// process-wide umask that other threads would inherit.
 #[cfg(unix)]
-fn make_private(path: &str) -> Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+fn make_private(path: &str, chmod: Chmod) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .append(true)
         .create(true)
@@ -51,7 +52,28 @@ fn make_private(path: &str) -> Result<()> {
             mode = format!("{mode:o}"),
             "closing a database file left open"
         );
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))
+        chmod(std::path::Path::new(&file), 0o600)
+            .map_err(|e| anyhow::anyhow!("refusing to start: cannot restrict {file}: {e}"))?;
+    }
+    close_copies(path, chmod)
+}
+
+/// Close stray copies too: a backup left beside the database must not keep every project down.
+/// Only regular files, since a chmod through a symlink would land on whatever it points at.
+#[cfg(unix)]
+fn close_copies(path: &str, chmod: Chmod) -> Result<()> {
+    for (file, mode) in exposed_copies(path)? {
+        let kind =
+            std::fs::symlink_metadata(&file).with_context(|| format!("inspecting {file}"))?;
+        if !kind.is_file() {
+            continue;
+        }
+        tracing::warn!(
+            file,
+            mode = format!("{mode:o}"),
+            "closing a copy of the database left open"
+        );
+        chmod(std::path::Path::new(&file), 0o600)
             .map_err(|e| anyhow::anyhow!("refusing to start: cannot restrict {file}: {e}"))?;
     }
     Ok(())
@@ -79,14 +101,54 @@ fn exposed(path: &str) -> Result<Vec<(String, u32)>> {
 /// Refuse to run over a database a tenant can read: a filesystem may ignore a chmod.
 #[cfg(unix)]
 fn refuse_if_exposed(path: &str) -> Result<()> {
-    if let Some((file, mode)) = exposed(path)?.first() {
+    let mut found = exposed(path)?;
+    found.extend(exposed_copies(path)?);
+    if let Some((file, mode)) = found.first() {
         anyhow::bail!("refusing to start: {file} is mode {mode:o}, readable beyond the host");
     }
     Ok(())
 }
 
+/// Anything else beside the database that is named after it, such as a backup, and open to group or
+/// other.
+#[cfg(unix)]
+fn exposed_copies(path: &str) -> Result<Vec<(String, u32)>> {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::path::Path::new(path);
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(Vec::new());
+    };
+    let name = name.to_string_lossy();
+    let listing = || format!("listing {}", dir.display());
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).with_context(listing)? {
+        let entry = entry.with_context(listing)?;
+        let other = entry.file_name().to_string_lossy().into_owned();
+        let Some(suffix) = other.strip_prefix(name.as_ref()) else {
+            continue;
+        };
+        if DB_FILES.contains(&suffix) {
+            continue;
+        }
+        let file = entry.path().display().to_string();
+        let mode = entry
+            .metadata()
+            .with_context(|| format!("inspecting {file}"))?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            found.push((file, mode & 0o777));
+        }
+    }
+    Ok(found)
+}
+
 impl Store {
     pub fn open(path: &str) -> Result<Self> {
+        Self::open_with(path, super::chmod)
+    }
+
+    fn open_with(path: &str, chmod: Chmod) -> Result<Self> {
         // Journalling is `wheel-sqlite`'s. This function used to have its own
         // copy, which is why the host kept crash-looping after the engine was
         // fixed: it handled a database that could not ENTER wal, and the
@@ -98,7 +160,7 @@ impl Store {
         // behind the mutex below. The engine passes `false` because
         // `tables::query` opens the file a second time.
         #[cfg(unix)]
-        make_private(path)?;
+        make_private(path, chmod)?;
         let conn = wheel_sqlite::open_configured(path, true)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS projects (
@@ -724,6 +786,127 @@ mod journal_mode_tests {
 mod private_file_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn every_database_file_left_open_is_closed_before_the_open() {
+        let dir = std::env::temp_dir().join(format!("wheel-host-private-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("host.db").display().to_string();
+        for suffix in DB_FILES {
+            let file = format!("{path}{suffix}");
+            std::fs::write(&file, "").unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        make_private(&path, super::super::chmod).unwrap();
+
+        for suffix in DB_FILES {
+            let file = format!("{path}{suffix}");
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{file}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn opening_refuses_a_database_whose_mode_did_not_take() {
+        let dir = std::env::temp_dir().join(format!("wheel-host-ignored-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("host.db").display().to_string();
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let error = Store::open_with(&path, |_, _| Ok(()))
+            .err()
+            .expect("opened a database tenants can read")
+            .to_string();
+
+        assert!(error.contains("refusing to start"), "{error}");
+        assert!(error.contains(&path), "{error}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn opening_refuses_a_copy_whose_mode_did_not_take() {
+        let dir = std::env::temp_dir().join(format!("wheel-host-copy-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("host.db").display().to_string();
+        let copy = format!("{path}.bak");
+        std::fs::write(&copy, "").unwrap();
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let error = Store::open_with(&path, |_, _| Ok(()))
+            .err()
+            .expect("opened beside a copy tenants can read")
+            .to_string();
+
+        assert!(error.contains(&copy), "{error}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_symlinked_copy_is_refused_and_its_target_left_alone() {
+        let dir = std::env::temp_dir().join(format!("wheel-host-link-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("host.db").display().to_string();
+        let target = dir.join("elsewhere");
+        std::fs::write(&target, "").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&target, format!("{path}.bak")).unwrap();
+
+        assert!(Store::open(&path).is_err());
+
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644, "chmod followed the link");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Checking the mode afterwards cannot tell this from create-then-chmod, which leaves a window
+    /// for a tenant to open the file and keep it open. inotify can: any later chmod is an event.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_database_is_created_private_rather_than_narrowed_afterwards() {
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!("wheel-host-born-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let watched = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+        // SAFETY: no pointers; the descriptor is checked and then owned by `events`.
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: `fd` is open and nothing else owns it.
+        let mut events = unsafe { std::fs::File::from_raw_fd(fd) };
+        // SAFETY: `watched` is a NUL-terminated path that outlives the call.
+        let watch = unsafe {
+            libc::inotify_add_watch(fd, watched.as_ptr(), libc::IN_CREATE | libc::IN_ATTRIB)
+        };
+        assert!(watch >= 0, "{}", std::io::Error::last_os_error());
+
+        make_private(
+            &dir.join("host.db").display().to_string(),
+            super::super::chmod,
+        )
+        .unwrap();
+
+        let mut buffer = [0u8; 4096];
+        let read = events.read(&mut buffer).expect("events");
+        let mut seen = 0u32;
+        let mut at = 0;
+        while at < read {
+            let field =
+                |i: usize| u32::from_ne_bytes(buffer[at + i..at + i + 4].try_into().unwrap());
+            seen |= field(4);
+            at += std::mem::size_of::<libc::inotify_event>() + field(12) as usize;
+        }
+        assert_ne!(seen & libc::IN_CREATE, 0, "the watch saw nothing");
+        assert_eq!(
+            seen & libc::IN_ATTRIB,
+            0,
+            "the mode was changed after creation"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn a_file_left_open_to_others_is_refused_and_named() {

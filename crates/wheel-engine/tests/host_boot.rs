@@ -32,6 +32,10 @@ fn cfg(backend: Backend, data_dir: &str) -> Config {
         reconcile_concurrency: 8,
         engine_base_url: "http://127.0.0.1:7000".into(),
         oauth_allowed_projects: Vec::new(),
+        scratch_dir: std::env::temp_dir()
+            .join(format!("wheel-scratch-test-{}", uuid::Uuid::new_v4()))
+            .display()
+            .to_string(),
     }
 }
 
@@ -132,6 +136,82 @@ fn boot_closes_a_database_an_earlier_host_left_readable() {
 }
 
 #[cfg(unix)]
+#[test]
+fn boot_stops_tenants_listing_the_directories_their_own_sit_in() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("wheel-host-boot-{}", uuid::Uuid::new_v4()));
+    let data = root.join("data");
+    let run = root.join("run");
+    let shared = [data.clone(), data.join("projects"), run.clone()];
+    let mut config = cfg(Backend::Process, data.to_str().unwrap());
+    config.run_dir = run.to_str().unwrap().into();
+
+    // First boot, then a boot over directories an earlier host left listable.
+    for left_open in [false, true] {
+        if left_open {
+            for dir in &shared {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        wheel_engine::host::build_state(config.clone()).expect("state assembles");
+        for dir in &shared {
+            assert_eq!(mode_of(dir), 0o711, "{}", dir.display());
+        }
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn boot_closes_tenant_directories_an_earlier_host_left_open() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("wheel-host-boot-{}", uuid::Uuid::new_v4()));
+    let data = root.join("data");
+    let run = root.join("run");
+    let mut config = cfg(Backend::Process, data.to_str().unwrap());
+    config.run_dir = run.to_str().unwrap().into();
+
+    let left_open = [
+        (data.join("projects").join("listable"), 0o755),
+        (data.join("projects").join("passable"), 0o711),
+        (run.join("listable"), 0o755),
+    ];
+    for (dir, mode) in &left_open {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(*mode)).unwrap();
+    }
+
+    wheel_engine::host::build_state(config).expect("state assembles");
+
+    for (dir, _) in &left_open {
+        assert_eq!(mode_of(dir), 0o700, "{}", dir.display());
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn boot_closes_a_stray_copy_of_the_database_that_others_can_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("wheel-host-boot-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let copies = ["host.db.bak", "host.db-old", "host.db.migrating"].map(|name| dir.join(name));
+    for copy in &copies {
+        std::fs::write(copy, "kept").unwrap();
+        std::fs::set_permissions(copy, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    wheel_engine::host::build_state(cfg(Backend::External, dir.to_str().unwrap()))
+        .expect("a stray copy must not stop the host");
+
+    for copy in &copies {
+        assert_eq!(mode_of(copy), 0o600, "{}", copy.display());
+        assert_eq!(std::fs::read_to_string(copy).unwrap(), "kept");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn a_first_boot_creates_the_database_closed() {
     // A umask that would leave new files readable, so it is the host that closes them.
@@ -151,6 +231,23 @@ async fn a_first_boot_creates_the_database_closed() {
         assert_eq!(mode_of(&dir.join(name)), 0o600, "{name}");
     }
     assert_eq!(mode_of(&dir), 0o711);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_planted_scratch_parent_stops_the_host_at_boot() {
+    let dir = std::env::temp_dir().join(format!("wheel-host-boot-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+    let mut config = cfg(Backend::Process, dir.to_str().unwrap());
+    config.scratch_dir = dir.join("scratch").display().to_string();
+    std::os::unix::fs::symlink(dir.join("elsewhere"), &config.scratch_dir).unwrap();
+
+    let error = wheel_engine::host::build_state(config)
+        .map(drop)
+        .expect_err("a link where the parent belongs");
+
+    assert!(format!("{error:#}").contains("scratch"), "{error:#}");
     std::fs::remove_dir_all(&dir).ok();
 }
 

@@ -15,8 +15,14 @@
 use anyhow::{Context, Result};
 use wheel_engine::host::config::Config;
 
+fn main() -> Result<()> {
+    // First, before the runtime's threads exist and before anything can be created.
+    wheel_engine::host::close_new_files();
+    run()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .json()
         .with_env_filter(

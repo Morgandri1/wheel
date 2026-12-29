@@ -219,6 +219,19 @@ jobs:
           WHEEL_CI_HAS_DOCKER: "1"
         run: cargo test -p wheel-engine --test host_sandbox_docker
 
+      # BACK-process-root. The process backend's provisioning tests chown project directories to
+      # per-project uids, which only root can do; off-root they SKIP, and nothing ran them as root,
+      # so CI was green without ever covering them. WHEEL_CI_HAS_ROOT=1 turns a non-root run into a
+      # panic instead of a skip. Scoped to this one target on purpose: engine_nondumpable requires
+      # non-root and fails as root by design. Own target dir and own CARGO_HOME, so no root-owned
+      # file lands in the cached `target` or ~/.cargo (where the cache step would hit EACCES).
+      - name: Process-backend tests as root (BACK-process-root)
+        run: |
+          sudo -E env "PATH=$PATH" \
+            "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=$RUNNER_TEMP/cargo-home-root" \
+            WHEEL_CI_HAS_ROOT=1 CARGO_TARGET_DIR=target-root \
+            "$(command -v cargo)" test --locked -p wheel-engine --test host_sandbox_process
+
   integration:
     name: integration (docker + fake harness)
     runs-on: ubuntu-latest

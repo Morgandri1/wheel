@@ -17,6 +17,10 @@ pub enum Backend {
     External,
 }
 
+/// Where engine sockets go unless `WHEEL_RUN_DIR` says otherwise. Kept short: a socket path has
+/// about a hundred bytes, and a project id takes 36 of them.
+pub const DEFAULT_RUN_DIR: &str = "/run/wheel";
+
 #[derive(Clone)]
 pub struct Config {
     pub bind_addr: String,
@@ -58,6 +62,9 @@ pub struct Config {
     /// policy.md`, wow-agent-brief task 4). Deliberately host config, never a project-reachable
     /// value — see [`Config::harness_auth_for`].
     pub oauth_allowed_projects: Vec<uuid::Uuid>,
+    /// The process backend's build scratch, one directory per project. The host's alone to create
+    /// in: whoever owns it can swap another project's directory for their own.
+    pub scratch_dir: String,
 }
 
 fn var(k: &str) -> Result<String> {
@@ -183,7 +190,7 @@ impl Config {
             start_timeout_secs: parse_or("START_TIMEOUT_SECS", 30u64)?,
             uid_range_start: parse_or("UID_RANGE_START", 20_000u32)?,
             uid_stride: parse_or("UID_STRIDE", 64u32)?,
-            run_dir: var_or("WHEEL_RUN_DIR", "/run/wheel"),
+            run_dir: var_or("WHEEL_RUN_DIR", DEFAULT_RUN_DIR),
             rlimit_nproc: parse_or("RLIMIT_NPROC", 4096u64)?,
             // 0 means unlimited, which is the default: a virtual-address-space cap is what kills
             // rustc, and the machine's cgroup is what should bound real memory.
@@ -202,6 +209,7 @@ impl Config {
             reconcile_concurrency: parse_or("RECONCILE_CONCURRENCY", 8usize)?,
             engine_base_url: var_or("ENGINE_BASE_URL", "http://127.0.0.1:7000"),
             oauth_allowed_projects: parse_oauth_allowlist()?,
+            scratch_dir: var_or("WHEEL_SCRATCH_ROOT", "/var/lib/wheel/scratch"),
         })
     }
 
@@ -234,6 +242,7 @@ impl Config {
             reconcile_concurrency: 8,
             engine_base_url: "http://127.0.0.1:7000".into(),
             oauth_allowed_projects: Vec::new(),
+            scratch_dir: format!("{data_dir}/scratch"),
         }
     }
 

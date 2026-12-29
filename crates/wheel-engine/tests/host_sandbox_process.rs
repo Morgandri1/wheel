@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 use uuid::Uuid;
-use wheel_engine::host::config::{Backend, Config};
+use wheel_engine::host::config::{Backend, Config, DEFAULT_RUN_DIR};
 use wheel_engine::host::sandbox::process::ProcessSandbox;
 use wheel_engine::host::sandbox::{Sandbox, Secrets, Status};
 use wheel_engine::host::store::Store;
@@ -49,12 +49,23 @@ fn cfg(data_dir: &str, run_dir: &str) -> Config {
         reconcile_concurrency: 8,
         engine_base_url: "unused".into(),
         oauth_allowed_projects: Vec::new(),
+        scratch_dir: std::env::temp_dir()
+            .join(format!("wheel-scratch-test-{}", uuid::Uuid::new_v4()))
+            .display()
+            .to_string(),
     }
+}
+
+/// Under `/tmp` and short, because a project's socket path has to fit in `sockaddr_un`.
+fn short_run_dir() -> String {
+    let d = format!("/tmp/wp-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    std::fs::create_dir_all(&d).unwrap();
+    d
 }
 
 fn sandbox() -> (ProcessSandbox, Arc<Store>, String, String) {
     let data = scratch();
-    let run = scratch();
+    let run = short_run_dir();
     let store = Arc::new(Store::open(&format!("{data}/host.db")).unwrap());
     (
         ProcessSandbox::new(cfg(&data, &run), store.clone()),
@@ -111,6 +122,18 @@ async fn engine_is_addressed_by_pathname_socket_never_tcp() {
     );
 }
 
+/// Checked without root, so a path too long for a socket does not wait for the root job to show.
+#[tokio::test]
+async fn socket_paths_fit_in_sockaddr_un() {
+    let (s, store, data, _r) = sandbox();
+    let production = ProcessSandbox::new(cfg(&data, DEFAULT_RUN_DIR), store);
+    for sandbox in [&s, &production] {
+        let socket = sandbox.socket_path(&Uuid::new_v4());
+        let len = socket.as_os_str().len();
+        assert!(len < 100, "{len} bytes: {}", socket.display());
+    }
+}
+
 #[tokio::test]
 async fn provision_creates_private_dirs_and_is_idempotent() {
     require_root!();
@@ -124,6 +147,7 @@ async fn provision_creates_private_dirs_and_is_idempotent() {
     s.provision(&id, &secrets())
         .await
         .expect("provision is called on every PUT; must be a no-op");
+    assert!(s.scratch_dir(&id).is_dir(), "no scratch directory was made");
 
     for dir in [s.project_dir(&id), s.tmp_dir(&id), s.run_dir(&id)] {
         assert!(dir.is_dir(), "{} was not created", dir.display());
@@ -134,6 +158,47 @@ async fn provision_creates_private_dirs_and_is_idempotent() {
             assert_eq!(mode, 0o700, "{} is {mode:o}, must be 0700", dir.display());
         }
     }
+}
+
+/// The two scratch preparations on the way to a spawn: what they make, and what they refuse.
+#[cfg(unix)]
+#[tokio::test]
+async fn provision_secures_the_scratch_dirs_or_refuses() {
+    require_root!();
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let (s, store, _d, _r) = sandbox();
+    let id = Uuid::new_v4();
+    store.upsert(&id, "s", "v").await.unwrap();
+    let dir = s.scratch_dir(&id);
+    let parent = dir.parent().unwrap();
+    let set_mode = |p: &std::path::Path, mode| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let owner_and_mode = |p: &std::path::Path| {
+        let meta = std::fs::metadata(p).unwrap();
+        (meta.uid(), meta.mode() & 0o777)
+    };
+    std::fs::create_dir_all(parent).unwrap();
+    set_mode(parent, 0o777);
+
+    s.provision(&id, &secrets()).await.expect("provision");
+
+    let uid = store.get(&id).await.unwrap().unwrap().uid_base.unwrap();
+    assert_eq!(owner_and_mode(parent), (0, 0o711));
+    assert_eq!(owner_and_mode(&dir), (uid, 0o700));
+
+    set_mode(&dir, 0o755);
+    assert!(
+        s.provision(&id, &secrets()).await.is_err(),
+        "an open project directory"
+    );
+    set_mode(&dir, 0o700);
+
+    std::os::unix::fs::chown(parent, Some(uid), None).unwrap();
+    assert!(
+        s.provision(&id, &secrets()).await.is_err(),
+        "a parent a tenant owns"
+    );
 }
 
 #[tokio::test]

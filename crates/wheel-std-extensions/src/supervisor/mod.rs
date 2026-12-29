@@ -358,8 +358,39 @@ pub enum StopReason {
     Budget,
 }
 
+/// Names this project's scratch directory, set by a host that created it as root. Where it is set
+/// the engine only uses what it finds there, and only if no other tenant could have arranged it.
+pub const ENV_HOST_SCRATCH: &str = "WHEEL_SCRATCH_DIR";
+
+/// Refuse a host-made scratch directory that another uid could rename, replace or read.
+#[cfg(unix)]
+fn check_host_scratch(dir: &std::path::Path, parent_owner: u32, own_uid: u32) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let parent = dir
+        .parent()
+        .with_context(|| format!("{} has no parent", dir.display()))?;
+    // `symlink_metadata`, so a link is judged as a link rather than as what it points at.
+    let above = std::fs::symlink_metadata(parent)
+        .with_context(|| format!("inspecting {}", parent.display()))?;
+    anyhow::ensure!(
+        above.is_dir() && above.uid() == parent_owner && above.mode() & 0o022 == 0,
+        "{} must be a directory owned by uid {parent_owner} and writable by no one else",
+        parent.display()
+    );
+    let own =
+        std::fs::symlink_metadata(dir).with_context(|| format!("inspecting {}", dir.display()))?;
+    anyhow::ensure!(
+        own.is_dir() && own.uid() == own_uid && own.mode() & 0o777 == 0o700,
+        "{} must be a directory owned by uid {own_uid} at mode 700",
+        dir.display()
+    );
+    Ok(())
+}
+
 pub struct Supervisor {
     cfg: Arc<Config>,
+    /// [`ENV_HOST_SCRATCH`], when a host set it.
+    host_scratch: Option<std::path::PathBuf>,
     /// Parsed once at construction: a project with an unusable vault key
     /// should fail loudly at boot, not on the first secret read.
     vault_key: Option<wheel_kernel::vault::VaultKey>,
@@ -455,6 +486,7 @@ impl Supervisor {
         };
         Self {
             cfg,
+            host_scratch: std::env::var_os(ENV_HOST_SCRATCH).map(Into::into),
             vault_key,
             vault_key_error,
             db,
@@ -588,7 +620,19 @@ impl Supervisor {
     /// its own `CARGO_TARGET_DIR` at `/tmp` (as happened live on wheel-dev,
     /// more than once) is the same fix done N times instead of once, here.
     fn scratch_root(&self) -> std::path::PathBuf {
-        std::path::PathBuf::from("/tmp/wheel-scratch").join(self.cfg.project_id.to_string())
+        self.host_scratch.clone().unwrap_or_else(|| {
+            std::path::PathBuf::from("/tmp/wheel-scratch").join(self.cfg.project_id.to_string())
+        })
+    }
+
+    /// [`Self::scratch_root`], refused if a host made it and it is not sound.
+    fn usable_scratch_root(&self) -> Result<std::path::PathBuf> {
+        #[cfg(unix)]
+        if let Some(dir) = &self.host_scratch {
+            // SAFETY: geteuid takes no arguments and cannot fail.
+            check_host_scratch(dir, 0, unsafe { libc::geteuid() })?;
+        }
+        Ok(self.scratch_root())
     }
 
     /// Where a spawned child's `CARGO_TARGET_DIR` points. Per-project, not
@@ -598,7 +642,7 @@ impl Supervisor {
     /// first's compiled dependencies instead of starting cold).
     fn cargo_target_dir(&self) -> Result<std::path::PathBuf> {
         Self::private_scratch_dir(
-            self.scratch_root().join("cargo-target"),
+            self.usable_scratch_root()?.join("cargo-target"),
             "build scratch dir",
         )
     }
@@ -608,8 +652,13 @@ impl Supervisor {
     /// temp files there, and the default is `/tmp` on a real machine but
     /// whatever `$TMPDIR` says otherwise -- pin it off `/data` explicitly
     /// rather than hope nothing has overridden it.
-    fn tmp_dir(&self) -> Result<std::path::PathBuf> {
-        Self::private_scratch_dir(self.scratch_root().join("tmp"), "scratch tmp dir")
+    fn tmp_dir(&self, node: Uuid) -> Result<std::path::PathBuf> {
+        let shared =
+            Self::private_scratch_dir(self.usable_scratch_root()?.join("tmp"), "scratch tmp dir")?;
+        // Twelve characters, not the whole id: tools put unix sockets in `$TMPDIR`, and a socket
+        // path has to fit in about a hundred bytes.
+        let name = &node.simple().to_string()[..12];
+        Self::private_scratch_dir(shared.join(name), "scratch tmp dir")
     }
 
     /// Create (or find) `dir`, make it 0700, and refuse it if it turns out to
@@ -1055,7 +1104,7 @@ impl Supervisor {
         // OUTPUT, not a registry cache -- not worth keeping, so it lives off
         // `/data` entirely rather than under it.
         cmd.env("CARGO_TARGET_DIR", self.cargo_target_dir()?);
-        cmd.env("TMPDIR", self.tmp_dir()?);
+        cmd.env("TMPDIR", self.tmp_dir(agent)?);
         // Stored credentials, if any. Absent is not an error: the harness may
         // hold OAuth credentials in its own config dir, and the authoritative
         // answer is its probe rather than our guess.
@@ -5208,9 +5257,9 @@ done
     #[tokio::test]
     async fn the_scratch_dirs_are_off_the_data_volume_and_private() {
         use std::os::unix::fs::PermissionsExt;
-        let (sup, _id, dir) = shim_supervisor("scratch-off-data", ECHO_HARNESS);
+        let (sup, id, dir) = shim_supervisor("scratch-off-data", ECHO_HARNESS);
 
-        for scratch in [sup.cargo_target_dir().unwrap(), sup.tmp_dir().unwrap()] {
+        for scratch in [sup.cargo_target_dir().unwrap(), sup.tmp_dir(id).unwrap()] {
             assert!(
                 !scratch.starts_with(&dir),
                 "a build scratch dir must not live on the (small) data volume: {}",
@@ -5229,6 +5278,98 @@ done
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_host_made_scratch_directory_is_refused_unless_nobody_else_could_have_arranged_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("wheel-scratch-check-{}", Uuid::new_v4()));
+        let dir = root.join("project");
+        std::fs::create_dir_all(&dir).unwrap();
+        let chmod = |path: &std::path::Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        chmod(&root, 0o711);
+        chmod(&dir, 0o700);
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        let me = unsafe { libc::geteuid() };
+
+        check_host_scratch(&dir, me, me).expect("a sound directory");
+        assert!(
+            check_host_scratch(&dir, me + 1, me).is_err(),
+            "parent's owner"
+        );
+        assert!(check_host_scratch(&dir, me, me + 1).is_err(), "own owner");
+        chmod(&root, 0o733);
+        assert!(check_host_scratch(&dir, me, me).is_err(), "writable parent");
+        chmod(&root, 0o711);
+        chmod(&dir, 0o755);
+        assert!(
+            check_host_scratch(&dir, me, me).is_err(),
+            "readable directory"
+        );
+        chmod(&dir, 0o700);
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(check_host_scratch(&link, me, me).is_err(), "a symlink");
+        assert!(
+            check_host_scratch(&root.join("absent"), me, me).is_err(),
+            "missing"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A test cannot make a root-owned parent, so what it makes is exactly what must be refused.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_agent_gets_no_scratch_dir_under_a_tenant_owned_parent() {
+        let (mut sup, id, dir) = shim_supervisor("scratch-planted", ECHO_HARNESS);
+        let planted = dir.join("planted").join("project");
+        std::fs::create_dir_all(&planted).unwrap();
+        Arc::get_mut(&mut sup).expect("unshared").host_scratch = Some(planted.clone());
+
+        for refused in [sup.cargo_target_dir(), sup.tmp_dir(id)] {
+            let error = refused.unwrap_err().to_string();
+            assert!(error.contains("owned by uid 0"), "{error}");
+        }
+        assert!(
+            !planted.join("tmp").exists(),
+            "something was created anyway"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Two agents of one project share a build cache and nothing temporary.
+    #[cfg(unix)]
+    #[test]
+    fn two_agents_in_one_project_get_different_tmpdirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let (sup, first, dir) = shim_supervisor("scratch-per-node", ECHO_HARNESS);
+        let second = Uuid::new_v4();
+
+        let (one, two) = (sup.tmp_dir(first).unwrap(), sup.tmp_dir(second).unwrap());
+
+        assert_ne!(one, two);
+        for tmp in [&one, &two] {
+            assert!(tmp.starts_with(sup.scratch_root()), "{}", tmp.display());
+            let mode = std::fs::metadata(tmp).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", tmp.display());
+            // Under the longest root a host hands out, with room left for a socket's name.
+            let hosted = tmp
+                .strip_prefix(sup.scratch_root())
+                .unwrap()
+                .as_os_str()
+                .len()
+                + "/var/lib/wheel/scratch/".len()
+                + 36;
+            assert!(
+                hosted <= 75,
+                "a {hosted}-byte TMPDIR crowds out socket paths"
+            );
+        }
+        std::fs::remove_dir_all(sup.scratch_root()).ok();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Same reasoning as `two_projects_get_different_crate_caches`: two
     /// projects sharing a scratch dir would build each other's code in it.
     #[tokio::test]
@@ -5237,7 +5378,8 @@ done
         let (b, _, dir_b) = shim_supervisor("scratch-p2", ECHO_HARNESS);
 
         assert_ne!(a.cargo_target_dir().unwrap(), b.cargo_target_dir().unwrap());
-        assert_ne!(a.tmp_dir().unwrap(), b.tmp_dir().unwrap());
+        let node = Uuid::new_v4();
+        assert_ne!(a.tmp_dir(node).unwrap(), b.tmp_dir(node).unwrap());
 
         std::fs::remove_dir_all(a.scratch_root()).ok();
         std::fs::remove_dir_all(b.scratch_root()).ok();
@@ -5252,7 +5394,7 @@ done
     async fn the_child_actually_receives_the_off_volume_scratch_dirs() {
         let (sup, id, dir) = shim_supervisor("scratch-child-env", ENV_DUMP_HARNESS);
         let target_dir = sup.cargo_target_dir().unwrap();
-        let tmp_dir = sup.tmp_dir().unwrap();
+        let tmp_dir = sup.tmp_dir(id).unwrap();
 
         sup.start(id).await.unwrap();
         let dumped = dir.join("child-env");
