@@ -232,6 +232,20 @@ impl Pair for (StatusCode, axum::Json<Value>) {
     }
 }
 
+/// Wait until the host has heard nothing for a while: a failed push's retries (and the background
+/// retry every write spawns) have finished, so what the test does next is not raced by them.
+async fn settle(host: &Host) {
+    let mut seen = usize::MAX;
+    loop {
+        let now = host.0.log.lock().unwrap().len();
+        if now == seen {
+            return;
+        }
+        seen = now;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
 // ------------------------------------------------------------------------------------- harness
 
 fn cfg(db_url: &str, host_url: &str, operator: Option<&str>) -> Config {
@@ -1055,7 +1069,7 @@ async fn boot_retries_every_push_an_earlier_process_left_pending() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    settle(&w.host).await;
     w.host.0.fail_flags.store(false, Ordering::SeqCst);
     w.host.take();
 
@@ -1086,7 +1100,7 @@ async fn a_deleted_projects_pending_push_is_dropped() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    settle(&w.host).await;
     let (status, _) = call(
         &w.app,
         "DELETE",
