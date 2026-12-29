@@ -347,20 +347,45 @@ turned off can be undone by an older "on" push, while the API reports success (Q
   5. The counter may have gaps (a Postgres sequence value is not rolled back with a failed write). Gaps are
      harmless under the `n > g` rule, and `docs/API.md` says so.
 
+  While a layer is diverged, an **ordinary write** to it (`PUT …/flags/:name`) gets 409 `diverged`. Otherwise an
+  unrelated write would silently re-push the store's whole layer, which is "apply stored settings" without anyone
+  choosing it. The user resolves first. `WHEEL_FLAGS` stays the kill switch during that window, and `docs/API.md`
+  says so.
+
+  **"Keep the host's settings" adopts values only through the write checks** (adversary). Each adopted value goes
+  through `check_host_write` / `check_project_write`: unknown names are dropped; project layers get the narrow form
+  and the host-off cap; the host-wide layer gets the env lock. Every drop gets a warn line and an audit row.
+  - The off-stage rule applies too. The resolve body takes `confirm_experimental: bool`, exactly as an experimental
+    host-wide save does.
+  - Without that confirmation, adopting `on` for an `off`-stage flag is dropped like any other failing value: warned,
+    audited, and not adopted.
+  - The store never ends up holding a setting a user could not write today.
+
   Env-locked flags are unaffected by any of this: `WHEEL_FLAGS` stays the real kill switch (§4.4) and wins over
   both stored layers.
 - **Tests (F3 and F4 each carry their side):**
   1. Two concurrent pushes of the same layer landing out of order: the older gets 409 and the host keeps the newer.
-     The final state is the newer snapshot, and the API reports pushed only for the newer.
+     The final state is the newer snapshot, and the API reports pushed only for the newer. This includes the
+     **one-replica** case: a write's own push racing a spawned background retry of the same layer in one process. Each
+     write's API **response** is asserted (`pushed` is true only on an echo ≥ the generation sent), not just the host's
+     final state.
   2. Clear-then-set and set-then-clear (the ABA case): the later generation wins, whatever order they arrive in.
   3. Retry of the same push (response lost): 200 with the same generation, and nothing changes.
-  4. API counter behind the host (simulated restore): the API advances past the host's maximum and re-pushes, and
-     the next write is accepted.
+  4. API counter behind the host (simulated restore): the API advances its counter past the host's maximum, marks
+     the layer diverged and pushes nothing. The next resolve is accepted under the new generation.
   5. The host persists generations across a restart. After a reboot it still rejects an older push.
   6. Delete a project, then a late or retried flag push for it: 404, and no host record or secrets are recreated.
   7. A simulated restore produces the `system:restore` audit rows, the error line and the diverged state, and
      pushes nothing until a user chooses.
   8. A generation of 0, 2^53 + 1 or a negative number gets 400 from the host.
+  9. An ordinary write to a diverged layer gets 409 `diverged` and pushes nothing.
+  10. Resolve with keep=host, against env-locked and `off`-stage host values, both with and without
+     `confirm_experimental`: only values that pass the write checks are adopted, and each drop is audited. Resolve
+     with keep=stored pushes the store under a new generation.
+
+  The API's own counter has the same 1..2^53 bound: a checked add, where overflow is a 500 and never a wrap. Because
+  every push first reads `GET /host/v1/flags`, a host outage makes every write answer `pushed: false` until the host is
+  back. `docs/API.md` says so.
 
 ### 2.5 Exposure to clients
 - `GET /v1/engine` (authenticated) gains `flags: [FlagState]`, the engine's resolved set. `/v1/board` includes the
