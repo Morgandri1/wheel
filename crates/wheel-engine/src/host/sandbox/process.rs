@@ -665,6 +665,55 @@ fn leftover_pids(proc_root: &Path, range: &std::ops::Range<u32>) -> Vec<i32> {
     out
 }
 
+/// Processes running under a uid that has been given out, other than those of a project about to
+/// be restored: its start asks its old engine to exit first.
+fn stray_pids(
+    proc_root: &Path,
+    given_out: &std::ops::Range<u32>,
+    restoring: &[u32],
+    stride: u32,
+) -> Vec<i32> {
+    leftover_pids(proc_root, given_out)
+        .into_iter()
+        .filter(|pid| {
+            real_uid(&proc_root.join(pid.to_string()).join("status")).is_some_and(|uid| {
+                !crate::host::uid_floor::is_reserved(uid)
+                    && !restoring
+                        .iter()
+                        .any(|&base| uid >= base && uid - base < stride)
+            })
+        })
+        .collect()
+}
+
+/// Kill what no restored project will account for, before any engine starts: after a lost
+/// `host.db` nothing else remembers these uids.
+pub(crate) async fn kill_strays(cfg: &Config, store: &Store) -> Result<()> {
+    let given_out = cfg.uid_range_start..store.watermark(cfg.uid_range_start).await?;
+    let mut restoring = Vec::new();
+    for rec in store.all_desired_running().await? {
+        restoring.extend(store.get(&rec.id).await?.and_then(|r| r.uid_base));
+    }
+    let proc_root = Path::new("/proc");
+    let deadline = Instant::now() + Duration::from_secs(cfg.reap_grace_secs + 1);
+    loop {
+        let strays = stray_pids(proc_root, &given_out, &restoring, cfg.uid_stride);
+        if strays.is_empty() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "{} stray processes survived SIGKILL",
+            strays.len()
+        );
+        for pid in strays {
+            tracing::warn!(pid, "killing a process no project accounts for");
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// The real uid from a `/proc/<pid>/status` file — field 1 of the `Uid:` line (real, not effective:
 /// a process that dropped privileges is still the project's to clean up).
 fn real_uid(status: &Path) -> Option<u32> {
@@ -1063,6 +1112,29 @@ mod tests {
             std::fs::write(d.join("status"), status).unwrap();
         }
         root
+    }
+
+    #[test]
+    fn only_processes_no_restored_project_accounts_for_are_strays() {
+        let entries: Vec<(&str, String)> = [
+            ("101", 19_999),
+            ("102", 20_000),
+            ("103", 20_064),
+            ("104", 20_127),
+            ("105", 20_128),
+            ("106", 65_534),
+        ]
+        .into_iter()
+        .map(|(pid, uid)| (pid, status_for(uid)))
+        .collect();
+        let entries: Vec<(&str, &str)> = entries.iter().map(|(p, s)| (*p, s.as_str())).collect();
+        let proc = fake_proc(&entries);
+
+        let mut strays = stray_pids(&proc, &(20_000..70_000), &[20_064], 64);
+        strays.sort_unstable();
+
+        assert_eq!(strays, vec![102, 105]);
+        std::fs::remove_dir_all(&proc).ok();
     }
 
     fn status_for(uid: u32) -> String {

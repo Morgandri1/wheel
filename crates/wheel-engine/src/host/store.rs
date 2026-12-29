@@ -8,13 +8,16 @@
 //! This is what makes reconciliation-on-boot possible. The host is a single instance by design, so
 //! if it restarts, the only record that project X should be running is here.
 
-use super::Chmod;
+use super::{uid_floor, Chmod};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
+use std::path::PathBuf;
 use uuid::Uuid;
 
 pub struct Store {
     conn: tokio::sync::Mutex<Connection>,
+    /// Where project-owned files are found; see [`Store::floor_uids_from`].
+    uid_dirs: Vec<PathBuf>,
 }
 
 /// Note: `desired_running` is not a field here. It is a query predicate — `all_desired_running`
@@ -188,7 +191,35 @@ impl Store {
         refuse_if_exposed(path)?;
         Ok(Store {
             conn: tokio::sync::Mutex::new(conn),
+            uid_dirs: Vec::new(),
         })
+    }
+
+    /// Never hand out a uid at or below the owner of a top-level entry of `dirs`, now or at any
+    /// later allocation. Returns the watermark.
+    pub fn floor_uids_from(
+        &mut self,
+        dirs: Vec<PathBuf>,
+        range_start: u32,
+        stride: u32,
+    ) -> Result<u32> {
+        anyhow::ensure!(stride > 0, "uid stride must be at least 1");
+        self.uid_dirs = dirs;
+        let tx = self.conn.get_mut().unchecked_transaction()?;
+        let next = raise_watermark(&tx, &self.uid_dirs, range_start, stride)?;
+        tx.commit()?;
+        Ok(next)
+    }
+
+    /// Every uid below this may have been given out.
+    pub(crate) async fn watermark(&self, range_start: u32) -> Result<u32> {
+        let c = self.conn.lock().await;
+        let next: Option<i64> = c
+            .query_row("SELECT next_uid FROM uid_watermark WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(next.map_or(range_start, |n| n as u32))
     }
 
     pub async fn upsert(&self, id: &Uuid, engine_secret: &str, vault_key: &str) -> Result<()> {
@@ -253,16 +284,7 @@ impl Store {
             return Ok(base as u32);
         }
 
-        // Seed the watermark on first use, then take it. Deliberately NOT `max(uid_base)`:
-        // deleting a project removes its uid_base, so the maximum falls back and the next project
-        // is handed a uid whose files may still be on disk. This row only ever climbs.
-        tx.execute(
-            "INSERT OR IGNORE INTO uid_watermark (id, next_uid) VALUES (1, ?1)",
-            rusqlite::params![range_start as i64],
-        )?;
-        let base = tx.query_row("SELECT next_uid FROM uid_watermark WHERE id = 1", [], |r| {
-            r.get::<_, i64>(0)
-        })? as u32;
+        let base = raise_watermark(&tx, &self.uid_dirs, range_start, stride)?;
         let next = base.checked_add(stride).context("uid range exhausted")?;
         tx.execute(
             "UPDATE uid_watermark SET next_uid = ?1 WHERE id = 1",
@@ -355,6 +377,26 @@ impl Store {
         }
         Ok(out)
     }
+}
+
+/// Seed the watermark on first use, lift it over what is on disk, and read it. Deliberately NOT
+/// `max(uid_base)`: deleting a project removes its uid_base, so the maximum falls back and the
+/// next project is handed a uid whose files may still be there. This row only ever climbs.
+fn raise_watermark(c: &Connection, dirs: &[PathBuf], range_start: u32, stride: u32) -> Result<u32> {
+    let floor = uid_floor::floor(dirs, range_start, stride)?.unwrap_or(range_start);
+    c.execute(
+        "INSERT OR IGNORE INTO uid_watermark (id, next_uid) VALUES (1, ?1)",
+        rusqlite::params![range_start as i64],
+    )?;
+    c.execute(
+        "UPDATE uid_watermark SET next_uid = ?1 WHERE id = 1 AND next_uid < ?1",
+        rusqlite::params![floor as i64],
+    )?;
+    Ok(
+        c.query_row("SELECT next_uid FROM uid_watermark WHERE id = 1", [], |r| {
+            r.get::<_, i64>(0)
+        })? as u32,
+    )
 }
 
 #[cfg(test)]
@@ -516,6 +558,73 @@ mod tests {
         let s = Store::open(&path).unwrap();
         let second = project(&s).await;
         assert!(s.allocate_uid(&second, 20_000, 64).await.unwrap() > taken);
+    }
+
+    /// A uid that owns something we made. Root can name one; anyone else only has their own.
+    #[cfg(unix)]
+    fn owned_dir(parent: &std::path::Path, name: &str) -> u32 {
+        use std::os::unix::fs::MetadataExt;
+        let dir = parent.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            std::os::unix::fs::chown(&dir, Some(30_000), None).unwrap();
+        }
+        std::fs::metadata(&dir).unwrap().uid()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lost_database_does_not_reissue_a_uid_that_still_owns_a_project() {
+        let dir = std::env::temp_dir().join(format!("wheel-floor-{}", Uuid::new_v4()));
+        let projects = dir.join("projects");
+        let owner = owned_dir(&projects, "old");
+        let start = owner.saturating_sub(1_000).max(1);
+        let db = dir.join("host.db").display().to_string();
+        {
+            let s = Store::open(&db).unwrap();
+            let id = project(&s).await;
+            assert!(s.allocate_uid(&id, start, 64).await.unwrap() <= owner);
+        }
+        for suffix in DB_FILES {
+            std::fs::remove_file(format!("{db}{suffix}")).ok();
+        }
+
+        let mut s = Store::open(&db).unwrap();
+        let next = s.floor_uids_from(vec![projects], start, 64).unwrap();
+        let id = project(&s).await;
+        let base = s.allocate_uid(&id, start, 64).await.unwrap();
+
+        assert!(base > owner, "base {base} reissues {owner}");
+        assert_eq!(base, next);
+        assert_eq!((base - start) % 64, 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The floor is read again at each allocation, not only when the host starts.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_allocation_sees_files_that_appeared_after_boot() {
+        let dir = std::env::temp_dir().join(format!("wheel-floor-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Store::open(&dir.join("host.db").display().to_string()).unwrap();
+        let watched = dir.join("run");
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        let owner = match unsafe { libc::geteuid() } {
+            0 => 30_000,
+            uid => uid,
+        };
+        let start = owner.saturating_sub(1_000).max(1);
+        assert_eq!(
+            s.floor_uids_from(vec![watched.clone()], start, 64).unwrap(),
+            start
+        );
+
+        owned_dir(&watched, "late");
+        let id = project(&s).await;
+
+        assert!(s.allocate_uid(&id, start, 64).await.unwrap() > owner);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
