@@ -66,3 +66,5 @@ Reviewer: adversary. Branch: `sdk/releases-flags-plan`.
 ## d97ad64: CLEAR (plan sign-off). Carried into implementation review: the F7 row wording nit; F4 exact string match on WHEEL_OPERATOR_USER_ID, with an empty value meaning unset; F3 PUT /host/v1/flags validates.
 
 ## 92c3e9a: CLEAR, final plan sign-off. Docs-only delta; the F7 row nit is fixed.
+
+## 182b22c: CLEAR (plan of record). The implementation notes are written into the F3 and F4 rows.
