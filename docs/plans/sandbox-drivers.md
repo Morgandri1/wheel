@@ -39,7 +39,7 @@ driver still has exactly that lifecycle. Taking each concern from the task brief
 | **rlimits / cgroups** | Driver-private (process: setrlimit after the drop, `process.rs:291`) | VMM vCPU/RAM caps plus a host cgroup around the VMM; rlimits don't cross the boundary and the guest sets its own pids limit. Each VMM runs under its own unprivileged uid from `store::allocate_uid` | Fits. Limits are a driver concern. The *values* come from one `ResourceLimits` struct in host config, shared by every driver, so a project's limits don't change when its driver does |
 | **F007 per-node uid** | **Not built.** Only per-*project* uids exist (process driver). Nothing in the engine calls setuid/setgid or `pre_exec` (`api/script_routes.rs:128`, `docker.rs:307`); script execution stays gated off for exactly that reason. Inside a project, every node shares one uid | The guest kernel owns in-guest uids, so the driver allocates none for them | Fits once built, and must be built in the **engine**, never the driver, so it holds identically under every driver. It is its own work item (§7), not a side effect of this plan. H1's per-node Landlock domain narrows the gap meanwhile, but it is **not** uid isolation and does not lift the script gate |
 | **Secrets delivery** | `Secrets` passed to `provision`/`start`; env for process (`process.rs:133`) and docker (`docker.rs:231`). Docker also **persists** it in the container config on disk | A one-shot push over vsock at boot into the engine's env/tmpfs. Never the rootfs, the kernel cmdline, or Firecracker MMDS (any guest process, agents included, can read MMDS, so the vault key would be exposed). No memory snapshots written to disk | Fits. A rule every driver states and tests: **no secret on any argv or in any at-rest driver artifact** (VMM cmdline, runsc spec, container create body, disk image) |
-| **Isolation reporting** | Missing. Nothing says what a driver actually enforced | — | **Change 2:** `fn isolation(&self) -> IsolationReport` lists the layers in force (`uid`, `landlock(abi)`, `seccomp`, `cgroup`, `gvisor`, `vm`). The host logs it at boot, `/host/v1/healthz` returns it, and boot **refuses** when the configured minimum isn't met. No silent downgrade (same rule as #141's "no fallback to embedded") |
+| **Isolation reporting** | Missing. Nothing says what a driver actually enforced | — | **Change 2:** `fn isolation(&self) -> IsolationReport` lists the layers in force (`uid`, `landlock(abi)`, `seccomp`, `cgroup`, `gvisor`, `vm`). The host logs it at boot, bearer-gated host routes return the detail (the unauthenticated `/healthz` returns only `{ok, meets_minimum}`, R7), and boot **refuses** when the configured minimum isn't met. No silent downgrade (same rule as #141's "no fallback to embedded") |
 | **Shutdown of all** | `EmbeddedSandbox` has its own `shutdown_all` | Docker and VM drivers may let tenants outlive the host | **Change 3:** add an optional `async fn shutdown_all(&self)` with a no-op default, as #141's M1 already proposes. One definition, not two |
 | **Re-adoption** | Engines outlive a host restart. Docker lists its own containers (`list_project_containers`), but outside the trait | A VM driver has to re-adopt or kill its VMMs on boot | **Change 4:** `async fn list(&self) -> Vec<(Uuid, Status)>`, so reconcile-on-boot and orphan GC become generic |
 | **Spec drift** | Docker hashes the full create spec, secrets included, and recreates on mismatch (`docker.rs:254`, `:375`) | Same requirement for kernel, rootfs and limits | A stated driver obligation, tested by the conformance suite (§5): restarting after a secret rotation must give the new secret |
@@ -60,26 +60,86 @@ by wrapping their current string and an `isolation()` that tells the truth. sdk-
 
 **The production critical path is the hardening layer.** It is the only stronger isolation Railway allows, and it is cheap.
 
-### Hardening layer for `process` (implementation: sdk-runtime; review: adversary)
+### Hardening layer for `process` (implementation: sdk-runtime; review: adversary on every layer PR)
 
-It is applied in the pre-exec path after the host's per-project uid drop, alongside today's NNP/rlimits, and it covers **both** the engine
-process and every node child. Every step is probed at boot and reported through `isolation()`. A step the kernel can't apply is
-reported as missing, never skipped quietly.
+Adversary reviewed fa1d196 and approved the direction. R1–R8 below are that review's requirements. They are binding on H1–H4 code.
 
-- **H1 Landlock filesystem.** An engine may read the image's read-only paths (`/usr`, `/lib*`, `/etc`, `/opt`, `/bin`, the toolchains)
-  and read/write only `/data/projects/<id>`, its `/run/wheel/<id>` and its tmp dir. That holds even if a uid bug lets it chown or
-  open another project's file. Each node child gets a narrower domain: its engine's ruleset minus other nodes' config dirs.
-  Since F007 is unbuilt, that is the only filesystem separation between nodes until it lands. It is **not** a substitute for F007:
-  the uid, `/proc` visibility and signals stay shared.
-- **H2 Landlock network and scoping (ABI ≥ 4/6).** Deny TCP connect to the host's own listener ports (`:7100`, and the API's port if
-  co-located). Scope abstract unix sockets and signals to the domain, which closes cross-project `kill` and abstract-socket reach
-  even between uids that share a gid.
-- **H3 seccomp-bpf.** A denylist on top of the platform's filter: `ptrace`, `process_vm_*`, `kexec*`, `bpf`, `perf_event_open`,
-  `userfaultfd`, `keyctl`, `add_key`, `mount`-family, `unshare`/`setns`. A deny-list, not an allow-list, because cargo, node and the harnesses
-  need a wide syscall set. An allow-list is a later measurement.
-- **H4 per-project cgroup** (closes 060 on Railway if the cgroupfs is writable). Create `wheel/<project>` under the host's cgroup
-  with `memory.max`, `memory.swap.max=0`, `pids.max` and `cpu.weight`, and move the engine in before exec (`clone3` with `CLONE_INTO_CGROUP`).
-  If it isn't writable, `isolation()` says `cgroup: unavailable` and 060 stays open with that reason.
+**Why H1 matters most right now (R1).** F007 is unbuilt, so in production every node child runs as its engine's uid. Today a child can read
+`wheel.db`, every node's token file, and `/proc/<engine>/environ` (which holds `WHEEL_ENGINE_SECRET` and `WHEEL_VAULT_KEY`).
+Until F007 lands, H1's per-child domain is the **only** thing separating a node from its engine. After F007 it stays as **permanent**
+defence in depth: it is cheap, and a nested domain keeps refusing ptrace-mode access to its parent even if a uid bug ever lets one through.
+
+**Where restrictions are applied (R3).** This applies to every layer.
+- (a) `landlock_restrict_self` and seccomp restrict only the calling thread, and ABI 7 has no TSYNC. So **nothing self-restricts at runtime**.
+  The **host** applies the engine's domain in the engine spawn's `pre_exec` (`process.rs:407`, after `drop_privileges`). The **engine**
+  applies each child's nested domain in that child's `pre_exec`.
+- (b) **One spawn function** in the engine. Reconcile-on-boot, restart, crash-restart, script exec, MCP children, workspace git clones and
+  harness auth probes all go through it. A scanner test, in the route-scanner style, fails on any `Command::new` /
+  `tokio::process::Command` in wheel-engine and wheel-std-extensions that bypasses it, unless the site is on an allowlist naming a reason.
+- (c) **Async-signal safety.** The Landlock ruleset fd and the BPF program are built **before** fork. `pre_exec` only calls
+  `prctl(NO_NEW_PRIVS)`, `landlock_restrict_self` and `seccomp(SET_MODE_FILTER)`. The ruleset fd is `CLOEXEC`.
+- (d) **Inherited fds bypass Landlock.** The engine's sqlite, listener and token-file fds must be `O_CLOEXEC` before any spawn.
+  A test lists `/proc/self/fd` from inside a child and expects only stdio and the harness pipes.
+- (e) **No best-effort.** Every access right the configured minimum depends on is `CompatLevel::HardRequirement`. The rust crate's
+  `BestEffort` default would silently drop rights the kernel lacks, and `isolation()` would then report something that isn't enforced.
+
+**Truthful reporting (R7).** `isolation()` derives each layer from what the syscalls returned (the `restrict_self` return value,
+`Seccomp: 2` in the child's `/proc/<pid>/status`), never from config. The unauthenticated `/healthz` returns only `{ok, meets_minimum}`.
+Layer and ABI detail sit behind the host bearer, because the host becomes public under 048.
+
+- **H1 Landlock filesystem: an explicit allowlist (R2).** Landlock can only allow. It can't subtract a subdirectory from an allowed
+  parent, so every ruleset is written out as an allowlist.
+  - *Engine domain:* the image's read-only paths (`/usr`, `/lib*`, `/etc`, `/opt`, `/bin`, the toolchains), read/write on
+    `/data/projects/<id>`, its `/run/wheel/<id>` and its tmp dir.
+  - *Child domain, nested under the engine's, always its own layer even when the rules are identical:*
+    - read-only: the image paths;
+    - read/write: its own config dir, its own and shared workspaces, its own tmp dir, and the project `CARGO_HOME`;
+    - devices: `/dev/null`, `/dev/zero`, `/dev/urandom` and the pty devices.
+
+    It does **not** include `wheel.db`, the vault or token files, other nodes' dirs, `chest/` or `scripts/`.
+  - *Named, mutation-checked tests:*
+    - a same-uid child cannot read `/proc/<engine pid>/environ`, cannot open `/proc/<engine>/mem` and cannot `pidfd_getfd` from it
+      (Landlock's ptrace hook, ABI 1+);
+    - a child cannot open `wheel.db`, another node's token file or another node's config dir;
+    - test targets are made `0777`, so a pass proves Landlock blocked the access, not DAC (R6c).
+- **H2 Landlock network and scoping (R2, R4).**
+  - **Decision on TCP connect:** CONNECT_TCP is left **unhandled**. Landlock has no per-port deny, and allowing 65k ports is fragile.
+    The host's `:7100` stays bearer-gated, and 048 removes the host from the shared network.
+  - **BIND_TCP is handled** with a per-project port range, so one tenant can't squat a port another tenant's agent expects.
+  - **Abstract unix-socket scoping (ABI 6) is kept.** Abstract sockets bypass DAC entirely today.
+  - **Signal scoping (ABI 6):** its value is *same-uid within a project*, i.e. a node signalling its engine or a sibling.
+    Cross-uid `kill` already fails without `CAP_KILL`; the fa1d196 claim about that was overstated.
+  - **Residuals, stated here and in `isolation()`:**
+    - Loopback TCP is shared across tenants, and Landlock can't filter by address. Tenant A's `127.0.0.1:3000` (a dev server,
+      jupyter, an unauthenticated HTTP MCP) is reachable from tenant B. Only a network namespace closes this, and Railway gives us none.
+    - `/tmp` and `/dev/shm` are shared mounts. Without a mount namespace they can be denied but not made private.
+  - **Decision on `/tmp` and `/dev/shm`:** deny both and set `TMPDIR` to the node's tmp dir, gated on a compatibility test (a cargo
+    build, a pnpm install, one claude and one codex turn). Any path that test proves necessary is re-allowed and recorded as a residual.
+- **H3 seccomp-bpf denylist (R5).** Its job is kernel attack-surface reduction: every tenant shares one kernel. Same-uid ptrace is H1's job.
+  - The filter first checks the architecture and **kills on a non-native arch**, and it denies the x32 ABI (`nr & __X32_SYSCALL_BIT`).
+    Otherwise a denylist is bypassed via x32 or the `int 0x80` compat numbers.
+  - Denied: `ptrace`, `process_vm_readv/writev`, `process_madvise`, `pidfd_getfd`, `kcmp`, `kexec_*`, `bpf`, `perf_event_open`,
+    `userfaultfd`, `keyctl`, `add_key`, `request_key`, `io_uring_setup/enter/register`, `mount`, `umount2`, `pivot_root`, `chroot`,
+    `fsopen`, `fsconfig`, `fsmount`, `fspick`, `move_mount`, `open_tree`, `mount_setattr`, `name_to_handle_at`, `open_by_handle_at`,
+    `personality`, `modify_ldt`, `iopl`, `ioperm`, `setns`.
+  - `unshare` and `clone` are filtered on argument 0 for namespace flags. `clone3` returns `ENOSYS`, because its flags live in a struct
+    the filter can't read; libc falls back to `clone`.
+  - The layer PR carries a table: each entry, and whether Podman's `containers-default` profile already blocks it. Where it does, the
+    entry still earns its place: it keeps us safe if Railway loosens its profile.
+- **H4 per-project cgroup (R8).** This closes 060 on Railway, if the cgroupfs is writable (§7.3).
+  - Create `wheel/<project>` with `memory.max`, `memory.swap.max=0`, `pids.max` (which counts threads) and `cpu.weight`. The host
+    moves the engine in before exec (`clone3` with `CLONE_INTO_CGROUP`; the host itself is not under the H3 filter).
+  - **Never chown** the cgroup dir or its `cgroup.procs` to the project uid. Test: a child writing to `../cgroup.procs` gets `EACCES`.
+  - If the cgroupfs isn't writable, `isolation()` says `cgroup: unavailable` and 060 stays open with that reason.
+
+**Order (adversary's, adopted):**
+1. Correct the F007 row (done at b8cea3b).
+2. Seam Changes 1–4.
+3. **The R6 gate job (§5) before any H-layer merges.**
+4. H1, with R1, R2 and R3 built in.
+5. H2, with the R4 decisions.
+6. H3.
+7. H4.
 
 ## 4. Disposition of #141, #163, #165
 
@@ -102,11 +162,12 @@ route to gVisor (M5) on a host we control.
 |---|---|---|
 | **Conformance suite** (generic over `dyn Sandbox`) | every driver below runs it | Provision is idempotent; start means healthy; stop converges; destroy removes data; data survives restart; restart after secret rotation yields the new secret; no secret on disk or argv; the transport connects; orphans are re-adopted or killed. On a fake driver every PR |
 | Trait / `EngineEndpoint` / `isolation()` | unit, every push | Fake drivers already exist (`host_proxy*.rs`, `host_host_api.rs`). Table test: every endpoint variant goes through the single `connect`; boot refuses when the reported isolation is below the configured minimum |
-| `process` | GitHub Actions Linux runner, root job (existing `WHEEL_CI_HAS_ROOT` pattern), every push | Conformance suite, existing per-project uid-drop tests, plus: H1 a child can't open another project's dir even when given its path; H2 can't connect to `:7100`, can't signal another project's pid; H3 `ptrace`/`unshare` return EPERM; H4 `memory.max` is set and an allocation past it is killed inside the project cgroup only. **Every test is mutation-checked**: remove the layer and a named test fails. Runner kernel ABI is probed; a missing ABI fails the job unless the test is marked `requires-abi=N` and the runner reports below N, so a skip is visible in the log, never a silent pass |
+| `process` | GitHub Actions Linux runner, root job (existing `WHEEL_CI_HAS_ROOT` pattern), every push | Conformance suite and the existing per-project uid-drop tests, plus every H-layer's named tests. **Each test is mutation-checked**: remove the layer and a named test fails |
+| **H-layer ABI gate (R6), required before the first H-layer merges** | every push. The runner boots a **pinned kernel at or above prod's Landlock ABI (7)** under KVM (virtme-ng or qemu; standard runners expose `/dev/kvm`, to be verified) | The H-tests run there with **zero skips allowed**: the job fails if the skip count is > 0. GitHub's own ubuntu-24.04 kernel is ABI 4–5, so without this job every ABI-6 scoping test would be skipped on every push and never fail. The ABI each test requires comes from **the same constant** as the boot-time isolation minimum, not from per-test annotations |
 | `docker` | existing fake-daemon harness every push; real docker on GH runners nightly | Conformance suite; #141's admission/refusal tables; M3 isolation script run from inside a tenant |
 | `docker` + `runsc` | nightly; runsc needs no KVM and installs on hosted runners | Conformance suite; one cargo build and one harness turn under runsc vs runc (wall time, RSS). A measurement, then a gate once adopted |
 | `firecracker` | Fake-VMM tests every push (no KVM). Real VMs behind `WHEEL_TEST_FIRECRACKER=1`; GitHub's x64 Linux runners may expose `/dev/kvm` (**verify before buying a self-hosted runner**) | Conformance suite; secrets absent from VMM argv (`/proc/<vmm>/cmdline` scan) and from the disk image. Gated on `/dev/kvm`, with `WHEEL_CI_HAS_KVM=1` turning its absence into a FAIL so a skip can't pass. **No VM driver lands without this job green** |
-| Prod | — | At boot the host logs `isolation()`; QA's Railway smoke asserts the expected layers in `/host/v1/healthz` |
+| Prod | — | At boot the host logs `isolation()`; QA's Railway smoke asserts `meets_minimum` on `/healthz` and the expected layers on the bearer-gated isolation detail (R7) |
 
 ## 6. The optional VM driver (Morgan's ruling, 2026-12-29)
 
@@ -198,7 +259,7 @@ virtualisation enabled). **Unverified; the M-series path gets checked when the d
    They need root for the jailer, tap and nftables.
 6. End to end: `sudo -E SANDBOX_BACKEND=firecracker WHEEL_VM_KERNEL=target/vm/vmlinux WHEEL_VM_ROOTFS=target/vm/rootfs.ext4 wheeld`, then:
    - create a project and start it;
-   - `curl` the host healthz and confirm `isolation` lists `vm`;
+   - query the host's bearer-gated isolation detail and confirm it lists `vm`;
    - place an agent and send it a message;
    - `ps -o user,cmd -C firecracker` shows a jailed VMM under a project uid;
    - `stop` → the VMM is gone; `start` → the data is still there; `destroy` → the jail and disk image are gone.
@@ -219,7 +280,7 @@ Morgan's local test is the acceptance gate for V4.
 1. **Adversary reviews this plan.** Nothing below starts before that.
 2. Changes 1–4 (trait: `EngineEndpoint` + one `connect`, `isolation()`, `shutdown_all`, `list`) and the generic conformance suite. sdk-runtime implements; sdk-core reviews types; api told (host owner for the proxy edit).
 3. H4 probe: one root-only read on prod (`cgroup.controllers`, `cgroup.subtree_control`, mount rw/ro), run by Morgan or logged by the host at boot. No writes.
-4. H1–H3, then H4 if the probe allows. sdk-runtime, one layer per PR, each mutation-checked, each adversary-reviewed.
+4. The R6 ABI gate job, then H1 → H2 → H3 → H4 (H4 only if the probe allows): sdk-runtime, one layer per PR, each mutation-checked, each adversary-reviewed (§3 order).
 5. #141/#163/#165: on hold for Morgan; once he decides, port #163/#165 by hand (§4).
-6. **F007 per-node uid drops in the engine**: a separate, prerequisite-grade item (sdk-runtime), its own plan and adversary review. It also lifts the script gate.
+6. **F007 per-node uid drops in the engine**: a separate, prerequisite-grade item (sdk-runtime), with its own plan and adversary review. It also lifts the script gate. H1's child layer is the interim separation until then and stays afterwards as permanent defence in depth.
 7. Firecracker driver V0–V4 (§6.5): sdk-runtime owns the driver and host side, sdk-core owns the guest-side forwarder and receiver crates if split out, api owns the nftables/tap pieces with sdk-runtime. Starts after adversary clears this plan; V0 is shared with item 2.
