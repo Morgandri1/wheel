@@ -966,8 +966,8 @@ wheel-on-wheel build leg has one. Web identified this gap and asked for the cove
 | `E2E-proxy-A-query-not-carried` | The original query string is NOT carried into `next=` (current behaviour, pinned so a change is deliberate). | S3 |
 | `E2E-proxy-A-unsteerable` | With `WHEEL_PUBLIC_ORIGIN` set, no `Host` / `X-Forwarded-Host` / `X-Forwarded-Proto` / `Forwarded` value moves the redirect off the configured origin (hostile-host list). | **S1** |
 | `E2E-proxy-A-rsc` | An RSC/prefetch request is redirected exactly like a document request and is not answered 500. | S2 |
-| `E2E-proxy-A-cookie-liveness` | A live-shaped session cookie is not redirected, and the cookie name is `__Host-` iff the public origin is https. | S2 |
-| `E2E-proxy-A-no-invalid-url` | The server log never contains `ERR_INVALID_URL` (a relative `Location` answers HTTP 500 on a real server and no unit test on `middleware()` can see it). | **S1** |
+| `E2E-proxy-A-cookie-liveness` | A live-shaped session cookie on `/app` answers exactly **200** (not merely "not 307", which a server answering every authenticated `/app` with a 500 would pass), and the cookie name is `__Host-` iff the public origin is https. | S2 |
+| `E2E-proxy-A-no-invalid-url` | The server log never contains `ERR_INVALID_URL` (a relative `Location` answers HTTP 500 on a real server and no unit test on `middleware()` can see it). Redundant with `E2E-proxy-A-exact`, which carries the S1 weight: a 500 there already fails on status. | S2 |
 | `E2E-proxy-B` | Packaged server with `WHEEL_TRUST_PROXY` only. Group of the rows below. | S2 |
 | `E2E-proxy-B-forwarded` | The redirect is built from the forwarded proto and host. | S2 |
 | `E2E-proxy-B-last-value` | With a comma list in the forwarding headers the LAST hop wins (the one the trusted proxy appended). | S2 |
@@ -975,9 +975,9 @@ wheel-on-wheel build leg has one. Web identified this gap and asked for the cove
 | `E2E-proxy-B-no-invalid-url` | No `ERR_INVALID_URL` in the server log in this configuration. | S2 |
 | `E2E-proxy-C` | Packaged server with neither setting (localhost mode). Group of the rows below. | S2 |
 | `E2E-proxy-C-host` | The redirect points back at the `Host` the client used. | S2 |
-| `E2E-proxy-C-forwarded-ignored` | Forwarding headers are ignored when the proxy is not trusted. | S1 |
+| `E2E-proxy-C-forwarded-ignored` | Forwarding headers are ignored when the proxy is not trusted, and a present `x-forwarded-proto: https` still forces an `http` redirect. | S1 |
 | `E2E-proxy-C-nonloopback-host-reflected` | A non-loopback `Host` is reflected (CURRENT behaviour, pinned — not a guarantee). | S3 |
-| `E2E-proxy-C-cookie-name` | Over http the plain cookie is the session and `__Host-` is not used. | S2 |
+| `E2E-proxy-C-cookie-name` | Over http the plain cookie is the session (`/app` answers exactly **200**) and `__Host-` is not used. | S2 |
 | `E2E-proxy-C-no-invalid-url` | No `ERR_INVALID_URL` in the server log in this configuration. | S2 |
 | `E2E-proxy-browser` | A real browser behind a Caddy-shaped reverse proxy (http, then https with a self-signed cert). Group of the rows below. | S1 |
 | `E2E-proxy-signed-out-stays-on-origin` | A protected URL lands on `/sign-in` on the address the browser used, and no navigation leaves that origin. | **S1** |
