@@ -43,6 +43,7 @@ fn cfg(url: &str) -> Config {
         engine_port: 7000,
         public_base_url: "https://wheel.example".into(),
         max_projects_per_user: 20,
+        project_creates: wheel_api::config::CreateLimits::DEFAULT,
         ingress_rate_per_min: 60,
         ingress_body_limit_bytes: 5 * 1024 * 1024,
         proxy_timeout_secs: 30,

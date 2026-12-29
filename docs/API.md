@@ -790,6 +790,34 @@ answer, and the returned `status` is `error` rather than `stopped`. Retry with `
 /v1/projects/{id}/start`. A `status` of `starting` means the host accepted the start but the engine
 had not reported healthy when we looked — poll `GET`.
 
+#### Creation limits
+
+Every create permanently uses a uid block on the host, including projects deleted since, so the
+cap on live projects alone does not bound it. Three rolling-window limits count every creation,
+deleted projects included. All are checked in the same transaction as the insert, so concurrent
+creates cannot overshoot them:
+
+| Env | Default | Limit | Refusal |
+|-----|---------|-------|---------|
+| `MAX_PROJECTS_PER_USER` | `20` | live projects one account owns | `409 conflict` |
+| `PROJECT_CREATES_PER_HOUR` | `10` | creations by one account in the last hour | `429 project_create_rate_limited` |
+| `PROJECT_CREATES_PER_DAY` | `50` | creations by one account in the last 24 hours | `429 project_create_rate_limited` |
+| `PROJECT_CREATES_PER_HOUR_GLOBAL` | `500` | creations by every account on this host in the last hour | `429 host_create_rate_limited` |
+
+- A `429` carries `Retry-After`: the seconds until the creation that filled the window leaves it.
+- `0` (or a non-number) for any `PROJECT_CREATES_*` refuses to boot. There is no "unlimited".
+- Template instantiation creates through the same path, so the same limits apply.
+- The host-wide limit is shared, so a few dozen accounts at their own limit can hold it and lock
+  everyone else out for up to an hour. Each refusal by it is therefore logged at `error`
+  ("HOST creation limit reached") and counted for the operator in `GET /v1/admin/limits`. Its
+  message says "host creation limit", so a user can tell it apart from their own.
+
+### `GET /v1/admin/limits` (operator)
+`200` → `{limits: {per_account_hour, per_account_day, host_hour}, host_creates_last_hour,
+host_limit_refusals: {count, first_at, last_at} | null}`. `host_limit_refusals` counts every
+refusal by the host-wide limit since the store was created. `404` to anyone but the operator (as
+for `/v1/admin/flags`), and for any other method.
+
 ### `GET /v1/projects`
 `200` → `[Project]`, newest first. Only the caller's own projects. `x-project-id` not required.
 

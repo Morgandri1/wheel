@@ -7,6 +7,7 @@ pub mod apply;
 pub mod auth;
 pub mod boot;
 pub mod config;
+pub mod create_limits;
 pub mod crypto;
 pub mod db;
 pub mod error;
@@ -121,6 +122,10 @@ pub fn build_router(state: AppState, allowed_origins: &[String]) -> Router {
         .route(
             "/v1/admin/flags/resolve",
             post(routes::flags::admin_resolve).fallback(routes::flags::no_such_route),
+        )
+        .route(
+            "/v1/admin/limits",
+            get(routes::limits::admin_limits).fallback(routes::flags::no_such_route),
         )
         .route(
             "/v1/admin/flags/{name}",
