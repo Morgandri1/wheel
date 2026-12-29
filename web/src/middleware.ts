@@ -40,6 +40,23 @@ const clerkGuard = (): NextMiddleware =>
     if (isProtected(req)) await auth.protect();
   }));
 
+/**
+ * An invite URL carries a credential in its path (`/app/invite/wi_…`), and a signed-out visitor
+ * carries that path on to sign-in as `?next=`. Neither is ever sent on as a Referer: the default
+ * policy only trims cross-origin referrers and still sends the full URL on same-origin requests.
+ * Any `next` counts, not just one that looks like an invite: an auth screen has nothing to gain
+ * from a Referer, and matching the shape would miss an oddly encoded one.
+ *
+ * This is the ONLY place the web sets Referrer-Policy. A second source (vercel.json once had one)
+ * would add a second header, and browsers obey the last valid token, which can undo no-referrer.
+ */
+function guardInviteReferrer(req: NextRequest, res: NextResponse): NextResponse {
+  const { pathname, searchParams } = req.nextUrl;
+  const carriesInvite = pathname.startsWith("/app/invite/") || searchParams.has("next");
+  res.headers.set("referrer-policy", carriesInvite ? "no-referrer" : "strict-origin-when-cross-origin");
+  return res;
+}
+
 export default async function middleware(req: NextRequest, ev: NextFetchEvent) {
   const mode = serverAuthMode();
   // A fresh nonce per request. Reusing one across responses would make it forgeable by anyone
@@ -61,7 +78,11 @@ export default async function middleware(req: NextRequest, ev: NextFetchEvent) {
       const origin = publicOrigin(req);
       const redirect = NextResponse.redirect(new URL(target, origin === "null" ? req.url : origin));
       redirect.headers.set("content-security-policy", csp);
-      return redirect;
+      // The answer depends on the Cookie header (no live session, so sign in) yet is served on a URL
+      // alone. Without this a shared cache keyed on the URL could hand a signed-in visitor someone
+      // else's "go sign in". No `Cache-Control` was set at all before.
+      redirect.headers.set("cache-control", "no-store");
+      return guardInviteReferrer(req, redirect);
     }
   }
 
@@ -76,7 +97,7 @@ export default async function middleware(req: NextRequest, ev: NextFetchEvent) {
   if (!req.nextUrl.pathname.startsWith(PROXIED_API_PREFIX)) {
     out.headers.set("content-security-policy", csp);
   }
-  return out;
+  return guardInviteReferrer(req, out);
 }
 
 export const config = {

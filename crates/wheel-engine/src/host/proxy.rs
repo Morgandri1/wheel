@@ -112,6 +112,12 @@ impl Target {
     }
 }
 
+// Both relays in here (HTTP and the websocket handshake) pass `x-wheel-*` to the engine, which
+// believes it. That is safe only because:
+//   1. the API drops a caller's own `x-wheel-*` before setting its own, and
+//   2. `build_router`'s `require_bearer` layer (WHEEL_HOST_SECRET) keeps everyone else off
+//      `/engine` and `/ingress`.
+// Removing or loosening `require_bearer` would let any caller of either relay assert a tier.
 async fn forward(
     state: HostState,
     id: Uuid,

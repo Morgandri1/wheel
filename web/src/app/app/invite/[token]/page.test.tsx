@@ -60,4 +60,19 @@ describe("the invite page", () => {
     await renderPage(new TypeError("fetch failed"));
     expect((await screen.findByTestId("invite-error")).textContent).toContain("Check your connection");
   });
+
+  /** Adversary's follow-up to #170: the success path already drops the token; a failure must too. */
+  it.each([
+    ["an unusable invite", Response.json({ error: { code: "invite_unusable", message: "x" } }, { status: 404 })],
+    ["an unreachable server", new TypeError("fetch failed")],
+  ])("takes the token out of the address bar and history after %s", async (_, answer) => {
+    window.history.replaceState(null, "", "/app/invite/wi_abc");
+    const replaceState = vi.spyOn(window.history, "replaceState");
+    await renderPage(answer);
+    await screen.findByTestId("invite-error");
+    expect(replaceState).toHaveBeenCalledWith(null, "", "/app");
+    expect(window.location.pathname).toBe("/app");
+    expect(window.location.href).not.toContain("wi_abc");
+    replaceState.mockRestore();
+  });
 });

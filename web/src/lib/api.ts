@@ -24,6 +24,7 @@ import type {
   AuthStatus,
   Board,
   CreatedInvite,
+  EngineInfo,
   InviteInfo,
   LogLine,
   Member,
@@ -279,6 +280,9 @@ export function engineApi(projectId: string) {
   return {
     board: () => request<Board>(engine("board"), p),
 
+    /** What this engine build can do, including the extension kinds it has registered. */
+    info: () => request<EngineInfo>(engine("engine"), p),
+
     createNode: (input: { name: string; type: NodeType; position: Position; config?: unknown }) =>
       request<WheelNode>(engine("nodes"), { ...p, method: "POST", body: input }),
 
@@ -318,7 +322,10 @@ export function engineApi(projectId: string) {
         const q = new URLSearchParams();
         if (opts.since !== undefined) q.set("since", String(opts.since));
         if (opts.stream) q.set("stream", opts.stream);
-        return request<{ lines: LogLine[] }>(withQuery(engine("agents", nodeId, "log"), q), p);
+        return request<{ lines: LogLine[]; next?: number; redacted_streams?: string[] }>(
+          withQuery(engine("agents", nodeId, "log"), q),
+          p,
+        );
       },
       authStatus: () => request<AuthStatus>(engine("agents", nodeId, "auth"), p),
       authBegin: (body?: { mode?: "paste_code" | "device_code" | "api_key" }) =>

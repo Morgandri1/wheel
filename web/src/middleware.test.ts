@@ -88,6 +88,31 @@ function behindProxy(path: string, headers: Record<string, string> = {}) {
 
 const locationOf = (res: Response) => res.headers.get("location") ?? "";
 
+/**
+ * An invite link's path is a credential. Adversary's follow-up to #170: set the policy explicitly
+ * rather than trust the browser default, which still sends the full URL to same-origin requests.
+ */
+describe("Referrer-Policy on invite pages", () => {
+  it("is no-referrer on /app/invite/<token>", async () => {
+    const res = await middleware(req("https://wheel.test/app/invite/wi_abc"), ev);
+    expect(res.headers.get("referrer-policy")).toBe("no-referrer");
+  });
+
+  it("is no-referrer on an auth screen carrying an invite on to after sign-in", async () => {
+    for (const path of ["/sign-in", "/sign-up"]) {
+      const res = await middleware(req(`https://wheel.test${path}?next=%2Fapp%2Finvite%2Fwi_abc`), ev);
+      expect(res.headers.get("referrer-policy"), path).toBe("no-referrer");
+    }
+  });
+
+  it("is the default policy on every other page", async () => {
+    for (const path of ["/app", "/app/9b1d-44", "/app/inviter", "/sign-in"]) {
+      const res = await middleware(req(`https://wheel.test${path}`), ev);
+      expect(res.headers.get("referrer-policy"), path).toBe("strict-origin-when-cross-origin");
+    }
+  });
+});
+
 describe("the signed-out redirect, behind a proxy", () => {
   describe("with WHEEL_PUBLIC_ORIGIN set", () => {
     beforeEach(() => {
@@ -122,9 +147,19 @@ describe("the signed-out redirect, behind a proxy", () => {
       }
     });
 
+    it("is never cacheable: the answer depends on the Cookie header but is served on a URL alone", async () => {
+      const res = await middleware(behindProxy("/app"), ev);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+    });
+
     it("carries the document CSP on the redirect, as before", async () => {
       const res = await middleware(behindProxy("/app"), ev);
       expect(res.headers.get("content-security-policy")).toContain("default-src 'self'");
+    });
+
+    it("never lets a redirected invite URL go on as a Referer", async () => {
+      const res = await middleware(behindProxy("/app/invite/wi_abc"), ev);
+      expect(res.headers.get("referrer-policy")).toBe("no-referrer");
     });
 
     it("does not redirect a visitor whose session cookie is live", async () => {
@@ -148,5 +183,18 @@ describe("the signed-out redirect, behind a proxy", () => {
       ev,
     );
     expect(locationOf(res)).toBe("http://localhost:3000/sign-in");
+  });
+});
+
+/** Vercel adds vercel.json headers alongside middleware's, and the last valid policy wins. */
+describe("Referrer-Policy has one source", () => {
+  it("is not set by vercel.json", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const config = JSON.parse(readFileSync(join(process.cwd(), "vercel.json"), "utf8")) as {
+      headers?: { headers: { key: string }[] }[];
+    };
+    const keys = (config.headers ?? []).flatMap((rule) => rule.headers.map((h) => h.key.toLowerCase()));
+    expect(keys).not.toContain("referrer-policy");
   });
 });

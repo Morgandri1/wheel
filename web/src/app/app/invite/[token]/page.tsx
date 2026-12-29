@@ -42,6 +42,11 @@ export default function AcceptInvitePage({ params }: { params: Promise<{ token: 
         // invites — a link is a credential, and the response must not say which links exist.
         const message =
           e instanceof ApiError ? e.message : "Couldn't reach this app's server. Check your connection.";
+        // The success path's router.replace already takes the token out of the address bar and
+        // history; a failure must too, or it sits there to be copied or synced. Native
+        // replaceState keeps this page rendered (Next syncs it into its router), and a reload
+        // lands on the projects list, where the button below goes anyway.
+        window.history.replaceState(null, "", "/app");
         setState({ kind: "error", message });
       });
     // `token` and `router` are stable for the life of this page; re-running on their identity

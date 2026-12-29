@@ -203,6 +203,7 @@ export function AuthScreen({ mode }: { mode: "sign-in" | "sign-up" }) {
           {isSignUp ? "Already have an account? " : "No account yet? "}
           <Link
             href={switchHref}
+            replace
             className="text-ink underline underline-offset-4"
             data-testid="link-auth-switch"
           >
