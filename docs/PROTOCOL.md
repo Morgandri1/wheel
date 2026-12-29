@@ -36,12 +36,20 @@ agent, script and MCP child runs as **its engine's own uid**. That means any chi
 - read `/proc/<engine pid>/environ`, which holds `WHEEL_ENGINE_SECRET` and `WHEEL_VAULT_KEY` (the key that decrypts
   every vault in the project).
 
-The tenant boundary is the project (per-project uid, process backend), **not** the node. Inside a project, wires
-are enforced against honest callers only: a hostile child can step around them. Measured in production 2026-09-07,
-reconfirmed in source 2026-12-29. This gates script execution — see `docs/proposals/script-execution-scope.md`.
+The tenant boundary is the project (per-project uid, process backend). **Inside a project, containment between nodes is
+not a goal** (operator ruling, 2026-12-29): wires are the rules, and they bind every caller that goes through the engine.
+**Vaults are the exception, and today that exception is broken.** A vault value must be obtainable only through a wire to
+that vault. But any child can take the vault key from the engine's environ and decrypt every vault in `wheel.db`, read a
+sibling's environ (vault values are exported there), or borrow a sibling's token. Measured in production 2026-09-07,
+reconfirmed in source 2026-12-29. Script execution stays gated — see `docs/proposals/script-execution-scope.md`.
 
-Mitigation in flight: a per-child nested Landlock domain, which denies a child ptrace-mode access to its engine and any open of
-`wheel.db` or other nodes' files. Then F007 itself. See `docs/plans/sandbox-drivers.md` §3 and §7.
+Fix in flight (`docs/plans/sandbox-drivers.md` §3 "Goal"):
+- a per-child nested Landlock domain: no ptrace-mode access to the engine or to siblings, and no access to `wheel.db` or
+  other nodes' token and credential files;
+- `RLIMIT_CORE=0`;
+- engine secrets handed over on a pipe instead of the environment.
+
+Per-node uids (F007) are no longer planned.
 
 ---
 
@@ -1066,10 +1074,10 @@ other child's authority. Paired with a **per-node uid** (each child gets its own
 the engine holds ambient `CAP_SETUID`/`CAP_SETGID` only; credential dirs are `0700`; shared workspaces are
 setgid), a file only the token's own uid can read is the real boundary.
 
-**Gap, stated deliberately:** per-node uid separation is **not built on any backend** (the M2/M3 dates this page used
-to give have passed without it). All of a project's children share the engine's uid, so the token file is not a
-boundary. A compromised child can reach its siblings' tokens, `wheel.db`, and the engine's environment (engine
-secret and vault key). See the isolation gap at the top of this page for the mitigation order.
+**Gap, stated deliberately:** per-node uid separation is not built, and is no longer planned. All of a project's children
+share the engine's uid, so the 0600 token file is not a boundary on its own. Node-to-node access outside the rules is not a goal to
+prevent, **except where it reaches a vault**: a borrowed sibling token can call `wheel secret get`. That case is closed by the
+per-child Landlock allowlist (see the isolation gap at the top of this page).
 
 ### Forged harness events (ADVERSARY finding 008)
 

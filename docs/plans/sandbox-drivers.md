@@ -37,7 +37,7 @@ driver still has exactly that lifecycle. Taking each concern from the task brief
 | **Control channel** | `engine_base() -> String` (`mod.rs:56`). The proxy parses `unix://` (`proxy.rs:95`) and dials it itself (`:353`, `:471`); TCP goes through reqwest; process.rs has its own healthz dialler | Firecracker and Cloud Hypervisor expose guest vsock as a host unix socket that needs a `CONNECT <port>` preamble; QEMU uses `AF_VSOCK`. TCP over a tap would put the engine bearer on a network the host must then firewall, so prefer vsock | **Change 1:** the driver owns dialling. `fn endpoint(&self, id) -> EngineEndpoint { Tcp(Url), Unix(PathBuf) }` plus one `connect(&EngineEndpoint) -> byte stream` used by the proxy, the WS bridge and every healthz probe. A VM driver adds `VsockUds{path, port}` / `Vsock{cid, port}`, and the guest runs a small vsock→unix forwarder in front of the engine (which listens only on tcp/unix). Today there are three diallers; afterwards there is one, so a new transport is a compile error everywhere at once |
 | **Data volume** | Driver-private (`/data/projects/<id>` 0700, `wheel-p-<id>-data`) | A sparse ext4 block image per project. Not virtio-fs/9p: Firecracker lacks virtio-fs, and a shared-fs host daemon is both extra attack surface and a risk to sqlite WAL. Destroy = delete the file; backup = stop (or freeze) and copy. It also gives a real disk quota | Fits. `provision`/`destroy` already own it; the host's disk-floor check (`mod.rs:405`) still applies |
 | **rlimits / cgroups** | Driver-private (process: setrlimit after the drop, `process.rs:291`) | VMM vCPU/RAM caps plus a host cgroup around the VMM; rlimits don't cross the boundary and the guest sets its own pids limit. Each VMM runs under its own unprivileged uid from `store::allocate_uid` | Fits. Limits are a driver concern. The *values* come from one `ResourceLimits` struct in host config, shared by every driver, so a project's limits don't change when its driver does |
-| **F007 per-node uid** | **Not built.** Only per-*project* uids exist (process driver). Nothing in the engine calls setuid/setgid or `pre_exec` (`api/script_routes.rs:128`, `docker.rs:307`); script execution stays gated off for exactly that reason. Inside a project, every node shares one uid | The guest kernel owns in-guest uids, so the driver allocates none for them | Fits once built, and must be built in the **engine**, never the driver, so it holds identically under every driver. It is its own work item (§7), not a side effect of this plan. H1's per-node Landlock domain narrows the gap meanwhile, but it is **not** uid isolation and does not lift the script gate |
+| **F007 per-node uid** | **Not built, and no longer a goal** (Morgan, 2026-12-29: "per-node isolation isn't the goal … Vaults are the only things that need true per-node isolation"). Only per-*project* uids exist (process driver); every child runs as its engine's uid (`api/script_routes.rs:128`, `docker.rs:307`) | The guest kernel owns in-guest uids, so the driver allocates none for them | Fits. What replaces F007 is **vault isolation** (§3 "Goal"), enforced in the engine's spawn path, so it holds identically under every driver |
 | **Secrets delivery** | `Secrets` passed to `provision`/`start`; env for process (`process.rs:133`) and docker (`docker.rs:231`). Docker also **persists** it in the container config on disk | A one-shot push over vsock at boot into the engine's env/tmpfs. Never the rootfs, the kernel cmdline, or Firecracker MMDS (any guest process, agents included, can read MMDS, so the vault key would be exposed). No memory snapshots written to disk | Fits. A rule every driver states and tests: **no secret on any argv or in any at-rest driver artifact** (VMM cmdline, runsc spec, container create body, disk image) |
 | **Isolation reporting** | Missing. Nothing says what a driver actually enforced | — | **Change 2:** `fn isolation(&self) -> IsolationReport` lists the layers in force (`uid`, `landlock(abi)`, `seccomp`, `cgroup`, `gvisor`, `vm`). The host logs it at boot, bearer-gated host routes return the detail (the unauthenticated `/healthz` returns only `{ok, meets_minimum}`, R7), and boot **refuses** when the configured minimum isn't met. No silent downgrade (same rule as #141's "no fallback to embedded") |
 | **Shutdown of all** | `EmbeddedSandbox` has its own `shutdown_all` | Docker and VM drivers may let tenants outlive the host | **Change 3:** add an optional `async fn shutdown_all(&self)` with a no-op default, as #141's M1 already proposes. One definition, not two |
@@ -64,10 +64,30 @@ by wrapping their current string and an `isolation()` that tells the truth. sdk-
 
 Adversary reviewed fa1d196 and approved the direction. R1–R8 below are that review's requirements. They are binding on H1–H4 code.
 
-**Why H1 matters most right now (R1).** F007 is unbuilt, so in production every node child runs as its engine's uid. Today a child can read
-`wheel.db`, every node's token file, and `/proc/<engine>/environ` (which holds `WHEEL_ENGINE_SECRET` and `WHEEL_VAULT_KEY`).
-Until F007 lands, H1's per-child domain is the **only** thing separating a node from its engine. After F007 it stays as **permanent**
-defence in depth: it is cheap, and a nested domain keeps refusing ptrace-mode access to its parent even if a uid bug ever lets one through.
+**Goal: vault isolation, not node containment (Morgan's ruling, 2026-12-29).** Nodes may reach each other inside a project; wires
+are the rules, and containment between nodes is not a goal. **Vaults are the exception: a vault value must be obtainable only
+through a wire to that vault.** That is broken today. Every child runs as its engine's uid, so any agent can get every vault value,
+including vaults it has no wire to, by these paths:
+
+| # | Path to a vault value without a wire | Closed by |
+|---|---|---|
+| V1 | read `/proc/<engine>/environ` → `WHEEL_VAULT_KEY`, then decrypt the ciphertext in `wheel.db` (or read `WHEEL_ENGINE_SECRET`, which bypasses every wire) | per-child nested Landlock domain: no ptrace-mode access to the engine (environ, mem, `process_vm_readv`, `pidfd_getfd`) **and** E1 below |
+| V2 | open `wheel.db`, `-wal`, `-shm` (vault ciphertext; also any echoed value in transcripts) | H1 allowlist excludes the db files |
+| V3 | read a **sibling's** `/proc/<pid>/environ`: vault keys are exported into a wired agent's env at spawn | each child gets **its own** nested layer, even with identical rules. Sibling domains are not ancestors of each other, so Landlock's ptrace hook refuses. This is why "one layer per child" is mandatory, not stylistic |
+| V4 | read a sibling's token file and call `wheel secret get` **as** that sibling (a wire bypass through the engine) | H1 allowlist: a child reads only its own token file and config dir. **So sibling tokens stay in scope**, because they are a vault path |
+| V5 | read a sibling's credential files (`CODEX_AUTH_JSON` written to its private HOME, harness config dirs holding vault-sourced tokens) | H1 allowlist: own config dir only |
+| V6 | make a sibling dump core and read the dump | `RLIMIT_CORE=0` for every child; dumps never land in a readable dir |
+
+**E1, defence in depth for V1:** the host stops passing `WHEEL_VAULT_KEY` and `WHEEL_ENGINE_SECRET` in the engine's environment.
+It hands them over on an inherited pipe fd that the engine reads once and closes. `/proc/<pid>/environ` shows the exec-time environment,
+so `unsetenv` would not remove them. Then a single Landlock bypass no longer yields the master key from environ (memory stays
+behind the ptrace rule).
+
+**Not goals** (Morgan's ruling): siblings reading each other's workspaces, chest/scripts dirs, `/proc` listings or cmdlines.
+The H1 allowlist may still leave some of these out where that's free, but no test asserts it and no work is spent on it.
+
+**Script execution gate.** It was tied to F007. With F007 dropped, the natural condition is "vault isolation proven" (V1–V6 in force,
+reported by `isolation()`). That is a PM/adversary decision; this plan proposes it.
 
 **Where restrictions are applied (R3).** This applies to every layer.
 - (a) `landlock_restrict_self` and seccomp restrict only the calling thread, and ABI 7 has no TSYNC. So **nothing self-restricts at runtime**.
@@ -100,7 +120,9 @@ Layer and ABI detail sit behind the host bearer, because the host becomes public
   - *Named, mutation-checked tests:*
     - a same-uid child cannot read `/proc/<engine pid>/environ`, cannot open `/proc/<engine>/mem` and cannot `pidfd_getfd` from it
       (Landlock's ptrace hook, ABI 1+);
-    - a child cannot open `wheel.db`, another node's token file or another node's config dir;
+    - a child cannot open `wheel.db` (or `-wal`/`-shm`), another node's token file or another node's config dir;
+    - a child cannot read a **sibling's** `/proc/<pid>/environ` (V3), with a vault key exported into the sibling;
+    - end to end: an agent with **no** wire to vault `v` cannot obtain any value of `v` by any of V1–V6;
     - test targets are made `0777`, so a pass proves Landlock blocked the access, not DAC (R6c).
 - **H2 Landlock network and scoping (R2, R4).**
   - **Decision on TCP connect:** CONNECT_TCP is left **unhandled**. Landlock has no per-port deny, and allowing 65k ports is fragile.
@@ -208,7 +230,7 @@ QEMU is not proposed.
   - the shared read-only rootfs and kernel;
   - vCPU/RAM from the shared `ResourceLimits`.
 - **Guest:** PID 1 `tini` → a vsock→unix forwarder → `wheel-engine` listening on `unix:///run/wheel/engine.sock`. The engine does its
-  own node handling inside the guest; F007 is built in the engine (§7.6), so it applies here unchanged.
+  own node handling inside the guest, including the vault-isolation spawn path (§3), which applies here unchanged.
 - **Secrets:** pushed once over vsock right after boot to a guest-side receiver, which places them into the engine's environment on a tmpfs.
   Never on the kernel cmdline or the rootfs, never through MMDS, never in a snapshot.
 - **Network:** one tap per VM, NAT out, and a host nftables table: the guest may reach global unicast only, and nothing on the
@@ -277,10 +299,10 @@ PM ruling 2026-12-29: the per-child Landlock layer comes first. Everything else 
 1. **Adversary clears this plan (H1–H3 especially).** No code before that.
 2. **R6 ABI gate job** (§5): a pinned kernel at Landlock ABI ≥ 7 under KVM, zero skips. It must be green before H1 merges.
    sdk-runtime builds it, QA reviews it (it lives in CI config).
-3. **H1: Landlock filesystem with the per-child nested domain** (R1, R2, R3), plus Change 2 (`isolation()`, truthful, R7).
-   It covers the engine-environ, `wheel.db` and sibling-token exposure on prod. sdk-runtime implements; adversary reviews. **Highest priority.**
-4. **F007 per-node uid drops in the engine.** Its plan is written in parallel with item 3 (sdk-runtime drafts, adversary reviews);
-   implementation follows H1. It also lifts the script gate. H1's child layer stays afterwards as permanent defence in depth.
+3. **H1: vault isolation, V1–V6** (§3 "Goal"). A per-child nested Landlock domain + allowlist + `RLIMIT_CORE=0`, built per R2/R3,
+   plus Change 2 (`isolation()`, truthful, R7). sdk-runtime implements; adversary reviews. **Highest priority.**
+4. **E1** (secrets to the engine on a pipe fd, not env): sdk-runtime, host + engine, right after H1. F007 is **dropped** (Morgan's ruling).
+   PM/adversary decide whether "vault isolation proven" replaces F007 as the script-gate condition.
 5. H2 (R2/R4 decisions), then H3 (R5). One PR each, each mutation-checked, each adversary-reviewed.
 6. H4 probe: one root-only read on prod (`cgroup.controllers`, `cgroup.subtree_control`, mount rw/ro), run by Morgan or logged by the
    host at boot, no writes. Then H4 (R8) if the probe allows it.
