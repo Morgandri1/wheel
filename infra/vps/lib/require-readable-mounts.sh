@@ -14,10 +14,19 @@
 WHEEL_BIND_MOUNTED_FILES=(preflight.sh verify-signup-gate.sh Caddyfile)
 
 # wheel_require_readable_mounts <infra/vps dir> — returns 1 (after saying which file and how to
-# fix it) if any bind-mounted file is not readable by "other".
+# fix it) if any bind-mounted file is a symlink or is not readable by "other".
 wheel_require_readable_mounts() {
     local dir="$1" f perms bad=0
     for f in "${WHEEL_BIND_MOUNTED_FILES[@]}"; do
+        # Before -f, which follows links. A symlink is refused outright: `ls -l` reports the link's
+        # own mode (always lrwxrwxrwx, so it would pass below), and docker mounts its TARGET — an
+        # arbitrary host path, into containers that run as root.
+        if [ -L "$dir/$f" ]; then
+            echo "$dir/$f is a symlink; compose.yml would mount its target, an arbitrary host path," \
+                "into a root container. Replace it with the regular file from the checkout." >&2
+            bad=1
+            continue
+        fi
         if [ ! -f "$dir/$f" ]; then
             echo "$dir/$f is missing; compose.yml bind-mounts it" >&2
             bad=1
