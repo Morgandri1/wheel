@@ -80,8 +80,12 @@ def manifests(root):
     return sorted(set(paths))
 
 
-SHIPPING_CARGO = re.compile(r"\bcargo\s+(?:\+\S+\s+)?(?:build|install|run|rustc|chef\s+cook)\b")
-FEATURE_FLAG = re.compile(r"(?:--all-features\b|(?:--features|-F)(?:=|\s+)[\"']?[^\s\"']*\btesting\b)")
+SHIPPING_CARGO = re.compile(
+    r"\b(?:cargo\s+(?:\+\S+\s+)?(?:auditable\s+)?(?:build|b|install|run|r|rustc|zigbuild|chef\s+cook)"
+    r"|cross\s+(?:\+\S+\s+)?(?:build|b|install|run|r|rustc))\b")
+FEATURE_FLAG = re.compile(
+    r"(?:--all-features\b|(?:--features|-F)(?:=|\s+)"
+    r"(?:\"[^\"]*\btesting\b[^\"]*\"|'[^']*\btesting\b[^']*'|[^\s\"']*\btesting\b))")
 BUILD_SCRIPT_PATHS = ("docker", "infra", ".github", "Makefile", "qa")
 BUILD_SCRIPT_SUFFIXES = (".sh", ".yml", ".yaml", ".toml", ".mk", "Makefile", "Dockerfile")
 
@@ -156,6 +160,13 @@ def selftest():
         ("cargo chef cook", "RUN cargo chef cook --release --all-features --recipe-path r.json", 1),
         ("an unrelated feature", "cargo build --release --features otel", 0),
         ("a word containing testing", "cargo build --features attestingly", 0),
+        ("a quoted space-separated list", 'cargo build --features "otel wheel-core/testing"', 1),
+        ("a single-quoted list", "cargo build -F 'otel testing'", 1),
+        ("a quoted list without it", 'cargo build --features "otel metrics"', 0),
+        ("the cargo b alias", "cargo b --release --all-features", 1),
+        ("cargo auditable build", "cargo auditable build --release --all-features", 1),
+        ("cross build", "cross build --target x --features wheel-core/testing", 1),
+        ("cargo bench is not shipping", "cargo bench --all-features", 0),
     ]
     failed = 0
     for name, text, want in script_cases:
