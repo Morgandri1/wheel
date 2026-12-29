@@ -362,6 +362,10 @@ pub enum StopReason {
 /// the engine only uses what it finds there, and only if no other tenant could have arranged it.
 pub const ENV_HOST_SCRATCH: &str = "WHEEL_SCRATCH_DIR";
 
+/// Where a host puts those directories unless told otherwise. Short, as is every name below it:
+/// tools make unix sockets in `$TMPDIR`, and a socket's whole path has to fit in 107 bytes.
+pub const DEFAULT_HOST_SCRATCH_ROOT: &str = "/var/lib/wheel/s";
+
 /// Refuse a host-made scratch directory that another uid could rename, replace or read.
 #[cfg(unix)]
 fn check_host_scratch(dir: &std::path::Path, parent_owner: u32, own_uid: u32) -> Result<()> {
@@ -621,7 +625,8 @@ impl Supervisor {
     /// more than once) is the same fix done N times instead of once, here.
     fn scratch_root(&self) -> std::path::PathBuf {
         self.host_scratch.clone().unwrap_or_else(|| {
-            std::path::PathBuf::from("/tmp/wheel-scratch").join(self.cfg.project_id.to_string())
+            let project = &self.cfg.project_id.simple().to_string()[..12];
+            std::path::PathBuf::from("/tmp/wheel-scratch").join(project)
         })
     }
 
@@ -5353,17 +5358,20 @@ done
             assert!(tmp.starts_with(sup.scratch_root()), "{}", tmp.display());
             let mode = std::fs::metadata(tmp).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700, "{}", tmp.display());
-            // Under the longest root a host hands out, with room left for a socket's name.
-            let hosted = tmp
-                .strip_prefix(sup.scratch_root())
-                .unwrap()
-                .as_os_str()
-                .len()
-                + "/var/lib/wheel/scratch/".len()
-                + 36;
+        }
+        // Room for a 40-byte socket name under the longest root each kind of deployment makes:
+        // a host's (named for a uid) and an engine's own.
+        let below = one
+            .strip_prefix(sup.scratch_root())
+            .unwrap()
+            .as_os_str()
+            .len();
+        let hosted = format!("{DEFAULT_HOST_SCRATCH_ROOT}/{}", u32::MAX).len();
+        for root in [hosted, sup.scratch_root().as_os_str().len()] {
+            let socket = root + 1 + below + 1 + 40;
             assert!(
-                hosted <= 75,
-                "a {hosted}-byte TMPDIR crowds out socket paths"
+                socket <= 107,
+                "a socket path of {socket} bytes does not fit"
             );
         }
         std::fs::remove_dir_all(sup.scratch_root()).ok();
