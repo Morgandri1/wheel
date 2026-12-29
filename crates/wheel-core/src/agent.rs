@@ -17,7 +17,7 @@
 //! wants and is a default method so an implementation only has to provide the
 //! session one.
 //!
-//! ## Why messages are [`AgentMessage`], not `wheel_core::Message`
+//! ## Why messages are [`AgentTurn`], not `wheel_core::Message`
 //!
 //! A board message carries delivery state, an envelope, attribution rules — it
 //! is the *packet* the board speaks. An agent turn is an OpenAI-shaped
@@ -133,10 +133,6 @@ impl AgentTurn {
         }
     }
 }
-
-/// A message as an agent source sees it: role + content. The neutral form the
-/// conversation is held in.
-pub type AgentMessage = AgentTurn;
 
 /// What a live session emits.
 #[derive(Debug, Clone, PartialEq)]
