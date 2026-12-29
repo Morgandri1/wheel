@@ -44,7 +44,7 @@ These are the compatibility surfaces, and the only things that decide the bump:
 | **minor** | Additive changes on any surface. Also: a flag graduating to default-on (2.2), and a flag being removed. |
 | **patch** | Bug fixes and security fixes, with no surface change. No flag changes its default in a patch. |
 
-**Pre-1.0 (recommendation; Morgan decides):** we are at 0.1.0. The first tag is **v0.2.0**. While the
+**Pre-1.0 (decided by Morgan):** we are at 0.1.0. The first tag is **v0.2.0**. While the
 version is 0.x, a breaking change bumps the **minor** (Cargo's 0.x convention, so `cargo install --tag`
 semantics hold) and the CHANGELOG labels it **BREAKING**. **v1.0.0** is declared by Morgan once PROTOCOL and API
 are frozen. From then on, the table above applies literally.
@@ -125,6 +125,7 @@ pub struct FlagDef {
     pub default_on_in: Option<Version>,// set when stage becomes On; starts the removal clock
     pub owner: &'static str,           // board agent name: sdk-runtime, web, api, …
     pub scope: Scope,                  // Host | Project (2.4)
+    pub apply: Apply,                  // Restart | Live (2.3a)
     pub gates_features: &'static [&'static str], // EngineInfo.features ids it controls (2.6)
     pub summary: &'static str,
 }
@@ -150,12 +151,19 @@ pub const RETIRED: &[&str] = &[ … ]; // removed flags, kept for at least one m
   `{ name, stage, enabled, introduced_in, scope, summary }`. Web generates a TS union from it, so a web gate on an
   unknown flag is a type error.
 
-### 2.3 Resolution (host-wide)
-In order, with a later step overriding an earlier one:
+### 2.3 Resolution
+Morgan's ruling: flags at host and project level are both fine, "as long as they can be changed in UI". So the UI
+is the normal way to change a flag, and env is the break-glass layer underneath it. In order, with a later step
+overriding an earlier one:
 1. the registry default (from `stage`);
-2. **`WHEEL_FLAGS`** in the process env of **wheeld, wheel-host and wheel-api**: a comma-separated list of
-   `+name` / `-name`, e.g. `WHEEL_FLAGS=+vm_drivers,-tool_mcp_exposure`;
-3. the per-project override (2.4).
+2. the **host-wide setting** saved through the UI by the deployment operator (2.4);
+3. the **per-project setting** saved through the UI by the project owner (2.4);
+4. **`WHEEL_FLAGS`** in the process env of **wheeld, wheel-host and wheel-api**: a comma-separated list of
+   `+name` / `-name`, e.g. `WHEEL_FLAGS=+vm_drivers,-tool_mcp_exposure`.
+
+Env is last on purpose. It is the **locked** layer: a flag named in `WHEEL_FLAGS` wins over both UI settings, and the
+UI shows it as "set by deployment config", read-only. This way the kill switch still works when the API, its
+database or the UI is the thing that is broken. A per-project setting can't re-enable a flag that env turned off.
 
 Rules:
 - **Unknown or malformed names are a startup error.** The process exits non-zero with a one-line reason, per the
@@ -180,32 +188,67 @@ Rules:
   - the docker arm's env allowlist gains exactly this one variable, and `docker_proxy/policy.rs` validates its VALUE
     the way it validates every allowed key: canonical format only (exact registry names, `+`/`-`, no repeats, every
     registry flag present). It is never just a key allowlist entry.
-- Resolution happens once per process start. **No hot reload in v1.** A flip takes effect on restart: of wheeld,
-  of the host (which restarts its engines), or of one project's engine for project-scoped flags.
-- The startup log prints the resolved set, one line, flag names only. That line is the audit trail; there is no
-  separate audit table.
+- The startup log prints the resolved set, one line, flag names only. Env changes are audited by that line; UI
+  changes have their own audit event (2.4).
+- **Stored UI settings are validated on write** against this binary's registry: unknown names are 400, and so is
+  an `off`-stage flag in a project setting. On read at startup, a stored name this binary doesn't know (a newer
+  flag after a downgrade, or a retired one) is ignored with a warning, never fatal. Only an operator-typed env
+  value fails closed.
 
-### 2.4 Per-project override (APPROVED by Morgan, in this narrow form)
-- Only flags with `scope: Project`.
-- Only an opt-in to `beta` or an opt-out of `on`. An `off`-stage flag stays host-operator-only.
-- Set only by the project **owner tier** through the authenticated API (`PATCH /v1/projects/:id {flags: {name: bool}}`)
-  or by the wheeld operator token. Members and guests get 404, as on every owner route.
-- Every change is audited as `{ts, actor, project, flag, from, to}`. An entry in the API's existing request log
-  (or wheeld's operator log) is enough; no new table.
-- Stored with the project record: API Postgres → host `PUT` → host.db, or the wheeld state store. Never in the
-  project's own `wheel.db`.
-- Applied when that project's engine starts.
+### 2.3a Restart or live, per flag
+Every `FlagDef` declares `apply`:
+- **`Restart`** is the default, and the only allowed value for anything the engine, supervisor or host reads. Engines
+  resolve flags once, at start, from `WHEEL_FLAGS_RESOLVED`.
+  - When a UI change saves, the change is **pending** and the UI says so.
+  - The save offers "apply now". For a project setting that restarts that project's engine; for a host-wide
+    setting it is a rolling restart of every engine.
+  - Restarts go through the existing drain, so no turn is killed.
+  - `GET /v1/engine` keeps showing the running set until the restart, and the UI shows saved vs running.
+  - Changing `WHEEL_FLAGS` itself needs a process restart (wheeld, host, API), as before.
+- **`Live`** is allowed only for flags gated entirely in the API or the web, such as a UI entry point or an
+  API-only route. The API re-reads its stored settings on every request, through a short cache invalidated on
+  write, so the change takes effect at once.
+  - A registry test rejects `Live` on any flag that appears in `gates_features` or is read by an engine-side crate.
+- The UI shows each flag's `apply` mode before the operator saves.
 
-### 2.5 Exposure (read-only)
+### 2.4 UI write paths (APPROVED by Morgan)
+There are two owner-authenticated write paths. Both go through the **API layer**: wheel-api on Railway, or wheeld's
+built-in API locally. Neither goes through an engine.
+
+**Host-wide settings** (`scope: Host` or `Project`, any stage):
+- Written only by the **deployment operator**, the same check as `require_operator` in
+  `wheel-api/src/routes/external_identities.rs` (the token-only owner account; wheeld's operator token).
+- Every other account gets 404.
+- Routes: `GET /v1/admin/flags`, `PUT /v1/admin/flags/:name {enabled: bool | null}`. `null` clears the setting
+  back to the default.
+- Stored API-side (Postgres on Railway, the wheeld store locally), pushed to the host as a new bearer-gated
+  `PUT /host/v1/flags`, and persisted in host.db, so the host can resolve flags for engine spawns after a reboot
+  without asking the API.
+
+**Per-project settings** (narrow form, as approved):
+- Only flags with `scope: Project`, and only an opt-in to `beta` or an opt-out of `on`. An `off`-stage flag stays
+  operator-only.
+- Written only by the project **owner tier**: `PATCH /v1/projects/:id {flags: {name: bool | null}}`. Members and
+  guests get 404, as on every owner route.
+- Stored with the project record (API side → host `PUT /host/v1/projects/:id` → host.db, or the wheeld store).
+  Never in the project's own `wheel.db`.
+
+**Both paths:**
+- Every change writes an **audit event** `{ts, actor, scope, project?, flag, from, to, apply}` to a table on the API
+  side, plus a request-log line. The UI shows the recent history beside the flag.
+- The engine control plane, `/v1/cli/*`, the `wheel` CLI and MCP have **no** flag write route. The API's project
+  proxy (`/v1/projects/:id/engine/*`) does not forward to any flag route either.
+
+### 2.5 Exposure to clients
 - `GET /v1/engine` (authenticated) gains `flags: [FlagState]`, the engine's resolved set. `/v1/board` includes the
   same list under `project.flags` so the board UI can gate without a second request.
 - `GET /healthz` (API, host, wheeld; unauthenticated) gains only `version` and `build`, not the flag set. Flag
   states are operational detail, and an unauthenticated probe does not need them.
 - Web gates on the server's answer, never on a `NEXT_PUBLIC_*` build variable. A Vercel rebuild must not be part
   of a rollback. Web-only flags are still in the registry, with `owner: "web"`, and the API serves them in
-  `GET /v1/flags` (authenticated) from its own `WHEEL_FLAGS`.
-- **No write route exists for flags anywhere in the control plane or the CLI.** No route, CLI command or MCP tool
-  serves flag state to an agent. Flags are not secret, though: where an agent can see `features`, a missing id may
+  `GET /v1/flags` (authenticated), resolved from its stored settings and its own `WHEEL_FLAGS`.
+- Writes exist only on the two API routes in 2.4. No route, CLI command or MCP tool reads or writes flag state for
+  an agent. Flags are not secret, though: where an agent can see `features`, a missing id may
   imply that a flag is off.
 
 ### 2.6 Relationship to `EngineInfo.features`
@@ -266,8 +309,10 @@ Morgan's addendum governs: flags only "if necessary". This is a lightweight conv
 
 ## 4. Security rules
 
-1. **Only operators set flags.** That means host, wheeld or API process env, or (2.4) the owner-authenticated API.
-   Agents have no route, CLI command or MCP tool to read or write them. Children are spawned with `env_clear` plus
+1. **Only operators and owners set flags.** Host-wide flags are set by the deployment operator, through the UI or
+   process env. Per-project flags are set by the project owner tier, through the UI, and only in the narrow form of
+   2.4. Agents have no route, CLI command or MCP tool to read or write them. A test calls every flag write route as
+   a node token, a member, a guest and a non-owner, and expects 404 each time. Children are spawned with `env_clear` plus
    the platform allowlist, so `WHEEL_FLAGS` and `WHEEL_FLAGS_RESOLVED` never reach an agent, script or MCP child.
    A test asserts this for **every spawn path**: harness, script, program/MCP, builder child, the docker arm's
    container env (which carries only the validated `WHEEL_FLAGS_RESOLVED`, to the engine, never to its children)
@@ -283,8 +328,10 @@ Morgan's addendum governs: flags only "if necessary". This is a lightweight conv
    - **Isolation.** Task 26's vault isolation (V1–V6) ships UNFLAGGED; it is the baseline. A flag may only ADD
      isolation beyond the shipped baseline (for example the VM drivers FC0–FC4, `vm_drivers`), and its off-path is
      that baseline, never weaker.
-4. **Failure mode is closed.** An unparsable `WHEEL_FLAGS` refuses to start. The process does not fall back to
-   defaults, so a kill switch that failed to apply is visible as a failed deploy, not as a running feature.
+4. **Failure mode is closed for env.** An unparsable `WHEEL_FLAGS` refuses to start. The process does not fall back
+   to defaults, so a kill switch that failed to apply is visible as a failed deploy, not as a running feature. A UI
+   write is validated before it is stored (2.3). Env locks a flag against the UI, so a compromised owner account
+   cannot undo an env kill switch.
 5. Flag states are not secrets, but they are not served unauthenticated (2.5).
 
 ## 5. Delegation (after the plan clears; one editor per path)
@@ -293,9 +340,9 @@ Morgan's addendum governs: flags only "if necessary". This is a lightweight conv
 |---|---|---|---|
 | F1 workspace version + `version.workspace`, CHANGELOG.md seed, version-consistency check | sdk (Cargo.toml), QA (check) | `Cargo.toml`, `crates/*/Cargo.toml`, `CHANGELOG.md`, `qa/contract/` | — |
 | F2 registry, `FlagSet`, parser, test helpers, schema export | sdk-core | `crates/wheel-core/src/flags.rs`, `docs/schema/flags.json` | F1 |
-| F3 resolution in wheeld and host, spawn contract `WHEEL_FLAGS_RESOLVED`, docker allowlist, `/v1/engine` + board exposure, `features` filtering, child-env test, runbook | sdk-runtime | `crates/wheeld`, `crates/wheel-engine`, supervisor, `docs/operations/flags.md` | F2 |
-| F4 API `WHEEL_FLAGS`, `/v1/flags`, healthz version, (2.4) owner-tier project override + audit row | api | `crates/wheel-api`, `docs/API.md` | F2 |
-| F5 UI gating from server flags, `withFlags` util | web | `web/` | F3, F4 |
+| F3 resolution in wheeld and host (UI layers + env lock), `PUT /host/v1/flags` + host.db persistence, spawn contract `WHEEL_FLAGS_RESOLVED`, docker value check, `/v1/engine` + board exposure (running vs saved), `features` filtering, apply-now restart via drain, child-env test, runbook | sdk-runtime | `crates/wheeld`, `crates/wheel-engine` (incl. host), supervisor, `docs/operations/flags.md` | F2 |
+| F4 API: stored host-wide + per-project settings, `/v1/admin/flags` (operator), project `flags` PATCH (owner tier), audit table, `Live` flag cache, `/v1/flags`, healthz version, push to host | api | `crates/wheel-api`, `docs/API.md` | F2, F3's host route |
+| F5 UI: flags page (operator) and project flags panel (owner) with stage, apply mode, env lock, saved vs running, history; gating from server flags; `withFlags` util | web | `web/` | F3, F4 |
 | F6 PR template line, CHANGELOG lint, flag matrix CI job | qa | `.github/`, `qa/` | F2 |
 | F7 `WHEEL_UPDATE_TRACK=tags` (reachable-from-main, tag→SHA pinning, optional signature check), rollback with last-start env | sdk-runtime | `crates/wheeld/src/update/` | F1, tag ruleset |
 | Tag ruleset on `refs/tags/v*`; branch protection on main (recommended) | Morgan (PM asks) | GitHub settings | before v0.2.0 |
@@ -309,12 +356,13 @@ features; F2 starts with an empty registry, except for any feature still unrelea
 
 Decided:
 - Per-project overrides: approved by Morgan in the narrow form (2.4).
+- Host-wide and per-project flags are both editable in the UI (Morgan). Env stays as the locked break-glass layer.
+- First tag v0.2.0 (Morgan: "we don't have an RC yet"). 0.x breaking changes bump the minor; v1.0.0 when Morgan
+  declares PROTOCOL/API stable.
 - Env name `WHEEL_FLAGS` (PM).
 - Removal window: 2 minor releases after default-on (PM).
 - The repo is public, so `cargo install --git` needs no credentials (PM, verified via the API).
 
 Open:
-1. **(Morgan)** First tag v0.2.0, with 0.x breaking changes bumping the minor; v1.0.0 when he declares
-   PROTOCOL/API stable. Agree? (PM has relayed this.)
-2. **(Morgan)** The `v*` tag ruleset (1.3) is required before the first tag. Signed tags and branch protection on
+1. **(Morgan)** The `v*` tag ruleset (1.3) is required before the first tag. Signed tags and branch protection on
    main are recommended.
