@@ -44,7 +44,7 @@ pub mod wire;
 /// already depends on `wheel-board` does not also have to name `wheel-core`.
 pub use wheel_core::{sha256, sha256_hex, Timestamp};
 
-pub use engine::EngineInfo;
+pub use engine::{BoardProject, EngineInfo};
 pub use event::{Event, LogLine, LogStream, WireDenial, LAGGED_HINT};
 pub use extension::{
     ExtensionConfig, ExtensionId, IdError, KindId, KindWire, NodeKindSpec, Settings,

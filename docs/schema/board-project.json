@@ -1,0 +1,126 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "BoardProject",
+  "description": "The `project` object of `GET /v1/board`.",
+  "type": "object",
+  "required": [
+    "id"
+  ],
+  "properties": {
+    "flags": {
+      "description": "The flag set the engine is RUNNING with, so the board UI can gate without a second request. Read-only, and the same list as [`EngineInfo::flags`].",
+      "default": [],
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/FlagState"
+      }
+    },
+    "id": {
+      "type": "string",
+      "format": "uuid"
+    }
+  },
+  "definitions": {
+    "Apply": {
+      "oneOf": [
+        {
+          "description": "Takes effect when the process that reads it restarts.",
+          "type": "string",
+          "enum": [
+            "restart"
+          ]
+        },
+        {
+          "description": "Re-read while running. Only for flags gated wholly in the API or web.",
+          "type": "string",
+          "enum": [
+            "live"
+          ]
+        }
+      ]
+    },
+    "Flag": {
+      "not": {},
+      "tsType": "never"
+    },
+    "FlagState": {
+      "description": "A flag as reported to clients.",
+      "type": "object",
+      "required": [
+        "apply",
+        "enabled",
+        "introduced_in",
+        "name",
+        "scope",
+        "stage",
+        "summary"
+      ],
+      "properties": {
+        "apply": {
+          "$ref": "#/definitions/Apply"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "introduced_in": {
+          "type": "string"
+        },
+        "name": {
+          "$ref": "#/definitions/Flag"
+        },
+        "scope": {
+          "$ref": "#/definitions/Scope"
+        },
+        "stage": {
+          "$ref": "#/definitions/Stage"
+        },
+        "summary": {
+          "type": "string"
+        }
+      }
+    },
+    "Scope": {
+      "oneOf": [
+        {
+          "description": "Set for the whole deployment only.",
+          "type": "string",
+          "enum": [
+            "host"
+          ]
+        },
+        {
+          "description": "A project owner may also set it, within narrow limits.",
+          "type": "string",
+          "enum": [
+            "project"
+          ]
+        }
+      ]
+    },
+    "Stage": {
+      "oneOf": [
+        {
+          "description": "Disabled by default and not offered in the UI.",
+          "type": "string",
+          "enum": [
+            "off"
+          ]
+        },
+        {
+          "description": "Disabled by default, offered to try.",
+          "type": "string",
+          "enum": [
+            "beta"
+          ]
+        },
+        {
+          "description": "Enabled by default; disabling it is the kill switch.",
+          "type": "string",
+          "enum": [
+            "on"
+          ]
+        }
+      ]
+    }
+  }
+}

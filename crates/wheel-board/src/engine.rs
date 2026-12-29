@@ -6,6 +6,8 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use wheel_core::flags::FlagState;
 
 use crate::extension::NodeKindSpec;
 
@@ -32,4 +34,44 @@ pub struct EngineInfo {
     /// Extension node kinds this engine can run. An `extension` node of any other kind is inert.
     #[serde(default)]
     pub node_kinds: Vec<NodeKindSpec>,
+    /// The flag set this engine is RUNNING with, resolved when it started. Read-only: a saved
+    /// change shows up only after a restart.
+    #[serde(default)]
+    pub flags: Vec<FlagState>,
+}
+
+/// The `project` object of `GET /v1/board`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BoardProject {
+    pub id: Uuid,
+    /// The flag set the engine is RUNNING with, so the board UI can gate without a second
+    /// request. Read-only, and the same list as [`EngineInfo::flags`].
+    #[serde(default)]
+    pub flags: Vec<FlagState>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A newer client must still read an engine that predates flags.
+    #[test]
+    fn an_engine_without_flags_reports_none() {
+        let info: EngineInfo = serde_json::from_value(serde_json::json!({
+            "version": "0.1.0",
+            "build": "unknown",
+            "api_version": "v1",
+            "harnesses": [],
+            "profiles": [],
+            "features": [],
+        }))
+        .unwrap();
+        assert!(info.flags.is_empty());
+
+        let project: BoardProject = serde_json::from_value(serde_json::json!({
+            "id": "00000000-0000-0000-0000-000000000000",
+        }))
+        .unwrap();
+        assert!(project.flags.is_empty());
+    }
 }

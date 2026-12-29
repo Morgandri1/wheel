@@ -67,6 +67,7 @@ fn export(dir: &Path) -> std::io::Result<()> {
     write::<Event>(dir, "event")?;
     write::<LogLine>(dir, "log-line")?;
     write::<EngineInfo>(dir, "engine-info")?;
+    write::<BoardProject>(dir, "board-project")?;
     // Host / API surface.
     write::<Capabilities>(dir, "capabilities")?;
     write::<HostHealth>(dir, "host-health")?;
