@@ -56,10 +56,13 @@ grep -q "$TOKEN_FILE" "$WORK/wheeld.log" || fail "the log does not name the toke
 grep -q "wht_" "$WORK/wheeld.log" && fail "a token value reached the log"
 ok "the log names the path and holds no token"
 
-# The README's own helper, verbatim apart from the port.
-wh() { local path=$1; shift
-       curl -fsS -H @<(printf 'x-auth-token: %s\n' "$(cat "${WHEEL_TOKEN_FILE:-$HOME/.wheel/operator-token}")") \
-            -H 'content-type: application/json' "$BASE$path" "$@"; }
+# The README's own helper, apart from the port and printing the body of a refusal. It goes to
+# stderr because most callers discard stdout.
+wh() { local path=$1 body rc; shift
+       body=$(curl -sS --fail-with-body -H @<(printf 'x-auth-token: %s\n' "$(cat "${WHEEL_TOKEN_FILE:-$HOME/.wheel/operator-token}")") \
+            -H 'content-type: application/json' "$BASE$path" "$@"); rc=$?
+       [ "$rc" = 0 ] || echo "$path: $body" >&2
+       printf '%s' "$body"; return "$rc"; }
 export WHEEL_TOKEN_FILE="$TOKEN_FILE"
 
 status() { curl -s -o /dev/null -w '%{http_code}' -H @<(printf 'x-auth-token: %s\n' "$(cat "$TOKEN_FILE")") "$BASE$1"; }
