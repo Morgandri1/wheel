@@ -139,6 +139,38 @@ jobs:
   # where the daemon and the image genuinely exist. Setting it in `check` — which builds
   # no image — would fail for a missing dependency nobody promised, which is the same
   # mistake as keying on CI itself.
+  # QA-wheeld-headless-smoke. infra/tests/wheeld-headless-smoke.sh walks the README quickstart
+  # against a real release wheeld (operator token 0600, apply, vault, start, send, reply, revoke,
+  # SIGTERM). Nothing ran it. It exits 77 when it cannot run; in CI that is a failure, because
+  # the dependencies are promised here.
+  wheeld-smoke:
+    name: wheeld headless smoke (README quickstart)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-wheeld-smoke-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-wheeld-smoke-${{ runner.os }}-
+      - run: cargo build --release -p wheeld
+      - name: Smoke (exit 77 = could not run = fail)
+        run: |
+          set +e
+          bash infra/tests/wheeld-headless-smoke.sh target/release/wheeld
+          rc=$?
+          if [ "$rc" -eq 77 ]; then echo "::error::wheeld smoke could not run (exit 77): a missing dependency in CI is a failure"; exit 1; fi
+          exit "$rc"
+
   docker-sandbox:
     name: docker sandbox (wheel-host)
     runs-on: ubuntu-latest
