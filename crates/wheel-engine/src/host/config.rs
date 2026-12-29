@@ -112,6 +112,9 @@ const PUBLIC_SECRET_MIN_LEN: usize = 32;
 /// a tool's own socket name is allowed 40.
 const MAX_SCRATCH_ROOT_LEN: usize = 107 - 29 - 40;
 
+/// `nobody`; an end of at most this keeps it out of every project's block.
+const MAX_UID_RANGE_END: u32 = 65_534;
+
 impl Config {
     pub fn from_env() -> Result<Self> {
         let secret = var("WHEEL_HOST_SECRET")?;
@@ -197,6 +200,13 @@ impl Config {
             bail!(
                 "UID_RANGE_END ({uid_range_end}) must be greater than UID_RANGE_START + \
                  UID_STRIDE ({uid_range_start} + {uid_stride})"
+            );
+        }
+
+        if backend == Backend::Process && uid_range_end > MAX_UID_RANGE_END {
+            bail!(
+                "UID_RANGE_END ({uid_range_end}) must be at most {MAX_UID_RANGE_END}, or a \
+                 project could be given the uid of nobody"
             );
         }
 

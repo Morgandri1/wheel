@@ -76,6 +76,14 @@ fn config_validation() {
     }
     std::env::set_var("UID_RANGE_END", "20065");
     assert_eq!(Config::from_env().unwrap().uid_range_end, 20_065);
+    std::env::set_var("UID_RANGE_END", "65535");
+    let refusal = Config::from_env().err().unwrap().to_string();
+    assert!(
+        refusal.contains("UID_RANGE_END (65535)") && refusal.contains("65534"),
+        "{refusal}"
+    );
+    std::env::set_var("UID_RANGE_END", "65534");
+    assert_eq!(Config::from_env().unwrap().uid_range_end, 65_534);
     std::env::remove_var("UID_RANGE_END");
     assert_eq!(Config::from_env().unwrap().uid_range_end, 60_000);
 
