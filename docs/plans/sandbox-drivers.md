@@ -479,7 +479,7 @@ Morgan's local test is the acceptance gate for FC4.
 
 ## 7. Order and ownership
 
-PM rulings, 2026-12-29: the scope is vault isolation (V1–V6); V1 ships first in a normal dev range; VM drivers come after V1–V6.
+PM rulings, 2026-12-29: the scope is vault isolation (V1–V6); V1 ships first as a prod hotfix off main; VM drivers come after V1–V6.
 
 0. **V1** (engine `PR_SET_DUMPABLE 0` + `RLIMIT_CORE=0` at startup): a **prod hotfix off `main`** (sdk-runtime). Adversary and QA
    review the exact SHA, PM opens the PR to `main`, and it is then cherry-picked onto `sdk/dev-reconciled`. It closes P1 on prod
