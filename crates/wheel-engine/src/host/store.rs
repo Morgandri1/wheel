@@ -326,16 +326,18 @@ impl Store {
 
     pub async fn delete(&self, id: &Uuid) -> Result<()> {
         let c = self.conn.lock().await;
-        c.execute(
+        let tx = c.unchecked_transaction()?;
+        tx.execute(
             "DELETE FROM projects WHERE id = ?1",
             rusqlite::params![id.to_string()],
         )?;
         for table in ["flag_settings", "flag_layers"] {
-            c.execute(
+            tx.execute(
                 &format!("DELETE FROM {table} WHERE project_id = ?1"),
                 rusqlite::params![id.to_string()],
             )?;
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -633,6 +635,24 @@ mod tests {
         let s = Store::open(&path).unwrap();
         let second = project(&s).await;
         assert!(s.allocate_uid(&second, 20_000, 64).await.unwrap() > taken);
+    }
+
+    #[tokio::test]
+    async fn a_delete_that_fails_part_way_removes_nothing() {
+        let (s, _p) = store();
+        let id = project(&s).await;
+        s.conn
+            .lock()
+            .await
+            .execute_batch(&format!(
+                "INSERT INTO flag_layers (project_id, generation) VALUES ('{id}', 1);
+                 CREATE TRIGGER refuse BEFORE DELETE ON flag_layers
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+            ))
+            .unwrap();
+
+        assert!(s.delete(&id).await.is_err());
+        assert!(s.get(&id).await.unwrap().is_some());
     }
 
     #[tokio::test]
