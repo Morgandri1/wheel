@@ -1,6 +1,6 @@
 # 067 — A live CI workflow posts every Actions secret to webhook.site
 
-**Severity:** S1 (Critical). **Status:** file deleted on `main` (#184, merge 22e5e7d), workflow disabled since 18:05Z. NOT closed: it is still in `origin/dev` and
+**Severity:** S1 (Critical) as filed; **downgraded to High (incident: unexplained CI changes made under the owner's account)** on 2026-12-29, after the secret inventory below. **Status:** file deleted on `main` (#184, merge 22e5e7d), workflow disabled since 18:05Z. NOT closed: it is still in `origin/dev` and
 `sdk/dev-reconciled` until the next dev range; branches `probe8832`/`probe8832b` still exist; Morgan's audit-log check and credential rotation
 (PATs incl. the agents' GITHUB_TOKEN, Actions secrets) are outstanding. Earlier status: Reported to PM 2026-12-29. Disabled on GitHub (`disabled_manually`, 2026-12-29T18:05Z, verified via the Actions API). Still open: delete the file, rotate the secrets, confirm whether #171 was authorised.
 
@@ -104,3 +104,25 @@ for pull_request runs. The workflow would still be live, but it would leak only 
   `.github`.
 - **Secrets referenced on any branch:** `NPM_TOKEN` (can publish packages; highest impact), `VERCEL_DEPLOY_HOOK`, `GITHUB_TOKEN`.
   `toJSON(secrets)` also carries every unreferenced repo and org secret, so rotate the full list in Settings.
+
+## Severity update (2026-12-29): no stored secrets existed
+- Verified by adversary via the API, and separately by PM:
+  - repo Actions secrets: 0;
+  - environments `Production`, `wheel / production` and `perfect-communication / production`: 0 each;
+  - Dependabot secrets: 0;
+  - the owner is a User account, so there are no org secrets.
+- Supporting evidence: `publish-web.yml` (needs `NPM_TOKEN`) ran once (2026-09-06), and no `wheel-web` package exists on npm. That's
+  consistent with `NPM_TOKEN` never having been set. What would make me wrong: an audit-log entry showing a secret created and later
+  deleted between 2026-10-04 and 2026-12-29. The API only shows the current count.
+- **What actually leaked: only per-job `GITHUB_TOKEN`s**, each expiring when its job ended.
+  - The probe8832 runs had read-only tokens (the repo default).
+  - The exception is run 37188475077 (`ci` dispatched on probe8832b, 2026-10-04 08:18Z). Its wheel-on-wheel job had `contents: write`,
+    so a repo-write token was live for that job's duration. Only the audit log can show whether it was used.
+- **Public logs** now hold expired tokens only. Deleting the runs is hygiene, not urgent. Rotation of Actions secrets: not
+  applicable.
+- **Still open, and now the substance of the finding:**
+  - who opened #171 and dispatched probe8832b under Morgandri1 (security log for 2026-10-04 07:30–09:30Z);
+  - deleting `probe8832`, `probe8832b` and the ci.yml copy on `feat/canvas-zip-ties` (a dispatch there would leak a live token);
+  - cleaning dev.
+  - If the account itself was used by someone else, rotate the credentials that act as it: PATs (including the agents'
+    GITHUB_TOKEN), sessions and SSH keys.
