@@ -10,6 +10,9 @@ on:
   deployment_status:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: post-deploy-${{ github.event.deployment.environment || 'manual' }}
   cancel-in-progress: true
@@ -28,6 +31,8 @@ jobs:
       WHEEL_DEPLOY_API: ${{ vars.WHEEL_DEPLOY_API }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       # A deploy is reported ready a little before the production domain is pointed at it, so one
       # failure is retried once after a pause rather than read as a regression.
