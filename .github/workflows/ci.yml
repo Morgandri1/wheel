@@ -271,6 +271,23 @@ jobs:
             WHEEL_CI_HAS_ROOT=1 CARGO_TARGET_DIR=target-root \
             "$(command -v cargo)" test --locked -p wheel-engine --test host_sandbox_process
 
+      # BACK-uid-floor-root (finding 069 L3). These unit tests chown to a foreign uid only when
+      # root, so off-root they pass on the caller's own uid and never test the floor. Named
+      # exactly, not the whole lib: other lib tests assert permission refusals that root bypasses.
+      # The count check makes a rename fail here instead of quietly running nothing.
+      - name: Uid-floor unit tests as root (BACK-uid-floor-root)
+        run: |
+          set -o pipefail
+          sudo env "PATH=$PATH" \
+            "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=$RUNNER_TEMP/cargo-home-root" \
+            CARGO_TARGET_DIR=target-root \
+            "$(command -v cargo)" test --locked -p wheel-engine --lib -- --exact \
+              host::store::tests::a_lost_database_does_not_reissue_a_uid_that_still_owns_a_project \
+              host::store::tests::an_allocation_sees_files_that_appeared_after_boot \
+              host::uid_floor::tests::the_sweep_removes_only_what_no_record_holds_and_follows_no_link \
+            | tee "$RUNNER_TEMP/uid-floor-root.log"
+          grep -q 'test result: ok. 3 passed' "$RUNNER_TEMP/uid-floor-root.log"
+
   integration:
     name: integration (docker + fake harness)
     runs-on: ubuntu-latest
