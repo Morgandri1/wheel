@@ -74,6 +74,8 @@ fn export(dir: &Path) -> std::io::Result<()> {
     write::<SandboxUpsert>(dir, "sandbox-upsert")?;
     write::<ErrorBody>(dir, "error-body")?;
 
+    write::<wheel_core::FlagState>(dir, "flags")?;
+
     // A machine-readable dump of the wire matrix, so Web can gate its wire
     // popover and QA can enumerate cells without transcribing the table again.
     let allowed: Vec<serde_json::Value> = allowed_wires()
