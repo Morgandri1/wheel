@@ -391,7 +391,14 @@ pub enum ExposeReason {
     Changed,
     /// The upgrade that introduced `expose` turned it on.
     Migrated,
+    /// An exposed wire was removed, itself or with one of its nodes.
+    Removed,
 }
+
+/// The actor of a removal by a node delete whose caller named nobody.
+const CASCADE: &str = "system:cascade";
+/// The actor of a wire removal whose caller named nobody.
+const UNATTRIBUTED: &str = "system:unattributed";
 
 /// One change of a wire's `expose`, kept for the audit.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -451,6 +458,7 @@ pub fn expose_events_since(conn: &Connection, id: i64) -> Result<ExposeEvents> {
             expose,
             reason: match reason.as_str() {
                 "migrated" => ExposeReason::Migrated,
+                "removed" => ExposeReason::Removed,
                 _ => ExposeReason::Changed,
             },
             actor,
@@ -504,6 +512,12 @@ pub fn wires_to(conn: &Connection, to: Uuid) -> Result<Vec<(Uuid, WireType)>> {
 }
 
 pub fn delete(conn: &Connection, id: Uuid) -> Result<bool> {
+    delete_by(conn, id, CASCADE, None)
+}
+
+/// [`delete`], naming who did it in the [`ExposeEvent`] of each exposed wire
+/// the node takes with it.
+pub fn delete_by(conn: &Connection, id: Uuid, actor: &str, tier: Option<&str>) -> Result<bool> {
     // The user's rows are not covered by the schema's cascades: `t_<name>` is
     // a table of its own, so deleting the node has to take it too or the data
     // outlives the thing that addressed it.
@@ -518,7 +532,18 @@ pub fn delete(conn: &Connection, id: Uuid) -> Result<bool> {
         }
     }
     // Wires, agent_state, messages, tokens and logs all cascade via the schema.
-    let n = conn.execute("DELETE FROM nodes WHERE id = ?1", params![id.to_string()])?;
+    let id = id.to_string();
+    let n = atomically(conn, || {
+        // Before the cascade, which leaves nothing to say they were exposed.
+        conn.execute(
+            "INSERT INTO expose_events (from_id,to_id,expose,reason,actor,tier,at)
+             SELECT from_id, to_id, 0, 'removed', ?2, ?3, ?4 FROM wires
+             WHERE expose = 1 AND (from_id = ?1 OR to_id = ?1)
+             ORDER BY from_id, to_id",
+            params![id, actor, tier, Timestamp::now().to_rfc3339()],
+        )?;
+        conn.execute("DELETE FROM nodes WHERE id = ?1", params![id])
+    })?;
     Ok(n > 0)
 }
 
@@ -744,8 +769,7 @@ pub fn set_wire_expose(
     if current == expose {
         return Ok(false);
     }
-    // A savepoint, not a transaction: the caller may already be in one.
-    let written = |conn: &Connection| -> rusqlite::Result<()> {
+    atomically(conn, || {
         conn.execute(
             "UPDATE wires SET expose=?4 WHERE from_id=?1 AND to_id=?2 AND type=?3",
             params![from.to_string(), to.to_string(), ty.as_str(), expose],
@@ -763,15 +787,8 @@ pub fn set_wire_expose(
             ],
         )?;
         Ok(())
-    };
-    conn.execute_batch("SAVEPOINT set_expose")
-        .map_err(missing)?;
-    let result = written(conn);
-    if result.is_err() {
-        let _ = conn.execute_batch("ROLLBACK TO set_expose");
-    }
-    conn.execute_batch("RELEASE set_expose").map_err(missing)?;
-    result.map_err(missing)?;
+    })
+    .map_err(missing)?;
     Ok(true)
 }
 
@@ -1067,11 +1084,54 @@ pub fn set_last_error(conn: &Connection, node: Uuid, err: Option<&str>) {
 }
 
 pub fn remove_wire(conn: &Connection, from: Uuid, to: Uuid, ty: WireType) -> Result<bool> {
-    let n = conn.execute(
-        "DELETE FROM wires WHERE from_id=?1 AND to_id=?2 AND type=?3",
-        params![from.to_string(), to.to_string(), ty.as_str()],
-    )?;
+    remove_wire_by(conn, from, to, ty, UNATTRIBUTED, None)
+}
+
+/// [`remove_wire`], naming who did it in the [`ExposeEvent`] an exposed wire
+/// leaves behind.
+pub fn remove_wire_by(
+    conn: &Connection,
+    from: Uuid,
+    to: Uuid,
+    ty: WireType,
+    actor: &str,
+    tier: Option<&str>,
+) -> Result<bool> {
+    let key = params![from.to_string(), to.to_string(), ty.as_str()];
+    let n = atomically(conn, || {
+        conn.execute(
+            "INSERT INTO expose_events (from_id,to_id,expose,reason,actor,tier,at)
+             SELECT from_id, to_id, 0, 'removed', ?4, ?5, ?6 FROM wires
+             WHERE from_id=?1 AND to_id=?2 AND type=?3 AND expose = 1",
+            params![
+                from.to_string(),
+                to.to_string(),
+                ty.as_str(),
+                actor,
+                tier,
+                Timestamp::now().to_rfc3339()
+            ],
+        )?;
+        conn.execute(
+            "DELETE FROM wires WHERE from_id=?1 AND to_id=?2 AND type=?3",
+            key,
+        )
+    })?;
     Ok(n > 0)
+}
+
+/// Run writes that must land together. A savepoint, not a transaction: the
+/// caller may already be in one.
+fn atomically<T>(
+    conn: &Connection,
+    write: impl FnOnce() -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    conn.execute_batch("SAVEPOINT board_write")?;
+    let result = write().and_then(|v| conn.execute_batch("RELEASE board_write").map(|()| v));
+    if result.is_err() {
+        let _ = conn.execute_batch("ROLLBACK TO board_write; RELEASE board_write");
+    }
+    result
 }
 
 #[cfg(test)]
@@ -2274,6 +2334,86 @@ mod expose_tests {
         let emptied = expose_events_since(&conn, 0).unwrap();
         assert!(emptied.events.is_empty());
         assert_eq!(emptied.last_id, page.last_id);
+    }
+
+    fn exposed_wire(conn: &Connection, agent: &str, vault: Uuid) -> Uuid {
+        let from = agent_node(conn, agent);
+        add_wire(conn, from, vault, WireType::Read, None).unwrap();
+        set_wire_expose(conn, from, vault, WireType::Read, true, "op", None).unwrap();
+        from
+    }
+
+    /// `(from, expose, actor, tier)` of each "removed" event.
+    fn removals(conn: &Connection) -> Vec<(Uuid, bool, String, Option<String>)> {
+        expose_events_since(conn, 0)
+            .unwrap()
+            .events
+            .into_iter()
+            .filter(|e| e.reason == ExposeReason::Removed)
+            .map(|e| (e.from, e.expose, e.actor, e.tier))
+            .collect()
+    }
+
+    #[test]
+    fn removing_an_exposed_wire_is_recorded_and_an_unexposed_one_is_not() {
+        let conn = crate::db::open_memory().unwrap();
+        let vault = vault_node(&conn, "v");
+        let (a, b) = (
+            exposed_wire(&conn, "a", vault),
+            exposed_wire(&conn, "b", vault),
+        );
+        let hidden = agent_node(&conn, "c");
+        add_wire(&conn, hidden, vault, WireType::Read, None).unwrap();
+
+        assert!(remove_wire(&conn, hidden, vault, WireType::Read).unwrap());
+        assert!(removals(&conn).is_empty());
+        assert!(remove_wire(&conn, a, vault, WireType::Read).unwrap());
+        assert!(
+            remove_wire_by(&conn, b, vault, WireType::Read, "user:ada", Some("owner")).unwrap()
+        );
+        assert!(!remove_wire(&conn, b, vault, WireType::Read).unwrap());
+
+        assert_eq!(
+            removals(&conn),
+            [
+                (a, false, "system:unattributed".into(), None),
+                (b, false, "user:ada".into(), Some("owner".into())),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_node_delete_records_each_exposed_wire_it_takes() {
+        let conn = crate::db::open_memory().unwrap();
+        let (kept, doomed) = (vault_node(&conn, "v"), vault_node(&conn, "w"));
+        let a = exposed_wire(&conn, "a", kept);
+        let b = exposed_wire(&conn, "b", doomed);
+        let c = agent_node(&conn, "c");
+        add_wire(&conn, c, doomed, WireType::Read, None).unwrap();
+
+        // From either end: the node holding the wire, or the vault it reads.
+        assert!(delete(&conn, a).unwrap());
+        assert!(delete_by(&conn, doomed, "user:ada", None).unwrap());
+
+        assert_eq!(
+            removals(&conn),
+            [
+                (a, false, "system:cascade".into(), None),
+                (b, false, "user:ada".into(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_removal_that_cannot_be_recorded_does_not_happen() {
+        let conn = crate::db::open_memory().unwrap();
+        let vault = vault_node(&conn, "v");
+        let a = exposed_wire(&conn, "a", vault);
+        conn.execute_batch("DROP TABLE expose_events").unwrap();
+
+        assert!(remove_wire(&conn, a, vault, WireType::Read).is_err());
+        assert!(delete(&conn, a).is_err());
+        assert!(exposes(&conn, a));
     }
 
     /// A reader's cursor must stay good across a restart: ids carry on, none
