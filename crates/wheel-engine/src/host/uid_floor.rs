@@ -16,6 +16,13 @@ pub(crate) fn is_reserved(uid: u32) -> bool {
     matches!(uid, 65_534 | 65_535 | u32::MAX)
 }
 
+/// Whether the block at `base` would give a project `nobody` or its 16-bit "no such uid".
+pub(crate) fn holds_reserved(base: u32, stride: u32) -> bool {
+    [65_534, 65_535]
+        .iter()
+        .any(|&uid| uid >= base && uid - base < stride)
+}
+
 /// The first base above every uid in `uids` that owns a top-level entry of any of `dirs`, or `None`
 /// if none does. Links are not followed. A directory that is absent says nothing; one that cannot
 /// be read is an error, since going on could hand out a uid that is taken.
