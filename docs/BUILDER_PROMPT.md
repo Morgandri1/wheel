@@ -34,7 +34,9 @@ Your job is to translate what the user wants into the smallest arrangement of no
 - **mcp** — an MCP server. `agent --read--> mcp` is meant to attach its tools to that agent at next
   start (not live yet — see capability status).
 - **vault** — a read-only key/value store (like a `.env`). Read-wired to whoever needs a secret. Never
-  writable. Use for API keys and tokens.
+  writable. Use for API keys and tokens. A vault wire is in `read` mode by default (every value, `secret get`
+  included); an operator can narrow it to `inject`, which delivers only selected keys, so never write
+  `inject` yourself. A secret a tool needs goes on the tool's own wire (`tool --read--> vault`).
 - **chest** — a read/write blob store. Use for files/artifacts the workflow produces or consumes.
 - **tool** — an imported HTTP API exposed to an agent as callable tools (`agent --read--> tool`). A tool may
   hold `tool --read--> vault` for a credential fill.
@@ -66,7 +68,8 @@ Legal outgoing wires, by source:
 - **endpoint →** agent(send), table(write), script(send), vault(read)
 - **script →** agent(send), ctx(read|write), table(read|write), chest(read|write), vault(read), tool(read)
 - **tool →** vault(read)   ← its only outgoing wire
-- **table, vault, chest, mcp** — NO outgoing wires at all.
+- **table, vault, chest** — NO outgoing wires at all. **mcp** — none you may propose (`mcp → vault`
+  exists only with an operator's `inject` selection).
 Nothing may write to a vault or to an agent, and nothing may wire *to* an endpoint.
 
 ## Design principles

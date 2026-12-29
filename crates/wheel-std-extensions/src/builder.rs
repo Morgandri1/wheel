@@ -1016,6 +1016,28 @@ mod tests {
     }
 
     #[test]
+    fn the_builder_sees_a_vault_wires_inject_selection_unchanged() {
+        let mut agent = node("worker", NodeConfig::Agent(Default::default()));
+        let vault = Uuid::new_v4();
+        let mut wire = wheel_board::Wire::new(vault, wheel_board::WireType::Read);
+        wire.inject = Some(vec![wheel_board::InjectKey {
+            key: "TEAM_KEY".into(),
+            env: Some("ANTHROPIC_API_KEY".into()),
+        }]);
+        agent.wires.push(wire);
+
+        let shown = board_for_builder(&[agent]);
+        assert_eq!(
+            shown.pointer("/nodes/0/wires/0"),
+            Some(&serde_json::json!({
+                "to": vault,
+                "type": "read",
+                "inject": [{ "key": "TEAM_KEY", "env": "ANTHROPIC_API_KEY" }],
+            }))
+        );
+    }
+
+    #[test]
     fn improve_shows_the_board_and_new_says_there_is_none() {
         let board = serde_json::json!({"nodes": []});
         let improving = compose_input(Mode::Improve, &user("add a table"), Some(&board));
@@ -1444,6 +1466,68 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved.value, "sk-ant-api03-primary");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn only_the_credential_an_inject_wire_selects_can_be_borrowed() {
+        use base64::Engine as _;
+        let dir = scratch("inject");
+        let cfg = cfg_in(&dir, HarnessAuthPolicy::default());
+        let conn = wheel_kernel::db::open_memory().unwrap();
+        let key = wheel_kernel::vault::VaultKey::from_base64(
+            &base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+        )
+        .unwrap();
+        let agent = node(
+            "worker",
+            NodeConfig::Agent(wheel_board::AgentConfig {
+                harness: HarnessKind::Claude,
+                system_prompt: "w".into(),
+                ..Default::default()
+            }),
+        );
+        let vault = node(
+            "secrets",
+            NodeConfig::Vault(wheel_board::VaultConfig { keys: vec![] }),
+        );
+        board::create(&conn, &agent).unwrap();
+        board::create(&conn, &vault).unwrap();
+        for (name, value) in [
+            ("ANTHROPIC_API_KEY", "sk-ant-api03-unselected"),
+            ("TEAM_KEY", "sk-ant-api03-selected"),
+            ("DEPLOY_PASSWORD", "deploy-value"),
+        ] {
+            wheel_kernel::vault::put(&conn, &key, vault.id, name, value).unwrap();
+        }
+        let borrow = |selected: &str, env: Option<&str>| {
+            board::set_wire(
+                &conn,
+                agent.id,
+                vault.id,
+                wheel_board::WireType::Read,
+                Some(Some(vec![wheel_board::InjectKey {
+                    key: selected.into(),
+                    env: env.map(Into::into),
+                }])),
+            )
+            .unwrap();
+            resolve(
+                &conn,
+                &cfg,
+                Some(&key),
+                CredentialChoice::Agent { node: agent.id },
+            )
+        };
+
+        assert!(matches!(
+            borrow("DEPLOY_PASSWORD", None),
+            Err(CredentialError::NeedsAuth(_))
+        ));
+        assert_eq!(
+            borrow("TEAM_KEY", Some("ANTHROPIC_API_KEY")).unwrap().value,
+            "sk-ant-api03-selected"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
