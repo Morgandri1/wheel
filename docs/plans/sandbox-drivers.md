@@ -122,8 +122,17 @@ service only, not a vault path.
 **Not goals** (Morgan's ruling): siblings reading each other's workspaces, chest/scripts dirs, `/proc` listings or cmdlines.
 The H1 allowlist may still leave some of these out where that's free, but no test asserts it and no work is spent on it.
 
-**Script execution gate.** It was tied to F007. With F007 dropped, the plan stops presenting F007 as the gate. The proposed condition is
-**V1–V4 in force for script children** (adversary), reported by `isolation()`. That is a PM/Morgan decision.
+**Script execution gate (adversary's predicate; lifting it remains PM/Morgan's call).** Today `uids_prove_isolation(own, child)`
+(`api/script_routes.rs`) refuses every script, because the child's uid always equals the engine's. With F007 dropped that check can
+never pass. The gate existed because a script child could read sibling tokens and the engine's secrets, so its token didn't bound it
+to its own wires. V1–V4 close exactly that, for scripts the same as for agents, which already run arbitrary code under the same conditions.
+- **Replacement predicate:** this spawned script child is in its own nested Landlock domain (`restrict_self` returned success in its
+  `pre_exec`, under the script profile, which excludes `wheel.db*`, token and vault files, and other nodes' dirs) **and** the engine is
+  non-dumpable (V1). It is reported per spawn.
+- **Shape kept:** unproven ⇒ refuse. The existing fail-closed structure and its tests stay; only the predicate changes.
+  `WHEEL_SCRIPT_EXEC` remains the operator switch.
+- **Ingress-triggered scripts:** endpoint → script runs on public input, so the V4 scanner and the per-profile behavioural test cover
+  the script spawn path explicitly.
 
 **Where restrictions are applied (R3).** This applies to every layer.
 - (a) `landlock_restrict_self` and seccomp restrict only the calling thread, and ABI 7 has no TSYNC. So **nothing self-restricts at runtime**.
@@ -418,7 +427,7 @@ PM rulings, 2026-12-29: the scope is vault isolation (V1–V6); V1 ships first i
 3. **V2–V6** (§3 "Requirements"): the per-child Landlock allowlist and nested domain, the single spawn path with its scanner test,
    CLOEXEC, HardRequirement, and Change 2 (`isolation()`, truthful, R7). sdk-runtime implements; adversary reviews each PR.
 4. **E1** (engine secrets on a pipe fd, not env): defence in depth behind V1. sdk-runtime, after V3.
-5. **Script gate:** PM/adversary decide whether "vault isolation proven" replaces F007 as the condition.
+5. **Script gate:** swap `uids_prove_isolation` for the §3 predicate (sdk-runtime, after V4, adversary review). Turning it on stays PM/Morgan's call.
 6. **Firecracker driver FC0–FC4** (§6.6), after V1–V6. FC0 = seam Changes 1, 3 and 4 + the conformance suite (sdk-runtime; sdk-core reviews
    types; api told about the proxy edit). sdk-core owns the guest-side forwarder and receiver if split into a crate; api owns
    tap/nftables with sdk-runtime. Morgan's local run gates FC4.
