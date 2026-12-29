@@ -238,6 +238,9 @@ step "qa:secrets-guard" "$PY" qa/contract/workflow_secrets_guard.py
 step "qa:version-selftest"    "$PY" qa/contract/version_consistency.py --selftest
 step "qa:version-consistency" "$PY" qa/contract/version_consistency.py
 step "qa:changelog-selftest"  "$PY" qa/contract/changelog_lint.py --selftest
+# wheel-core's `testing` feature builds a FlagSet without resolve(); tests only (adversary, F2 review).
+step "qa:testing-feature-selftest" "$PY" qa/contract/testing_feature_scope.py --selftest
+step "qa:testing-feature-dev-only" "$PY" qa/contract/testing_feature_scope.py
 
 # Every data-testid the E2E suite selects must exist in web/src. Playwright can
 # only report this by launching a browser and failing 30s in; the same drift is
