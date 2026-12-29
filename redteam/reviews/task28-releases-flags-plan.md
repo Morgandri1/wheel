@@ -45,3 +45,6 @@ Reviewer: adversary. Branch: `sdk/releases-flags-plan`.
   Record only `WHEEL_FLAGS` and the binary SHA.
 - Open: §1.3 says no rulesets exist. Both exist (see above), but admin-only does not constrain agents until the token
   split, so F7's reachable-from-main check and tag→SHA pinning are required.
+
+## 6821f6f: the auth item in §3.1/§3.2, the §2.4 audit via the request log and the §3.4 exact argv/env check are cleared
+- Still open: the full env stored for rollback (line 170) and the stale ruleset text in §1.3 (line 75).
