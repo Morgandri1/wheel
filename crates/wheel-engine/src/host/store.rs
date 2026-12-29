@@ -214,6 +214,7 @@ impl Store {
         let tx = self.conn.get_mut().unchecked_transaction()?;
         let next = raise_watermark(&tx, &self.uid_dirs, &uids, stride)?;
         tx.commit()?;
+        warn_if_nearly_exhausted(next, &uids, stride);
         Ok(next)
     }
 
@@ -315,7 +316,10 @@ impl Store {
         }
 
         let uids = range_start..self.uid_end;
-        let base = raise_watermark(&tx, &self.uid_dirs, &uids, stride)?;
+        let mut base = raise_watermark(&tx, &self.uid_dirs, &uids, stride)?;
+        while uid_floor::holds_reserved(base, stride) {
+            base = base.checked_add(stride).context("uid range exhausted")?;
+        }
         let next = base
             .checked_add(stride)
             .filter(|&next| next <= uids.end)
@@ -332,6 +336,7 @@ impl Store {
         anyhow::ensure!(updated == 1, "cannot allocate a uid for an unknown project");
         prepare(base)?;
         tx.commit()?;
+        warn_if_nearly_exhausted(next, &uids, stride);
         Ok(base)
     }
 
@@ -414,6 +419,23 @@ impl Store {
     }
 }
 
+/// The blocks used and in total, once at least 80% are used.
+fn nearly_exhausted(watermark: u32, uids: &Range<u32>, stride: u32) -> Option<(u32, u32)> {
+    let total = uids.end.saturating_sub(uids.start) / stride;
+    let used = (watermark.saturating_sub(uids.start) / stride).min(total);
+    (u64::from(used) * 5 >= u64::from(total) * 4).then_some((used, total))
+}
+
+fn warn_if_nearly_exhausted(watermark: u32, uids: &Range<u32>, stride: u32) {
+    if let Some((used, total)) = nearly_exhausted(watermark, uids, stride) {
+        tracing::warn!(
+            used,
+            total,
+            "uid blocks are running out and are never reused; raise UID_RANGE_END"
+        );
+    }
+}
+
 /// Seed the watermark on first use, lift it over what is on disk, and read it. Deliberately NOT
 /// `max(uid_base)`: deleting a project removes its uid_base, so the maximum falls back and the
 /// next project is handed a uid whose files may still be there. This row only ever climbs.
@@ -477,6 +499,24 @@ mod tests {
     /// restart, with nothing naming the cause.
     ///
     /// A partial restore, a hand-edited row, or an older schema all produce this.
+    #[tokio::test]
+    async fn allocation_skips_the_block_that_holds_nobody() {
+        let (mut s, _) = store();
+        s.floor_uids_from(Vec::new(), 65_408..70_000, 64).unwrap();
+        for expected in [65_408, 65_536, 65_600] {
+            let id = project(&s).await;
+            assert_eq!(s.allocate_uid(&id, 65_408, 64).await.unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn the_range_is_nearly_exhausted_from_four_fifths() {
+        let uids = 20_000..20_640;
+        assert_eq!(nearly_exhausted(20_448, &uids, 64), None);
+        assert_eq!(nearly_exhausted(20_512, &uids, 64), Some((8, 10)));
+        assert_eq!(nearly_exhausted(30_000, &uids, 64), Some((10, 10)));
+    }
+
     #[tokio::test]
     async fn allocation_stops_at_the_end_of_the_range() {
         let (mut s, _) = store();

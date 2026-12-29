@@ -112,8 +112,11 @@ const PUBLIC_SECRET_MIN_LEN: usize = 32;
 /// a tool's own socket name is allowed 40.
 const MAX_SCRATCH_ROOT_LEN: usize = 107 - 29 - 40;
 
-/// `nobody`; an end of at most this keeps it out of every project's block.
-const MAX_UID_RANGE_END: u32 = 65_534;
+/// Uids are never reissued, so the range has to outlast every project the host will ever have.
+const DEFAULT_UID_RANGE_END: u32 = 1 << 30;
+
+/// Past this a uid reads as negative to anything that holds it signed.
+const MAX_UID_RANGE_END: u32 = i32::MAX as u32;
 
 impl Config {
     pub fn from_env() -> Result<Self> {
@@ -191,7 +194,7 @@ impl Config {
 
         let uid_range_start = parse_or("UID_RANGE_START", 20_000u32)?;
         let uid_stride = parse_or("UID_STRIDE", 64u32)?;
-        let uid_range_end = parse_or("UID_RANGE_END", 60_000u32)?;
+        let uid_range_end = parse_or("UID_RANGE_END", DEFAULT_UID_RANGE_END)?;
         if backend == Backend::Process
             && uid_range_start
                 .checked_add(uid_stride)
@@ -204,10 +207,7 @@ impl Config {
         }
 
         if backend == Backend::Process && uid_range_end > MAX_UID_RANGE_END {
-            bail!(
-                "UID_RANGE_END ({uid_range_end}) must be at most {MAX_UID_RANGE_END}, or a \
-                 project could be given the uid of nobody"
-            );
+            bail!("UID_RANGE_END ({uid_range_end}) must be at most {MAX_UID_RANGE_END}");
         }
 
         Ok(Config {
@@ -274,7 +274,7 @@ impl Config {
             start_timeout_secs: 30,
             uid_range_start: 20_000,
             uid_stride: 64,
-            uid_range_end: 60_000,
+            uid_range_end: DEFAULT_UID_RANGE_END,
             run_dir: format!("{data_dir}/run"),
             rlimit_nproc: 4096,
             rlimit_address_space_bytes: None,
