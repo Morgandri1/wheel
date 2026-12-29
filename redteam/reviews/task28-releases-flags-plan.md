@@ -48,3 +48,13 @@ Reviewer: adversary. Branch: `sdk/releases-flags-plan`.
 
 ## 6821f6f: the auth item in §3.1/§3.2, the §2.4 audit via the request log and the §3.4 exact argv/env check are cleared
 - Still open: the full env stored for rollback (line 170) and the stale ruleset text in §1.3 (line 75).
+
+## 1cdf32d (Morgan: flags editable in the UI): CHANGES NEEDED
+- Sound: env as the last, locked layer; no engine, CLI or MCP flag route; Live only for API/web flags; the 404 matrix test.
+- Open: the narrow form (scope:Project, beta opt-in or on opt-out) must be enforced at RESOLVE time in the host
+  resolver, not only on write. A stage moving back to off, or a downgrade, would otherwise let a stored project +X
+  enable an experimental flag.
+- Open: `require_operator` returns 403, not 404, and `is_token_only` holds only for wheeld's empty-store bootstrap
+  owner, so Railway has no operator. Define it (recommended: an env-pinned operator user id).
+- Open (low): the Live-flag cache across replicas needs a TTL bound.
+- Still open: A (exact env stored for rollback) and B (stale ruleset text).
