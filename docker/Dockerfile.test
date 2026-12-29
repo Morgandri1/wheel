@@ -15,4 +15,8 @@ COPY qa/harness/fake-acp /usr/local/bin/claude-agent-acp
 COPY qa/harness/fake-acp /usr/local/bin/codex-acp
 RUN chmod +x /usr/local/bin/claude-agent-acp /usr/local/bin/codex-acp /usr/local/bin/claude /usr/local/bin/codex \
     && python3 -c "import sys; assert sys.version_info[0]==3"
-USER agent
+# Ends as root, like wheel-engine:dev. Ending `USER agent` made every container start non-root, so
+# entrypoint.sh never reached its setpriv drop and the integration job booted engines that prod
+# could not: under docker.rs's cap_drop ALL, a root start without a container user fails setpriv.
+# The image must start exactly as the production image does (BACK-docker-prod-image-boots).
+USER root
