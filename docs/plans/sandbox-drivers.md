@@ -165,7 +165,16 @@ to its own wires. V1–V4 close exactly that, for scripts the same as for agents
   the P7 residual applied to the gate.
 - **Replacement predicate:** this spawned script child is in its own nested Landlock domain (`restrict_self` returned success in its
   `pre_exec`, under the script profile, which excludes `wheel.db*`, token and vault files, and other nodes' dirs) **and** the engine is
-  non-dumpable (V1). It is reported per spawn.
+  non-dumpable (V1), **and** the script child cannot load code from a writable home (adversary R3b on task 30, which applies to
+  today's built-in python/node as well as to extension languages):
+  - its `HOME` is set by the runner to a fresh per-run directory outside every profile's write set, never the shared project uid's
+    passwd home (which the agent profile may write);
+  - `PYTHONNOUSERSITE=1` is set, so no user site-packages or `usercustomize` load;
+  - no writable `NODE_PATH`, and no `~/.node_modules` or `~/.node_libraries` reachable from that `HOME`;
+  - test: a `usercustomize.py` and a `~/.node_modules/x` planted in the agent profile's writable home are not loaded by a python
+    or node script run.
+
+  It is reported per spawn.
 - **Shape kept:** unproven ⇒ refuse. The existing fail-closed structure and its tests stay; only the predicate changes.
   `WHEEL_SCRIPT_EXEC` remains the operator switch.
 - **Ingress-triggered scripts:** endpoint → script runs on public input, so the V4 scanner and the per-profile behavioural test cover
