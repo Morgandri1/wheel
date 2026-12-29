@@ -64,7 +64,7 @@ by wrapping their current string and an `isolation()` that tells the truth. sdk-
 
 Adversary reviewed fa1d196 and approved the direction. R1–R8 below are that review's requirements. They are binding on H1–H4 code.
 
-**Goal: vault isolation, not node containment (Morgan's ruling, 2026-12-29).** Nodes may reach each other inside a project; wires
+**Goal: vault isolation, not node containment (Morgan's ruling, 2026-12-29).** V1 plus the per-child layers (V2–V6) are **the vault boundary, permanently**. They are not an interim stand-in for per-node uids. Nodes may reach each other inside a project; wires
 are the rules, and containment between nodes is not a goal. **Vaults are the exception: a vault value must be obtainable only
 through a wire to that vault.** That is broken today. Every child runs as its engine's uid, so any agent can get every vault value,
 including vaults it has no wire to, by these paths:
@@ -96,7 +96,10 @@ behind the ptrace rule).
   - `process_vm_readv`;
   - `ptrace(PTRACE_ATTACH)`;
   - `pidfd_getfd`.
-- **V4:** every agent-controllable spawn (agents, scripts, MCP stdio, the builder child via `builder::spawn_turn`, and any other) goes through V2+V3, enforced by the scanner test (R3b).
+- **V4:** every agent-controllable spawn (agents, scripts, MCP stdio, the builder child via `builder::spawn_turn`, and any other) goes through V2+V3, enforced by the scanner test (R3b). **The scanner is not enough on its own:** going through the one function
+  must also mean getting a **child** domain. A process left at the engine-domain level can read every sibling's environ, which defeats V3.
+  So there is a behavioural test per spawn kind (agent, script, MCP stdio, builder, and any allowlisted site): the spawned child tries to
+  read a sibling's `/proc/<pid>/environ` and gets `EACCES`.
 - **V5:** `CLOEXEC` on all of the engine's fds (R3d).
 - **V6:** `HardRequirement` everywhere (R3e), plus the zero-skip pinned-kernel CI gate (R6).
 
