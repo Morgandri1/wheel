@@ -8,6 +8,7 @@
 
 use serde_json::json;
 use uuid::Uuid;
+use wheel_board::ExtensionConfig;
 use wheel_board::*;
 
 fn uid(n: u8) -> Uuid {
@@ -127,6 +128,15 @@ fn every_node_type_round_trips_with_correct_tag() {
                 },
                 base_url: "https://api.example.com".into(),
                 operations: vec![],
+            }),
+        ),
+        (
+            NodeType::Extension,
+            NodeConfig::Extension(ExtensionConfig {
+                extension: "wheel.std".parse().unwrap(),
+                kind: "loop".parse().unwrap(),
+                version: 1,
+                settings: Default::default(),
             }),
         ),
     ];
@@ -498,10 +508,10 @@ fn denial_messages_use_the_right_article() {
         "an agent node may not have a write wire to a vault node"
     );
 
-    // Both vowel-initial types get "an", every other type gets "a".
+    // Vowel-initial types get "an", every other type gets "a".
     for t in NodeType::ALL {
         let expected = match t {
-            NodeType::Agent | NodeType::Endpoint => "an",
+            NodeType::Agent | NodeType::Endpoint | NodeType::Extension => "an",
             _ => "a",
         };
         assert_eq!(t.article(), expected, "article for {t}");

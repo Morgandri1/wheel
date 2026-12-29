@@ -39,6 +39,14 @@ const DEFAULTS: { [T in NodeType]: () => ConfigFor<T> } = {
     operations: [],
     source: { format: "manual", imported_at: new Date().toISOString(), raw: "" },
   }),
+  // Never actually called: "extension" is deliberately absent from node-meta.ts's PALETTE_ORDER,
+  // so nothing in the UI should ever ask this map for one. Present only because DEFAULTS is a
+  // total map over NodeType — throwing rather than inventing a fake {extension, kind, version}
+  // means a future caller that DOES reach this finds out immediately, the same "fail loudly
+  // rather than ship something the engine will reject" rule the rest of this file already follows.
+  extension: () => {
+    throw new Error("extension nodes are placed by a registered kind, never by the palette");
+  },
 };
 
 export function defaultConfigFor<T extends NodeType>(type: T): ConfigFor<T> {

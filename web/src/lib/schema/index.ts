@@ -27,13 +27,18 @@ export type {
   CtxConfig,
   EndpointAuth,
   EndpointConfig,
+  EngineInfo,
   ErrorBody,
   ErrorDetail,
+  ExtensionConfig,
+  ExtensionId,
   Fill,
   FillMode,
   Harness,
   HostHealth,
   HttpMethod,
+  KindId,
+  KindWire,
   LogLine,
   LogStream,
   McpConfig,
@@ -42,6 +47,7 @@ export type {
   MessageState,
   Node,
   NodeConfig,
+  NodeKindSpec,
   NodeName,
   NodeState,
   NodeType,
@@ -90,6 +96,8 @@ export type McpNode = NodeOfType<"mcp">;
 export type VaultNode = NodeOfType<"vault">;
 export type ChestNode = NodeOfType<"chest">;
 export type ToolNode = NodeOfType<"tool">;
+/** Never user-placeable — only a registered extension kind emits one. See `@/lib/node-meta`'s `PALETTE_ORDER`. */
+export type ExtensionNode = NodeOfType<"extension">;
 
 /** Iteration order for the palette and for exhaustive tests. Kept in step by the conformance test. */
 export const NODE_TYPES = [
@@ -102,6 +110,7 @@ export const NODE_TYPES = [
   "vault",
   "chest",
   "tool",
+  "extension",
 ] as const satisfies readonly GeneratedNodeType[];
 
 export const WIRE_TYPES = ["read", "write", "send"] as const satisfies readonly GeneratedWireType[];
