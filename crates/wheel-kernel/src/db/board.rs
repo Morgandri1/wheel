@@ -638,6 +638,42 @@ pub(crate) fn wire_mode(
     .map_err(storage)
 }
 
+/// A wire a binary from before `inject` would read as `read`. Names only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InjectWire {
+    pub from: String,
+    pub vault: String,
+    /// The variables selected. Empty if the stored selection is unreadable.
+    pub names: Vec<String>,
+}
+
+/// Every `inject` wire in a project database, for a rollback to name what it
+/// would widen. Works on an unmigrated database, so it can be opened read-only.
+pub fn inject_wires(conn: &Connection) -> Result<Vec<InjectWire>> {
+    let has_modes: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('wires') WHERE name = 'inject')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_modes {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT f.name, v.name, w.inject FROM wires w
+         JOIN nodes f ON f.id = w.from_id JOIN nodes v ON v.id = w.to_id
+         WHERE w.inject IS NOT NULL ORDER BY f.name, v.name",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        let keys = parse_inject(r.get(2)?).unwrap_or_default();
+        Ok(InjectWire {
+            from: r.get(0)?,
+            vault: r.get(1)?,
+            names: keys.iter().map(|k| k.env_name().to_string()).collect(),
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// A stored mode that cannot be read selects nothing, never everything.
 fn parse_inject(stored: Option<String>) -> Option<Vec<InjectKey>> {
     stored.map(|s| serde_json::from_str(&s).unwrap_or_default())

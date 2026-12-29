@@ -327,6 +327,35 @@ fn a_reserved_key_is_storable_until_something_reads_the_whole_vault() {
     assert!(set_wire_inject(&c, a, v, WireType::Read, Some(None)).is_err());
 }
 
+/// D1: what a rollback would widen, by name, with no values.
+#[test]
+fn inject_wires_are_listed_by_name_and_read_wires_are_not() {
+    let c = mem();
+    let v = vault_with(&c, "v", &["DB", "STRIPE"]);
+    let (a, b) = (agent(&c, "a"), agent(&c, "b"));
+    read(&c, b, v).unwrap();
+    assert_eq!(inject_wires(&c).unwrap(), []);
+    inject(&c, a, v, &[("STRIPE", None), ("DB", Some("URL"))]).unwrap();
+
+    let listed = |names: &[&str]| InjectWire {
+        from: "a".into(),
+        vault: "v".into(),
+        names: names.iter().map(|n| n.to_string()).collect(),
+    };
+    assert_eq!(inject_wires(&c).unwrap(), [listed(&["STRIPE", "URL"])]);
+
+    c.execute(
+        "UPDATE wires SET inject = 'junk' WHERE inject IS NOT NULL",
+        [],
+    )
+    .unwrap();
+    assert_eq!(inject_wires(&c).unwrap(), [listed(&[])]);
+
+    c.execute_batch("ALTER TABLE wires DROP COLUMN inject")
+        .unwrap();
+    assert_eq!(inject_wires(&c).unwrap(), []);
+}
+
 /// §6 4 and 4b: authentication is what arrives, not what is in the vault.
 #[test]
 fn auth_is_detected_by_the_variable_that_arrives() {
