@@ -105,9 +105,8 @@ needed. Git tags are mutable and `--locked` does not change that, so the release
   4. if signed tags are adopted, verifies against the pinned key.
 
   The `release-tags` ruleset is the server-side half of this, and checks 1–3 are the client-side half. Today the
-  agents push with Morgan's admin token, so the client-side half is the only half that constrains an agent. **Checks 1–3
-  are required, not optional.** Board agents currently push with Morgan's admin token, so "admins only" does not yet
-  keep agents away from tags. Until that token is split (PM is raising it with Morgan; adversary residual R1),
+  agents push with Morgan's admin token, so "admins only" does not yet keep agents away from tags, and the
+  client-side half is the only half that constrains an agent. **Checks 1–3 are required, not optional.** Until that token is split (PM is raising it with Morgan; adversary residual R1),
   reachable-from-main and tag→SHA pinning are the real control. Signing (4) remains recommended.
   All existing gates (CI-green, `--locked`, smoke, drain, rollback) apply unchanged.
 
@@ -335,6 +334,14 @@ turned off can be undone by an older "on" push, while the API reports success (Q
      the project admin, for a project layer) chooses either "apply stored settings" or "keep the host's
      settings", which adopts the host's values into the store. Either choice is an ordinary write with a NEW
      generation from the advanced counter, never a resend of an old one, so the host accepts it.
+
+     Routes: `POST /v1/admin/flags/resolve {"keep": "stored" | "host"}` (operator; 404 to everyone else) and
+     `POST /v1/projects/:id/flags/resolve {"keep": "stored" | "host"}` (project admin tier; 404 below). Either
+     answers 409 `not_diverged` when the layer is not diverged. Each choice is audited with the user as actor,
+     then pushed under the normal echo rule. `resolve` is a static segment under `…/flags/`, so it joins `apply`
+     in `wheel_core::flags::RESERVED`.
+  5. The counter may have gaps (a Postgres sequence value is not rolled back with a failed write). Gaps are
+     harmless under the `n > g` rule, and `docs/API.md` says so.
 
   Env-locked flags are unaffected by any of this: `WHEEL_FLAGS` stays the real kill switch (§4.4) and wins over
   both stored layers.
