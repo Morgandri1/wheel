@@ -117,6 +117,33 @@ describe("useZipTies", () => {
     expect(readTies("p1").map((t) => t.id)).toEqual(["mine"]);
   });
 
+  it("keeps the next project's ties when the project changes a render before its wires do", () => {
+    window.localStorage.setItem(KEY, serializeTies([tie("mine", ["a", "b"])]));
+    window.localStorage.setItem("wheel.zipTies.p2", serializeTies([tie("theirs", ["x", "y"])]));
+    const wiresOfP1 = live("a", "b");
+    const { result, rerender } = renderHook(({ id, wires }) => useZipTies(id, wires), {
+      initialProps: { id: "p1", wires: wiresOfP1 },
+    });
+    rerender({ id: "p2", wires: wiresOfP1 });
+    expect(readTies("p2").map((t) => t.id)).toEqual(["theirs"]);
+    rerender({ id: "p2", wires: live("x", "y") });
+    expect(result.current.ties.map((t) => t.id)).toEqual(["theirs"]);
+    expect(readTies("p2").map((t) => t.id)).toEqual(["theirs"]);
+  });
+
+  it("goes A to B and back without either project losing its ties", () => {
+    window.localStorage.setItem(KEY, serializeTies([tie("mine", ["a", "b"])]));
+    window.localStorage.setItem("wheel.zipTies.p2", serializeTies([tie("theirs", ["x", "y"])]));
+    const { result, rerender } = renderHook(({ id, wires }) => useZipTies(id, wires), {
+      initialProps: { id: "p1", wires: live("a", "b") },
+    });
+    rerender({ id: "p2", wires: live("x", "y") });
+    rerender({ id: "p1", wires: live("a", "b") });
+    expect(result.current.ties.map((t) => t.id)).toEqual(["mine"]);
+    expect(readTies("p1").map((t) => t.id)).toEqual(["mine"]);
+    expect(readTies("p2").map((t) => t.id)).toEqual(["theirs"]);
+  });
+
   it("ignores a malformed saved layout instead of failing", () => {
     window.localStorage.setItem(KEY, "{not json");
     const { result } = renderHook(() => useZipTies("p1", live("a", "b")));
