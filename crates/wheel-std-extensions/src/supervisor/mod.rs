@@ -305,6 +305,24 @@ type AgentSlots = Arc<AsyncMutex<HashMap<Uuid, AgentSlot>>>;
 /// call sites and tests name it as `supervisor::child_command`.
 pub use wheel_kernel::spawn::child_command;
 
+/// A spawn's "No such file or directory" is about the program or the working directory, and the
+/// OS error says neither.
+fn name_what_is_missing(
+    error: std::io::Error,
+    program: &str,
+    cwd: &std::path::Path,
+) -> anyhow::Error {
+    if error.kind() != std::io::ErrorKind::NotFound {
+        return error.into();
+    }
+    let missing = if cwd.is_dir() {
+        format!("program {program} not found")
+    } else {
+        format!("working directory {} missing", cwd.display())
+    };
+    anyhow::Error::from(error).context(missing)
+}
+
 /// Write the harness's MCP config: one stdio server, `wheel mcp-serve`.
 ///
 /// The engine URL and the token FILE are passed as env on the server entry
@@ -1150,14 +1168,15 @@ impl Supervisor {
         let session = match driver.launch(cmd, &spec).await {
             Ok(session) => session,
             Err(error) => {
+                let error = name_what_is_missing(error, driver.program(), &spec.cwd);
                 self.set_status(
                     agent,
                     AgentStatus::Error,
-                    Some(format!("could not spawn harness: {error}")),
+                    Some(format!("could not spawn harness: {error:#}")),
                 );
                 let conn = self.db.lock().unwrap();
                 let _ = wheel_kernel::db::tokens::revoke(&conn, agent);
-                return Err(error).context("spawning the harness");
+                return Err(error.context("spawning the harness"));
             }
         };
 

@@ -1398,7 +1398,9 @@ mod tests {
             let ApiError(status, code, message) = failed.expect_err("there is no such program");
             assert_eq!((status, code), (StatusCode::BAD_GATEWAY, "harness_error"));
             assert!(
-                message.starts_with("spawning the harness: "),
+                message.starts_with(
+                    "spawning the harness: program /nonexistent/wheel-test-harness not found: "
+                ),
                 "the cause is missing: {message}"
             );
             assert!(!message.contains(SECRET), "{message}");
