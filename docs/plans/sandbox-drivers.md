@@ -96,11 +96,24 @@ behind the ptrace rule).
   - `process_vm_readv`;
   - `ptrace(PTRACE_ATTACH)`;
   - `pidfd_getfd`.
-- **V4:** every agent-controllable spawn (agents, scripts, MCP stdio, the builder child via `builder::spawn_turn`, and any other) goes through V2+V3, enforced by the scanner test (R3b). **The scanner is not enough on its own:** going through the one function
-  must also mean getting a **child** domain. A process left at the engine-domain level can read every sibling's environ, which defeats V3.
-  So there is a behavioural test per spawn kind (agent, script, MCP stdio, builder, and any allowlisted site): the spawned child tries to
-  read a sibling's `/proc/<pid>/environ` and gets `EACCES`.
-- **V5:** `CLOEXEC` on all of the engine's fds (R3d).
+- **V4: every** spawn gets its own child domain, not just the agent-controllable ones. Engine-driven children carry secrets in
+  their env too: OAuth refresh holds the refresh token, git holds `GITHUB_TOKEN`. At the shared uid any agent could read them
+  through `/proc` unless they're in their own nested domain. Spawn inventory (sdk-runtime, at 62eca30; all built by
+  `child_command`, wheel-kernel `spawn.rs:62`):
+  harness (`supervisor/mod.rs:984`), script route (`api/script_routes.rs:196`), program adapter (`adapters/program.rs:188`),
+  builder turn (`builder.rs:678`), OAuth login (kernel `oauth.rs:153`), OAuth refresh (kernel `oauth.rs:409`), git workspace
+  clone (`supervisor/workspace.rs:101`) and git remote probe (`:137`). MCP servers and tool shells are grandchildren and inherit
+  their agent's domain.
+  - The one spawn function takes a **profile**: agent, script, program, builder, login/refresh, git (shared clone store + workspace).
+    Each profile is an explicit allowlist. git and cargo do cross-dir renames, so the profiles that need them handle `LANDLOCK_ACCESS_FS_REFER`.
+  - The scanner (R3b) covers wheel-engine, wheel-std-extensions and wheel-kernel.
+  - **The scanner is not enough on its own:** going through the one function must also mean getting a **child** domain. A process
+    left at the engine-domain level can read every sibling's environ, which defeats V3. So there is a behavioural test per profile:
+    the spawned child tries to read a sibling's `/proc/<pid>/environ` and gets `EACCES`.
+- **V5:** `CLOEXEC` on all of the engine's fds (R3d). Every fd at spawn time comes from std/tokio/SQLite (no raw libc or
+  `from_raw_fd` in prod code), so it's `CLOEXEC` by inference. The in-child `/proc/self/fd` test proves it. Also: every spawn sets
+  stdin explicitly. git (`workspace.rs:79`, `run_capped`) currently inherits the engine's fd 0; set it to null. The host sets
+  explicit stdio on the engine.
 - **V6:** `HardRequirement` everywhere (R3e), plus the zero-skip pinned-kernel CI gate (R6).
 
 **Known interim (adversary):** until H2's ABI-6 signal scoping lands, a same-uid child can still `kill` its engine. That is denial of
