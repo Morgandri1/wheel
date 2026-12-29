@@ -27,7 +27,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use wheel_board::WireType;
+use wheel_board::{InjectKey, WireType};
 
 #[derive(Debug, Deserialize)]
 pub struct ApplyRequest {
@@ -80,6 +80,13 @@ pub struct PlanPreview {
     /// What each patch actually changes, so the confirm step can say which fields — and which
     /// whole lists get replaced, since RFC 7386 has no element-wise array merge.
     pub patch_details: Vec<PatchDetail>,
+    /// Every new wire's mode, for those created in `inject` mode (task 31). A new wire not listed
+    /// here is `read`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub create_wire_modes: Vec<crate::apply::WireMode>,
+    /// Existing vault wires whose mode this board changes (`inject: null` is to `read`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mode_wires: Vec<crate::apply::WireMode>,
     /// Removals, kept as their own kinds so the UI can show them apart from everything else.
     pub delete_wires: Vec<WireRef>,
     pub delete_nodes: Vec<DeletePreview>,
@@ -107,6 +114,20 @@ impl From<&Plan> for PlanPreview {
             create_nodes: p.create_nodes.iter().map(|n| n.name.clone()).collect(),
             patch_nodes: p.patch_nodes.iter().map(|n| n.name.clone()).collect(),
             create_wires: p.create_wires.iter().map(WireRef::of_emitted).collect(),
+            create_wire_modes: p
+                .create_wires
+                .iter()
+                .filter_map(|w| match &w.inject {
+                    Some(Some(keys)) => Some(crate::apply::WireMode {
+                        from: w.from.clone(),
+                        to: w.to.clone(),
+                        wire_type: w.wire_type,
+                        inject: Some(keys.clone()),
+                    }),
+                    _ => None,
+                })
+                .collect(),
+            mode_wires: p.mode_wires.clone(),
             patch_details: p
                 .patch_nodes
                 .iter()
@@ -152,6 +173,9 @@ struct Consent {
     /// Nodes that would be REMOVED, with what each one destroys. Unblocked by `allow_delete`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     would_delete: Vec<DeleteConsent>,
+    /// Existing vault wires whose mode would change. Unblocked by `allow_wire`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    would_change_mode: Vec<WireRef>,
     /// Wires that would be removed. Unblocked by `allow_unwire`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     would_unwire: Vec<WireRef>,
@@ -172,6 +196,15 @@ impl Consent {
                     wire_type,
                     ..
                 } => c.would_wire.push(WireRef {
+                    from: from.clone(),
+                    to: to.clone(),
+                    wire_type: *wire_type,
+                }),
+                Refusal::WireModeNotPermitted {
+                    from,
+                    to,
+                    wire_type,
+                } => c.would_change_mode.push(WireRef {
                     from: from.clone(),
                     to: to.clone(),
                     wire_type: *wire_type,
@@ -199,7 +232,7 @@ impl Consent {
         if !c.would_modify.is_empty() {
             c.grant.push("allow_patch");
         }
-        if !c.would_wire.is_empty() {
+        if !c.would_wire.is_empty() || !c.would_change_mode.is_empty() {
             c.grant.push("allow_wire");
         }
         if !c.would_delete.is_empty() {
@@ -385,10 +418,15 @@ impl BoardClient for HttpBoardClient {
         from: Uuid,
         to: Uuid,
         wire_type: WireType,
+        inject: Option<&[InjectKey]>,
     ) -> Result<Option<String>, String> {
+        let mut body = serde_json::json!({"from": from, "to": to, "type": wire_type});
+        if let Some(keys) = inject {
+            body["inject"] = serde_json::json!(keys);
+        }
         let resp = self
             .request(reqwest::Method::POST, &["v1", "wires"])?
-            .json(&serde_json::json!({"from": from, "to": to, "type": wire_type}))
+            .json(&body)
             .send()
             .await
             .map_err(|e| format!("could not reach the engine: {e}"))?;
@@ -405,6 +443,25 @@ impl BoardClient for HttpBoardClient {
             .get("warning")
             .and_then(|w| w.as_str())
             .map(str::to_string))
+    }
+
+    async fn set_wire_mode(
+        &self,
+        from: Uuid,
+        to: Uuid,
+        wire_type: WireType,
+        inject: Option<&[InjectKey]>,
+    ) -> Result<(), String> {
+        let resp = self
+            .request(reqwest::Method::PATCH, &["v1", "wires"])?
+            .json(&serde_json::json!({"from": from, "to": to, "type": wire_type, "inject": inject}))
+            .send()
+            .await
+            .map_err(|e| format!("could not reach the engine: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(Self::failure(resp).await);
+        }
+        Ok(())
     }
 
     async fn delete_node(&self, id: Uuid) -> Result<(), String> {
@@ -496,7 +553,16 @@ async fn read_board(client: &HttpBoardClient) -> ApiResult<ExistingBoard> {
             else {
                 continue;
             };
-            if let Ok(wire_type) = serde_json::from_value(wire["type"].clone()) {
+            if let Ok(wire_type) = serde_json::from_value::<WireType>(wire["type"].clone()) {
+                if let Ok(Some(keys)) = serde_json::from_value::<Option<Vec<InjectKey>>>(
+                    wire.get("inject")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                ) {
+                    existing
+                        .inject
+                        .insert((from.to_string(), to.clone(), wire_type), keys);
+                }
                 existing
                     .wires
                     .push((from.to_string(), to.clone(), wire_type));
@@ -686,7 +752,7 @@ mod tests {
         let client = client_against(base);
 
         let warning = client
-            .add_wire(Uuid::new_v4(), Uuid::new_v4(), WireType::Send)
+            .add_wire(Uuid::new_v4(), Uuid::new_v4(), WireType::Send, None)
             .await
             .expect("wire created");
 
@@ -703,7 +769,7 @@ mod tests {
         let client = client_against(base);
 
         let warning = client
-            .add_wire(Uuid::new_v4(), Uuid::new_v4(), WireType::Send)
+            .add_wire(Uuid::new_v4(), Uuid::new_v4(), WireType::Send, None)
             .await
             .expect("wire created");
 

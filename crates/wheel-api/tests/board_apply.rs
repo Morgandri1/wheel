@@ -48,6 +48,7 @@ struct EngineState {
     /// What the engine was asked to destroy, so a test can assert that a refused board reached it
     /// with nothing at all — the "nothing was created" guarantee is about calls, not just status.
     deleted: Arc<std::sync::Mutex<Vec<String>>>,
+    patched_modes: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
 }
 
 async fn mock_engine(behaviour: Engine) -> String {
@@ -57,6 +58,7 @@ async fn mock_engine(behaviour: Engine) -> String {
         behaviour,
         nodes: Arc::new(std::sync::Mutex::new(Vec::new())),
         deleted: Arc::new(std::sync::Mutex::new(Vec::new())),
+        patched_modes: Arc::new(std::sync::Mutex::new(Vec::new())),
     };
     let app =
         Router::new()
@@ -133,9 +135,12 @@ async fn mock_engine(behaviour: Engine) -> String {
                                 for node in nodes.iter_mut() {
                                     if node["id"].as_str() == Some(from.as_str()) {
                                         if let Some(wires) = node["wires"].as_array_mut() {
-                                            wires.push(
-                                                json!({"to": body["to"], "type": body["type"]}),
-                                            );
+                                            let mut wire =
+                                                json!({"to": body["to"], "type": body["type"]});
+                                            if let Some(inject) = body.get("inject") {
+                                                wire["inject"] = inject.clone();
+                                            }
+                                            wires.push(wire);
                                         }
                                     }
                                 }
@@ -152,6 +157,31 @@ async fn mock_engine(behaviour: Engine) -> String {
                                     the endpoint's public URL"})),
                             )
                                 .into_response(),
+                        }
+                    },
+                )
+                // Plan §4's mode change: an existing wire only (404 otherwise); `null` is read.
+                .patch(
+                    |State(s): State<EngineState>,
+                     axum::Json(body): axum::Json<serde_json::Value>| async move {
+                        s.patched_modes.lock().unwrap().push(body.clone());
+                        let mut nodes = s.nodes.lock().unwrap();
+                        let wire = nodes
+                            .iter_mut()
+                            .filter(|n| n["id"] == body["from"])
+                            .flat_map(|n| n["wires"].as_array_mut().into_iter().flatten())
+                            .find(|w| w["to"] == body["to"] && w["type"] == body["type"]);
+                        match wire {
+                            Some(wire) => {
+                                match &body["inject"] {
+                                    serde_json::Value::Null => {
+                                        wire.as_object_mut().unwrap().remove("inject");
+                                    }
+                                    keys => wire["inject"] = keys.clone(),
+                                }
+                                StatusCode::NO_CONTENT
+                            }
+                            None => StatusCode::NOT_FOUND,
                         }
                     },
                 ),
@@ -775,4 +805,92 @@ async fn a_codex_board_applies_when_the_target_engine_advertises_it() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["applied"], true);
+}
+
+/// Task 31 I4: apply carries a vault wire's mode to the engine. A new wire is created in it; an
+/// existing wire changes mode only when the board states one (`null` is `read`), with the rewiring
+/// consent; leaving the field out changes nothing.
+#[tokio::test]
+async fn apply_carries_a_vault_wires_mode_through_to_the_engine() {
+    let app = app(Engine::Accepts).await;
+    let (token, id) = project(&app).await;
+    let board = |inject: Option<serde_json::Value>| {
+        let mut wire = json!({"from": "worker", "to": "creds", "type": "read"});
+        if let Some(inject) = inject {
+            wire["inject"] = inject;
+        }
+        json!({"board": {
+            "nodes": [
+                {"name": "worker", "type": "agent",
+                 "config": {"harness": "claude", "system_prompt": "hi"}},
+                {"name": "creds", "type": "vault", "config": {"keys": []}}
+            ],
+            "wires": [wire]
+        }})
+    };
+    let read_board = || async {
+        let (_, body) = call(
+            &app,
+            Request::builder()
+                .uri(format!("/v1/projects/{id}/engine/v1/board"))
+                .header("x-auth-token", &token)
+                .header("x-project-id", &id)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        body["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["name"] == "worker")
+            .unwrap()["wires"][0]
+            .clone()
+    };
+
+    let keys = json!([{"key": "CLAUDE_CODE_OAUTH_TOKEN"}]);
+    let mut preview = board(Some(keys.clone()));
+    preview["dry_run"] = json!(true);
+    let (status, body) = apply(&app, &token, &id, preview).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["plan"]["create_wire_modes"][0]["inject"], keys,
+        "{body}"
+    );
+    let (status, body) = apply(&app, &token, &id, board(Some(keys.clone()))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(read_board().await["inject"], keys, "created in inject mode");
+
+    // Re-applied without the field: nothing changes, nothing is asked.
+    let (status, body) = apply(&app, &token, &id, board(None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(read_board().await["inject"], keys, "absent never widens");
+
+    // An explicit null is a mode change: refused without consent, naming the wire.
+    let (status, body) = apply(&app, &token, &id, board(Some(serde_json::Value::Null))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["consent"]["grant"][0], "allow_wire", "{body}");
+    assert_eq!(
+        body["consent"]["would_change_mode"][0]["to"], "creds",
+        "{body}"
+    );
+    assert_eq!(
+        read_board().await["inject"],
+        keys,
+        "a refused board changes nothing"
+    );
+
+    let mut allowed = board(Some(serde_json::Value::Null));
+    allowed["allow_wire"] = json!(true);
+    let (status, body) = apply(&app, &token, &id, allowed).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["report"]["changed_wire_modes"][0]["inject"],
+        serde_json::Value::Null
+    );
+    assert!(
+        read_board().await.get("inject").is_none(),
+        "now read: {}",
+        read_board().await
+    );
 }

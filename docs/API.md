@@ -911,6 +911,25 @@ refusal that happens **before** the stream opens is ordinary JSON with its statu
 carrying the credential sources, `403 policy`, `429 builder_busy`, `400`, `413`), because there is
 nothing to stream yet and the caller has to answer it.
 
+### `POST /v1/projects/{id}/board/apply` — a vault wire's mode
+Admin tier, like every wire route. (The rest of the route is described in `docs/AGENTGRID-CLOUD-CANVAS.md`.)
+A wire in the board may carry `inject` (task 31, `docs/plans/vault-secrets-stay-local.md`):
+
+- absent: a new wire is `read`; an existing wire keeps its mode. Leaving the field out never widens a wire.
+- `null`: `read`.
+- `[{"key": "...", "env"?: "..."}]`: `inject`, only these keys, as these variables.
+
+Both board shapes take it (a flat `wires` entry, or a builder's nested wire). The mode is checked as the
+engine checks it, refused with `invalid_inject` and the reason. One wire given two modes is
+`conflicting_wire_mode`. An existing wire restated in its current mode is not re-judged.
+
+Changing an existing wire's mode is a change to an existing capability. It needs `allow_wire`; without it the
+board is refused with `wire_mode_not_permitted`, and `consent.would_change_mode` names the wires. The plan
+lists new `inject` wires in `create_wire_modes` and mode changes in `mode_wires` (`inject: null` is to
+`read`), and both count toward the plan digest that `expect_plan` confirms. The report lists
+`changed_wire_modes`. A new wire is created with `POST /v1/wires` carrying its mode, and a mode change is
+`PATCH /v1/wires {from, to, type, inject}`.
+
 ### `POST /v1/mcp` — the operator MCP server
 
 MCP over Streamable HTTP, so an AgentGrid master or a developer's own Claude Code can drive a board

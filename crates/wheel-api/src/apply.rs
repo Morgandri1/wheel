@@ -36,8 +36,8 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use uuid::Uuid;
 use wheel_board::{
-    validate_config_with, validate_name, validate_table_name, wire_allowed, Harness, NodeConfig,
-    NodeType, Position, WireType,
+    check_inject, validate_config_with, validate_name, validate_table_name, wire_allowed, Harness,
+    InjectChange, InjectKey, NodeConfig, NodeType, Position, WireType,
 };
 
 /// A board exactly as the builder emits it.
@@ -89,6 +89,15 @@ pub struct NestedWire {
     pub to: String,
     #[serde(rename = "type")]
     pub wire_type: WireType,
+    /// See [`EmittedWire::inject`].
+    #[serde(default, deserialize_with = "inject_change")]
+    pub inject: InjectChange,
+}
+
+/// Keeps an explicit `null` apart from a missing field: absent leaves a wire's mode as it is,
+/// `null` makes it `read`, a list makes it `inject`.
+fn inject_change<'de, D: serde::Deserializer<'de>>(d: D) -> Result<InjectChange, D::Error> {
+    Option::deserialize(d).map(Some)
 }
 
 impl<'de> Deserialize<'de> for EmittedNode {
@@ -146,6 +155,21 @@ pub struct EmittedWire {
     pub to: String,
     #[serde(rename = "type")]
     pub wire_type: WireType,
+    /// A vault wire's mode (task 31). Absent leaves an existing wire's mode as it is and makes a
+    /// new wire `read`; an explicit `null` is `read`; a list is `inject`. Leaving the field out
+    /// never widens a wire. Ignored on a wire being removed.
+    #[serde(
+        default,
+        deserialize_with = "inject_change",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub inject: InjectChange,
+}
+
+impl EmittedWire {
+    fn key(&self) -> (&str, &str, WireType) {
+        (&self.from, &self.to, self.wire_type)
+    }
 }
 
 /// Why a board was refused. Every variant names the specific thing at fault.
@@ -164,6 +188,25 @@ pub enum Refusal {
     },
     /// A node wired to itself.
     SelfWire { node: String },
+    /// A wire's `inject` mode or key list is not valid for it.
+    InvalidInject {
+        from: String,
+        to: String,
+        wire_type: WireType,
+        reason: String,
+    },
+    /// The board gives one wire two different modes.
+    ConflictingWireMode {
+        from: String,
+        to: String,
+        wire_type: WireType,
+    },
+    /// The board changes an existing vault wire's mode, and this apply may not rewire.
+    WireModeNotPermitted {
+        from: String,
+        to: String,
+        wire_type: WireType,
+    },
     /// Extension nodes cannot be applied until an engine can validate them beforehand.
     ExtensionNodeNotSupported { name: String },
     /// An emitted node reuses the name of an existing node of a DIFFERENT type.
@@ -257,6 +300,19 @@ impl Refusal {
                 "{name:?} is an extension node, which a board cannot create or wire yet"
             ),
             Refusal::SelfWire { node } => format!("{node:?} is wired to itself"),
+            Refusal::InvalidInject { from, to, wire_type, reason } => format!(
+                "the wire {from:?} -> {to:?} ({}) has an invalid inject list: {reason}",
+                wire_type.as_str()
+            ),
+            Refusal::ConflictingWireMode { from, to, wire_type } => format!(
+                "the wire {from:?} -> {to:?} ({}) is given two different modes; give it one",
+                wire_type.as_str()
+            ),
+            Refusal::WireModeNotPermitted { from, to, wire_type } => format!(
+                "the board changes the mode of the existing wire {from:?} -> {to:?} ({}); \
+                 allow wiring existing nodes to change it",
+                wire_type.as_str()
+            ),
             Refusal::NodeTypeMismatch { name, existing_type, emitted_type } => format!(
                 "{name:?} is already on the board as a {}, and the board defines it as a {}; \
                  rename one of them — a node's type cannot be changed",
@@ -358,9 +414,23 @@ impl ExistingNode {
 pub struct ExistingBoard {
     pub nodes: HashMap<String, ExistingNode>,
     pub wires: Vec<(String, String, WireType)>,
+    /// The key list of every existing wire in `inject` mode, by `(from, to, type)`. A wire not
+    /// here is `read`.
+    pub inject: HashMap<(String, String, WireType), Vec<InjectKey>>,
 }
 
 impl ExistingBoard {
+    fn has_wire(&self, wire: &EmittedWire) -> bool {
+        self.wires
+            .iter()
+            .any(|(f, t, ty)| f == &wire.from && t == &wire.to && *ty == wire.wire_type)
+    }
+
+    fn mode_of(&self, wire: &EmittedWire) -> Option<&Vec<InjectKey>> {
+        self.inject
+            .get(&(wire.from.clone(), wire.to.clone(), wire.wire_type))
+    }
+
     fn name_of(&self, id: &str) -> Option<&String> {
         self.nodes
             .iter()
@@ -404,6 +474,8 @@ pub struct Plan {
     pub create_nodes: Vec<EmittedNode>,
     pub patch_nodes: Vec<PatchNode>,
     pub create_wires: Vec<EmittedWire>,
+    /// Existing vault wires whose mode this board changes.
+    pub mode_wires: Vec<WireMode>,
     pub delete_wires: Vec<EmittedWire>,
     pub delete_nodes: Vec<DeleteNode>,
 }
@@ -413,6 +485,7 @@ impl Plan {
         self.create_nodes.is_empty()
             && self.patch_nodes.is_empty()
             && self.create_wires.is_empty()
+            && self.mode_wires.is_empty()
             && self.delete_wires.is_empty()
             && self.delete_nodes.is_empty()
     }
@@ -432,6 +505,7 @@ impl Plan {
             "create_nodes": self.create_nodes.iter().map(|n| &n.name).collect::<Vec<_>>(),
             "patch_nodes": self.patch_nodes,
             "create_wires": self.create_wires,
+            "mode_wires": self.mode_wires,
             "delete_wires": self.delete_wires,
             "delete_nodes": self.delete_nodes,
         });
@@ -648,8 +722,32 @@ pub fn validate_with_harnesses(
                 to_type,
                 wire_type: wire.wire_type,
             });
+            continue;
+        }
+        // An absent field on an existing wire changes nothing, so there is nothing to judge; on a
+        // new wire it means `read`, which is judged like any other mode (an mcp node's vault wire
+        // cannot be `read`). As in the engine, an existing wire re-stated in its current mode is
+        // not re-judged, so a board that predates a rule can still apply itself.
+        let mode = match &wire.inject {
+            Some(mode) if existing.has_wire(wire) && mode.as_ref() == existing.mode_of(wire) => {
+                None
+            }
+            Some(mode) => Some(mode.as_deref()),
+            None if !existing.has_wire(wire) => Some(None),
+            None => None,
+        };
+        if let Some(mode) = mode {
+            if let Err(e) = check_inject(from_type, to_type, wire.wire_type, mode) {
+                refusals.push(Refusal::InvalidInject {
+                    from: wire.from.clone(),
+                    to: wire.to.clone(),
+                    wire_type: wire.wire_type,
+                    reason: e.to_string(),
+                });
+            }
         }
     }
+    refusals.extend(conflicting_modes(&wires));
 
     // Wires to remove must be wires that exist. Ones that a node deletion already takes are folded
     // into that deletion rather than attempted twice.
@@ -747,16 +845,46 @@ pub fn validate_with_harnesses(
         return Err(refusals);
     }
 
-    let create_wires: Vec<EmittedWire> = wires
-        .iter()
-        .filter(|w| {
-            !existing
-                .wires
-                .iter()
-                .any(|(f, t, ty)| f == &w.from && t == &w.to && *ty == w.wire_type)
-        })
-        .cloned()
-        .collect();
+    let mut create_wires: Vec<EmittedWire> = Vec::new();
+    let mut mode_wires: Vec<WireMode> = Vec::new();
+    for wire in &wires {
+        if !existing.has_wire(wire) {
+            if !create_wires.iter().any(|w| w.key() == wire.key()) {
+                create_wires.push(wire.clone());
+            } else if wire.inject.is_some() {
+                // The same new wire twice: keep the copy that states a mode (conflicting modes
+                // were refused above).
+                if let Some(w) = create_wires.iter_mut().find(|w| w.key() == wire.key()) {
+                    w.inject = wire.inject.clone();
+                }
+            }
+            continue;
+        }
+        let Some(wanted) = &wire.inject else {
+            continue;
+        };
+        if wanted.as_ref() == existing.mode_of(wire)
+            || mode_wires.iter().any(|m| m.key() == wire.key())
+        {
+            continue;
+        }
+        mode_wires.push(WireMode {
+            from: wire.from.clone(),
+            to: wire.to.clone(),
+            wire_type: wire.wire_type,
+            inject: wanted.clone(),
+        });
+    }
+    // A mode change is a change to an existing capability: the same consent as rewiring.
+    if !policy.allow_wire {
+        for m in &mode_wires {
+            refusals.push(Refusal::WireModeNotPermitted {
+                from: m.from.clone(),
+                to: m.to.clone(),
+                wire_type: m.wire_type,
+            });
+        }
+    }
 
     // ADVERSARY 050: a wire is the capability. Attaching one to a node that already exists changes
     // what that node can do without editing its config, so it needs the same consent that editing
@@ -786,9 +914,56 @@ pub fn validate_with_harnesses(
         create_nodes,
         patch_nodes,
         create_wires,
+        mode_wires,
         delete_wires,
         delete_nodes,
     })
+}
+
+/// Wires the board lists more than once with two different stated modes. A copy that states no
+/// mode does not conflict: it asks for nothing.
+fn conflicting_modes(wires: &[EmittedWire]) -> Vec<Refusal> {
+    let mut stated: HashMap<(&str, &str, WireType), &Option<Vec<InjectKey>>> = HashMap::new();
+    let mut refusals = Vec::new();
+    for wire in wires {
+        let Some(mode) = &wire.inject else { continue };
+        match stated.get(&wire.key()) {
+            Some(first) if *first != mode => {
+                if !refusals.iter().any(|r| {
+                    matches!(r, Refusal::ConflictingWireMode { from, to, wire_type }
+                        if (from.as_str(), to.as_str(), *wire_type) == wire.key())
+                }) {
+                    refusals.push(Refusal::ConflictingWireMode {
+                        from: wire.from.clone(),
+                        to: wire.to.clone(),
+                        wire_type: wire.wire_type,
+                    });
+                }
+            }
+            Some(_) => {}
+            None => {
+                stated.insert(wire.key(), mode);
+            }
+        }
+    }
+    refusals
+}
+
+/// An existing wire's new mode: `inject: null` is `read`, a list is `inject`. Always serialised,
+/// so a change to `read` is visible as such.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WireMode {
+    pub from: String,
+    pub to: String,
+    #[serde(rename = "type")]
+    pub wire_type: WireType,
+    pub inject: Option<Vec<InjectKey>>,
+}
+
+impl WireMode {
+    fn key(&self) -> (&str, &str, WireType) {
+        (&self.from, &self.to, self.wire_type)
+    }
 }
 
 /// Nested, id-addressed wires as flat, name-addressed ones.
@@ -819,6 +994,7 @@ fn flatten_wires(
                     from: node.name.clone(),
                     to,
                     wire_type: wire.wire_type,
+                    inject: wire.inject.clone(),
                 }),
                 None => refusals.push(Refusal::UnknownNode {
                     wire_from: node.name.clone(),
@@ -900,7 +1076,16 @@ pub trait BoardClient: Send + Sync {
         from: Uuid,
         to: Uuid,
         wire_type: WireType,
+        inject: Option<&[InjectKey]>,
     ) -> Result<Option<String>, String>;
+    /// Set an existing wire's mode: `None` is `read`, a list is `inject`.
+    async fn set_wire_mode(
+        &self,
+        from: Uuid,
+        to: Uuid,
+        wire_type: WireType,
+        inject: Option<&[InjectKey]>,
+    ) -> Result<(), String>;
     async fn delete_node(&self, id: Uuid) -> Result<(), String>;
     async fn delete_wire(&self, from: Uuid, to: Uuid, wire_type: WireType) -> Result<(), String>;
 }
@@ -952,6 +1137,15 @@ impl Failure {
             wire: None,
         }
     }
+    fn wire_mode(w: &WireRef, error: String) -> Self {
+        Self {
+            step: format!("change the mode of wire {}", w.label()),
+            error,
+            node: None,
+            wire: Some(w.clone()),
+        }
+    }
+
     fn wire(w: &WireRef, error: String) -> Self {
         Self {
             step: format!("create wire {}", w.label()),
@@ -996,6 +1190,8 @@ pub struct ApplyReport {
     pub created_nodes: Vec<String>,
     pub patched_nodes: Vec<String>,
     pub created_wires: Vec<WireRef>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changed_wire_modes: Vec<WireMode>,
     pub deleted_nodes: Vec<String>,
     pub deleted_wires: Vec<WireRef>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1105,7 +1301,8 @@ pub async fn execute(
             ));
             continue;
         };
-        match client.add_wire(from, to, wire.wire_type).await {
+        let mode = wire.inject.as_ref().and_then(|m| m.as_deref());
+        match client.add_wire(from, to, wire.wire_type, mode).await {
             Ok(warning) => {
                 report.created_wires.push(reference.clone());
                 if let Some(message) = warning {
@@ -1116,6 +1313,29 @@ pub async fn execute(
                 }
             }
             Err(error) => report.failures.push(Failure::wire(&reference, error)),
+        }
+    }
+
+    for change in &plan.mode_wires {
+        let reference = WireRef {
+            from: change.from.clone(),
+            to: change.to.clone(),
+            wire_type: change.wire_type,
+        };
+        let (Some(from), Some(to)) = (ids.get(&change.from).copied(), ids.get(&change.to).copied())
+        else {
+            report.failures.push(Failure::wire_mode(
+                &reference,
+                "one end of this wire is no longer on the board".into(),
+            ));
+            continue;
+        };
+        match client
+            .set_wire_mode(from, to, change.wire_type, change.inject.as_deref())
+            .await
+        {
+            Ok(()) => report.changed_wire_modes.push(change.clone()),
+            Err(error) => report.failures.push(Failure::wire_mode(&reference, error)),
         }
     }
 
@@ -1200,6 +1420,8 @@ mod tests {
         serde_json::json!({"name": name, "type": "vault", "config": {"keys": []}})
     }
 
+    type SetMode = (Uuid, Uuid, WireType, Option<Vec<InjectKey>>);
+
     /// A client that records what it was asked to do and fails whatever it was told to fail.
     struct FakeClient {
         fail_node: Option<String>,
@@ -1210,6 +1432,8 @@ mod tests {
         patch_bodies: std::sync::Mutex<Vec<serde_json::Value>>,
         deleted_nodes: std::sync::Mutex<Vec<Uuid>>,
         deleted_wires: std::sync::Mutex<Vec<(Uuid, Uuid, WireType)>>,
+        added_modes: std::sync::Mutex<Vec<Option<Vec<InjectKey>>>>,
+        set_modes: std::sync::Mutex<Vec<SetMode>>,
     }
     impl FakeClient {
         fn new() -> Self {
@@ -1222,6 +1446,8 @@ mod tests {
                 patch_bodies: std::sync::Mutex::new(Vec::new()),
                 deleted_nodes: std::sync::Mutex::new(Vec::new()),
                 deleted_wires: std::sync::Mutex::new(Vec::new()),
+                added_modes: std::sync::Mutex::new(Vec::new()),
+                set_modes: std::sync::Mutex::new(Vec::new()),
             }
         }
     }
@@ -1252,11 +1478,32 @@ mod tests {
             _f: Uuid,
             _t: Uuid,
             _w: WireType,
+            inject: Option<&[InjectKey]>,
         ) -> Result<Option<String>, String> {
             if self.fail_wire {
                 return Err("engine refused the wire".into());
             }
+            self.added_modes
+                .lock()
+                .unwrap()
+                .push(inject.map(<[InjectKey]>::to_vec));
             Ok(self.wire_warning.clone())
+        }
+        async fn set_wire_mode(
+            &self,
+            f: Uuid,
+            t: Uuid,
+            w: WireType,
+            inject: Option<&[InjectKey]>,
+        ) -> Result<(), String> {
+            if self.fail_wire {
+                return Err("engine refused the mode".into());
+            }
+            self.set_modes
+                .lock()
+                .unwrap()
+                .push((f, t, w, inject.map(<[InjectKey]>::to_vec)));
+            Ok(())
         }
     }
 
@@ -1869,6 +2116,9 @@ mod tests {
                         wire_type,
                     )
                     .is_ok()
+                        // A new wire without a mode is `read`, which the engine judges too (an mcp
+                        // node's vault wire must be `inject`).
+                        && check_inject(from, to, wire_type, None).is_ok()
                         // No kind is registered yet, so the engine refuses these beyond the matrix.
                         && from != NodeType::Extension
                         && to != NodeType::Extension;
@@ -2682,5 +2932,319 @@ mod tests {
             first, different,
             "removing a different node is a different plan"
         );
+    }
+
+    // ---- task 31: a vault wire's mode ------------------------------------------------------------
+
+    fn keys(names: &[&str]) -> Vec<InjectKey> {
+        names
+            .iter()
+            .map(|k| InjectKey {
+                key: (*k).to_string(),
+                env: None,
+            })
+            .collect()
+    }
+
+    /// An agent and a vault already on the board, wired `agent -> vault (read)`, in `mode`.
+    fn wired_vault(mode: Option<Vec<InjectKey>>) -> ExistingBoard {
+        let mut existing = ExistingBoard::default();
+        existing.nodes.insert(
+            "worker".into(),
+            ExistingNode::new(Uuid::new_v4(), NodeType::Agent),
+        );
+        existing.nodes.insert(
+            "creds".into(),
+            ExistingNode::new(Uuid::new_v4(), NodeType::Vault),
+        );
+        existing
+            .wires
+            .push(("worker".into(), "creds".into(), WireType::Read));
+        if let Some(keys) = mode {
+            existing
+                .inject
+                .insert(("worker".into(), "creds".into(), WireType::Read), keys);
+        }
+        existing
+    }
+
+    fn vault_wire(inject: serde_json::Value) -> EmittedBoard {
+        let mut wire = serde_json::json!({"from": "worker", "to": "creds", "type": "read"});
+        wire["inject"] = inject;
+        board(serde_json::json!({"nodes": [], "wires": [wire]}))
+    }
+
+    fn vault_wire_without_inject() -> EmittedBoard {
+        board(serde_json::json!({"nodes": [],
+            "wires": [{"from": "worker", "to": "creds", "type": "read"}]}))
+    }
+
+    #[tokio::test]
+    async fn a_new_vault_wire_is_created_in_the_mode_the_board_gives_it() {
+        for nested in [false, true] {
+            let creds_id = "v-1";
+            let b = if nested {
+                board(serde_json::json!({"nodes": [
+                    {"name": "creds", "type": "vault", "id": creds_id, "config": {"keys": []}},
+                    {"name": "worker", "type": "agent",
+                     "config": {"harness": "claude", "system_prompt": "hi"},
+                     "wires": [{"to": creds_id, "type": "read",
+                                "inject": [{"key": "CLAUDE_CODE_OAUTH_TOKEN"}]}]},
+                ]}))
+            } else {
+                board(serde_json::json!({
+                    "nodes": [agent("worker"), vault("creds")],
+                    "wires": [{"from": "worker", "to": "creds", "type": "read",
+                               "inject": [{"key": "CLAUDE_CODE_OAUTH_TOKEN"}]}],
+                }))
+            };
+            let plan = validate(&b, &ExistingBoard::default(), ApplyPolicy::default())
+                .expect("a new inject wire between new nodes needs no consent");
+            assert_eq!(
+                plan.create_wires[0].inject,
+                Some(Some(keys(&["CLAUDE_CODE_OAUTH_TOKEN"])))
+            );
+            let client = FakeClient::new();
+            let report = execute(&plan, &ExistingBoard::default(), &client).await;
+            assert!(report.is_complete(), "{report:?}");
+            assert_eq!(
+                *client.added_modes.lock().unwrap(),
+                vec![Some(keys(&["CLAUDE_CODE_OAUTH_TOKEN"]))],
+                "nested: {nested}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_wire_without_a_mode_or_with_null_is_created_read() {
+        for inject in [None, Some(serde_json::Value::Null)] {
+            let mut wire = serde_json::json!({"from": "worker", "to": "creds", "type": "read"});
+            if let Some(v) = inject.clone() {
+                wire["inject"] = v;
+            }
+            let b = board(serde_json::json!({
+                "nodes": [agent("worker"), vault("creds")], "wires": [wire]}));
+            let plan = validate(&b, &ExistingBoard::default(), ApplyPolicy::default()).unwrap();
+            let client = FakeClient::new();
+            execute(&plan, &ExistingBoard::default(), &client).await;
+            assert_eq!(
+                *client.added_modes.lock().unwrap(),
+                vec![None],
+                "{inject:?}"
+            );
+        }
+    }
+
+    /// Plan §4: leaving the field out never changes a wire, so a re-apply of an `inject` wire
+    /// without it neither widens it to `read` nor asks for consent.
+    #[test]
+    fn re_applying_an_inject_wire_without_the_field_leaves_it_alone() {
+        let existing = wired_vault(Some(keys(&["A"])));
+        let plan = validate(
+            &vault_wire_without_inject(),
+            &existing,
+            ApplyPolicy::default(),
+        )
+        .expect("no change, no consent");
+        assert!(plan.is_empty(), "{plan:?}");
+    }
+
+    #[test]
+    fn re_applying_the_same_mode_is_no_change() {
+        for mode in [None, Some(keys(&["A"]))] {
+            let existing = wired_vault(mode.clone());
+            let plan = validate(
+                &vault_wire(serde_json::json!(mode)),
+                &existing,
+                ApplyPolicy::default(),
+            )
+            .expect("no change, no consent");
+            assert!(plan.is_empty(), "{mode:?}: {plan:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_explicit_null_makes_an_inject_wire_read_with_consent() {
+        let existing = wired_vault(Some(keys(&["A"])));
+        let refused = validate(
+            &vault_wire(serde_json::Value::Null),
+            &existing,
+            ApplyPolicy::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            refused,
+            vec![Refusal::WireModeNotPermitted {
+                from: "worker".into(),
+                to: "creds".into(),
+                wire_type: WireType::Read,
+            }]
+        );
+
+        let plan = validate(
+            &vault_wire(serde_json::Value::Null),
+            &existing,
+            ApplyPolicy {
+                allow_wire: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(plan.create_wires.is_empty());
+        assert_eq!(plan.mode_wires.len(), 1);
+        assert_eq!(plan.mode_wires[0].inject, None);
+        let client = FakeClient::new();
+        let report = execute(&plan, &existing, &client).await;
+        assert!(report.is_complete(), "{report:?}");
+        let set = client.set_modes.lock().unwrap();
+        assert_eq!(set.len(), 1);
+        assert_eq!(set[0].3, None);
+        assert_eq!(report.changed_wire_modes, plan.mode_wires);
+    }
+
+    #[tokio::test]
+    async fn a_list_on_a_read_wire_narrows_it_with_consent() {
+        let existing = wired_vault(None);
+        let wanted = serde_json::json!([{"key": "A", "env": "TOKEN"}]);
+        let refused = validate(
+            &vault_wire(wanted.clone()),
+            &existing,
+            ApplyPolicy::default(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(refused.as_slice(), [Refusal::WireModeNotPermitted { .. }]),
+            "{refused:?}"
+        );
+        let plan = validate(
+            &vault_wire(wanted),
+            &existing,
+            ApplyPolicy {
+                allow_wire: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let expected = vec![InjectKey {
+            key: "A".into(),
+            env: Some("TOKEN".into()),
+        }];
+        assert_eq!(plan.mode_wires[0].inject, Some(expected.clone()));
+        let client = FakeClient::new();
+        execute(&plan, &existing, &client).await;
+        assert_eq!(client.set_modes.lock().unwrap()[0].3, Some(expected));
+    }
+
+    #[test]
+    fn an_invalid_inject_is_refused_with_its_reason() {
+        let cases = [
+            // Not a vault wire.
+            serde_json::json!({"nodes": [agent("worker"), ctx("notes")],
+                "wires": [{"from": "worker", "to": "notes", "type": "read",
+                           "inject": [{"key": "A"}]}]}),
+            // A name the engine reserves.
+            serde_json::json!({"nodes": [agent("worker"), vault("creds")],
+                "wires": [{"from": "worker", "to": "creds", "type": "read",
+                           "inject": [{"key": "A", "env": "PATH"}]}]}),
+            // An mcp node's vault wire cannot be read.
+            serde_json::json!({"nodes": [vault("creds"),
+                    {"name": "srv", "type": "mcp", "config": {"transport": "stdio", "command": "x"}}],
+                "wires": [{"from": "srv", "to": "creds", "type": "read"}]}),
+        ];
+        for case in cases {
+            let refused = validate(
+                &board(case.clone()),
+                &ExistingBoard::default(),
+                ApplyPolicy::default(),
+            )
+            .unwrap_err();
+            assert!(
+                refused.iter().any(
+                    |r| matches!(r, Refusal::InvalidInject { reason, .. } if !reason.is_empty())
+                ),
+                "{case}: {refused:?}"
+            );
+        }
+    }
+
+    /// As in the engine: a rule added since a wire was made does not stop a board that re-states
+    /// that wire unchanged.
+    #[test]
+    fn an_existing_wire_restated_in_its_current_mode_is_not_re_judged() {
+        let grandfathered = vec![InjectKey {
+            key: "A".into(),
+            env: Some("PATH".into()),
+        }];
+        let existing = wired_vault(Some(grandfathered.clone()));
+        let plan = validate(
+            &vault_wire(serde_json::json!(grandfathered)),
+            &existing,
+            ApplyPolicy::default(),
+        )
+        .expect("an unchanged wire is not re-judged");
+        assert!(plan.is_empty());
+    }
+
+    #[test]
+    fn one_wire_given_two_modes_is_refused() {
+        let b = board(
+            serde_json::json!({"nodes": [agent("worker"), vault("creds")],
+            "wires": [
+                {"from": "worker", "to": "creds", "type": "read", "inject": [{"key": "A"}]},
+                {"from": "worker", "to": "creds", "type": "read", "inject": null},
+            ]}),
+        );
+        let refused = validate(&b, &ExistingBoard::default(), ApplyPolicy::default()).unwrap_err();
+        assert_eq!(
+            refused,
+            vec![Refusal::ConflictingWireMode {
+                from: "worker".into(),
+                to: "creds".into(),
+                wire_type: WireType::Read,
+            }]
+        );
+    }
+
+    /// Consent is bound to what the plan would do, so a board altered after the preview to give a
+    /// wire another mode does not pass with the old consent.
+    #[test]
+    fn the_plan_digest_covers_the_mode() {
+        let existing = wired_vault(None);
+        let allow = ApplyPolicy {
+            allow_wire: true,
+            ..Default::default()
+        };
+        let a = validate(
+            &vault_wire(serde_json::json!([{"key": "A"}])),
+            &existing,
+            allow,
+        )
+        .unwrap();
+        let b = validate(
+            &vault_wire(serde_json::json!([{"key": "B"}])),
+            &existing,
+            allow,
+        )
+        .unwrap();
+        assert_ne!(a.digest(), b.digest());
+        let new = |inject: serde_json::Value| {
+            board(
+                serde_json::json!({"nodes": [agent("worker"), vault("creds")],
+                "wires": [{"from": "worker", "to": "creds", "type": "read", "inject": inject}]}),
+            )
+        };
+        let c = validate(
+            &new(serde_json::json!([{"key": "A"}])),
+            &ExistingBoard::default(),
+            allow,
+        )
+        .unwrap();
+        let d = validate(
+            &new(serde_json::json!([{"key": "B"}])),
+            &ExistingBoard::default(),
+            allow,
+        )
+        .unwrap();
+        assert_ne!(c.digest(), d.digest());
     }
 }

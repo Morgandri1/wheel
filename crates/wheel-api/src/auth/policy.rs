@@ -725,6 +725,10 @@ mod tests {
     fn structure_and_credentials_are_admin() {
         assert_eq!(tier("POST", "v1/wires"), Some(Tier::Admin));
         assert_eq!(tier("DELETE", "v1/wires"), Some(Tier::Admin));
+        // Task 31: changing a vault wire's mode is as strong as creating the wire; no lower tier
+        // can reach it through a partial update.
+        assert_eq!(tier("PATCH", "v1/wires"), Some(Tier::Admin));
+        assert_eq!(tier("PUT", "v1/wires"), Some(Tier::Admin));
         assert_eq!(tier("GET", &format!("v1/vault/{AGENT}")), Some(Tier::Admin));
         assert_eq!(
             tier("PUT", &format!("v1/vault/{AGENT}/KEY")),
