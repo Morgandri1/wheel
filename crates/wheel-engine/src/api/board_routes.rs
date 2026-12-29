@@ -64,7 +64,7 @@ pub async fn get_board(
 
     Ok(Json(serde_json::json!({
         "nodes": with_state,
-        "project": { "id": s.cfg.project_id },
+        "project": { "id": s.cfg.project_id, "flags": s.flags.states() },
     })))
 }
 

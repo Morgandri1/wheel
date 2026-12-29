@@ -208,6 +208,7 @@ async fn harness(base: EngineBase, log: EngineLog, dir: &std::path::Path) -> Har
         http: reqwest::Client::new(),
         auth_limiter: Arc::new(wheel_engine::host::auth_limit::AuthLimiter::new(1_000)),
         ready: wheel_engine::host::Readiness::serving_from_start(),
+        flags: Default::default(),
     };
     Harness {
         app: build_router(state),

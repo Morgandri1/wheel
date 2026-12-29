@@ -95,6 +95,14 @@ pub struct Request {
     pub at: u64,
 }
 
+/// The `WHEEL_FLAGS` a build last served with. Nothing else of the environment is kept: it holds
+/// the operator token and the engines' keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastStart {
+    pub sha: String,
+    pub wheel_flags: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct State {
     #[serde(default)]
@@ -115,6 +123,12 @@ pub struct State {
     pub last_notice: Option<UpdateNotice>,
     #[serde(default)]
     pub checked_at: Option<u64>,
+    #[serde(default)]
+    pub last_start: Option<LastStart>,
+    /// The `WHEEL_FLAGS` in force when a build was last rolled back, which the restored one may
+    /// not be able to read.
+    #[serde(default)]
+    pub rolled_back_over: Option<String>,
 }
 
 impl State {

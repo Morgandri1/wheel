@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
+use wheel_engine::host::flags::{HostFlags, ENV_FLAGS};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -624,8 +625,46 @@ impl Updater {
     /// Put the previous binaries back and never offer this SHA again.
     pub fn roll_back(&self, p: &Pending) -> Result<()> {
         self.driver.rollback()?;
-        self.store.update(|s| s.mark_bad(&p.to))?;
+        self.store.update(|s| {
+            s.mark_bad(&p.to);
+            s.rolled_back_over = Some(current_flags());
+        })?;
         self.close(p, Outcome::RolledBack)
+    }
+
+    /// This build is serving with `wheel_flags`.
+    pub fn record_start(&self, wheel_flags: String) -> Result<()> {
+        self.store.update(|s| {
+            s.last_start = Some(state::LastStart {
+                sha: self.running.clone(),
+                wheel_flags,
+            });
+        })
+    }
+
+    /// The value the build `sha` last served with.
+    pub fn flags_last_used_by(&self, sha: &str) -> Option<String> {
+        self.store.read(|s| {
+            s.last_start
+                .as_ref()
+                .filter(|l| l.sha == sha)
+                .map(|l| l.wheel_flags.clone())
+        })
+    }
+
+    /// For a build restored by a rollback whose supervisor reloaded the environment: the value to
+    /// use instead of `current`, when `current` is what was rolled back over and this build cannot
+    /// read it. A value changed since then is the operator's, and is left to fail.
+    pub fn flags_after_rollback(
+        &self,
+        current: &str,
+        readable: impl Fn(&str) -> bool,
+    ) -> Option<String> {
+        let over = self.store.read(|s| s.rolled_back_over.clone());
+        if readable(current) || over.as_deref() != Some(current) {
+            return None;
+        }
+        self.flags_last_used_by(&self.running)
     }
 
     /// The new binary proved healthy: keep it, and make the checkout match.
@@ -842,6 +881,14 @@ pub fn running_sha(stamped: &str, driver: &dyn UpdateDriver) -> Result<String> {
     Ok(head)
 }
 
+fn current_flags() -> String {
+    std::env::var(ENV_FLAGS).unwrap_or_default()
+}
+
+fn readable_flags(value: &str) -> bool {
+    HostFlags::readable(value)
+}
+
 /// The updater, wired to this daemon: the hook its engines carry, the registry
 /// that reaches them, and the boot decision that runs before anything serves.
 pub struct Lane {
@@ -892,10 +939,22 @@ impl Lane {
         // Acted on, not merely computed: a rollback that restored the previous binaries and then let
         // THIS process carry on serving would leave the running code and the installed code
         // disagreeing until something else restarted it. `restart_process` does not return.
+        let settling = updater.pending();
         let action = updater.settle_boot()?;
         if action == BootAction::Restart {
             tracing::error!("rolled back to the previous build; restarting onto it");
-            restart_process(restart, &bin_dir);
+            let flags = settling.and_then(|p| updater.flags_last_used_by(&p.from));
+            restart_process(restart, &bin_dir, flags);
+        }
+        if let Some(flags) = updater.flags_after_rollback(&current_flags(), readable_flags) {
+            tracing::error!(
+                "this build cannot read {}, which was set for the build it replaced; using what it \
+                 last started with until that value changes",
+                ENV_FLAGS
+            );
+            // SAFETY: `start` runs before the runtime exists, so no other thread reads the
+            // environment.
+            unsafe { std::env::set_var(ENV_FLAGS, flags) };
         }
 
         let lane = Lane {
@@ -916,12 +975,16 @@ impl Lane {
             );
             boot::watchdog(deadline, healthy, move || {
                 tracing::error!("the new build did not become healthy in time; rolling back");
+                let mut flags = None;
                 if let Some(pending) = updater.pending() {
-                    if let Err(e) = updater.roll_back(&pending) {
-                        tracing::error!(error = %format_args!("{e:#}"), "the rollback failed");
+                    match updater.roll_back(&pending) {
+                        Ok(()) => flags = updater.flags_last_used_by(&pending.from),
+                        Err(e) => {
+                            tracing::error!(error = %format_args!("{e:#}"), "the rollback failed")
+                        }
                     }
                 }
-                restart_process(restart, &bin_dir);
+                restart_process(restart, &bin_dir, flags);
             });
         }
         Ok(Some(lane))
@@ -947,8 +1010,12 @@ impl Lane {
         }
     }
 
-    /// The new binary answered for itself: keep it, and call off the watchdog.
+    /// This build answered for itself: remember what it started with, and if it is new, keep it
+    /// and call off the watchdog.
     pub fn confirm_healthy(&self) {
+        if let Err(e) = self.updater.record_start(current_flags()) {
+            tracing::error!(error = %format_args!("{e:#}"), "could not record this start");
+        }
         if !self.probation {
             return;
         }
@@ -958,10 +1025,6 @@ impl Lane {
         }
     }
 
-    pub fn on_probation(&self) -> bool {
-        self.probation
-    }
-
     /// Install what the drain made safe, then restart onto it. Never returns
     /// when the restart works.
     /// Returns only if the install failed: on success this process becomes the
@@ -969,7 +1032,7 @@ impl Lane {
     pub fn install_and_restart(&self, ready: &Ready) -> Result<std::convert::Infallible> {
         self.updater.install(ready)?;
         tracing::info!(to = %ready.candidate.target, "installed; restarting onto it");
-        restart_process(self.restart, &self.bin_dir)
+        restart_process(self.restart, &self.bin_dir, None)
     }
 }
 
@@ -979,7 +1042,7 @@ impl Lane {
 /// and a `KillMode=mixed` stop expects to see; `exit` is for a supervisor that
 /// would rather start the process itself (infra/vps/systemd/wheeld.service
 /// documents 75 for exactly this).
-fn restart_process(mode: policy::Restart, bin_dir: &std::path::Path) -> ! {
+fn restart_process(mode: policy::Restart, bin_dir: &std::path::Path, flags: Option<String>) -> ! {
     /// `EX_TEMPFAIL`: the exit code infra/vps/systemd/wheeld.service restarts on.
     const RESTART_EXIT: i32 = 75;
     if mode == policy::Restart::Exit {
@@ -987,9 +1050,12 @@ fn restart_process(mode: policy::Restart, bin_dir: &std::path::Path) -> ! {
     }
     use std::os::unix::process::CommandExt;
     let exe = bin_dir.join("wheeld");
-    let error = std::process::Command::new(&exe)
-        .args(std::env::args_os().skip(1))
-        .exec();
+    let mut next = std::process::Command::new(&exe);
+    next.args(std::env::args_os().skip(1));
+    if let Some(flags) = flags {
+        next.env(ENV_FLAGS, flags);
+    }
+    let error = next.exec();
     // exec only returns when it failed, and then this process is still the old
     // binary with everything already stopped: say so and let the supervisor
     // start the new one.

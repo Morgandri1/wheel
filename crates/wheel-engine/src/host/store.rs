@@ -114,6 +114,13 @@ impl Store {
              -- uid from max(uid_base) looked right and was not: deleting a project removes its
              -- uid_base, so the maximum falls back and the next project is handed a uid whose
              -- files may still be on disk. This row only ever climbs.
+             -- UI flag settings; an empty project_id is the host-wide layer.
+             CREATE TABLE IF NOT EXISTS flag_settings (
+               project_id TEXT NOT NULL,
+               name       TEXT NOT NULL,
+               enabled    INTEGER NOT NULL,
+               PRIMARY KEY (project_id, name)
+             );
              CREATE TABLE IF NOT EXISTS uid_watermark (
                id       INTEGER PRIMARY KEY CHECK (id = 1),
                next_uid INTEGER NOT NULL
@@ -231,6 +238,43 @@ impl Store {
             "DELETE FROM projects WHERE id = ?1",
             rusqlite::params![id.to_string()],
         )?;
+        c.execute(
+            "DELETE FROM flag_settings WHERE project_id = ?1",
+            rusqlite::params![id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// One UI layer of flag settings: a project's, or the host-wide one for `None`.
+    pub async fn flag_settings(&self, project: Option<&Uuid>) -> Result<super::flags::Settings> {
+        let scope = project.map(Uuid::to_string).unwrap_or_default();
+        let c = self.conn.lock().await;
+        let mut stmt =
+            c.prepare("SELECT name, enabled FROM flag_settings WHERE project_id = ?1")?;
+        let rows = stmt.query_map(rusqlite::params![scope], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Replace one layer whole.
+    pub async fn set_flag_settings(
+        &self,
+        project: Option<&Uuid>,
+        settings: &super::flags::Settings,
+    ) -> Result<()> {
+        let scope = project.map(Uuid::to_string).unwrap_or_default();
+        let c = self.conn.lock().await;
+        let tx = c.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM flag_settings WHERE project_id = ?1",
+            rusqlite::params![scope],
+        )?;
+        for (name, enabled) in settings {
+            tx.execute(
+                "INSERT INTO flag_settings (project_id, name, enabled) VALUES (?1, ?2, ?3)",
+                rusqlite::params![scope, name, enabled],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 

@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 /// exposed through a trait object rather than reached for as a concrete type.
 pub mod adapters;
 pub mod api;
+pub mod flags;
 mod harden;
 /// The sandbox supervisor: `wheel-host` (ARCHITECTURE §4b), absorbed into this
 /// crate so a host and an engine are one library. It has no public domain — the
@@ -78,11 +79,33 @@ pub async fn serve_until_with(
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     update: Option<Arc<dyn update::UpdateHook>>,
 ) -> anyhow::Result<()> {
+    let resolved = match std::env::var(flags::ENV_FLAGS_RESOLVED) {
+        Ok(v) => v,
+        Err(std::env::VarError::NotPresent) => String::new(),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("{} is not UTF-8", flags::ENV_FLAGS_RESOLVED)
+        }
+    };
+    serve_resolved(cfg, &resolved, shutdown, update).await
+}
+
+/// As [`serve_until_with`], for an embedder that resolved the flags itself:
+/// its environment is its own, not this engine's.
+pub async fn serve_resolved(
+    cfg: Config,
+    resolved_flags: &str,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    update: Option<Arc<dyn update::UpdateHook>>,
+) -> anyhow::Result<()> {
+    let flags = flags::EngineFlags::decode(wheel_core::flags::REGISTRY, resolved_flags)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", flags::ENV_FLAGS_RESOLVED))?;
+
     // Logging belongs to whoever owns the PROCESS, not to each engine in it.
     // `wheeld` runs several of these together; if serve() installed a global
     // subscriber, the second engine would panic on a logging detail. The
     // binary wrapper installs one; an embedder uses whatever it already has.
     tracing::info!(project = %cfg.project_id, listen = %cfg.listen, "starting");
+    tracing::info!(flags = %flags.encode(), "feature flags");
 
     // Said at boot, every boot, at warn level. If someone ever has to work out
     // why a tenant read another tenant's data, this line is what they will
@@ -160,6 +183,7 @@ pub async fn serve_until_with(
         builder: Arc::new(builder::Builder::default()),
         update: update.clone(),
         components,
+        flags,
     };
     // The updater holds only a weak handle; this binding is what keeps it
     // alive, so an engine that has stopped cannot be drained or messaged.

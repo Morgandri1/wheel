@@ -16,6 +16,7 @@ pub mod auth_limit;
 pub mod config;
 pub mod disk;
 pub mod docker_proxy;
+pub mod flags;
 pub mod proxy;
 pub mod sandbox;
 pub mod store;
@@ -45,6 +46,7 @@ pub struct HostState {
     /// a constant-time compare).
     pub auth_limiter: Arc<auth_limit::AuthLimiter>,
     pub ready: Readiness,
+    pub flags: flags::HostFlags,
 }
 
 /// Whether the host will answer for the projects it owns yet.
@@ -152,6 +154,7 @@ fn prepare_data_dir(dir: &str) -> anyhow::Result<()> {
 
 /// Assemble the running state: sandbox backend, durable store, and an http client for the proxy.
 pub fn build_state(cfg: config::Config) -> anyhow::Result<HostState> {
+    let flags = flags::HostFlags::from_env()?;
     prepare_data_dir(&cfg.data_dir)?;
     let store = Arc::new(store::Store::open(&format!("{}/host.db", cfg.data_dir))?);
     let sandbox = build_sandbox(&cfg, store.clone())?;
@@ -171,6 +174,7 @@ pub fn build_state(cfg: config::Config) -> anyhow::Result<HostState> {
             ),
         ),
         ready: Readiness::serving_after_reconcile(),
+        flags,
     })
 }
 
@@ -236,14 +240,41 @@ async fn restore(state: &HostState, rec: store::ProjectRecord) {
             tracing::error!(project = %rec.id, error = ?e, "could not persist the corrected vault key");
         }
     }
-    let secrets = Secrets {
-        engine_secret: rec.engine_secret.clone(),
-        vault_key,
-    };
     // One project failing to come back must not stop the others.
+    let secrets = match spawn_secrets(state, &rec.id, rec.engine_secret.clone(), vault_key).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!(project = %rec.id, error = ?e, "reconcile: could not read flag settings");
+            return;
+        }
+    };
     if let Err(e) = state.sandbox.start(&rec.id, &secrets).await {
         tracing::error!(project = %rec.id, error = ?e, "reconcile: start failed");
     }
+}
+
+/// Everything an engine is started with, its flags resolved now. A settings read that fails
+/// fails the start: going on without them would undo a kill switch.
+async fn spawn_secrets(
+    state: &HostState,
+    id: &Uuid,
+    engine_secret: String,
+    vault_key: String,
+) -> anyhow::Result<Secrets> {
+    let host = state.store.flag_settings(None).await?;
+    let project = state.store.flag_settings(Some(id)).await?;
+    let resolved = state.flags.resolve(&host, &project);
+    tracing::info!(
+        project = %id,
+        flags = %resolved.encoded,
+        warnings = ?resolved.warnings,
+        "resolved feature flags"
+    );
+    Ok(Secrets {
+        engine_secret,
+        vault_key,
+        flags: resolved.encoded,
+    })
 }
 
 /// Bearer check, applied to every route.
@@ -325,7 +356,11 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// This says only that the process is up. Anything that describes the host — backend, project
 /// counts — stays behind the bearer on `/host/v1/healthz`.
 pub async fn liveness() -> Json<serde_json::Value> {
-    Json(json!({ "ok": true }))
+    Json(json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "build": crate::api::build_id(),
+    }))
 }
 
 pub async fn healthz(State(state): State<HostState>) -> Json<serde_json::Value> {
@@ -358,6 +393,17 @@ pub async fn healthz(State(state): State<HostState>) -> Json<serde_json::Value> 
 pub struct PutProject {
     engine_secret: String,
     vault_key: String,
+    /// The per-project UI layer, replaced whole when present.
+    #[serde(default)]
+    flags: Option<serde_json::Value>,
+}
+
+fn bad_flags(message: String) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"error": {"code": "bad_flags", "message": message}})),
+    )
+        .into_response()
 }
 
 /// Create-or-update a project's sandbox record. Idempotent, per §4b.
@@ -366,6 +412,10 @@ pub async fn put_project(
     Path(id): Path<Uuid>,
     Json(body): Json<PutProject>,
 ) -> Response {
+    let settings = match body.flags.as_ref().map(flags::parse_settings).transpose() {
+        Ok(s) => s,
+        Err(message) => return bad_flags(message),
+    };
     // Canonicalise once, here, and store that. The engine decodes the vault key with the standard
     // base64 alphabet; storing whatever spelling arrived means a host restart reconciles every
     // engine with a key it cannot use, and the API's own fix-up would only reach projects that get
@@ -378,9 +428,14 @@ pub async fn put_project(
     {
         return internal(e, "storing project record");
     }
-    let secrets = Secrets {
-        engine_secret: body.engine_secret,
-        vault_key,
+    if let Some(settings) = settings {
+        if let Err(e) = state.store.set_flag_settings(Some(&id), &settings).await {
+            return internal(e, "storing flag settings");
+        }
+    }
+    let secrets = match spawn_secrets(&state, &id, body.engine_secret, vault_key).await {
+        Ok(s) => s,
+        Err(e) => return internal(e, "resolving feature flags"),
     };
     match state.sandbox.provision(&id, &secrets).await {
         Ok(()) => (StatusCode::OK, Json(json!({"ok": true}))).into_response(),
@@ -393,7 +448,13 @@ pub async fn get_project(State(state): State<HostState>, Path(id): Path<Uuid>) -
         Err(e) => internal(e, "reading project record"),
         Ok(None) => (StatusCode::NOT_FOUND, Json(json!({"error": "not_found"}))).into_response(),
         Ok(Some(_)) => match state.sandbox.status(&id).await {
-            Ok(status) => (StatusCode::OK, Json(json!({ "status": status }))).into_response(),
+            Ok(status) => {
+                let mut body = json!({ "status": status });
+                if let Some(progress) = state.flags.progress(&id) {
+                    body["flags_apply"] = json!(progress);
+                }
+                (StatusCode::OK, Json(body)).into_response()
+            }
             Err(e) => {
                 tracing::warn!(project = %id, error = ?e, "status probe failed");
                 (
@@ -425,9 +486,9 @@ pub async fn start(State(state): State<HostState>, Path(id): Path<Uuid>) -> Resp
             .into_response();
     }
 
-    let secrets = Secrets {
-        engine_secret: rec.engine_secret,
-        vault_key: rec.vault_key,
+    let secrets = match spawn_secrets(&state, &id, rec.engine_secret, rec.vault_key).await {
+        Ok(s) => s,
+        Err(e) => return internal(e, "resolving feature flags"),
     };
     match state.sandbox.start(&id, &secrets).await {
         Ok(()) => {
@@ -466,9 +527,9 @@ pub async fn restart(State(state): State<HostState>, Path(id): Path<Uuid>) -> Re
     }) else {
         return (StatusCode::NOT_FOUND, Json(json!({"error": "not_found"}))).into_response();
     };
-    let secrets = Secrets {
-        engine_secret: rec.engine_secret,
-        vault_key: rec.vault_key,
+    let secrets = match spawn_secrets(&state, &id, rec.engine_secret, rec.vault_key).await {
+        Ok(s) => s,
+        Err(e) => return internal(e, "resolving feature flags"),
     };
     match state.sandbox.restart(&id, &secrets).await {
         Ok(()) => (StatusCode::OK, Json(json!({"status": "running"}))).into_response(),
@@ -482,10 +543,109 @@ pub async fn delete_project(State(state): State<HostState>, Path(id): Path<Uuid>
     if let Err(e) = state.sandbox.destroy(&id).await {
         return internal(e, "destroying sandbox");
     }
+    state.flags.forget(&id);
     match state.store.delete(&id).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => internal(e, "deleting project record"),
     }
+}
+
+pub async fn get_flags(State(state): State<HostState>) -> Response {
+    match state.store.flag_settings(None).await {
+        Ok(settings) => (
+            StatusCode::OK,
+            Json(json!({"settings": settings, "env_locked": state.flags.env_locked()})),
+        )
+            .into_response(),
+        Err(e) => internal(e, "reading flag settings"),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PutFlags {
+    settings: serde_json::Value,
+}
+
+/// Replace the host-wide UI layer. Running engines keep their set until `apply`.
+pub async fn put_flags(State(state): State<HostState>, Json(body): Json<PutFlags>) -> Response {
+    let settings = match flags::parse_settings(&body.settings) {
+        Ok(s) => s,
+        Err(message) => return bad_flags(message),
+    };
+    match state.store.set_flag_settings(None, &settings).await {
+        Ok(()) => (StatusCode::OK, Json(json!({"ok": true}))).into_response(),
+        Err(e) => internal(e, "storing flag settings"),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ApplyFlags {
+    #[serde(default)]
+    project_id: Option<Uuid>,
+}
+
+/// Queue a restart of one engine, or of every running one, so it picks up saved settings.
+pub async fn apply_flags(State(state): State<HostState>, Json(body): Json<ApplyFlags>) -> Response {
+    let targets: Vec<Uuid> = match state.store.all_desired_running().await {
+        Ok(running) => running
+            .into_iter()
+            .map(|r| r.id)
+            .filter(|id| body.project_id.is_none_or(|wanted| wanted == *id))
+            .collect(),
+        Err(e) => return internal(e, "reading project records"),
+    };
+    if let Some(id) = body.project_id {
+        match state.store.get(&id).await {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return (StatusCode::NOT_FOUND, Json(json!({"error": "not_found"}))).into_response()
+            }
+            Err(e) => return internal(e, "reading project record"),
+        }
+    }
+    for id in &targets {
+        state.flags.set_progress(*id, flags::Progress::Queued);
+    }
+    let queued = targets.clone();
+    tokio::spawn(async move {
+        for id in targets {
+            let _turn = state.flags.lane().await;
+            state.flags.set_progress(id, flags::Progress::Restarting);
+            let progress = match restart_for_flags(&state, id).await {
+                Ok(progress) => progress,
+                Err(e) => {
+                    tracing::error!(project = %id, error = ?e, "applying flags: restart failed");
+                    flags::Progress::Failed
+                }
+            };
+            state.flags.set_progress(id, progress);
+        }
+    });
+    (StatusCode::ACCEPTED, Json(json!({ "queued": queued }))).into_response()
+}
+
+async fn restart_for_flags(state: &HostState, id: Uuid) -> anyhow::Result<flags::Progress> {
+    // Read again: it may have been stopped or deleted while others were restarting.
+    let still_wanted = || async {
+        anyhow::Ok(
+            state
+                .store
+                .all_desired_running()
+                .await?
+                .into_iter()
+                .find(|r| r.id == id),
+        )
+    };
+    let Some(rec) = still_wanted().await? else {
+        return Ok(flags::Progress::Skipped);
+    };
+    let secrets = spawn_secrets(state, &id, rec.engine_secret, rec.vault_key).await?;
+    state.sandbox.restart(&id, &secrets).await?;
+    if still_wanted().await?.is_none() {
+        state.sandbox.stop(&id).await?;
+        return Ok(flags::Progress::Skipped);
+    }
+    Ok(flags::Progress::Done)
 }
 
 /// A 500 in the shape every Wheel service renders errors in.
@@ -597,6 +757,8 @@ async fn require_ready(
 pub fn build_router(state: HostState) -> Router {
     Router::new()
         .route("/host/v1/healthz", get(healthz))
+        .route("/host/v1/flags", get(get_flags).put(put_flags))
+        .route("/host/v1/flags/apply", axum::routing::post(apply_flags))
         .route(
             "/host/v1/projects/{id}",
             put(put_project).get(get_project).delete(delete_project),

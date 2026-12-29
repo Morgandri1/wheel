@@ -32,10 +32,14 @@ pub(crate) const ENGINE_USER: &str = "10001:10001";
 
 /// Label carrying a hash of everything a container was created from.
 pub const SPEC_LABEL: &str = "wheel.spec";
+/// The flags a container was created with. Apart from the spec, so that saving a setting does not
+/// remove a running engine: the new set is taken at its next start.
+pub const FLAGS_LABEL: &str = "wheel.flags";
 
 struct Inspected {
     state: String,
     spec: Option<String>,
+    flags: String,
 }
 
 pub struct DockerSandbox {
@@ -88,10 +92,10 @@ impl DockerSandbox {
             .await
         {
             Ok(c) => {
-                let spec = c
-                    .config
-                    .and_then(|c| c.labels)
-                    .and_then(|l| l.get(SPEC_LABEL).cloned());
+                let mut labels = c.config.and_then(|c| c.labels).unwrap_or_default();
+                let spec = labels.remove(SPEC_LABEL);
+                // A container from before the label was made with no flags.
+                let flags = labels.remove(FLAGS_LABEL).unwrap_or_default();
                 let state = c.state.and_then(|s| {
                     let status = s.status?.to_string().to_ascii_lowercase();
                     // The engine image declares a HEALTHCHECK, so docker itself knows whether a
@@ -116,7 +120,7 @@ impl DockerSandbox {
                         _ => status,
                     })
                 });
-                Ok(state.map(|state| Inspected { state, spec }))
+                Ok(state.map(|state| Inspected { state, spec, flags }))
             }
             Err(bollard::errors::Error::DockerResponseServerError {
                 status_code: 404, ..
@@ -178,6 +182,16 @@ impl DockerSandbox {
         // Provision on demand: the API may PUT and start in quick succession, and a start for a
         // project whose container was reaped should heal rather than fail.
         self.provision(id, secrets).await?;
+        if self
+            .inspect(id)
+            .await?
+            .is_some_and(|c| c.flags != secrets.flags)
+        {
+            // Stopped first, so the engine drains; `remove` alone would kill it mid-turn.
+            self.stop(id).await?;
+            self.remove_container_only(id).await?;
+            self.create(id, secrets).await?;
+        }
 
         match self
             .docker
@@ -237,6 +251,7 @@ impl DockerSandbox {
             format!("WHEEL_PROJECT_ID={id}"),
             format!("WHEEL_ENGINE_SECRET={}", secrets.engine_secret),
             format!("WHEEL_VAULT_KEY={}", secrets.vault_key),
+            format!("WHEEL_FLAGS_RESOLVED={}", secrets.flags),
             // wow-agent-brief task 4 / docs/proposals/wheeld-first-class-cloud-api-key-policy.md:
             // fail-secure per project, computed by wheel-host itself — never a value a project's
             // own owner can influence.
@@ -267,6 +282,9 @@ impl DockerSandbox {
             c.engine_image, c.docker_network, c.memory_bytes, c.nano_cpus, c.pids_limit
         );
         for e in self.env_for(id, secrets) {
+            if e.starts_with("WHEEL_FLAGS_RESOLVED=") {
+                continue;
+            }
             spec.push_str(&e);
             spec.push('\n');
         }
@@ -346,6 +364,7 @@ impl DockerSandbox {
             labels: Some(HashMap::from([
                 ("wheel.project".into(), id.to_string()),
                 (SPEC_LABEL.into(), self.spec_hash(id, secrets)),
+                (FLAGS_LABEL.into(), secrets.flags.clone()),
             ])),
             host_config: Some(host_config),
             ..Default::default()
@@ -540,6 +559,7 @@ mod tests {
         let secrets = Secrets {
             engine_secret: "engine-secret-at-least-16-chars".into(),
             vault_key: "dmF1bHQta2V5".into(),
+            flags: String::new(),
         };
 
         assert_eq!(

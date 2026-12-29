@@ -244,6 +244,7 @@ async fn harness_limited(
         http: reqwest::Client::new(),
         auth_limiter: std::sync::Arc::new(limiter),
         ready: wheel_engine::host::Readiness::serving_from_start(),
+        flags: Default::default(),
     };
     (build_router(state), id)
 }
@@ -385,6 +386,7 @@ mod external {
         let secrets = Secrets {
             engine_secret: "s".into(),
             vault_key: "v".into(),
+            flags: String::new(),
         };
         s.provision(&id, &secrets).await.unwrap();
         s.start(&id, &secrets).await.unwrap();
@@ -400,6 +402,7 @@ mod external {
         let s = Secrets {
             engine_secret: "super-secret-engine-value".into(),
             vault_key: "super-secret-vault-value".into(),
+            flags: String::new(),
         };
         let rendered = format!("{s:?}");
         assert!(!rendered.contains("super-secret-engine-value"));
@@ -646,6 +649,7 @@ mod unix_transport {
             http: reqwest::Client::new(),
             auth_limiter: Arc::new(wheel_engine::host::auth_limit::AuthLimiter::new(1000)),
             ready: wheel_engine::host::Readiness::serving_from_start(),
+            flags: Default::default(),
         };
         (build_router(state), id)
     }

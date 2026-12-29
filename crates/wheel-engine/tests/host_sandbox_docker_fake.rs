@@ -217,6 +217,7 @@ fn secrets() -> Secrets {
     Secrets {
         engine_secret: "engine-secret-value".into(),
         vault_key: "dmF1bHQta2V5LTMyLWJ5dGVzLWV4YWN0bHktb2sh".into(),
+        flags: String::new(),
     }
 }
 
@@ -518,4 +519,41 @@ async fn restart_also_waits_for_readiness() {
         "restart never started the container: {:?}",
         r.requests
     );
+}
+
+/// Saving a setting provisions with new flags and must leave the engine alone; its next start
+/// stops it, so it drains, and remakes it.
+#[tokio::test]
+async fn changed_flags_recreate_the_container_at_start_and_not_before() {
+    let (sock, rec) = fake_daemon("running");
+    let sb = sandbox(&sock);
+    let id = Uuid::new_v4();
+    sb.provision(&id, &secrets()).await.unwrap();
+
+    let changed = Secrets {
+        flags: "+some_flag".into(),
+        ..secrets()
+    };
+    let did = |method: &str, path: &str| {
+        rec.lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|r| r.starts_with(method) && r.contains(path))
+            .count()
+    };
+    sb.provision(&id, &changed).await.unwrap();
+    assert_eq!(did("POST", "/containers/create"), 1);
+    assert_eq!(did("DELETE", "/containers/"), 0);
+
+    // The fake never reports healthy, so only what was asked of it matters here.
+    let _ = sb.start(&id, &changed).await;
+    assert_eq!(did("POST", "/stop"), 1);
+    assert_eq!(did("DELETE", "/containers/"), 1);
+    assert_eq!(did("POST", "/containers/create"), 2);
+    let made = rec.lock().unwrap().bodies["/containers/create"].clone();
+    assert_eq!(made["Labels"]["wheel.flags"], "+some_flag");
+
+    let _ = sb.start(&id, &changed).await;
+    assert_eq!(did("POST", "/containers/create"), 2);
 }

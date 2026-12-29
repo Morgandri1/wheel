@@ -175,6 +175,7 @@ fn secrets() -> Secrets {
     Secrets {
         engine_secret: SECRET.into(),
         vault_key: "dmF1bHQta2V5LTMyLWJ5dGVzLWV4YWN0bHktb2sh".into(),
+        flags: String::new(),
     }
 }
 
