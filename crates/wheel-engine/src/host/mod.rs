@@ -19,6 +19,7 @@ pub mod docker_proxy;
 pub mod proxy;
 pub mod sandbox;
 pub mod store;
+mod uid_floor;
 pub mod vault_key;
 
 use anyhow::Context as _;
@@ -373,7 +374,15 @@ mod shared_dir_tests {
 /// Assemble the running state: sandbox backend, durable store, and an http client for the proxy.
 pub fn build_state(cfg: config::Config) -> anyhow::Result<HostState> {
     prepare_dirs(&cfg)?;
-    let store = Arc::new(store::Store::open(&format!("{}/host.db", cfg.data_dir))?);
+    let mut store = store::Store::open(&format!("{}/host.db", cfg.data_dir))?;
+    if cfg.backend == config::Backend::Process {
+        store.floor_uids_from(
+            project_owned_dirs(&cfg),
+            cfg.uid_range_start,
+            cfg.uid_stride,
+        )?;
+    }
+    let store = Arc::new(store);
     #[cfg(unix)]
     if cfg.backend == config::Backend::Process {
         // SAFETY: geteuid takes no arguments and cannot fail.
@@ -400,11 +409,29 @@ pub fn build_state(cfg: config::Config) -> anyhow::Result<HostState> {
     })
 }
 
+/// Where the process backend leaves things owned by a project's uid.
+fn project_owned_dirs(cfg: &config::Config) -> Vec<std::path::PathBuf> {
+    vec![
+        cfg.scratch_dir.clone().into(),
+        std::path::Path::new(&cfg.data_dir).join("projects"),
+        cfg.run_dir.clone().into(),
+    ]
+}
+
 /// Restart whatever was running before we went down.
 ///
 /// The host is deliberately a single instance, so nothing else will notice that a project's engine
 /// died with us. Without this, a host restart silently stops every tenant's agents.
 pub async fn reconcile_on_boot(state: &HostState) {
+    // Only root can have left processes under project uids, and only root may end them. Anyone
+    // else's own uid can sit inside the range.
+    #[cfg(unix)]
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    if state.cfg.backend == config::Backend::Process && unsafe { libc::geteuid() } == 0 {
+        if let Err(e) = sandbox::process::kill_strays(&state.cfg, &state.store).await {
+            tracing::error!(error = ?e, "could not clear processes left under project uids");
+        }
+    }
     let wanted = match state.store.all_desired_running().await {
         Ok(w) => w,
         Err(e) => {
