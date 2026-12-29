@@ -1216,4 +1216,18 @@ deployment/infra. **Related, lower priority:** #67 (native systemd `wheeld` as t
 nice-to-have per the same ruling; #173 (canvas zip-ties and saved layout), low priority but useful because
 this board's own wires are tangled.
 
+## 27. Host secret rotation and expected-domain guard (follow-ups from finding 048)
+
+**Source:** adversary's review of api's network-isolation redo (`api/048-network-isolation` @ `0364830`,
+replaces #138), 2026-12-29. Two of the plan's seven prerequisites aren't implemented, and adversary ruled
+they **don't gate** moving wheel-host to its own Railway project:
+1. **Two accepted host secrets (rotation).** `WHEEL_HOST_SECRET` can't be rotated without downtime today.
+   This doesn't gate the migration only because the cutover mints a fresh secret and the old one is never
+   accepted on the public domain. Adversary wants this soon after the migration.
+2. **`WHEEL_HOST_EXPECTED_DOMAIN` guard.** The host refuses to boot under a public domain other than the one
+   configured. Follow-up hygiene.
+
+**Owner:** sdk-runtime (`crates/wheel-engine/src/host/config.rs` and the limiter in `host/mod.rs`), with api
+for the Railway runbook. Adversary reviews.
+
 <!-- Further tasks appended as the operator provides them. -->
