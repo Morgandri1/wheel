@@ -7,7 +7,9 @@
 use axum::{extract::State, http::StatusCode, Json};
 use uuid::Uuid;
 use wheel_board::node::RedactCredentials;
-use wheel_board::{Event, Node, NodeState, NodeType, NodeWithState, Timestamp, WireSpec};
+use wheel_board::{
+    BoardProject, Event, Node, NodeState, NodeType, NodeWithState, Timestamp, WireSpec,
+};
 
 use axum::extract::Path;
 use serde::Deserialize;
@@ -64,7 +66,10 @@ pub async fn get_board(
 
     Ok(Json(serde_json::json!({
         "nodes": with_state,
-        "project": { "id": s.cfg.project_id, "flags": s.flags.states() },
+        "project": BoardProject {
+            id: s.cfg.project_id,
+            flags: s.flags.states(),
+        },
     })))
 }
 

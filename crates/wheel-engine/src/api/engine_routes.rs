@@ -6,7 +6,6 @@
 
 use axum::{extract::State, Json};
 use wheel_board::{EngineInfo, Harness};
-use wheel_core::flags::FlagState;
 
 use super::AppState;
 use crate::adapters::PrimitiveSummary;
@@ -42,16 +41,9 @@ const FEATURES: &[&str] = &[
     "primitives",
 ];
 
-/// The body of `GET /v1/engine`.
-#[derive(serde::Serialize)]
-pub struct EngineDocument {
-    #[serde(flatten)]
-    pub info: EngineInfo,
-    pub flags: Vec<FlagState>,
-}
-
-pub async fn engine_info(State(s): State<AppState>) -> Json<EngineDocument> {
-    let info = EngineInfo {
+pub async fn engine_info(State(s): State<AppState>) -> Json<EngineInfo> {
+    Json(EngineInfo {
+        flags: s.flags.states(),
         node_kinds: Vec::new(),
         version: env!("CARGO_PKG_VERSION").into(),
         build: super::build_id().into(),
@@ -66,10 +58,6 @@ pub async fn engine_info(State(s): State<AppState>) -> Json<EngineDocument> {
             .filter(|f| !s.flags.gates_off(f))
             .map(String::from)
             .collect(),
-    };
-    Json(EngineDocument {
-        info,
-        flags: s.flags.states(),
     })
 }
 
