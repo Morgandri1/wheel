@@ -983,6 +983,7 @@ mod tests {
                 &Uuid::new_v4(),
                 &secrets,
                 std::path::Path::new("/run/x.sock"),
+                20_000,
             )
             .into_iter()
             .map(|(k, _)| k)
