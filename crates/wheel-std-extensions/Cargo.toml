@@ -48,7 +48,8 @@ builder = ["dep:wheel-kernel", "harness-claude"]
 # because these need a process spawner or a network stack — and Cargo unifies features
 # workspace-wide, so a dependency that is optional HERE still reaches every
 # dependent of this crate. Hence separate crates, not separate features.
-adapters-process = []
+# A program starts its child through the kernel's one spawn path.
+adapters-process = ["dep:wheel-kernel"]
 adapters-net = []
 
 # Fixtures a downstream crate's tests need but production must not build: the
