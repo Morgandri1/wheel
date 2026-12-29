@@ -205,7 +205,8 @@ test.describe.serial("E2E-proxy-A: WHEEL_PUBLIC_ORIGIN set", () => {
   test("E2E-proxy-A-cookie-liveness: a live-shaped session is not redirected, and `__Host-` is iff https", async () => {
     const https_ = fwd("wheel.example.test", "https");
     const live = await probe(s.port, "/app", { ...https_, cookie: `__Host-wheel_session=${liveJwt()}` });
-    expect(live.status, "a live __Host- cookie over an https origin must not be bounced to sign-in").not.toBe(307);
+    // Exactly 200: "not 307" would pass a server that answers every authenticated /app with a 500.
+    expect(live.status, "a live __Host- cookie over an https origin must reach the board").toBe(200);
     // Same JWT under the http-flavoured name: over an https origin that is a different (absent) cookie.
     const wrongName = await probe(s.port, "/app", { ...https_, cookie: `wheel_session=${liveJwt()}` });
     expect(wrongName.status, "the plain cookie name must not count as a session over an https origin").toBe(307);
@@ -294,7 +295,7 @@ test.describe.serial("E2E-proxy-C: neither (localhost-only mode)", () => {
 
   test("E2E-proxy-C-cookie-name: over http the plain cookie is the session, `__Host-` is not", async () => {
     const h = { host: `localhost:${s.port}` };
-    expect((await probe(s.port, "/app", { ...h, cookie: `wheel_session=${liveJwt()}` })).status).not.toBe(307);
+    expect((await probe(s.port, "/app", { ...h, cookie: `wheel_session=${liveJwt()}` })).status, "the plain cookie over http must reach the board").toBe(200);
     expect((await probe(s.port, "/app", { ...h, cookie: `__Host-wheel_session=${liveJwt()}` })).status).toBe(307);
   });
 

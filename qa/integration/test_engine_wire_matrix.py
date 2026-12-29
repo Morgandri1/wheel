@@ -144,12 +144,17 @@ def main():
         err = (resp or {}).get("error", {}) if isinstance(resp, dict) else {}
         refused_for_kind = (st == 400 and err.get("code") == "invalid"
                             and "wheel.std/loop is not registered" in str(err.get("message", "")))
-        _, board, _ = api("GET", "/v1/board")
-        leaked = [n.get("name") for n in (board or {}).get("nodes", [])
+        # A failed board read must not count as "no extension node": the read has to answer 200
+        # and list the 18 setup nodes before an empty leak list means anything.
+        stb, board, _ = api("GET", "/v1/board")
+        nodes = board.get("nodes") if stb == 200 and isinstance(board, dict) else None
+        board_read = isinstance(nodes, list) and len(nodes) >= len(ids) > 0
+        leaked = [n.get("name") for n in (nodes or [])
                   if n.get("type") == "extension" or n.get("name") == "extension-refused"]
-        R.check("WM-extension-create-refused", refused_for_kind and not leaked,
-                "creating an extension node with no kind registered -> %s %r; extension nodes on "
-                "the board afterwards: %r" % (st, resp, leaked))
+        R.check("WM-extension-create-refused", refused_for_kind and board_read and not leaked,
+                "creating an extension node with no kind registered -> %s %r; board read -> %s "
+                "with %s node(s); extension nodes on it: %r"
+                % (st, resp, stb, len(nodes) if isinstance(nodes, list) else None, leaked))
 
         allowed_ok = denied_ok = 0
         bad_allow, bad_deny = [], []
