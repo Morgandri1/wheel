@@ -103,6 +103,9 @@ behind the ptrace rule).
 - **V5:** `CLOEXEC` on all of the engine's fds (R3d).
 - **V6:** `HardRequirement` everywhere (R3e), plus the zero-skip pinned-kernel CI gate (R6).
 
+**Known interim (adversary):** until H2's ABI-6 signal scoping lands, a same-uid child can still `kill` its engine. That is denial of
+service only, not a vault path.
+
 **Not goals** (Morgan's ruling): siblings reading each other's workspaces, chest/scripts dirs, `/proc` listings or cmdlines.
 The H1 allowlist may still leave some of these out where that's free, but no test asserts it and no work is spent on it.
 

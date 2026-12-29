@@ -32,7 +32,8 @@ too — this is the index, not the only warning.
 (F007, §2's `base+1+n`, is **not built**: nothing in the engine calls setuid/setgid or `pre_exec` for a child). Every
 agent, script and MCP child runs as **its engine's own uid**. That means any child can:
 - read every sibling's 0600 token file, and so present as any other node;
-- read `wheel.db`, and with it every node's messages, tables and wires;
+- read `wheel.db`, and with it every node's messages, tables, wires and **the vault ciphertext** (with the vault key below, that is
+  every vault in the project);
 - read `/proc/<engine pid>/environ`, which holds `WHEEL_ENGINE_SECRET` and `WHEEL_VAULT_KEY` (the key that decrypts
   every vault in the project).
 
