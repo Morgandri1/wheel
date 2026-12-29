@@ -12,11 +12,13 @@ use super::flags::{Layer, Push, Settings};
 use super::Chmod;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use uuid::Uuid;
 
 pub struct Store {
     conn: tokio::sync::Mutex<Connection>,
+    lifecycle: std::sync::Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// Note: `desired_running` is not a field here. It is a query predicate — `all_desired_running`
@@ -61,15 +63,9 @@ fn make_private(path: &str, chmod: Chmod) -> Result<()> {
 }
 
 /// Close stray copies too: a backup left beside the database must not keep every project down.
-/// Only regular files, since a chmod through a symlink would land on whatever it points at.
 #[cfg(unix)]
 fn close_copies(path: &str, chmod: Chmod) -> Result<()> {
     for (file, mode) in exposed_copies(path)? {
-        let kind =
-            std::fs::symlink_metadata(&file).with_context(|| format!("inspecting {file}"))?;
-        if !kind.is_file() {
-            continue;
-        }
         tracing::warn!(
             file,
             mode = format!("{mode:o}"),
@@ -133,12 +129,12 @@ fn exposed_copies(path: &str) -> Result<Vec<(String, u32)>> {
             continue;
         }
         let file = entry.path().display().to_string();
-        let mode = entry
+        // Does not follow a symlink, whose own mode always reads as open.
+        let meta = entry
             .metadata()
-            .with_context(|| format!("inspecting {file}"))?
-            .permissions()
-            .mode();
-        if mode & 0o077 != 0 {
+            .with_context(|| format!("inspecting {file}"))?;
+        let mode = meta.permissions().mode();
+        if meta.is_file() && mode & 0o077 != 0 {
             found.push((file, mode & 0o777));
         }
     }
@@ -225,7 +221,20 @@ impl Store {
         refuse_if_exposed(path)?;
         Ok(Store {
             conn: tokio::sync::Mutex::new(conn),
+            lifecycle: Default::default(),
         })
+    }
+
+    /// Held across a whole operation on one project's sandbox, so that a delete cannot land in
+    /// the middle of a start or restart and leave a sandbox with no record.
+    pub async fn lock_project(&self, id: &Uuid) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.lifecycle.lock().unwrap();
+            // A holder or waiter keeps its own reference, so what nobody else holds is idle.
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            locks.entry(*id).or_default().clone()
+        };
+        lock.lock_owned().await
     }
 
     pub async fn upsert(&self, id: &Uuid, engine_secret: &str, vault_key: &str) -> Result<()> {
@@ -982,7 +991,7 @@ mod private_file_tests {
     }
 
     #[test]
-    fn a_symlinked_copy_is_refused_and_its_target_left_alone() {
+    fn a_symlink_named_like_a_copy_does_not_keep_the_host_down() {
         let dir = std::env::temp_dir().join(format!("wheel-host-link-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("host.db").display().to_string();
@@ -991,7 +1000,7 @@ mod private_file_tests {
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
         std::os::unix::fs::symlink(&target, format!("{path}.bak")).unwrap();
 
-        assert!(Store::open(&path).is_err());
+        Store::open(&path).expect("a link is not a copy");
 
         let mode = std::fs::metadata(&target).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o644, "chmod followed the link");

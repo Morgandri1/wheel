@@ -466,6 +466,7 @@ async fn restore(state: &HostState, rec: store::ProjectRecord) {
             tracing::error!(project = %rec.id, error = ?e, "could not persist the corrected vault key");
         }
     }
+    let _held = state.store.lock_project(&rec.id).await;
     // One project failing to come back must not stop the others.
     let secrets = match spawn_secrets(state, &rec.id, rec.engine_secret.clone(), vault_key).await {
         Ok(s) => s,
@@ -646,6 +647,7 @@ pub async fn put_project(
     // engine with a key it cannot use, and the API's own fix-up would only reach projects that get
     // started through it again.
     let vault_key = vault_key::canonical_or_passthrough(&body.vault_key);
+    let _held = state.store.lock_project(&id).await;
     if let Err(e) = state
         .store
         .upsert(&id, &body.engine_secret, &vault_key)
@@ -688,6 +690,7 @@ pub async fn get_project(State(state): State<HostState>, Path(id): Path<Uuid>) -
 }
 
 pub async fn start(State(state): State<HostState>, Path(id): Path<Uuid>) -> Response {
+    let _held = state.store.lock_project(&id).await;
     let Some(rec) = (match state.store.get(&id).await {
         Ok(r) => r,
         Err(e) => return internal(e, "reading project record"),
@@ -731,6 +734,7 @@ pub async fn start(State(state): State<HostState>, Path(id): Path<Uuid>) -> Resp
 }
 
 pub async fn stop(State(state): State<HostState>, Path(id): Path<Uuid>) -> Response {
+    let _held = state.store.lock_project(&id).await;
     if let Err(e) = state.store.set_desired_running(&id, false).await {
         return internal(e, "persisting desired state");
     }
@@ -741,6 +745,7 @@ pub async fn stop(State(state): State<HostState>, Path(id): Path<Uuid>) -> Respo
 }
 
 pub async fn restart(State(state): State<HostState>, Path(id): Path<Uuid>) -> Response {
+    let _held = state.store.lock_project(&id).await;
     let Some(rec) = (match state.store.get(&id).await {
         Ok(r) => r,
         Err(e) => return internal(e, "reading project record"),
@@ -758,6 +763,7 @@ pub async fn restart(State(state): State<HostState>, Path(id): Path<Uuid>) -> Re
 }
 
 pub async fn delete_project(State(state): State<HostState>, Path(id): Path<Uuid>) -> Response {
+    let _held = state.store.lock_project(&id).await;
     // Destroy the runtime first: a sandbox whose record we already deleted is one nothing will
     // ever clean up.
     if let Err(e) = state.sandbox.destroy(&id).await {
@@ -902,6 +908,8 @@ pub async fn apply_flags(State(state): State<HostState>, Json(body): Json<ApplyF
     tokio::spawn(async move {
         for id in targets {
             let _turn = state.flags.lane().await;
+            // Until the progress is recorded, or a delete could leave some behind.
+            let _held = state.store.lock_project(&id).await;
             state.flags.set_progress(id, flags::Progress::Restarting);
             let progress = match restart_for_flags(&state, id).await {
                 Ok(progress) => progress,
@@ -916,32 +924,15 @@ pub async fn apply_flags(State(state): State<HostState>, Json(body): Json<ApplyF
     (StatusCode::ACCEPTED, Json(json!({ "queued": queued }))).into_response()
 }
 
+/// The caller holds the project's lock, so it cannot be stopped or deleted part way.
 async fn restart_for_flags(state: &HostState, id: Uuid) -> anyhow::Result<flags::Progress> {
-    // Read again: it may have been stopped or deleted while others were restarting.
-    let still_wanted = || async {
-        anyhow::Ok(
-            state
-                .store
-                .all_desired_running()
-                .await?
-                .into_iter()
-                .find(|r| r.id == id),
-        )
-    };
-    let Some(rec) = still_wanted().await? else {
+    // Read now: it may have been stopped or deleted while others were restarting.
+    let running = state.store.all_desired_running().await?;
+    let Some(rec) = running.into_iter().find(|r| r.id == id) else {
         return Ok(flags::Progress::Skipped);
     };
     let secrets = spawn_secrets(state, &id, rec.engine_secret, rec.vault_key).await?;
     state.sandbox.restart(&id, &secrets).await?;
-    if still_wanted().await?.is_none() {
-        // A delete that landed during the restart: the restart made the sandbox again.
-        if state.store.get(&id).await?.is_none() {
-            state.sandbox.destroy(&id).await?;
-        } else {
-            state.sandbox.stop(&id).await?;
-        }
-        return Ok(flags::Progress::Skipped);
-    }
     Ok(flags::Progress::Done)
 }
 

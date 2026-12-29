@@ -8,13 +8,15 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::Notify;
 use tower::ServiceExt;
 use uuid::Uuid;
 use wheel_core::flags::{Apply, FlagDef, FlagKey, Scope, Stage, Version};
 use wheel_engine::host::config::{Backend, Config};
-use wheel_engine::host::flags::{readable_part, HostFlags, Progress, Push};
+use wheel_engine::host::flags::{readable_part, HostFlags, Push};
 use wheel_engine::host::sandbox::{Sandbox, Secrets, Status};
 use wheel_engine::host::{build_router, reconcile_on_boot, store::Store, HostState, Readiness};
 
@@ -62,22 +64,21 @@ struct Spawns {
     seen: Vec<(&'static str, Uuid, String)>,
     stopped: Vec<Uuid>,
     destroyed: Vec<Uuid>,
+    running: HashSet<Uuid>,
 }
-
-type Interrupt = (Arc<Store>, Interruption);
 
 #[derive(Clone, Default)]
 struct Recorder {
     spawns: Arc<Mutex<Spawns>>,
     fail_restart: bool,
-    /// What happens to the record while a restart is under way.
-    during_restart: Arc<Mutex<Option<Interrupt>>>,
+    /// When set, a restart reports that it has begun and waits to be released.
+    hold: Arc<Mutex<Option<Arc<Gate>>>>,
 }
 
-#[derive(Clone, Copy)]
-enum Interruption {
-    Stop,
-    Delete,
+#[derive(Default)]
+struct Gate {
+    entered: Notify,
+    release: Notify,
 }
 
 impl Recorder {
@@ -108,25 +109,30 @@ impl Sandbox for Recorder {
     }
     async fn start(&self, id: &Uuid, s: &Secrets) -> anyhow::Result<()> {
         self.note("start", id, s);
+        self.spawns.lock().unwrap().running.insert(*id);
         Ok(())
     }
     async fn stop(&self, id: &Uuid) -> anyhow::Result<()> {
-        self.spawns.lock().unwrap().stopped.push(*id);
+        let mut spawns = self.spawns.lock().unwrap();
+        spawns.stopped.push(*id);
+        spawns.running.remove(id);
         Ok(())
     }
     async fn restart(&self, id: &Uuid, s: &Secrets) -> anyhow::Result<()> {
         self.note("restart", id, s);
         anyhow::ensure!(!self.fail_restart, "no");
-        let interrupt = self.during_restart.lock().unwrap().take();
-        match interrupt {
-            Some((store, Interruption::Stop)) => store.set_desired_running(id, false).await?,
-            Some((store, Interruption::Delete)) => store.delete(id).await?,
-            None => {}
+        let gate = self.hold.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
         }
+        self.spawns.lock().unwrap().running.insert(*id);
         Ok(())
     }
     async fn destroy(&self, id: &Uuid) -> anyhow::Result<()> {
-        self.spawns.lock().unwrap().destroyed.push(*id);
+        let mut spawns = self.spawns.lock().unwrap();
+        spawns.destroyed.push(*id);
+        spawns.running.remove(id);
         Ok(())
     }
     async fn status(&self, _: &Uuid) -> anyhow::Result<Status> {
@@ -623,34 +629,54 @@ fn the_environment_is_read_and_refused_when_unreadable() {
     assert!(HostFlags::from_env().is_ok());
 }
 
-/// What a restart brought up is taken down again, by whichever route matches what happened.
+/// Neither may run while a restart is under way, or the restart would bring the engine back.
 #[tokio::test]
-async fn a_stop_or_delete_during_an_apply_is_not_undone() {
-    for interruption in [Interruption::Stop, Interruption::Delete] {
+async fn a_stop_or_delete_during_an_apply_waits_for_it() {
+    for (method, suffix, deletes) in [("POST", "/stop", false), ("DELETE", "", true)] {
         let host = host("", Recorder::default());
         let id = Uuid::new_v4();
         host.put_project(id).await;
         host.start(id).await;
-        *host.sandbox.during_restart.lock().unwrap() =
-            Some((host.state.store.clone(), interruption));
-
+        let gate = Arc::new(Gate::default());
+        *host.sandbox.hold.lock().unwrap() = Some(gate.clone());
         host.call("POST", "/host/v1/flags/apply", Some(json!({})))
             .await;
-        for _ in 0..500 {
-            if host.state.flags.progress(&id) == Some(Progress::Skipped) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(host.state.flags.progress(&id), Some(Progress::Skipped));
+        gate.entered.notified().await;
 
-        let spawns = host.sandbox.spawns.lock().unwrap();
-        let (stopped, destroyed) = match interruption {
-            Interruption::Stop => (vec![id], vec![]),
-            Interruption::Delete => (vec![], vec![id]),
-        };
-        assert_eq!((&spawns.stopped, &spawns.destroyed), (&stopped, &destroyed));
+        let uri = format!("/host/v1/projects/{id}{suffix}");
+        let mut request = Box::pin(host.call(method, &uri, None));
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut request).await;
+        assert!(early.is_err(), "{method} did not wait for the restart");
+        gate.release.notify_one();
+        assert!(request.await.0.is_success());
+
+        assert!(!host.sandbox.spawns.lock().unwrap().running.contains(&id));
+        assert_eq!(host.state.store.get(&id).await.unwrap().is_none(), deletes);
     }
+}
+
+#[tokio::test]
+async fn a_project_stopped_while_queued_for_an_apply_is_skipped() {
+    let host = host("", Recorder::default());
+    let ids = [Uuid::new_v4(), Uuid::new_v4()];
+    for id in ids {
+        host.put_project(id).await;
+        host.start(id).await;
+    }
+    let gate = Arc::new(Gate::default());
+    *host.sandbox.hold.lock().unwrap() = Some(gate.clone());
+    host.call("POST", "/host/v1/flags/apply", Some(json!({})))
+        .await;
+    gate.entered.notified().await;
+
+    let first = host.sandbox.of("restart")[0].0;
+    let queued = ids.into_iter().find(|id| *id != first).unwrap();
+    let uri = format!("/host/v1/projects/{queued}/stop");
+    assert!(host.call("POST", &uri, None).await.0.is_success());
+    gate.release.notify_one();
+
+    assert_eq!(host.applied(queued).await, "skipped");
+    assert_eq!(host.sandbox.of("restart").len(), 1);
 }
 
 /// An update rollback leaves a value naming a newer flag: only that name may go.
