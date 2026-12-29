@@ -84,9 +84,10 @@ so `unsetenv` would not remove them. Then a single Landlock bypass no longer yie
 behind the ptrace rule).
 
 **Requirements (adversary's V1–V6, 2026-12-29; R2, R3, R5 and R6 from the earlier review stand; R1 becomes "per-node uid is out of scope"):**
-- **V1, now, in the engine itself:** `prctl(PR_SET_DUMPABLE, 0)` + `RLIMIT_CORE=0` at engine startup. It must be the engine calling
+- **V1 (PM calls it E0), now, in the engine itself:** `prctl(PR_SET_DUMPABLE, 0)` + `RLIMIT_CORE=0` at engine startup. It must be the engine calling
   it, not the host's `pre_exec`, because `execve` resets dumpability. Adversary run-verified that it blocks same-uid reads of
-  `/proc/<engine>/environ` and `/proc/<engine>/fd`. It needs no Landlock and no ABI gate, so it ships **first**, on its own.
+  `/proc/<engine>/environ` and `/proc/<engine>/fd`. Test: a same-uid child gets `EACCES` on `/proc/<engine>/environ` **and** `/proc/<engine>/fd/*` (the latter also closes the
+  `wheel.db` fd route). It needs no Landlock and no ABI gate, so it ships **first**, in the next engine range.
   It can't protect children: their `execve` resets it too, which is why V3 exists.
 - **V2:** a Landlock filesystem allowlist per child, excluding `wheel.db*`, secret material, `chest/`, `scripts/`, and other nodes'
   config dirs and token files.
