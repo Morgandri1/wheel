@@ -19,25 +19,14 @@ description = "Wheel's primitives: Agents, Sockets, Packets and Programs, plus t
 # ended up inside `wheel-cli` before the adapters moved.
 default = ["derived"]
 
-# Everything: the primitives, the derived elements, and the feature flags the
-# adapter implementations used to live behind.
-full = ["derived", "http", "process", "net"]
+# Everything this crate has.
+full = ["derived"]
 
 # The six derived traits. Traits only -- no extra dependencies.
 derived = []
 
 # `flags::testing`, for the tests of crates that gate on a flag.
 testing = []
-
-# The features the bundled adapter implementations need. They pull no
-# dependency FROM this crate: the implementations themselves live in
-# `wheel-std-extensions`, one feature each.
-#
-# These are kept so a dependent can still say `features = ["full"]` and get
-# the same thing it got before the adapters moved.
-http = []
-process = []
-net = []
 
 [dependencies]
 serde = { workspace = true }

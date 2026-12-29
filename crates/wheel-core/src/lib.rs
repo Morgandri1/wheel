@@ -60,12 +60,11 @@ pub mod timestamp;
 pub mod derived;
 
 pub use agent::{
-    Agent, AgentError, AgentEvent, AgentMessage, AgentReply, AgentSession, AgentSource, AgentTurn,
-    Usage,
+    Agent, AgentError, AgentEvent, AgentReply, AgentSession, AgentSource, AgentTurn, Usage,
 };
 pub use digest::{sha256, sha256_hex};
 pub use flags::{Flag, FlagDef, FlagSet, FlagState};
-pub use packet::{Address, AddressKind, CodecError, EncodedPacket, Packet, PacketCodec};
+pub use packet::{Address, CodecError, EncodedPacket, Packet, PacketCodec};
 pub use program::{Program, ProgramError, ProgramInput, ProgramOutcome, ProgramSource};
 pub use registry::Extensions;
 pub use socket::{Socket, SocketDialer, SocketError, SocketKind, SocketListener};
