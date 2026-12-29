@@ -5345,7 +5345,7 @@ done
                 .unwrap()
                 .as_os_str()
                 .len()
-                + "/tmp/wheel-scratch/".len()
+                + "/var/lib/wheel/scratch/".len()
                 + 36;
             assert!(
                 hosted <= 75,

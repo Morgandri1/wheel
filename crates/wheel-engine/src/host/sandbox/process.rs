@@ -257,7 +257,9 @@ fn restore_tenant_umask(cmd: &mut tokio::process::Command) {
 #[cfg(unix)]
 pub(crate) fn prepare_scratch_parent(path: &std::path::Path, owner: u32) -> Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    std::fs::create_dir_all(path).with_context(|| format!("creating {}", path.display()))?;
+    // Passable all the way down: under the host's umask a new parent would otherwise shut the
+    // engines out.
+    crate::host::create_passable(path)?;
     let found = std::fs::symlink_metadata(path)
         .with_context(|| format!("inspecting {}", path.display()))?;
     anyhow::ensure!(
@@ -810,8 +812,9 @@ mod tests {
         let root = tempdir();
         let mode_of = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
 
-        let parent = root.join("scratch");
+        let parent = root.join("lib").join("scratch");
         prepare_scratch_parent(&parent, me).expect("created");
+        assert_eq!(mode_of(&root.join("lib")), 0o711, "a new parent");
         assert_eq!(mode_of(&parent), 0o711);
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o777)).unwrap();
         prepare_scratch_parent(&parent, me).expect("ours, so closed");

@@ -141,6 +141,47 @@ async fn provision_creates_private_dirs_and_is_idempotent() {
     }
 }
 
+/// The two scratch preparations on the way to a spawn: what they make, and what they refuse.
+#[cfg(unix)]
+#[tokio::test]
+async fn provision_secures_the_scratch_dirs_or_refuses() {
+    require_root!();
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let (s, store, _d, _r) = sandbox();
+    let id = Uuid::new_v4();
+    store.upsert(&id, "s", "v").await.unwrap();
+    let dir = s.scratch_dir(&id);
+    let parent = dir.parent().unwrap();
+    let set_mode = |p: &std::path::Path, mode| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    let owner_and_mode = |p: &std::path::Path| {
+        let meta = std::fs::metadata(p).unwrap();
+        (meta.uid(), meta.mode() & 0o777)
+    };
+    std::fs::create_dir_all(parent).unwrap();
+    set_mode(parent, 0o777);
+
+    s.provision(&id, &secrets()).await.expect("provision");
+
+    let uid = store.get(&id).await.unwrap().unwrap().uid_base.unwrap();
+    assert_eq!(owner_and_mode(parent), (0, 0o711));
+    assert_eq!(owner_and_mode(&dir), (uid, 0o700));
+
+    set_mode(&dir, 0o755);
+    assert!(
+        s.provision(&id, &secrets()).await.is_err(),
+        "an open project directory"
+    );
+    set_mode(&dir, 0o700);
+
+    std::os::unix::fs::chown(parent, Some(uid), None).unwrap();
+    assert!(
+        s.provision(&id, &secrets()).await.is_err(),
+        "a parent a tenant owns"
+    );
+}
+
 #[tokio::test]
 async fn each_project_gets_a_private_tmpdir_inside_its_own_tree() {
     // A shared /tmp is a cross-tenant channel: predictable names and readable metadata. The temp

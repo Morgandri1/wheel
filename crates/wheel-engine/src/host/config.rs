@@ -202,7 +202,7 @@ impl Config {
             reconcile_concurrency: parse_or("RECONCILE_CONCURRENCY", 8usize)?,
             engine_base_url: var_or("ENGINE_BASE_URL", "http://127.0.0.1:7000"),
             oauth_allowed_projects: parse_oauth_allowlist()?,
-            scratch_dir: var_or("WHEEL_SCRATCH_ROOT", "/tmp/wheel-scratch"),
+            scratch_dir: var_or("WHEEL_SCRATCH_ROOT", "/var/lib/wheel/scratch"),
         })
     }
 
