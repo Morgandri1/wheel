@@ -464,8 +464,9 @@ pub struct SinceQuery {
 
 /// `POST /v1/wires` — validated against the §3 matrix. Idempotent.
 ///
-/// `expose` is set only when the body names it, here and nowhere else in the engine; refused, it
-/// takes a newly made wire back with it.
+/// Naming `expose` changes a wire that is already there and never makes one, so a confirmation
+/// that arrives after the wire was removed cannot bring it back readable. It is set here and
+/// nowhere else in the engine.
 ///
 /// Usually `{}`; a declared-credential overlap across two vaults (028 face 5)
 /// comes back as `{"warning": "..."}` on the same 200 — the wire is created
@@ -475,19 +476,15 @@ pub async fn add_wire(
     headers: HeaderMap,
     Json(w): Json<WireSpec>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let by = Attribution::of(&headers);
     let warning = {
         let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
-        let tx = conn
-            .unchecked_transaction()
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        let warning = board::add_wire(&tx, w.from, w.to, w.wire_type, None)?;
-        if let Some(expose) = w.expose {
-            let actor = by.actor_or_unattributed();
-            board::set_wire_expose(&tx, w.from, w.to, w.wire_type, expose, actor, by.tier)?;
+        match w.expose {
+            Some(expose) => {
+                set_expose(&conn, &w, expose, &Attribution::of(&headers))?;
+                None
+            }
+            None => board::add_wire(&conn, w.from, w.to, w.wire_type, None)?,
         }
-        tx.commit().map_err(|e| ApiError::internal(e.to_string()))?;
-        warning
     };
     s.events.publish(Event::BoardChanged {
         at: Timestamp::now(),
@@ -496,6 +493,28 @@ pub async fn add_wire(
         Some(w) => serde_json::json!({ "warning": w }),
         None => serde_json::json!({}),
     }))
+}
+
+fn set_expose(
+    conn: &rusqlite::Connection,
+    w: &WireSpec,
+    expose: bool,
+    by: &Attribution,
+) -> ApiResult<()> {
+    let exists = board::wires_from(conn, w.from)
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .iter()
+        .any(|held| held.to == w.to && held.wire_type == w.wire_type);
+    if !exists {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "wire_not_found",
+            "no such wire: create it without `expose` first",
+        ));
+    }
+    let actor = by.actor_or_unattributed();
+    board::set_wire_expose(conn, w.from, w.to, w.wire_type, expose, actor, by.tier)?;
+    Ok(())
 }
 
 /// `DELETE /v1/wires`
@@ -1456,6 +1475,15 @@ mod expose_tests {
         call(state, method, uri, &secret, body).await
     }
 
+    /// Create the wire, then expose it: the two calls it takes.
+    async fn exposed_wire(state: &AppState, from: Uuid, to: Uuid) {
+        let mut body = json!({ "from": from, "to": to, "type": "read" });
+        operator(state, "POST", "/v1/wires", body.clone()).await;
+        body["expose"] = true.into();
+        let (status, reply) = operator(state, "POST", "/v1/wires", body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+    }
+
     fn exposed(state: &AppState, from: Uuid, to: Uuid) -> Option<bool> {
         board::wires_from(&state.db.lock().unwrap(), from)
             .unwrap()
@@ -1519,8 +1547,7 @@ mod expose_tests {
     async fn deleting_a_node_attributes_the_exposed_wires_it_takes() {
         let state = crate::api::test_state();
         let (agent, vault) = agent_and_vault(&state);
-        let body = json!({ "from": agent, "to": vault, "type": "read", "expose": true });
-        operator(&state, "POST", "/v1/wires", body).await;
+        exposed_wire(&state, agent, vault).await;
 
         operator(&state, "DELETE", &format!("/v1/nodes/{vault}"), Value::Null).await;
 
@@ -1530,17 +1557,52 @@ mod expose_tests {
     }
 
     #[tokio::test]
-    async fn a_refused_expose_leaves_no_wire_behind() {
+    async fn naming_expose_never_makes_a_wire() {
+        let state = crate::api::test_state();
+        let (agent, vault) = agent_and_vault(&state);
+        for expose in [true, false] {
+            let body = json!({ "from": agent, "to": vault, "type": "read", "expose": expose });
+
+            let (status, reply) = operator(&state, "POST", "/v1/wires", body).await;
+
+            assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+            assert!(reply.to_string().contains("wire_not_found"), "{reply}");
+            assert_eq!(exposed(&state, agent, vault), None);
+        }
+        assert_eq!(audit(&state, 0).await["events"], json!([]));
+    }
+
+    /// The race: a wire is removed while someone is confirming that it should be exposed.
+    #[tokio::test]
+    async fn an_expose_that_arrives_after_the_delete_brings_nothing_back() {
+        let state = crate::api::test_state();
+        let (agent, vault) = agent_and_vault(&state);
+        let wire = json!({ "from": agent, "to": vault, "type": "read" });
+        operator(&state, "POST", "/v1/wires", wire.clone()).await;
+        operator(&state, "DELETE", "/v1/wires", wire.clone()).await;
+
+        let mut confirmed = wire;
+        confirmed["expose"] = true.into();
+        let (status, _) = operator(&state, "POST", "/v1/wires", confirmed).await;
+
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(exposed(&state, agent, vault), None);
+    }
+
+    #[tokio::test]
+    async fn a_wire_that_cannot_expose_stays_as_it_was() {
         let state = crate::api::test_state();
         let agent = mk(&state, "worker", NodeConfig::Agent(AgentConfig::default()));
         let markdown = String::new();
         let notes = mk(&state, "notes", NodeConfig::Ctx(CtxConfig { markdown }));
-        let body = json!({ "from": agent, "to": notes, "type": "read", "expose": true });
+        let mut body = json!({ "from": agent, "to": notes, "type": "read" });
+        operator(&state, "POST", "/v1/wires", body.clone()).await;
+        body["expose"] = true.into();
 
         let (status, _) = operator(&state, "POST", "/v1/wires", body).await;
 
         assert!(status.is_client_error(), "{status}");
-        assert_eq!(exposed(&state, agent, notes), None);
+        assert_eq!(exposed(&state, agent, notes), Some(false));
     }
 
     #[tokio::test]
