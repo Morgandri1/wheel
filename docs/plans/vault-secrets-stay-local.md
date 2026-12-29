@@ -50,6 +50,9 @@ other secrets/vaults to be injected other places, like tools, where the secret n
 
 ### 2.2 Modes
 
+`read` is exactly today's behaviour: every key of the vault is exported into the env at spawn, under its own name,
+**and** `wheel secret get` works for every key. Nothing about `read` changes.
+
 A vault wire from an agent, script or tool gains a **mode** (an mcp → vault wire is always `inject`):
 
 | Mode | `wheel secret get` / MCP `secret_get` | Env at spawn |
@@ -65,13 +68,17 @@ A vault wire from an agent, script or tool gains a **mode** (an mcp → vault wi
   - An mcp → vault wire without `inject` is refused.
   - On a tool wire, `env` names are refused, since there is no env. The list only limits which keys fills may name,
     and a fill naming an unselected key is refused when the tool is saved or imported.
-- **Env var names.** A chosen name must match `^[A-Z_][A-Z0-9_]*$`. It may not be one the engine sets or that
-  changes how a process loads code:
-  - `PATH`, `HOME`, `USER`, `SHELL`, `TMPDIR`;
-  - anything starting with `WHEEL_`, `LD_`, `DYLD_`, `NODE_` (except `NODE_EXTRA_CA_CERTS`), or `PYTHON`;
+- **Env var names.** A chosen name must match `^[A-Z_][A-Z0-9_]*$`. It may not be one the engine sets or relies
+  on, or one that changes how a process loads code. Such a collision could silently redirect isolation the engine
+  sets up, such as `CLAUDE_CONFIG_DIR` or `WHEEL_TOKEN_FILE`. Refused:
+  - `PATH`, `HOME`, `USER`, `SHELL`, `TMPDIR`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `CARGO_HOME`, `RUSTUP_HOME`,
+    `IS_SANDBOX`;
+  - anything starting with `WHEEL_`, `LD_`, `DYLD_`, `NODE_` (except `NODE_EXTRA_CA_CERTS`), `PYTHON`, `GIT_` or
+    `SSH_`;
   - `BASH_ENV` and `ENV`.
 
-  A refused name gets a named reason.
+  A refused name gets a named reason. The same check applies to the names a `read` wire exports (vault key names):
+  a vault key with a reserved name is skipped at spawn and named in the inspector.
 - **One name, one source.** Two wires that would put the same env var name into one node are refused at wire
   create/update, with a 409 naming both vaults and the name. A node that reaches such a state another way (a vault
   key added later) refuses to start with that reason. This extends today's ambiguity rule for credential keys, which
@@ -80,7 +87,9 @@ A vault wire from an agent, script or tool gains a **mode** (an mcp → vault wi
   vault". The spawn does not fail.
 - **Harness credentials.** Auth detection (`GET auth` → `mode:"env"`), the fallback vault and the ambiguity rule look
   at the effective env names a node will receive from both modes, not at raw vault keys over `read` wires.
-- **Scripts.** Same rules. A script on an `inject` wire gets the selected keys in its process env, and `wheel secret
+- **`wheel secret list`** (names only): on a `read` wire, every key name. On an `inject` wire, only the selected
+  keys.
+- **Scripts.** Same rules, applied to the script child's env at each run. A script on an `inject` wire gets the selected keys in its process env, and `wheel secret
   get` is refused with its own token.
 
 ## 3. Kept from the earlier plan (cheap, and they matter)
@@ -97,7 +106,19 @@ A vault wire from an agent, script or tool gains a **mode** (an mcp → vault wi
   apply and `wheel.toml` import, which carry the field.
   - Agents cannot change it: no CLI or MCP route sets it, and a `wheel grant` creates a `read`-mode wire only from a
     `read`-mode wire.
-  - Granting from an `inject` wire creates an `inject` wire with the same keys, never wider.
+  - Granting from an `inject` wire creates an `inject` wire with a subset of the grantor's keys and names, never
+    wider and never `read`.
+  - `place`, `wheel.toml` import, board apply and the builder all go through the same validation as a direct wire
+    create. None of them can produce a wire stronger than its caller's authority allows.
+
+## 4b. Scope (what "per node" means)
+
+Every child in a project currently shares one uid. Without task 26 V3 (a nested Landlock layer per child), a sibling
+agent can read another agent's injected env through `/proc/<pid>/environ`.
+
+So `inject` selects keys **per node only on drivers where task 26 V3 holds**, and **per project** otherwise. The
+inspector states which applies on the running driver. This plan does not depend on V3, and does not claim more than
+that.
 
 ## 5. UI (web)
 
@@ -129,7 +150,10 @@ agent inspector shows each injected env var with its vault and key.
 4. Auth detection: a key injected as `CLAUDE_CODE_OAUTH_TOKEN` counts as authentication. A collision between it
    and another vault's credential is refused.
 5. Migration: existing wires come out `read`. Export, import and apply round-trip the field.
-6. Grant: from an `inject` wire, the result is never wider than the grantor's.
+6. Grant: from an `inject` wire, the result is never wider than the grantor's: no `read`, and no key or name it
+   lacks. Place, import, apply and builder go through the same validation.
+6a. Reserved names: each reserved name and prefix is refused as an inject name. A vault key with a reserved name on
+    a `read` wire is skipped at spawn. `secret list` on an inject wire shows only the selected keys.
 7. A script on an `inject` wire gets only the selected keys, and `secret get` is refused.
 7a. A tool on an `inject` wire resolves fills only from the selected keys. A fill naming another key is refused at
     save/import. An `env` name on a tool wire is refused.
