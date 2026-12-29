@@ -118,16 +118,17 @@ impl AcpSession {
     /// a failure through the event stream. Launch never waits for provider I/O,
     /// so the supervisor can stop an adapter that stalls during initialization.
     pub async fn spawn(
-        child: Child,
-        stdin: ChildStdin,
-        stdout: tokio::process::ChildStdout,
-        stderr: tokio::process::ChildStderr,
+        mut child: Child,
         pgid: Option<libc::pid_t>,
         adapter: AcpAdapter,
         spec: &SpawnSpec,
+        settings: Option<serde_json::Value>,
     ) -> std::io::Result<Box<dyn DriverSession>> {
         let (commands, command_rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
         let (event_tx, events) = tokio::sync::mpsc::unbounded_channel::<Ev>();
+        let stdin: ChildStdin = child.stdin.take().expect("stdin was piped");
+        let stdout = child.stdout.take().expect("stdout was piped");
+        let stderr = child.stderr.take().expect("stderr was piped");
 
         // The outgoing sink writes one JSON-RPC frame per line; the incoming
         // stream reads one line per frame. Both are over the pipes the
@@ -168,6 +169,13 @@ impl AcpSession {
         let model = spec.model.clone();
         let resume = spec.resume.clone();
         let config_dir = spec.config_dir.clone();
+        // Where claude-agent-acp takes settings from its client.
+        let meta = settings.map(|settings| {
+            serde_json::Map::from_iter([(
+                "claudeCode".to_string(),
+                serde_json::json!({ "options": { "settings": settings } }),
+            )])
+        });
         let node_name = spec.node_name.clone();
         let mut command_rx = command_rx;
 
@@ -256,7 +264,8 @@ impl AcpSession {
                         // without repeating it.
                         let mut request = LoadSessionRequest::new(id.to_string(), cwd.clone())
                             .mcp_servers(mcp_servers.clone())
-                            .config_options(config_options);
+                            .config_options(config_options)
+                            .meta(meta);
                         if let Some(prompt) = system_prompt {
                             request = request.system_prompt(prompt);
                         }
@@ -272,7 +281,8 @@ impl AcpSession {
                     } else {
                         let mut request = NewSessionRequest::new(cwd.clone())
                             .mcp_servers(mcp_servers.clone())
-                            .config_options(config_options);
+                            .config_options(config_options)
+                            .meta(meta);
                         if let Some(prompt) = system_prompt {
                             request = request.system_prompt(prompt);
                         }

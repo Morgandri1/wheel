@@ -500,7 +500,10 @@ impl HarnessDriver for ClaudeDriver {
         endpoint: &super::provider::ProviderEndpoint,
         spec: &SpawnSpec,
     ) -> std::io::Result<()> {
-        super::provider::apply_claude(cmd, endpoint, &spec.config_dir)
+        super::provider::apply_claude(cmd, endpoint, &spec.config_dir)?;
+        cmd.arg("--settings")
+            .arg(super::provider::claude_settings(endpoint).to_string());
+        Ok(())
     }
 
     fn kind(&self) -> wheel_board::Harness {
@@ -536,7 +539,10 @@ impl HarnessDriver for ProgramDriver {
         endpoint: &super::provider::ProviderEndpoint,
         spec: &SpawnSpec,
     ) -> std::io::Result<()> {
-        super::provider::apply_claude(cmd, endpoint, &spec.config_dir)
+        super::provider::apply_claude(cmd, endpoint, &spec.config_dir)?;
+        cmd.arg("--settings")
+            .arg(super::provider::claude_settings(endpoint).to_string());
+        Ok(())
     }
 
     fn kind(&self) -> wheel_board::Harness {

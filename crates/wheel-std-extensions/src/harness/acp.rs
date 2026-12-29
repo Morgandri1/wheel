@@ -270,8 +270,37 @@ impl HarnessDriver for AcpDriver {
 
     fn launch<'a>(
         &'a self,
+        cmd: tokio::process::Command,
+        spec: &'a SpawnSpec,
+    ) -> BoxFuture<'a, std::io::Result<Box<dyn DriverSession>>> {
+        self.start(cmd, spec, None)
+    }
+
+    fn launch_behind<'a>(
+        &'a self,
         mut cmd: tokio::process::Command,
         spec: &'a SpawnSpec,
+        endpoint: Option<super::provider::ProviderEndpoint>,
+    ) -> BoxFuture<'a, std::io::Result<Box<dyn DriverSession>>> {
+        let Some(endpoint) = endpoint else {
+            return self.start(cmd, spec, None);
+        };
+        if let Err(error) = self.apply_provider(&mut cmd, &endpoint, spec) {
+            return Box::pin(async move { Err(error) });
+        }
+        // Only Claude gets this far.
+        let settings = super::provider::claude_settings(&endpoint);
+        self.start(cmd, spec, Some(settings))
+    }
+}
+
+impl AcpDriver {
+    /// Spawn the adapter. `settings` go to the session above every settings file.
+    fn start<'a>(
+        &'a self,
+        mut cmd: tokio::process::Command,
+        spec: &'a SpawnSpec,
+        settings: Option<serde_json::Value>,
     ) -> BoxFuture<'a, std::io::Result<Box<dyn DriverSession>>> {
         Box::pin(async move {
             cmd.args(&self.args);
@@ -283,13 +312,10 @@ impl HarnessDriver for AcpDriver {
                 .stderr(std::process::Stdio::piped())
                 .kill_on_drop(true)
                 .process_group(0);
-            let mut child = cmd.spawn()?;
-            let stdin = child.stdin.take().expect("stdin was piped");
-            let stdout = child.stdout.take().expect("stdout was piped");
-            let stderr = child.stderr.take().expect("stderr was piped");
+            let child = cmd.spawn()?;
             let pgid = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok());
             let adapter = self.adapter.clone();
-            session::AcpSession::spawn(child, stdin, stdout, stderr, pgid, adapter, spec).await
+            session::AcpSession::spawn(child, pgid, adapter, spec, settings).await
         })
     }
 }
@@ -846,5 +872,66 @@ os.rename('seen.json.tmp', 'seen.json')
             .expect("must refuse");
         assert_eq!(error.to_string(), NATIVE_LOGIN_PRESENT);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Records the `_meta` of the session request it is given.
+    const META_DUMP: &str = r#"
+import json, os, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if req.get('method') == 'initialize':
+        print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':1,'agentCapabilities':{'loadSession':True},'authMethods':[]}}), flush=True)
+    elif req.get('method') in ('session/new', 'session/load'):
+        json.dump(req['params'].get('_meta'), open('meta.tmp', 'w'))
+        os.rename('meta.tmp', 'meta.json')
+"#;
+
+    async fn session_meta(
+        endpoint: Option<crate::harness::provider::ProviderEndpoint>,
+        resume: Option<String>,
+    ) -> serde_json::Value {
+        let dir = std::env::temp_dir().join(format!("wheel-acp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let driver = AcpDriver::with_program(
+            AcpAdapter::Claude,
+            "python3",
+            vec!["-u".into(), "-c".into(), META_DUMP.into()],
+        );
+        let mut cmd = wheel_kernel::spawn::child_command(driver.program());
+        cmd.current_dir(&dir);
+        let spec = SpawnSpec {
+            resume,
+            ..dump_spec(&dir)
+        };
+        let mut session = driver.launch_behind(cmd, &spec, endpoint).await.unwrap();
+        let meta = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(dir.join("meta.json")) {
+                    return serde_json::from_str(&text).unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a session must be requested");
+        session.interrupt().await;
+        drop(session);
+        std::fs::remove_dir_all(dir).unwrap();
+        meta
+    }
+
+    #[tokio::test]
+    async fn new_and_resumed_sessions_pin_the_route_above_settings_files() {
+        use crate::harness::provider::tests::endpoint;
+        use crate::harness::provider::{claude_settings, CredentialKind};
+        for resume in [None, Some("s1".to_string())] {
+            let endpoint = endpoint(CredentialKind::ApiKey);
+            let meta = session_meta(Some(endpoint.clone()), resume.clone()).await;
+            assert_eq!(
+                meta["claudeCode"]["options"]["settings"],
+                claude_settings(&endpoint)
+            );
+            assert!(session_meta(None, resume).await.is_null());
+        }
     }
 }

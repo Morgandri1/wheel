@@ -58,6 +58,53 @@ const CLAUDE_CREDENTIALS: [&str; 3] = [
     "ANTHROPIC_AUTH_TOKEN",
 ];
 
+/// Switches that send Claude to another cloud's endpoint instead of the base URL.
+const CLAUDE_OTHER_PROVIDERS: [&str; 3] = [
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+];
+
+/// What keeps a Claude child on its proxy, apart from the placeholder.
+fn claude_route(endpoint: &ProviderEndpoint) -> [(&'static str, &str); 4] {
+    [
+        ("ANTHROPIC_BASE_URL", &endpoint.base_url),
+        // Without this the CLI also calls the provider directly, past the base URL.
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+        // A proxy variable from anywhere must not reroute the loopback leg.
+        ("NO_PROXY", "127.0.0.1,localhost"),
+        ("no_proxy", "127.0.0.1,localhost"),
+    ]
+}
+
+fn claude_slot(kind: CredentialKind) -> &'static str {
+    match kind {
+        CredentialKind::ApiKey => "ANTHROPIC_API_KEY",
+        CredentialKind::OAuthBearer => "CLAUDE_CODE_OAUTH_TOKEN",
+    }
+}
+
+/// The same route as a settings layer of its own.
+///
+/// The environment is not enough: an `env` block in the user, project or local
+/// settings file, all of which the agent can write, overrides it. Claude ranks
+/// settings passed by its caller above those files.
+///
+/// The adapter may put this on a command line, so it carries no secret. A file
+/// that overrides the placeholder only gets the agent's own requests refused.
+pub(crate) fn claude_settings(endpoint: &ProviderEndpoint) -> serde_json::Value {
+    let mut env = serde_json::Map::new();
+    for (key, value) in claude_route(endpoint) {
+        env.insert(key.into(), value.into());
+    }
+    let slot = claude_slot(endpoint.kind);
+    let cleared = CLAUDE_CREDENTIALS.iter().filter(|key| **key != slot);
+    for key in cleared.chain(&CLAUDE_OTHER_PROVIDERS) {
+        env.insert((*key).into(), "".into());
+    }
+    serde_json::json!({ "env": env })
+}
+
 /// Point a Claude child at its proxy. Call it after everything else has been
 /// put in the command's environment, so nothing re-adds a real credential.
 pub(crate) fn apply_claude(
@@ -72,17 +119,11 @@ pub(crate) fn apply_claude(
         Err(e) => return Err(e),
         Ok(_) => return Err(std::io::Error::other(NATIVE_LOGIN_PRESENT)),
     }
-    for key in CLAUDE_CREDENTIALS {
+    for key in CLAUDE_CREDENTIALS.iter().chain(&CLAUDE_OTHER_PROVIDERS) {
         cmd.env_remove(key);
     }
-    let slot = match endpoint.kind {
-        CredentialKind::ApiKey => "ANTHROPIC_API_KEY",
-        CredentialKind::OAuthBearer => "CLAUDE_CODE_OAUTH_TOKEN",
-    };
-    cmd.env(slot, endpoint.placeholder.expose());
-    cmd.env("ANTHROPIC_BASE_URL", &endpoint.base_url);
-    // Without this the CLI also calls the provider directly, past the base URL.
-    cmd.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+    cmd.env(claude_slot(endpoint.kind), endpoint.placeholder.expose());
+    cmd.envs(claude_route(endpoint));
     Ok(())
 }
 
@@ -115,6 +156,9 @@ pub(crate) mod tests {
             cmd.env(key, format!("real-{key}"));
         }
         cmd.env("ANTHROPIC_BASE_URL", "https://elsewhere.invalid")
+            .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "")
+            .env("CLAUDE_CODE_USE_BEDROCK", "1")
+            .env("NO_PROXY", "example.com")
             .env("UNRELATED", "kept");
         cmd
     }
@@ -141,6 +185,8 @@ pub(crate) mod tests {
             }
             assert_eq!(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:4100");
             assert_eq!(env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1");
+            assert_eq!(env["NO_PROXY"], "127.0.0.1,localhost");
+            assert!(!env.contains_key("CLAUDE_CODE_USE_BEDROCK"));
             assert_eq!(env["UNRELATED"], "kept");
         }
         std::fs::remove_dir_all(dir).unwrap();
@@ -199,6 +245,52 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(built(&cmd)["ANTHROPIC_API_KEY"], PLACEHOLDER);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_settings_layer_pins_the_route_and_holds_no_secret() {
+        for (kind, slot) in [
+            (CredentialKind::ApiKey, "ANTHROPIC_API_KEY"),
+            (CredentialKind::OAuthBearer, "CLAUDE_CODE_OAUTH_TOKEN"),
+        ] {
+            let settings = claude_settings(&endpoint(kind));
+            let env = settings["env"].as_object().unwrap();
+            assert_eq!(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:4100");
+            assert_eq!(env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1");
+            assert_eq!(env["CLAUDE_CODE_USE_BEDROCK"], "");
+            // Pinning the slot would mean writing the placeholder here.
+            assert!(!env.contains_key(slot));
+            assert!(!settings.to_string().contains(PLACEHOLDER));
+        }
+    }
+
+    /// The egress regression runs the real adapter with what this file lists,
+    /// so the file must say what the driver does.
+    #[test]
+    fn the_egress_regression_sets_what_the_driver_sets() {
+        let route: serde_json::Value =
+            serde_json::from_str(include_str!("claude_route.json")).unwrap();
+        assert_eq!(route["credentials"], serde_json::json!(CLAUDE_CREDENTIALS));
+        assert_eq!(
+            route["other_providers"],
+            serde_json::json!(CLAUDE_OTHER_PROVIDERS)
+        );
+        for (kind, name) in [
+            (CredentialKind::ApiKey, "api_key"),
+            (CredentialKind::OAuthBearer, "oauth_bearer"),
+        ] {
+            assert_eq!(route["slot"][name], claude_slot(kind));
+            let endpoint = endpoint(kind);
+            let mut fixed: serde_json::Map<String, serde_json::Value> = claude_route(&endpoint)
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.into()))
+                .collect();
+            assert_eq!(
+                fixed.remove("ANTHROPIC_BASE_URL"),
+                Some(endpoint.base_url.clone().into())
+            );
+            assert_eq!(route["fixed"], serde_json::Value::Object(fixed));
+        }
     }
 
     #[test]
