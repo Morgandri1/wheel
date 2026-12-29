@@ -137,7 +137,7 @@ so Rust's own exec-error pipe still works.
   it would break builds for no vault gain.
 - *Harmonised with V2:* `D/chest` and `D/scripts` are **excluded** from the child allowlist (agents reach chest through the engine,
   and a script child reads only its own script file). They are not shared stores, despite the inventory line above; read it as
-  `D/ws/**`, `D/repos/*`, `TMPDIR` and the non-vault tool caches.
+  `D/ws/**` and `TMPDIR` within a vault class (across classes only with the P7 opt-in); `D/repos/*` and the tool caches per class.
 - *Host level:* `/data/host.db*` holds every project's engine secret and vault key. It was found world-readable on prod (2026-12-29),
   and a hotfix is in flight separately from this plan.
 
@@ -146,6 +146,10 @@ server, jupyter, an HTTP MCP) hands those values to any sibling. Loopback is sha
 own disclosure, but it is easy to do by accident, so it is stated here and in `isolation()`. Ingress is checked: `/ingress/*` is public
 by design, and its endpoint bearer comparison is constant-time (`api/ingress.rs:343`), so a child reaching it directly gains nothing a
 webhook caller lacks.
+
+**Docker arm (accepted follow-up, not prod; PM, 2026-12-29).** V1 closes P1 for the process backend only. On the docker arm, tini
+(agent uid, dumpable) holds the engine secret/vault key in its environ until it runs as root and drops inside it
+(`tini -- setpriv --reuid … wheel-engine`) or E1 lands.
 
 **Known interim (adversary):** until H2's ABI-6 signal scoping lands, a same-uid child can still `kill` its engine. That is denial of
 service only, not a vault path.
@@ -196,28 +200,35 @@ It reports them on its bearer-gated health/status route. The host's `isolation()
     `/data/projects/<id>`, its `/run/wheel/<id>` and its tmp dir.
   - *Child domain, nested under the engine's, always its own layer even when the rules are identical:*
     - read-only: the image paths;
-    - read/write: its own config dir, its own and shared workspaces, its own tmp dir, and build caches per M1 below;
+    - read/write: its own config dir, its workspaces (shared only within its class unless opted in), its own tmp dir, and its class's build caches per M1 below;
     - **M1, vault classes (PM ruling, final, 2026-12-29).** A node's **vault class** is the exact set of vaults it is wired to,
       decided at each spawn. Nodes in one class hold the same secrets, so sharing within a class leaks nothing; agents with no vault
-      wire form the empty class.
+      wire form the empty class. Classes are **equal-set only, never subset**: sharing with a subset would hand the larger class's
+      extra vaults to the smaller one.
       - **Toolchains read-only:** `RUSTUP_HOME` and any toolchain install dir (including task 23's per-project installs) are
         read-only to children; only the engine/host installs toolchains.
       - **Per-class caches:** `CARGO_HOME` (and its `bin` on `PATH`), `CARGO_TARGET_DIR`, the pnpm store, compiler caches (sccache)
         and every other build/cache/bin path the engine sets project-wide exist once per class. A node that changes class uses the
         new class's caches; **caches never move or get copied between classes**.
       - **Grants take effect at spawn:** a vault wire granted to a running agent serves nothing (no `secret get`, no env export)
-        until the agent restarts into its new class; the call-time wire check honours the spawn-time class.
-      - **Clone store is an implicit cache:** the `D/repos/*` bare clone store, its git config and `hooks/`, are per class, or their
-        config and hooks are read-only to children with fetch/gc done by the engine's git profile (implementation picks one and
-        says why). One class's git config or hooks (`core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, filters,
+        until the agent restarts into its new class. `secret get` requires **both** the vault set recorded at spawn **and** a current
+        wire, so a grant waits for the respawn while a revoke takes effect at once. A grant to a running agent restarts it through the
+        normal park/resume path.
+      - **Clone store is an implicit cache:** the `D/repos/*` bare clone store (objects, git config and `hooks/`) is **one bare repo
+        per class**, and the engine provisions a class's worktrees only from its own class's repo. The alternative, config and hooks
+        read-only to children, is not taken: Landlock can't keep `config` read-only while the common dir stays writable (git
+        replaces it by lockfile and rename), and commits must write refs and objects there. One class's git config or hooks (`core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, filters,
         `credential.helper`) never run in another class's worktree.
       - **Workspaces:** overlap across classes is refused by default (see P7), with the per-entry opt-in
-        `share_across_vault_classes: true`.
+        `share_across_vault_classes: true`. The engine checks at agent config create/update, at vault-wire create and grant (409
+        `workspace_spans_vault_classes`, naming the workspace and both agents), and again at spawn, since wires can change in between.
       - **Out of scope:** native-OAuth (harness login, non-vault) credentials. V2 already excludes other nodes' config dirs.
       - **Tests:** a `rustc-wrapper` planted in another class's `CARGO_HOME/config.toml` doesn't run in a vault-wired agent's
         `cargo build`; a planted bin shim doesn't run either; a child write under `RUSTUP_HOME` gets `EACCES`; a hook planted from
-        class A doesn't run on a class-B commit; a vault wire granted at runtime serves nothing before restart; a cross-class
-        workspace overlap is refused without the opt-in and allowed with it;
+        class A doesn't run on a class-B commit (and neither does a `credential.helper`); a vault wire granted at runtime serves
+        nothing before restart; a revoke while running refuses `secret get` at once; a cache planted by class {A} doesn't run in
+        class {A, B}; two agents of one class share one cache; after a class change the old caches are untouched and unused; a
+        cross-class workspace overlap is refused at config, grant and spawn without the opt-in and allowed with it;
     - read-only: **its own** run dir, `<data_dir>/run/<node>` (`prompt.txt`, token, `mcp.json`; `supervisor/mod.rs:946-964`,
       wheel-kernel `config.rs:240`). Without it no harness can start. Never another node's run dir;
     - a script child: read-only on **its own** script file, even though `scripts/` as a whole is excluded;
