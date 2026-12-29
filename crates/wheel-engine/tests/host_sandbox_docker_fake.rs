@@ -243,6 +243,8 @@ async fn the_container_we_ask_for_is_the_locked_down_one() {
     };
     let host = &body["HostConfig"];
 
+    // Unprivileged from the start: with no capabilities the entrypoint cannot drop to this itself.
+    assert_eq!(body["User"], serde_json::json!("10001:10001"));
     assert_eq!(host["CapDrop"], serde_json::json!(["ALL"]));
     // No capability is added back. F007 (per-node uid isolation) is not yet implemented -- nothing
     // in the engine calls setuid/setgid -- so granting SETUID/SETGID here would be capability

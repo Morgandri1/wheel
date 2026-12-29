@@ -26,6 +26,10 @@ use uuid::Uuid;
 /// raised (review round 2, finding 2).
 const ENGINE_STOP_GRACE_SECS: i32 = 30;
 
+/// The image's unprivileged `agent` user. Set on the container rather than left to the entrypoint:
+/// with every capability dropped, a root entrypoint has no CAP_SETUID to drop privilege with.
+pub(crate) const ENGINE_USER: &str = "10001:10001";
+
 /// Label carrying a hash of everything a container was created from.
 pub const SPEC_LABEL: &str = "wheel.spec";
 
@@ -254,7 +258,7 @@ impl DockerSandbox {
     fn spec_hash(&self, id: &Uuid, secrets: &Secrets) -> String {
         let c = &self.cfg;
         let mut spec = format!(
-            "{}\n{}\n{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n{}\n{ENGINE_USER}\n",
             c.engine_image, c.docker_network, c.memory_bytes, c.nano_cpus, c.pids_limit
         );
         for e in self.env_for(id, secrets) {
@@ -332,6 +336,7 @@ impl DockerSandbox {
 
         let config = bollard::models::ContainerCreateBody {
             image: Some(self.cfg.engine_image.clone()),
+            user: Some(ENGINE_USER.into()),
             env: Some(self.env_for(id, secrets)),
             labels: Some(HashMap::from([
                 ("wheel.project".into(), id.to_string()),
