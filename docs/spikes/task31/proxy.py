@@ -18,7 +18,21 @@ ap.add_argument("--port-file")
 ap.add_argument("--unix", help="listen on a unix socket instead of TCP")
 ap.add_argument("--status", type=int, default=200, help="capture mode: status for model calls")
 ap.add_argument("--mitm", action="store_true", help="capture mode: terminate CONNECT with the spike certificate")
+ap.add_argument("--direct-status", type=int, default=404, help="capture: status for intercepted (non base URL) calls")
 args = ap.parse_args()
+MARKS = [m for m in os.environ.get("SPIKE_MARKS", "").split(",") if m]
+import gzip, subprocess, threading
+CERTS = {}; LOCK = threading.Lock()
+def cert(host):
+    with LOCK:
+        if host not in CERTS:
+            base = f"{os.path.dirname(args.log)}/{len(CERTS)}"
+            open(base + ".ext", "w").write(f"subjectAltName=DNS:{host}\nextendedKeyUsage=serverAuth\n")
+            for cmd in (["req", "-new", "-key", KIT + "/leaf.key", "-subj", "/CN=spike", "-out", base + ".csr"],
+                        ["x509", "-req", "-in", base + ".csr", "-CA", KIT + "/ca.pem", "-CAkey", KIT + "/ca.key", "-set_serial", str(len(CERTS) + 2), "-days", "1", "-extfile", base + ".ext", "-out", base + ".pem"]):
+                subprocess.run(["openssl", *cmd], check=True, capture_output=True)
+            CERTS[host] = base + ".pem"
+        return CERTS[host]
 KIT = os.path.dirname(os.path.abspath(__file__))
 REAL = sys.stdin.readline().strip() if args.mode == "forward" else None
 
@@ -58,10 +72,44 @@ def responses(model):
         {"type": "response.output_item.done", "output_index": 0, "item": item},
         {"type": "response.completed", "response": done}])
 
+def tool_turn(req):
+    """Exercise Bash, then WebFetch (loading it first if it is deferred)."""
+    offered = {t.get("name") for t in req.get("tools", [])}
+    said = json.dumps(req.get("messages", []))
+    if "Bash" not in offered: return None
+    if '"name": "WebFetch"' in said: return None
+    if "toolu_0" not in said:
+        calls = [("Bash", {"command": "true"}), ("ToolSearch", {"query": "select:WebFetch,WebSearch"})]
+    else:
+        calls = [("WebFetch", {"url": "https://example.com/", "prompt": "title"})]
+    calls = [(n, i) for n, i in calls if n in offered or n == "WebFetch"]
+    log(tools_requested=[n for n, _ in calls])
+    ev = [{"type": "message_start", "message": {"id": "msg_t", "type": "message", "role": "assistant", "model": req.get("model"), "content": [], "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 10, "output_tokens": 1}}}]
+    for i, (name, inp) in enumerate(calls):
+        ev += [{"type": "content_block_start", "index": i, "content_block": {"type": "tool_use", "id": f"toolu_{len(said) % 9973 if calls[0][0] == 'WebFetch' else i}", "name": name, "input": {}}},
+               {"type": "content_block_delta", "index": i, "delta": {"type": "input_json_delta", "partial_json": json.dumps(inp)}},
+               {"type": "content_block_stop", "index": i}]
+    return sse(ev + [{"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": None}, "usage": {"output_tokens": 5}}, {"type": "message_stop"}])
+
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
     def address_string(self): return "local"
+
+    def relay(self):
+        """Blind tunnel to the real host; nothing is read or logged."""
+        host, port = self.path.rsplit(":", 1)
+        up = socket.create_connection((host, int(port)), timeout=30)
+        self.wfile.write(b"HTTP/1.1 200 Connection established\r\n\r\n"); self.wfile.flush()
+        def pipe(a, b):
+            try:
+                while (chunk := a.recv(65536)): b.sendall(chunk)
+            except OSError: pass
+            finally:
+                try: b.shutdown(socket.SHUT_WR)
+                except OSError: pass
+        t = threading.Thread(target=pipe, args=(up, self.connection), daemon=True); t.start()
+        pipe(self.connection, up); t.join(30); up.close(); self.close_connection = True
 
     def reply(self, status, ctype, body):
         self.send_response(status)
@@ -75,8 +123,9 @@ class H(BaseHTTPRequestHandler):
     def do_CONNECT(self):
         log(egress="CONNECT", target=self.path)
         if not (args.mitm and args.mode == "capture"): return self.reply(403, "text/plain", b"refused")
+        if self.path.split(":")[0] in os.environ.get("SPIKE_PASS", "").split(","): return self.relay()
         self.wfile.write(b"HTTP/1.1 200 Connection established\r\n\r\n"); self.wfile.flush()
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(KIT + "/leaf.pem", KIT + "/leaf.key")
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(cert(self.path.split(":")[0]), KIT + "/leaf.key")
         try: self.connection = ctx.wrap_socket(self.connection, server_side=True)
         except Exception as e: log(egress="TLS-failed", target=self.path); self.close_connection = True; return
         self.rfile, self.wfile = self.connection.makefile("rb"), self.connection.makefile("wb", 0)
@@ -99,15 +148,29 @@ class H(BaseHTTPRequestHandler):
         try: parsed = json.loads(body)
         except Exception: parsed = {}
         model = parsed.get("model") if isinstance(parsed, dict) else None
+        enc = self.headers.get("content-encoding", "")
+        try: plain = gzip.decompress(body) if enc == "gzip" else body
+        except Exception: plain = body
+        where = [w for w, text in (("header", " ".join(v for k, v in self.headers.items())), ("query", self.path),
+                 ("body", plain.decode("utf-8", "replace"))) if any(m in text for m in MARKS)]
+        if enc and enc != "gzip" and body: where.append(f"body-not-inspected({enc})")
         entry = dict(method=self.command, path=path.replace(args.secret, "<secret>"), secret_ok=self.path.startswith(prefix + "/") or bool(args.unix),
                      headers=headers, model=model, stream=parsed.get("stream") if isinstance(parsed, dict) else None)
         if self.tunnel: entry["via"] = self.tunnel
+        entry["credential_in"] = where
+        for m in (parsed.get("messages", []) if isinstance(parsed, dict) else []):
+            for b in (m.get("content") if isinstance(m.get("content"), list) else []):
+                if b.get("type") == "tool_result":
+                    with open(args.log + ".tools", "a") as f: f.write(json.dumps([b.get("is_error"), str(b.get("content"))[:160]]) + "\n")
+        entry["path"] = entry["path"].split("?")[0]
         if args.mode == "forward": return self.forward(path, body, entry)
         log(**entry)
+        if self.tunnel: return self.reply(args.direct_status, "application/json", b'{"error":{"type":"authentication_error","message":"placeholder"}}')
         if "count_tokens" in path: return self.reply(200, "application/json", b'{"input_tokens":10}')
         if self.command == "POST" and ("/messages" in path or "/responses" in path):
             if args.status != 200:
                 return self.reply(args.status, "application/json", json.dumps({"type": "error", "error": {"type": "authentication_error", "message": "canned refusal"}}).encode())
+            if "/messages" in path and (turn := tool_turn(parsed)): return self.reply(200, "text/event-stream", turn)
             return self.reply(200, "text/event-stream", (responses if "/responses" in path else anthropic)(model))
         self.reply(404, "application/json", b'{"error":{"message":"canned not found"}}')
 

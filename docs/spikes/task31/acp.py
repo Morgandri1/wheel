@@ -32,9 +32,9 @@ def peers(pids):
                 found.add(f"{ip}:{int(port, 16)}")
     return found
 
-def run(binary, env, cwd, linger=4, timeout=90, prompt="Reply with the single word: ok"):
+def run(binary, env, cwd, linger=4, timeout=90, prompt="Reply with the single word: ok", trace=None):
     err = open(cwd + "/adapter.err", "a")
-    p = subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, env=env, cwd=cwd, text=True, start_new_session=True)
+    p = subprocess.Popen(([trace[0], trace[1]] if trace else []) + [binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, env=env, cwd=cwd, text=True, start_new_session=True)
     q, seen, stop = queue.Queue(), set(), threading.Event()
     threading.Thread(target=lambda: [q.put(l) for l in p.stdout], daemon=True).start()
     def watch():
@@ -50,6 +50,12 @@ def run(binary, env, cwd, linger=4, timeout=90, prompt="Reply with the single wo
             u = m.get("params", {}).get("update", {})
             if u.get("sessionUpdate") == "agent_message_chunk":
                 text.append(u["content"].get("text", "")); times.append(time.monotonic())
+            if "method" in m and "id" in m:
+                opts = m.get("params", {}).get("options", [])
+                allow = next((o["optionId"] for o in opts if o.get("kind") == "allow_once"), None)
+                reply = {"result": {"outcome": {"outcome": "selected", "optionId": allow}}} if allow else {"error": {"code": -32601, "message": "no"}}
+                p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": m["id"], **reply}) + "\n"); p.stdin.flush()
+                continue
             if m.get("id") == n[0] and "method" not in m:
                 return m
     result = {}
@@ -62,6 +68,11 @@ def run(binary, env, cwd, linger=4, timeout=90, prompt="Reply with the single wo
             if "error" in r: result["error"] = r["error"]
             else: result["stop"] = r["result"]["stopReason"]
         time.sleep(linger)
+        # A clean exit, so anything flushed on the way out is captured too.
+        p.stdin.close()
+        try: p.wait(timeout=30); result["exit"] = "clean"
+        except subprocess.TimeoutExpired: result["exit"] = "killed"
+        time.sleep(3)
     except queue.Empty:
         result["error"] = "timeout"
     finally:

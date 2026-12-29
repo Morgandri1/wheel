@@ -10,7 +10,7 @@ sdk-harness, 2026-12-29. Scripts: `task31/`. Versions: claude-agent-acp 0.120.1,
 | Claude, OAuth token | Works | **Yes**, real turns through the proxy |
 | Claude, API key | Works | No: canned replies. But an API-key harness with a proxy-injected **OAuth** bearer got real replies |
 | Codex, API key | Works with a custom `model_provider` | No: canned |
-| Codex, ChatGPT login | Works with two settings; refresh escapes | No: canned, fake tokens |
+| Codex, ChatGPT login | Works with two settings, plus an override for refresh | No: canned, fake tokens |
 | gh | Works through `http_unix_socket` | **Yes**, read-only |
 
 ## 1. claude-agent-acp
@@ -28,7 +28,7 @@ containing `oauth-2025-04-20` among other betas. The proxy should pass the heade
 - **Some calls ignore the base URL** and go straight to `api.anthropic.com`, carrying the harness's
   credential: `/api/eval/…`, `/api/claude_cli/bootstrap`, `/api/claude_code_penguin_mode` (API key),
   `/api/event_logging/v2/batch` (OAuth), `/api/directory/server-urls` (no credential).
-- `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` removed all of them (no other destination seen).
+- `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` removed all of these (one more call is in §5).
   Wheel's ACP driver does not set it today. **M2 should.**
 - With it unset they reach Anthropic holding the placeholder, and a real turn still succeeded.
 - With it unset in API-key mode, a CLI warning about the non-Anthropic URL was appended to the reply.
@@ -64,9 +64,8 @@ fallback warning into the reply.
 - With the provider override alone, those go straight to `chatgpt.com` with the bearer.
 - With `chatgpt_base_url` and the built-in provider, the turn failed ("workspace routing
   discovery").
-- **Refresh goes direct to `auth.openai.com/oauth/token`**, on an expired token (40 attempts, turn
-  still completed) and after a 401 (turn failed). Give the placeholder a far-future expiry, and have
-  the proxy refresh and retry rather than pass a 401 through.
+- **Refresh goes direct to `auth.openai.com/oauth/token` by default**, on an expired token and after a
+  401. `CODEX_REFRESH_TOKEN_URL_OVERRIDE` sends it to the base URL instead (tested, §5).
 
 **Other hosts.** Even in API-key mode Codex contacted `chatgpt.com` (plugin export, no credential
 seen), `github.com` and `api.github.com`; the built-in provider also `ab.chatgpt.com`. The GitHub and
@@ -92,18 +91,56 @@ statsig connections rejected the test certificate or were not decoded, so their 
 
 1. §3 is confirmed on this board: a tool shell can read its parent harness's environment, where
    `CLAUDE_CODE_OAUTH_TOKEN` is set (checked by variable name only).
-2. M2 driver env (sdk-harness): placeholder, base URL, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`,
-   no login file; for Codex a generated custom provider, plus `chatgpt_base_url` for ChatGPT login.
+2. M2 driver env (sdk-harness): the settings listed at the end of §5.
 3. §5.1's "moves tokens out of `.credentials.json` / `auth.json`" is required, not optional: a CLI
    holding a refresh token talks to the auth host itself.
 4. Nothing here stops a harness from connecting elsewhere. The proxy protects the credential by the
    harness not having it; it does not confine egress.
 
+## 5. All egress, with placeholders only
+
+Method: each CLI ran one turn (Claude also Bash and WebFetch), idled about 45 s and exited cleanly.
+`conntrace.c` (ptrace) logged every `connect()` and DNS query of the process tree. Each case ran
+twice: with real network and no proxy variables, and with all HTTPS decoded by the capture proxy and
+answered 401. "Credential" means the placeholder string was found in headers, query or body.
+
+| CLI, host | When | Carries credential | Setting that stops it | With a placeholder |
+|---|---|---|---|---|
+| Claude, `api.anthropic.com` direct: `/api/eval/…`, `/api/claude_cli/bootstrap`, `/api/claude_code_penguin_mode`, `/api/event_logging/v2/batch` | default | **yes** (some event batches: no) | traffic flag | 401, turn unaffected |
+| Claude, `api.anthropic.com/api/directory/server-urls` | default | no | traffic flag | turn unaffected |
+| Claude, `api.anthropic.com/api/web/domain_info` | before a WebFetch, **also with the traffic flag** | no | `skipWebFetchPreflight: true` in settings | real server: fetch works; a 401 makes WebFetch fail |
+| Claude, `http-intake.logs.us5.datadoghq.com/api/v2/logs` | default; seen in API-key mode, only when Anthropic really answers | no | traffic flag | turn unaffected |
+| Claude, `platform.claude.com/v1/oauth/token` | login file only | **yes, the refresh token** | none | fake token: the turn fails, "Authentication required" |
+| Claude, `/api/oauth/profile`, `/api/oauth/usage`, `/v1/mcp_servers` | login file only | **yes** | `usage`: traffic flag. `profile`, `mcp_servers`: not by the flag | 401, turn unaffected when the model call succeeds |
+| Codex, `github.com` and `api.github.com/repos/openai/plugins` | default, API-key mode | none seen (`github.com` git traffic was not decoded) | the off switches below | turn unaffected |
+| Codex, `chatgpt.com/backend-api/plugins/export/curated` | when GitHub is unreachable | no | off switches | turn unaffected |
+| Codex, `ab.chatgpt.com` | built-in provider only (§2) | unknown, not decoded | use a custom provider | turn unaffected |
+| Codex, `auth.openai.com/oauth/token` | expired token or 401 | **yes, the refresh token** | none; redirect with `CODEX_REFRESH_TOKEN_URL_OVERRIDE` | refused: "Authentication required" |
+
+In ChatGPT mode with `chatgpt_base_url`, everything else (account check, settings, models, statsig
+bootstrap, and by default plugins and analytics) arrived at the base URL, not at other hosts.
+
+**Result.** With placeholder-in-environment and these settings, no run showed any connection outside
+the base URL except the page WebFetch was asked to fetch:
+
+- Claude: `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, settings `skipWebFetchPreflight: true`, no
+  `.credentials.json`. Note that skipping the preflight drops Claude's domain safety check.
+- Codex: custom provider; `chatgpt_base_url` and `CODEX_REFRESH_TOKEN_URL_OVERRIDE` for ChatGPT
+  login; `check_for_update_on_startup = false`, `[analytics]` and `[feedback]` `enabled = false`,
+  `[otel]` exporters `none`, `[features]` `plugins`, `apps`, `remote_plugin`, `plugin_sharing`,
+  `tool_suggest` false. These were switched off together; which one stops which call was not isolated.
+
+**Limits.** Node and Bun set up `io_uring`, whose connections `ptrace` would not see; a `/proc/net`
+sample and the decoding proxy agreed with the tracer, but neither is exhaustive. Runs lasted about a
+minute, so slower timers (periodic update checks) would be missed. Real credentials may make a server
+enable behaviour that placeholders do not. Not exercised: MCP servers, compaction, subagents,
+WebSearch.
+
 ## Not tested
 
 Real Anthropic API key; any real OpenAI or ChatGPT credential (real backends may insist on calls that
 were answered 404 here); tool-use turns, compaction, subagents, WebFetch/WebSearch; resume through the
-proxy; gh writes; git.
+proxy; gh writes; the git proxy.
 
 ## Credentials used
 
