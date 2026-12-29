@@ -1,0 +1,270 @@
+# Releases and feature flags (task 28)
+
+Status: PLAN, for adversary review. No code lands until it clears.
+Owner: sdk (architecture). Operator request (Morgan): introduce features and extensions gradually over
+semantic versions, with no published package except possibly `wheeld` via `cargo install --git`,
+and roll back specific changes without removing their code.
+
+## 0. What exists today and must not be confused
+
+| Thing | Where | Meaning |
+|---|---|---|
+| `version = "0.1.0"` | every `crates/*/Cargo.toml`, repeated 9 times | never bumped; no tags; no CHANGELOG |
+| `EngineInfo.features` | `GET /v1/engine` (`wheel-engine/src/api/engine_routes.rs` `FEATURES`) | **capability discovery**: stable ids of routes and config fields this build honours. Clients ignore unknown ids. |
+| `WHEEL_BUILD_SHA` | build stamp; `wheeld --version`, `EngineInfo.build` | the commit a binary was built from |
+| wheeld auto-update | `crates/wheeld/src/update/`, `docs/proposals/auto-update.md` | fast-forwards to the latest CI-green `origin/main` commit |
+
+To avoid colliding with the existing `features`, this plan calls the new switches **flags** and the env
+variable **`WHEEL_FLAGS`**. PM's draft called it `WHEEL_FEATURES`. Section 2.6 explains how the two lists
+relate: a flag that is off removes the capability ids it gates from `features`.
+
+## 1. Versioning
+
+### 1.1 One workspace version
+- `[workspace.package] version = "X.Y.Z"` in the root `Cargo.toml`. Every crate uses `version.workspace = true`.
+  The shared Cargo.toml has one editor, sdk.
+- The version is the version of the **deployment**: engine, wheeld, CLI, API and web ship together. Web reads it
+  from the API (`/healthz`, see 2.5). It does not keep its own version number.
+- A CI check (QA, `qa/contract/version_consistency.py`) fails if any crate pins its own version, or if a tag `vX.Y.Z`
+  points at a commit whose workspace version is not `X.Y.Z`.
+
+### 1.2 What bumps what
+These are the compatibility surfaces, and the only things that decide the bump:
+
+1. `docs/PROTOCOL.md`: the engine control plane, `/v1/cli/*`, envelopes, WS events.
+2. `docs/API.md`: public API routes and bodies, plus the `x-auth-token` contract.
+3. The `wheel` CLI grammar and exit codes (3 = denied, 4 = missing, …), and the MCP tool names and schemas.
+4. `docs/schema/*.json`: the exported wheel-core types, which web generates from.
+5. On-disk formats: `wheel.db` and `host.db` schemas, board-as-code `wheel.toml`, and the data-dir layout.
+6. The engine spawn contract (env names, listen modes) and the operator env of wheeld, host and API.
+
+| Bump | When |
+|---|---|
+| **major** | Any incompatible change to surfaces 1–6. Examples: a removed or renamed route or field, a changed exit code, a migration that an older binary cannot open, a removed env variable. |
+| **minor** | Additive changes on any surface. Also: a flag graduating to default-on (2.2), and a flag being removed. |
+| **patch** | Bug fixes and security fixes, with no surface change. No flag changes its default in a patch. |
+
+**Pre-1.0 (recommendation; Morgan decides):** we are at 0.1.0. The first tag is **v0.2.0**. While the
+version is 0.x, a breaking change bumps the **minor** (Cargo's 0.x convention, so `cargo install --tag`
+semantics hold) and the CHANGELOG labels it **BREAKING**. **v1.0.0** is declared by Morgan once PROTOCOL and API
+are frozen. From then on, the table above applies literally.
+
+**Migrations and rollback.** Downgrading the *binary* is supported only within a minor line, from X.Y.b to X.Y.a.
+For that reason:
+- a migration may land only in a minor or major release;
+- a migration must be additive (new tables or columns, nullable or defaulted) so that X.Y-1 still opens the
+  database, unless the release is major.
+
+Flags (section 2) are the rollback tool *inside* a version. Downgrading the binary is the rollback tool of last resort.
+
+### 1.3 Branches and tags
+```
+feature PRs ──► sdk/dev-reconciled (dev, integration) ──release PR──► main (production) ──► tag vX.Y.Z
+                                ▲                                     │
+                                └────── cherry-pick ◄── hotfix PR ◄───┘  (patch tag vX.Y.Z+1)
+```
+- **dev.** Every change lands here first, the way it does today. Its CHANGELOG `## [Unreleased]` section grows as PRs land.
+- **Release.** PM opens the dev→main PR from a `pm/release-vX.Y.Z` branch pinned to a SHA. The PR:
+  - bumps the workspace version;
+  - turns `[Unreleased]` into `[X.Y.Z] - date`;
+  - lists flag stage changes.
+
+  Adversary and QA sign off on the exact tip, as now. Morgan merges. PM then pushes an **annotated tag `vX.Y.Z` on
+  the merge commit on main**. Tags exist only on main.
+- **Hotfix.** A hotfix branches off the tag or main, follows the existing hotfix flow, gets tagged `vX.Y.(Z+1)`,
+  and is cherry-picked onto dev together with its CHANGELOG entry.
+- Not every merge to main needs a tag. Untagged main commits are "X.Y.Z+main.<sha>" in `--version` output (build stamp).
+- **CHANGELOG.md**, in Keep-a-Changelog format:
+  - sections Added / Changed / Fixed / Security / Flags / Removed;
+  - every PR adds one line, with the flag name if it has one;
+  - the Flags section records stage moves (`flag_x: off → beta`).
+  - QA's PR lint checks that a PR touching `crates/` or `web/` either adds a CHANGELOG line or carries a `no-changelog` label.
+
+### 1.4 `cargo install`
+```
+cargo install --locked --git https://github.com/Morgandri1/wheel --tag vX.Y.Z wheeld
+```
+`--locked` is required; README and the CHANGELOG release notes say so.
+- **Open question:** the repo's visibility. If it is private, this needs git credentials on the installer's machine,
+  and docs must never suggest a tokenised URL (secret-free git URLs invariant).
+- **Auto-update follow-up** (sdk-runtime, separate PR; behaviour is unchanged until then): a new
+  `WHEEL_UPDATE_TRACK=main|tags`, default `main`. With `tags`, wheeld moves only to the newest `v*` tag that
+  fast-forwards from the running SHA and has green CI. All existing gates (CI-green, `--locked`, smoke, drain, rollback)
+  apply unchanged.
+
+## 2. Runtime flags
+
+### 2.1 Why not Cargo features
+A Cargo feature needs a rebuild to flip, and the rebuild is exactly what a rollback must not need. Flags are
+resolved at **process start** from configuration, and both code paths are compiled into every build. The existing
+lightweight/full Cargo build split is separate and stays as it is.
+
+### 2.2 Registry (wheel-core, sole editor: sdk-core)
+`crates/wheel-core/src/flags.rs`:
+```rust
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Flag { ToolMcpExposure, SandboxDrivers, /* … one variant per flag */ }
+
+pub struct FlagDef {
+    pub flag: Flag,
+    pub introduced_in: Version,        // first release carrying it (semver)
+    pub stage: Stage,                  // Off | Beta | On
+    pub default_on_in: Option<Version>,// set when stage becomes On; starts the removal clock
+    pub owner: &'static str,           // board agent name: sdk-runtime, web, api, …
+    pub scope: Scope,                  // Host | Project (2.4)
+    pub gates_features: &'static [&'static str], // EngineInfo.features ids it controls (2.6)
+    pub summary: &'static str,
+}
+pub const REGISTRY: &[FlagDef] = &[ … ];
+```
+- **Stages.**
+  - `off`: default disabled; experimental; not shown in the UI.
+  - `beta`: default disabled; listed in the UI and docs as ready to try; an operator, or a project owner if 2.4
+    is approved, may enable it.
+  - `on`: default enabled; an operator may disable it, which is the kill switch.
+- **Typed use only.** Code asks `flags.enabled(Flag::X)` on an immutable `FlagSet`. No string comparisons outside
+  the parser. Gating sits at the **boundary**: route registration, node-kind admission, a spawn option, a UI entry
+  point. Gate checks are not scattered through the logic.
+- **Registry tests** (in wheel-core; they fail CI):
+  1. names are unique and match `^[a-z][a-z0-9_]{2,47}$`;
+  2. `introduced_in` ≤ the workspace version;
+  3. `stage == On` ⇔ `default_on_in.is_some()`;
+  4. **removal clock:** a flag with `default_on_in` two or more minor versions behind the workspace version fails
+     the build with "remove flag X". Removal is mandatory, not best-effort.
+  5. every `gates_features` id exists in the engine's `FEATURES`. This one is an engine-side test, because the list lives there.
+- **Schema.** `export-schema` emits `docs/schema/flags.json`: the `Flag` enum, plus a `FlagState`
+  `{ name, stage, enabled, introduced_in, scope, summary }`. Web generates a TS union from it, so a web gate on an
+  unknown flag is a type error.
+
+### 2.3 Resolution (host-wide)
+In order, with a later step overriding an earlier one:
+1. the registry default (from `stage`);
+2. **`WHEEL_FLAGS`** in the process env of **wheeld, wheel-host and wheel-api**: a comma-separated list of
+   `+name` / `-name`, e.g. `WHEEL_FLAGS=+sandbox_drivers,-tool_mcp_exposure`;
+3. a per-project override, only if Morgan approves 2.4.
+
+Rules:
+- **Unknown or malformed names are a startup error.** The process exits non-zero with a one-line reason, per the
+  spawn contract. A typo in a kill switch must not silently leave a feature on.
+- A name that appears twice is also an error.
+- An `off`-stage flag *can* be enabled with `+`, so a feature can be tried on one deployment before it reaches beta.
+  This is the operator's choice, and it is logged at startup.
+- **Engines do not read their own env for flags.** The host (both backends) and wheeld's embedded runner pass each
+  engine its resolved set in the spawn contract:
+  - a new `WHEEL_FLAGS_RESOLVED` variable, normalised and canonical, listing every flag with `+` or `-`;
+  - the engine refuses to start if a registry flag is missing from it, so host and engine can't drift on versions;
+  - the docker arm's env allowlist gains exactly this one variable.
+- Resolution happens once per process start. **No hot reload in v1.** A flip takes effect on restart: of wheeld,
+  of the host (which restarts its engines), or of one project's engine for project-scoped flags.
+- The startup log prints the resolved set, one line, flag names only. Changes from the previous boot go into
+  `host.db` / the wheeld state store as an audit row `{ts, flag, from, to, source}`.
+
+### 2.4 Per-project override (PENDING Morgan; recommendation)
+Recommendation: allow it, narrowly.
+- Only flags with `scope: Project`.
+- Only an opt-in to `beta` or an opt-out of `on`. An `off`-stage flag stays host-operator-only.
+- Set only by the project owner through the authenticated API (`PATCH /v1/projects/:id {flags: {name: bool}}`)
+  or by the wheeld operator token.
+- Stored with the project record: API Postgres → host `PUT` → host.db, or the wheeld state store. Never in the
+  project's own `wheel.db`.
+- Applied when that project's engine starts.
+
+**If Morgan declines,** flags are host-wide only and the `scope` field is dropped.
+
+### 2.5 Exposure (read-only)
+- `GET /v1/engine` (authenticated) gains `flags: [FlagState]`, the engine's resolved set. `/v1/board` includes the
+  same list under `project.flags` so the board UI can gate without a second request.
+- `GET /healthz` (API, host, wheeld; unauthenticated) gains only `version` and `build`, not the flag set. Flag
+  states are operational detail, and an unauthenticated probe does not need them.
+- Web gates on the server's answer, never on a `NEXT_PUBLIC_*` build variable. A Vercel rebuild must not be part
+  of a rollback. Web-only flags are still in the registry, with `owner: "web"`, and the API serves them in
+  `GET /v1/flags` (authenticated) from its own `WHEEL_FLAGS`.
+- **No write route exists for flags anywhere in the control plane or the CLI.** `wheel whoami` and MCP do not show them.
+
+### 2.6 Relationship to `EngineInfo.features`
+`features` keeps its meaning: "this deployment honours capability id X". A capability id whose gating flag is off
+is **omitted** from `features`, exactly as `oauth_paste_code` is omitted under the API-key-only policy today.
+Clients that only know `features` therefore gate correctly without learning about flags.
+
+### 2.7 Data written while a flag was on
+Turning a flag off must never make an existing board unloadable or destroy data:
+- **Config fields.** Node configs `deny_unknown_fields`, so a flagged config field stays in the schema and in
+  parsing regardless of the flag. The flag gates *behaviour*: the field is ignored when off, and the node shows
+  an `inert: flag <name> is off` warning on the board.
+- **Node kinds.** A node of a flagged kind loads and shows as inert, the same way an unknown extension kind is
+  inert today. It is never deleted.
+- **Schema.** A flagged feature's migrations run whether or not the flag is on. They are additive (1.2).
+- **Wires.** Creating a wire whose semantics a disabled flag provides is refused with `flag_disabled` (409, naming
+  the flag). Existing wires stay, inert.
+
+## 3. Process
+
+1. **Every new feature lands default-off.** "Feature" means new user- or agent-visible behaviour, a new node kind,
+   wire semantics, route, CLI command or harness behaviour. The flag ships at `stage: off` (or `beta` if it is
+   meant to be tried at once), with `introduced_in` = the next release. The PR template gains a line:
+   `Flag: <name> | none (fix / refactor / docs / security)`.
+2. **No flag is needed for:** bug fixes, security fixes, refactors without a behaviour change, docs, tests, CI.
+3. **Graduation.**
+   - `off → beta`: any release.
+   - `beta → on`: only in a **minor** release, recorded in the CHANGELOG Flags section.
+   - Removal: two minor releases after default-on, enforced by the registry test. The removal PR deletes the
+     off-path and the flag variant. Removal is a minor bump.
+4. **The off state equals the previous behaviour.** Each flagged PR carries a test showing that with the flag off,
+   the changed boundary behaves byte-for-byte as before the PR: same routes, same `features`, same spawn argv/env.
+5. **Both states are tested.** `wheel_core::flags::testing::with_flags(&[(Flag::X, bool)])` builds a `FlagSet` for
+   unit tests. Every test touching flagged code runs in both states, via a `for_each_state(Flag::X, |fs| …)` helper.
+   - QA owns an integration matrix in which every non-`on` flag runs on and every `on` flag runs off. That is a
+     single extra CI job, not a power set.
+   - Web: a `withFlags()` test util. Vitest covers both branches.
+   - Coverage rules are unchanged; both arms count toward the 90 % floor.
+6. **Kill switch runbook** (in `docs/operations/flags.md`, owned by sdk-runtime):
+   - Railway: set `WHEEL_FLAGS` on the `wheel-host` (and `wheel-api`) service, then redeploy or restart. The host
+     restarts engines one project at a time, with the existing drain, so no turn is killed.
+   - VPS wheeld: edit `/etc/wheel/wheeld.env`, then `systemctl restart wheeld`.
+   - Verify with `GET /v1/engine` → `flags`.
+   - The runbook also names the expected downtime.
+
+## 4. Security rules
+
+1. **Only operators set flags.** That means host, wheeld or API process env, or (2.4) the owner-authenticated API.
+   Agents have no route, CLI command or MCP tool to read or write them. Children are spawned with `env_clear` plus
+   the platform allowlist, so `WHEEL_FLAGS` and `WHEEL_FLAGS_RESOLVED` never reach an agent, script or MCP child.
+   A test asserts this, alongside the existing child-env tests.
+2. **A security fix is never flag-gated.** A fix PR must not add a `Flag` variant, and PR review enforces this:
+   adversary checks the PR template line on every fix.
+3. **No flag may weaken a security control.** Wire enforcement, envelope escaping, secret redaction, auth, sandbox
+   and uid isolation, SSRF policy and token handling are not flaggable, in either direction.
+   - A flagged feature *adds* behaviour. Its off-path is the pre-existing, already-reviewed code.
+   - If a flagged feature needs a new security control, the control ships unflagged, applied whether the flag is
+     on or off, or the feature isn't flaggable.
+   - The registry carries no "security" flags. Adversary reviews every new `FlagDef` together with its off-path.
+4. **Failure mode is closed.** An unparsable `WHEEL_FLAGS` refuses to start. The process does not fall back to
+   defaults, so a kill switch that failed to apply is visible as a failed deploy, not as a running feature.
+5. Flag states are not secrets, but they are not served unauthenticated (2.5).
+
+## 5. Delegation (after the plan clears; one editor per path)
+
+| Step | Owner | Paths | Depends on |
+|---|---|---|---|
+| F1 workspace version + `version.workspace`, CHANGELOG.md seed, version-consistency check | sdk (Cargo.toml), QA (check) | `Cargo.toml`, `crates/*/Cargo.toml`, `CHANGELOG.md`, `qa/contract/` | — |
+| F2 registry, `FlagSet`, parser, test helpers, schema export | sdk-core | `crates/wheel-core/src/flags.rs`, `docs/schema/flags.json` | F1 |
+| F3 resolution in wheeld and host, spawn contract `WHEEL_FLAGS_RESOLVED`, docker allowlist, audit row, `/v1/engine` + board exposure, `features` filtering, child-env test, runbook | sdk-runtime | `crates/wheeld`, `crates/wheel-engine`, supervisor, `docs/operations/flags.md` | F2 |
+| F4 API `WHEEL_FLAGS`, `/v1/flags`, healthz version, (2.4) project override | api | `crates/wheel-api`, `docs/API.md` | F2 |
+| F5 UI gating from server flags, `withFlags` util | web | `web/` | F3, F4 |
+| F6 PR template line, CHANGELOG lint, flag matrix CI job | qa | `.github/`, `qa/` | F2 |
+| F7 `WHEEL_UPDATE_TRACK=tags` | sdk-runtime | `crates/wheeld/src/update/` | F1 |
+| PROTOCOL.md sections for flags and versioning | sdk | `docs/PROTOCOL.md` | F3 |
+| Tagging and release PRs | pm | tags, `pm/release-*` | F1 |
+
+The first release under this process is v0.2.0, cut from dev after F1–F3. Flags are not retrofitted onto shipped
+features; F2 starts with an empty registry, except for any feature still unreleased on dev at that point.
+
+## 6. Open questions
+
+1. **(Morgan)** Per-project overrides (2.4): approve the narrow form, or host-wide only?
+2. **(Morgan)** First tag v0.2.0, with 0.x breaking changes bumping the minor; v1.0.0 when he declares
+   PROTOCOL/API stable. Agree?
+3. **(Morgan)** Is the repo public, for `cargo install --git`? If not, installs need the user's own git credentials.
+4. **(PM)** Name `WHEEL_FLAGS` (recommended, avoids `features`) vs `WHEEL_FEATURES`.
+5. **(PM)** Removal window N = 2 minor releases after default-on. Agree?
