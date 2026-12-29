@@ -185,10 +185,14 @@ Rules:
   - the registry keeps `RETIRED` names (removed flags) for at least one major. A retired name is accepted with a
     startup warning and has no effect;
   - **a name introduced later than this binary** is the downgrade case. The registry cannot know it, so wheeld's
-    auto-update rollback starts the previous binary with the `WHEEL_FLAGS` value that binary last started with. At
-    each successful start, the state store records only that value and the binary's SHA, never any other env (the
-    env carries the operator token and vault/engine keys). The rest of the env is rebuilt exactly as rollback does
-    today. Tests cover rollback with a newer-flag env and assert that the state store holds no other env value;
+    auto-update rollback starts the previous binary with the operator's CURRENT `WHEEL_FLAGS`, minus only the names
+    that binary does not know (each dropped name is warned). Every name it knows is kept, so a kill switch
+    (`-name`) always survives a rollback. Only if even the filtered value is malformed does it fall back to the
+    `WHEEL_FLAGS` value that binary last started with. At each successful start, the state store records only that
+    value, the value a rollback replaced (so a restart after rollback can start again), and the binary's SHA, never
+    any other env (the env carries the operator token and vault/engine keys). The rest of the env is rebuilt
+    exactly as rollback does today. Tests cover rollback with a newer-flag env, a kill switch surviving a rollback
+    (adversary, F3 review), and assert that the state store holds no other env value;
   - for a manual downgrade, the runbook says to edit `WHEEL_FLAGS` first;
   - a typo of a live name stays fatal.
 - An `off`-stage flag *can* be enabled with `+`, so a feature can be tried on one deployment before it reaches beta.
@@ -422,7 +426,8 @@ Morgan's addendum governs: flags only "if necessary". This is a lightweight conv
 6. **Kill switch runbook** (in `docs/operations/flags.md`, owned by sdk-runtime):
    - Railway: set `WHEEL_FLAGS` on the `wheel-host` (and `wheel-api`) service, then redeploy or restart. The host
      restarts engines one project at a time, with the existing drain, so no turn is killed.
-   - VPS wheeld: edit `/etc/wheel/wheeld.env`, then `systemctl restart wheeld`.
+   - VPS wheeld: edit `/etc/wheel/wheeld.local.env` (`wheeld.env` belongs to `install.sh` and is rewritten by it),
+     then `systemctl restart wheeld`.
    - Verify with `GET /v1/engine` → `flags`.
    - The runbook also names the expected downtime.
 
@@ -463,7 +468,7 @@ Morgan's addendum governs: flags only "if necessary". This is a lightweight conv
 | F4 API: stored host-wide + per-project settings, the §2.4a generation counter and echo rule, `/v1/admin/flags` (operator: 404 check, `WHEEL_OPERATOR_USER_ID` compared to the authenticated user id as an exact string, never parsed leniently because jwks ids are not uuids, and an empty value counts as unset), `PUT /v1/projects/:id/flags/:name` (admin tier, 404 below), audit table, `Live` flag cache, `/v1/flags`, healthz version, push to host | api | `crates/wheel-api`, `docs/API.md` | F2, F3's host route |
 | F5 UI: flags page (operator) and project flags panel (owner) with stage, apply mode, env lock, saved vs running, history; gating from server flags; `withFlags` util | web | `web/` | F3, F4 |
 | F6 PR template line, CHANGELOG lint, flag matrix CI job; lint that wheel-core's `testing` feature is enabled only from `[dev-dependencies]` | qa | `.github/`, `qa/` | F2 |
-| F7 `WHEEL_UPDATE_TRACK=tags` (reachable-from-main, tag→SHA pinning, optional signature check), rollback with the last-start `WHEEL_FLAGS` value + binary SHA only (no other env stored) | sdk-runtime | `crates/wheeld/src/update/` | F1 |
+| F7 `WHEEL_UPDATE_TRACK=tags` (reachable-from-main, tag→SHA pinning, optional signature check), rollback with the current `WHEEL_FLAGS` minus unknown names (last-start value only if malformed) + binary SHA only (no other env stored) | sdk-runtime | `crates/wheeld/src/update/` | F1 |
 | PROTOCOL.md sections for flags and versioning | sdk | `docs/PROTOCOL.md` | F3 |
 | Tagging and release PRs | pm | tags, `pm/release-*` | F1 |
 
