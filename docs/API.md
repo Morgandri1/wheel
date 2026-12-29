@@ -1125,10 +1125,12 @@ only).
   whose running set each engine reports on `GET /v1/engine` and the board.
 - `history`: the 20 most recent host-wide changes to that flag, newest first. An `AuditEntry` is
   `{ts, actor, scope, project_id, flag, from, to, apply}`, with `from`/`to` `null` for "unset".
-- `pending_push`: the host-wide layer has a change the host has not acknowledged yet. It reflects
-  acknowledgements, not the host's current copy: if the host later loses a layer it acknowledged (its
-  store rebuilt), this stays `false`, and the layer is sent again at the next flag write, API boot or
-  project start. `WHEEL_FLAGS` is the kill switch meanwhile.
+- `pending_push`: the host-wide layer has a change the host has not acknowledged yet, or the host
+  was last seen holding less of it than it had acknowledged (it lost the layer, e.g. a rebuilt
+  store). A lost layer is noticed whenever the API next reads the host (the next flag write, API
+  boot or project start), sent again then, and reads as pending until the
+  host acknowledges it. The acknowledged generation itself never moves back. `WHEEL_FLAGS` is the
+  kill switch meanwhile.
 - `diverged`: `null`, or `{"host_generation": 9, "host_settings": {"<name>": bool, …},
   "host_copy_changed": false}` when the layer diverged from the host. Shown beside `saved` so the
   operator can see both sides. `host_settings` is `null` if the host cannot be asked right now, or no
@@ -1152,7 +1154,7 @@ set today: an unknown name, an env-locked flag, `true` for an `off`-stage flag w
 or an opt-in under a host-wide off is not adopted. Each of those keeps the store's value, is listed
 in `dropped` with the reason (the error code that write would get: `bad_request`, `env_locked`,
 `experimental_unconfirmed`, `disabled_by_operator`), logged and audited. The decision is made by the
-same checks a write runs. Either way it is an ordinary write: audited under the caller, at a new generation past
+same checks a write runs, with the host's env locks taken from the one read of the host resolve already made (never a second ask). Either way it is an ordinary write: audited under the caller, at a new generation past
 the host's, then pushed. `200 {"keep", "differing": ["<name>", …], "dropped": [{"flag", "reason"}, …], "pushed": true}`; `409
 not_diverged` if there is nothing to settle; `409 host_copy_changed` for `keep: "host"` when the
 host no longer holds the copy that was shown (look again, or keep the store's); `502` if the host cannot be read. `resolve` (like

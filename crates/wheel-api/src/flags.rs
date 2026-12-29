@@ -556,6 +556,8 @@ struct Snapshot {
     generation: i64,
     pushed: i64,
     diverged: Option<i64>,
+    /// The host was seen holding less than it acknowledged: send again even if `pushed` is current.
+    resend: bool,
     settings: BTreeMap<String, bool>,
 }
 
@@ -568,14 +570,14 @@ async fn snapshot(db: &Db, target: &str) -> ApiResult<Option<Snapshot>> {
     };
     let snap = crate::db_dispatch!(db, pool => {
         let mut tx = pool.begin_with(begin).await?;
-        let row: Option<(i64, i64, Option<i64>)> = sqlx::query_as(
-            "SELECT generation, pushed_generation, diverged_generation FROM flag_layers \
+        let row: Option<(i64, i64, Option<i64>, bool)> = sqlx::query_as(
+            "SELECT generation, pushed_generation, diverged_generation, resend FROM flag_layers \
              WHERE target = $1",
         )
         .bind(target)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((generation, pushed, diverged)) = row else {
+        let Some((generation, pushed, diverged, resend)) = row else {
             return Ok(None);
         };
         let rows: Vec<(String, bool)> = match project {
@@ -594,6 +596,7 @@ async fn snapshot(db: &Db, target: &str) -> ApiResult<Option<Snapshot>> {
             generation,
             pushed,
             diverged,
+            resend,
             settings: rows.into_iter().collect(),
         }
     });
@@ -601,7 +604,8 @@ async fn snapshot(db: &Db, target: &str) -> ApiResult<Option<Snapshot>> {
 }
 
 /// Record that the host acknowledged `generation`. Never moves backwards, so a late
-/// acknowledgement of an older push cannot mark a newer change as delivered.
+/// acknowledgement of an older push cannot mark a newer change as delivered. An acknowledgement at
+/// or past the mark also settles a pending resend: the host holds the layer again.
 async fn record_pushed(db: &Db, target: &str, generation: i64) -> ApiResult<()> {
     crate::db_execute!(
         db,
@@ -609,6 +613,26 @@ async fn record_pushed(db: &Db, target: &str, generation: i64) -> ApiResult<()> 
          WHERE target = $1 AND pushed_generation < $2",
         target,
         generation
+    )?;
+    crate::db_execute!(
+        db,
+        "UPDATE flag_layers SET resend = $3 \
+         WHERE target = $1 AND resend AND pushed_generation <= $2",
+        target,
+        generation,
+        false
+    )?;
+    Ok(())
+}
+
+/// The host was seen holding less of `target` than it acknowledged: it lost the layer. Pending again
+/// until a push is acknowledged; the acknowledged mark itself stays where it is.
+async fn mark_resend(db: &Db, target: &str) -> ApiResult<()> {
+    crate::db_execute!(
+        db,
+        "UPDATE flag_layers SET resend = $2 WHERE target = $1",
+        target,
+        true
     )?;
     Ok(())
 }
@@ -643,7 +667,8 @@ async fn pending_targets(db: &Db) -> ApiResult<Vec<String>> {
     let rows: Vec<(String,)> = crate::db_fetch_all!(
         db,
         "SELECT target FROM flag_layers \
-         WHERE pushed_generation < generation AND diverged_generation IS NULL ORDER BY target"
+         WHERE (pushed_generation < generation OR resend) AND diverged_generation IS NULL \
+         ORDER BY target"
     )?;
     Ok(rows.into_iter().map(|(t,)| t).collect())
 }
@@ -653,7 +678,8 @@ pub async fn is_pending(db: &Db, target: &str) -> ApiResult<bool> {
     let row: Option<(i64,)> = crate::db_fetch_optional!(
         db,
         "SELECT generation FROM flag_layers \
-         WHERE target = $1 AND pushed_generation < generation AND diverged_generation IS NULL",
+         WHERE target = $1 AND (pushed_generation < generation OR resend) \
+           AND diverged_generation IS NULL",
         target
     )?;
     Ok(row.is_some())
@@ -743,9 +769,18 @@ async fn step(state: &AppState, target: &str, view: Option<&HostFlags>) -> anyho
         // The host is behind: it lost data (a rebuilt volume, a re-provisioned record), or this
         // view is older than a push that has since landed. Either way send the layer; the host
         // takes it or answers that it holds it. The acknowledged mark is never moved back on a
-        // view that may be stale.
-        Some(_) => {}
-        None if view.is_none() && snap.pushed >= snap.generation => return Ok(Step::Done),
+        // view that may be stale; a host behind it is marked for a resend instead, so the layer
+        // reads as pending, and is retried without a view, until a push is acknowledged.
+        Some(h) => {
+            if h.generation < snap.pushed {
+                mark_resend(db, target).await?;
+            }
+        }
+        None if view.is_none() && snap.pushed >= snap.generation && !snap.resend => {
+            return Ok(Step::Done)
+        }
+        // The host answered but has no record of this layer at all, after acknowledging some of it.
+        None if view.is_some() && snap.pushed > 0 => mark_resend(db, target).await?,
         None => {}
     }
     let outcome = match project {
@@ -1014,6 +1049,7 @@ pub async fn resolve(
     // came from earlier pushes, but the registry or a stage may have changed since. Decided before
     // the transaction, because the checks read the host.
     let mut verdicts: BTreeMap<String, Result<(), &'static str>> = BTreeMap::new();
+    let locks = Locks::Seen(view.as_ref());
     if keep == Keep::Host {
         let stored_now = match project_id {
             None => load_host(db).await?,
@@ -1028,10 +1064,10 @@ pub async fn resolve(
         for name in names {
             let value = held.settings.get(&name).copied();
             let checked = match project_id {
-                None => check_host_write(state, &name, value, confirm_experimental)
+                None => check_host(state, &name, value, confirm_experimental, locks)
                     .await
                     .map(drop),
-                Some(_) => check_project_write(state, &name, value).await.map(drop),
+                Some(_) => check_project(state, &name, value, locks).await.map(drop),
             };
             let verdict = match checked {
                 Ok(()) => Ok(()),
@@ -1237,13 +1273,42 @@ pub async fn check_host_write(
     value: Option<bool>,
     confirmed: bool,
 ) -> ApiResult<FlagInfo> {
+    check_host(state, name, value, confirmed, Locks::AskHost).await
+}
+
+/// Where a check learns the host's env lock: ask it now, or a view the caller already read.
+#[derive(Clone, Copy)]
+enum Locks<'a> {
+    AskHost,
+    /// Resolve's own read of the host. Asking again could fail where the first read succeeded, and
+    /// a failed ask counts as "not locked", which would let a host-locked value be adopted.
+    Seen(Option<&'a HostFlags>),
+}
+
+async fn is_locked(state: &AppState, name: &str, locks: Locks<'_>) -> bool {
+    match locks {
+        Locks::AskHost => env_locked(state, name).await,
+        Locks::Seen(view) => {
+            state.flags().registry().env_locked().contains_key(name)
+                || view.is_some_and(|h| h.env_locked.contains_key(name))
+        }
+    }
+}
+
+async fn check_host(
+    state: &AppState,
+    name: &str,
+    value: Option<bool>,
+    confirmed: bool,
+    locks: Locks<'_>,
+) -> ApiResult<FlagInfo> {
     let info = state
         .flags()
         .registry()
         .find(name)
         .cloned()
         .ok_or_else(|| ApiError::BadRequest(format!("unknown flag {name:?}")))?;
-    if env_locked(state, name).await {
+    if is_locked(state, name, locks).await {
         return Err(ApiError::ConflictCode(
             "env_locked",
             format!("flag {name:?} is set by deployment config (WHEEL_FLAGS) and cannot be changed here"),
@@ -1267,6 +1332,15 @@ pub async fn check_project_write(
     name: &str,
     value: Option<bool>,
 ) -> ApiResult<FlagInfo> {
+    check_project(state, name, value, Locks::AskHost).await
+}
+
+async fn check_project(
+    state: &AppState,
+    name: &str,
+    value: Option<bool>,
+    locks: Locks<'_>,
+) -> ApiResult<FlagInfo> {
     let info = state
         .flags()
         .registry()
@@ -1279,7 +1353,7 @@ pub async fn check_project_write(
              and only for a project-scoped one"
         )));
     }
-    if env_locked(state, name).await {
+    if is_locked(state, name, locks).await {
         return Err(ApiError::ConflictCode(
             "env_locked",
             format!("flag {name:?} is set by deployment config (WHEEL_FLAGS) and cannot be changed here"),

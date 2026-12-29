@@ -52,5 +52,6 @@ CREATE TABLE IF NOT EXISTS flag_layers (
     target              TEXT PRIMARY KEY,
     generation          INTEGER NOT NULL,
     pushed_generation   INTEGER NOT NULL DEFAULT 0,
-    diverged_generation INTEGER
+    diverged_generation INTEGER,
+    resend              BOOLEAN NOT NULL DEFAULT 0
 );

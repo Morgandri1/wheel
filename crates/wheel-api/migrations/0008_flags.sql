@@ -56,9 +56,13 @@ INSERT INTO flag_counter (id, value) VALUES (1, 0) ON CONFLICT (id) DO NOTHING;
 -- the last change to the layer; `pushed_generation` the highest the host acknowledged (pending
 -- while it trails). `diverged_generation` is set when the host holds a newer generation than this
 -- store has (a restore): the layer is then not pushed until a person chooses which side to keep.
+-- `resend` is set when a view shows the host holding less than it acknowledged (it lost the layer):
+-- the layer is pending again until the host acknowledges a push, without moving the acknowledged
+-- mark back on a view that may be stale.
 CREATE TABLE IF NOT EXISTS flag_layers (
     target              text PRIMARY KEY,
     generation          bigint NOT NULL,
     pushed_generation   bigint NOT NULL DEFAULT 0,
-    diverged_generation bigint
+    diverged_generation bigint,
+    resend              boolean NOT NULL DEFAULT false
 );
