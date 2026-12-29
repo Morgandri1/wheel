@@ -871,6 +871,9 @@ pub(crate) fn urlencode(s: &str) -> String {
 pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
+mod test_sock;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1123,9 +1126,8 @@ mod tests {
 
         let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
-        let dir = std::env::temp_dir().join(format!("wheel-dispatch-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let sock = dir.join("engine.sock");
+        let sock = crate::test_sock::socket_path("dispatch");
+        let dir = sock.parent().unwrap();
         let token = dir.join("token");
         std::fs::write(&token, "t").unwrap();
         let _ = std::fs::remove_file(&sock);
@@ -1242,7 +1244,7 @@ mod tests {
 
         std::env::remove_var(wheel_board::spawn::ENV_ENGINE_URL);
         std::env::remove_var(wheel_board::spawn::ENV_TOKEN_FILE);
-        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(dir).ok();
     }
 
     fn opts(await_secs: Option<u64>, notify: bool) -> MsgOptions {
@@ -1317,9 +1319,8 @@ mod tests {
         use std::os::unix::net::UnixListener;
 
         let _guard = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("wheel-await-cli-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let sock = dir.join("engine.sock");
+        let sock = crate::test_sock::socket_path("await");
+        let dir = sock.parent().unwrap();
         let token = dir.join("token");
         let body_file = dir.join("body.md");
         std::fs::write(&token, "t").unwrap();
@@ -1382,7 +1383,7 @@ mod tests {
 
         std::env::remove_var(wheel_board::spawn::ENV_ENGINE_URL);
         std::env::remove_var(wheel_board::spawn::ENV_TOKEN_FILE);
-        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// `--help` must work with no token at all, or an agent that cannot
