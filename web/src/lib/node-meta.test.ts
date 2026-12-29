@@ -45,21 +45,21 @@ describe("node metadata", () => {
     expect(new Set(tints).size).toBe(tints.length);
   });
 
-  it("offers every user-placeable type in the palette exactly once, agent first", () => {
-    // "extension" is the one deliberate exception: a registered kind places one, a person never
-    // does (docs/wow-agent-brief.md #9), so it must never reach PALETTE_ORDER. Asserted by name
-    // rather than just diffing the two lists, so a future type that's ALSO meant to be excluded
-    // doesn't silently widen this into "anything not in the palette is fine."
-    const nonPlaceable = ["extension"];
+  it("offers every type in the palette exactly once except extension, agent first", () => {
+    // "extension" is the one exception for now: a user does create one, but by picking a
+    // registered kind, which needs step 2's kind picker (docs/proposals/extension-nodes.md §4).
+    // Asserted by name rather than by diffing the two lists, so a second exclusion has to be
+    // added here deliberately.
+    const notInPalette = ["extension"];
     expect([...PALETTE_ORDER].sort()).toEqual(
-      NODE_TYPES.filter((t) => !nonPlaceable.includes(t)).sort(),
+      NODE_TYPES.filter((t) => !notInPalette.includes(t)).sort(),
     );
     expect(new Set(PALETTE_ORDER).size).toBe(PALETTE_ORDER.length);
     expect(PALETTE_ORDER[0]).toBe("agent");
     expect(PALETTE_ORDER[1]).toBe("ctx");
   });
 
-  it("never offers the extension type for user placement", () => {
+  it("keeps extension out of the palette until there is a kind picker", () => {
     expect(PALETTE_ORDER).not.toContain("extension");
   });
 });

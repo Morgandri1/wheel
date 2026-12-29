@@ -24,6 +24,7 @@ import type {
   AuthStatus,
   Board,
   CreatedInvite,
+  EngineInfo,
   InviteInfo,
   LogLine,
   Member,
@@ -278,6 +279,9 @@ export function engineApi(projectId: string) {
 
   return {
     board: () => request<Board>(engine("board"), p),
+
+    /** What this engine build can do, including the extension kinds it has registered. */
+    info: () => request<EngineInfo>(engine("engine"), p),
 
     createNode: (input: { name: string; type: NodeType; position: Position; config?: unknown }) =>
       request<WheelNode>(engine("nodes"), { ...p, method: "POST", body: input }),

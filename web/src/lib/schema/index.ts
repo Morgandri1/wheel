@@ -96,7 +96,7 @@ export type McpNode = NodeOfType<"mcp">;
 export type VaultNode = NodeOfType<"vault">;
 export type ChestNode = NodeOfType<"chest">;
 export type ToolNode = NodeOfType<"tool">;
-/** Never user-placeable — only a registered extension kind emits one. See `@/lib/node-meta`'s `PALETTE_ORDER`. */
+/** User-created and user-wired once its kind is registered; no node token can touch one. */
 export type ExtensionNode = NodeOfType<"extension">;
 
 /** Iteration order for the palette and for exhaustive tests. Kept in step by the conformance test. */

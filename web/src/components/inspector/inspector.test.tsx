@@ -111,9 +111,9 @@ describe("every inspector renders the engine's real shapes", () => {
 });
 
 describe("the extension panel, specifically", () => {
-  // wow-agent-brief.md #9, step 1: nothing is editable here, so this just has to show which kind
-  // placed the node and not fall into the chest panel's "Blob store" catch-all.
-  it("shows the extension and kind that placed it, not the chest fallback", () => {
+  // wow-agent-brief.md #9, step 1: nothing is editable here, so this just has to show the node's
+  // extension and kind and not fall into the chest panel's "Blob store" catch-all.
+  it("shows the node's extension and kind, not the chest fallback", () => {
     renderInspector(node("extension"));
     expect(screen.getByTestId("extension-id").textContent).toBe("wheel.std");
     expect(screen.getByTestId("extension-kind").textContent).toBe("loop (v1)");

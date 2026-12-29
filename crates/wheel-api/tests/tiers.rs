@@ -870,6 +870,40 @@ async fn a_deletion_through_board_apply_also_carries_the_actor() {
     }
 }
 
+/// The builder's turns reach the engine through their own `reqwest` call in `routes::builder` —
+/// neither the proxy nor `HttpBoardClient` — and that path once carried no actor at all, so the
+/// engine read every builder turn as an anonymous guest. Nothing reads the tier there yet, which is
+/// exactly why it went unnoticed: this pins it before something does. Lower tiers are refused by
+/// `a_lower_tier_is_refused_every_admin_api_route`; this is only the half that reaches the engine.
+#[tokio::test]
+async fn the_builder_path_carries_the_actor() {
+    let h = harness().await;
+    let uri = format!("/v1/projects/{}/builder/turns", h.project);
+
+    // A forged tier from the client must not survive into what the engine sees.
+    let (status, _) = call_with(
+        &h.app,
+        "POST",
+        &uri,
+        Some(&h.creator),
+        Some(json!({"turns": []})),
+        &[("x-wheel-actor-tier", "guest")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "the turn should reach the engine");
+
+    let (target, headers) = h.engine.only();
+    assert_eq!(target, "/v1/builder/turns");
+    assert_eq!(
+        headers.get("x-wheel-actor-id").map(|v| v.to_str().unwrap()),
+        Some(h.creator_id.as_str()),
+        "the builder turn reached the engine without the actor"
+    );
+    assert_eq!(headers.get("x-wheel-actor-tier").unwrap(), "admin");
+    assert_eq!(headers.get_all("x-wheel-actor-tier").iter().count(), 1);
+    assert_eq!(headers.get("x-wheel-actor-credential").unwrap(), "session");
+}
+
 // --------------------------------------------------------------------------- invites
 
 #[tokio::test]

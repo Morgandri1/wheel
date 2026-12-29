@@ -85,13 +85,15 @@ export const NODE_META: Record<NodeType, NodeMeta> = {
     tint: "var(--t-tool)",
     glyph: "M10.5 2.2a3.6 3.6 0 0 0-4.3 4.6L2.6 10.4a1.5 1.5 0 0 0 2.1 2.1l3.6-3.6a3.6 3.6 0 0 0 4.6-4.3l-2.1 2.1-1.9-.5-.5-1.9z",
   },
-  // Never offered in the palette (deliberately absent from PALETTE_ORDER below) — a registered
-  // extension kind places one of these, a person never does. Still needs an entry here: any node
-  // on the board, however it got there, has to render a plate and an inspector header.
+  // Only a user creates, configures or wires an extension node, once its kind is registered; no
+  // node token can (docs/proposals/extension-nodes.md §4). In step 1 no kind is registered, so the
+  // engine refuses to create one. Kept out of PALETTE_ORDER below until step 2, because creating
+  // one needs a kind picker. Still needs an entry here: any node on the board has to render a
+  // plate and an inspector header.
   extension: {
     type: "extension",
     label: "Extension",
-    blurb: "Placed by a registered kind, not by you. What it does depends on which kind it is.",
+    blurb: "A node kind added by an extension. What it does depends on which kind it is.",
     tint: "var(--t-extension)",
     glyph: "M5 3h6v3.5H8.5a2 2 0 1 0 0 3.5H11V13H5V9.5h2.5a2 2 0 1 0 0-3.5H5z",
   },

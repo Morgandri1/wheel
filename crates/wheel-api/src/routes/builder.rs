@@ -17,6 +17,7 @@
 
 use crate::auth::AdminScope;
 use crate::error::{ApiError, ApiResult};
+use crate::http::actor;
 use crate::state::AppState;
 use axum::body::Body;
 use axum::extract::State;
@@ -47,6 +48,12 @@ pub async fn turns(
         state.engine_base_url(&scope.project.id)
     );
 
+    // A fresh request that forwards no client header, so nothing of ours is present unless it is
+    // put here. The engine's builder handler reads no tier today; the actor is stamped anyway so
+    // the first change that does read it is not silently handed a guest.
+    let mut actor_headers = axum::http::HeaderMap::new();
+    actor::set_actor(&mut actor_headers, &scope.user, scope.tier);
+
     let resp = state
         .http
         .post(&upstream)
@@ -55,6 +62,7 @@ pub async fn turns(
             format!("Bearer {}", state.cfg.host_secret.expose()),
         )
         .header("content-type", "application/json")
+        .headers(actor_headers)
         .timeout(std::time::Duration::from_secs(BUILDER_TIMEOUT_SECS))
         .body(body)
         .send()

@@ -10,13 +10,20 @@
 //! route has done this since it was written (`routes/ingress.rs`); the authenticated engine proxy
 //! did not, which is the defect this module exists to close — see the finding in
 //! `redteam/findings/052-authenticated-proxy-does-not-strip-x-wheel-namespace.md`.
-//! `wheel-host` relays anything it is given, so a header the API fails to strip reaches the
-//! engine looking exactly like one the API set.
+//! The host's HTTP relay forwards the headers it is given, so a header the API fails to strip
+//! reaches the engine looking exactly like one the API set. Its WebSocket relay is the opposite: it
+//! opens its own handshake to the engine, so the actor arrives there only if the host copies it
+//! across — a host-side invariant this module cannot enforce. Dropping it there once made every
+//! live-stream reader a guest, owner included.
 //!
-//! There are three places the API reaches an engine — the HTTP proxy, the WebSocket bridge, and
-//! `HttpBoardClient` — and they build their outbound headers in three different ways. So the
-//! strip-and-set is here, as one function each of them calls, rather than three times at three call
-//! sites where two of them would eventually be a version behind.
+//! There are five places the API reaches an engine, building their outbound headers in several
+//! different ways: the HTTP proxy (`routes/proxy.rs`, `forward_http`), the WebSocket bridge (the
+//! same file's `bridge_websocket`, behind both the generic proxy and the events route),
+//! `HttpBoardClient` (`routes/board_apply.rs`, for `board/apply` and `instantiate`), the MCP server
+//! (`routes/mcp.rs`), and the builder's turns (`routes/builder.rs`). So the strip-and-set is here,
+//! as one function each of them calls, rather than once per call site where some would eventually
+//! be a version behind. A new path to an engine joins this list and calls [`set_actor`] or
+//! [`sanitized_with_actor`]; the builder was found missing from it, carrying no actor at all.
 
 use crate::auth::{AuthUser, Tier};
 use crate::config::{Config, ExternalVerifier};

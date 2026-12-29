@@ -10,13 +10,17 @@ import {
   allowedWireTypes,
   canConnect,
   connectableTargets,
+  connectionRefusal,
   explainDenial,
+  explainSourceRefusal,
   hasIncomingWires,
   hasOutgoingWires,
   impliesRead,
   isInjection,
   isWireAllowed,
+  sourceMayWire,
   wireRule,
+  wireTypesFrom,
 } from "@/lib/wire-matrix";
 
 /**
@@ -236,5 +240,102 @@ describe("helpers the board leans on", () => {
   it("names the legal types when only the wire type was wrong", () => {
     expect(explainDenial("a", "agent", "notes", "ctx", "send")).toContain("read");
     expect(explainDenial("a", "agent", "notes", "ctx")).toContain("notes");
+  });
+});
+
+/**
+ * The kernel refuses every wire from an extension node whose kind the engine has not registered
+ * (`UnregisteredKind`), and once kinds exist, any cell the kind doesn't declare in
+ * `NodeKindSpec.wires` (docs/proposals/extension-nodes.md §4). The matrix still has the
+ * extension → agent (send) cell, so without this check the board accepted the drag, offered
+ * "Send", and the commit always came back 400.
+ */
+describe("extension nodes — wiring follows the engine's registered kinds", () => {
+  const looper = {
+    name: "looper",
+    type: "extension" as const,
+    config: { extension: "wheel.std", kind: "loop", version: 1 },
+  };
+  const worker = { name: "worker", type: "agent" as const };
+  /** The loop kind, registered and declaring the one cell it uses. */
+  const loopKind = {
+    extension: "wheel.std",
+    kind: "loop",
+    wires: [{ to: "agent" as const, type: "send" as const }],
+  };
+
+  it("with empty node_kinds, refuses the drag and never reaches the Send option", () => {
+    // isValidConnection's check: the drag does not latch.
+    expect(canConnect(looper, "agent", [])).toBe(false);
+    // onConnect's check: it toasts this and returns before opening the wire-type popover, which is
+    // the only place "Send" is ever offered.
+    expect(connectionRefusal(looper, worker, [])).toMatch(/wheel\.std\/loop.*not registered/);
+    expect(hasOutgoingWires(looper, [])).toBe(false);
+  });
+
+  it("is refused while engine info hasn't loaded (no kinds argument at all)", () => {
+    expect(canConnect(looper, "agent")).toBe(false);
+    expect(connectionRefusal(looper, worker)).not.toBeNull();
+  });
+
+  it("allows it once the engine registers that exact kind and it declares the cell", () => {
+    expect(canConnect(looper, "agent", [loopKind])).toBe(true);
+    expect(connectionRefusal(looper, worker, [loopKind])).toBeNull();
+    expect(hasOutgoingWires(looper, [loopKind])).toBe(true);
+    expect(wireTypesFrom(looper, "agent", [loopKind])).toEqual(["send"]);
+  });
+
+  it("refuses a registered kind that doesn't declare the cell", () => {
+    // The kind is registered, so this is not an unregistered-kind refusal; the engine would still
+    // refuse the wire because the cell isn't in the kind's declared wires.
+    const undeclared = { extension: "wheel.std", kind: "loop", wires: [] };
+    expect(sourceMayWire(looper, [undeclared])).toBe(true);
+    expect(canConnect(looper, "agent", [undeclared])).toBe(false);
+    expect(wireTypesFrom(looper, "agent", [undeclared])).toEqual([]);
+    expect(hasOutgoingWires(looper, [undeclared])).toBe(false);
+    expect(connectionRefusal(looper, worker, [undeclared])).toMatch(
+      /wheel\.std\/loop.*doesn't declare a wire to a agent/,
+    );
+    // Same when the kind declares no wires at all (the field is optional on the wire).
+    const noWiresField = { extension: "wheel.std", kind: "loop" };
+    expect(canConnect(looper, "agent", [noWiresField])).toBe(false);
+  });
+
+  it("ignores a declared cell the matrix itself forbids", () => {
+    // A kind can only narrow the matrix, never widen it.
+    const overreaching = {
+      extension: "wheel.std",
+      kind: "loop",
+      wires: [{ to: "vault" as const, type: "read" as const }],
+    };
+    expect(canConnect(looper, "vault", [overreaching])).toBe(false);
+    expect(hasOutgoingWires(looper, [overreaching])).toBe(false);
+  });
+
+  it("is not unlocked by a different kind, or the same kind from another extension", () => {
+    expect(canConnect(looper, "agent", [{ ...loopKind, kind: "cron" }])).toBe(false);
+    expect(canConnect(looper, "agent", [{ ...loopKind, extension: "acme.tools" }])).toBe(false);
+  });
+
+  it("fails closed when there is no config to read the kind from", () => {
+    expect(canConnect("extension", "agent", [loopKind])).toBe(false);
+    expect(sourceMayWire({ type: "extension", config: {} }, [loopKind])).toBe(false);
+    expect(explainSourceRefusal({ name: "x", type: "extension" }, [loopKind])).toMatch(/not registered/);
+  });
+
+  it("still refuses a registered extension wiring something the matrix doesn't allow", () => {
+    expect(connectionRefusal(looper, { name: "notes", type: "ctx" }, [loopKind])).toMatch(
+      /No wire can go/,
+    );
+  });
+
+  it("leaves every other source type exactly as the matrix says", () => {
+    expect(sourceMayWire("agent")).toBe(true);
+    expect(canConnect({ type: "agent", config: {} }, "ctx")).toBe(true);
+    expect(wireTypesFrom("agent", "ctx")).toEqual(allowedWireTypes("agent", "ctx"));
+    expect(connectionRefusal({ name: "a", type: "agent" }, { name: "n", type: "ctx" })).toBeNull();
+    expect(connectionRefusal({ name: "v", type: "vault" }, { name: "a", type: "agent" })).toMatch(
+      /No wire can go from vault to agent/,
+    );
   });
 });
