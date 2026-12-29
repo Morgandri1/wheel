@@ -105,6 +105,18 @@ describe("useZipTies", () => {
     expect(result.current.ties.map((t) => t.id)).toEqual(["other"]);
   });
 
+  it("keeps the next project's ties when the project changes without a remount", () => {
+    window.localStorage.setItem(KEY, serializeTies([tie("mine", ["a", "b"])]));
+    window.localStorage.setItem("wheel.zipTies.p2", serializeTies([tie("theirs", ["x", "y"])]));
+    const { result, rerender } = renderHook(({ id, wires }) => useZipTies(id, wires), {
+      initialProps: { id: "p1", wires: live("a", "b") },
+    });
+    rerender({ id: "p2", wires: live("x", "y") });
+    expect(result.current.ties.map((t) => t.id)).toEqual(["theirs"]);
+    expect(readTies("p2").map((t) => t.id)).toEqual(["theirs"]);
+    expect(readTies("p1").map((t) => t.id)).toEqual(["mine"]);
+  });
+
   it("ignores a malformed saved layout instead of failing", () => {
     window.localStorage.setItem(KEY, "{not json");
     const { result } = renderHook(() => useZipTies("p1", live("a", "b")));

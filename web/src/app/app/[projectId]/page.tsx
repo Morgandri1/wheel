@@ -290,6 +290,7 @@ export default function BoardPage({ params }: { params: Promise<{ projectId: str
               </div>
             ) : (
               <Canvas
+                key={projectId}
                 nodes={nodes}
                 api={api}
                 onChanged={refetchBoard}

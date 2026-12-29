@@ -26,13 +26,13 @@ export const UNSAVED_WARNING = "This browser won't store zip ties, so they'll be
  * hidden but never erased — `settleTies` refuses to treat an empty board as "everything deleted".
  */
 export function useZipTies(projectId: string, liveEdges: ReadonlySet<string>) {
-  const [stored, setStored] = useState<ZipTie[]>(() => readTies(projectId));
-  const loadedFor = useRef(projectId);
-  useEffect(() => {
-    if (loadedFor.current === projectId) return;
-    loadedFor.current = projectId;
-    setStored(readTies(projectId));
-  }, [projectId]);
+  // The ties are held with the project they were read for. On a project switch they are re-read
+  // during render, before any effect runs, so the prune below can never judge one project's ties
+  // against another project's wires and save the result over the second project's.
+  const [store, setStore] = useState(() => ({ projectId, ties: readTies(projectId) }));
+  if (store.projectId !== projectId) setStore({ projectId, ties: readTies(projectId) });
+  const stored = store.projectId === projectId ? store.ties : NONE;
+  const setStored = useCallback((ties: ZipTie[]) => setStore({ projectId, ties }), [projectId]);
 
   const warned = useRef(false);
   const persist = useCallback(
@@ -52,14 +52,14 @@ export function useZipTies(projectId: string, liveEdges: ReadonlySet<string>) {
     if (!save) return;
     setStored(shown);
     persist(shown);
-  }, [save, shown, persist]);
+  }, [save, shown, persist, setStored]);
 
   const change = useCallback(
     (next: ZipTie[]) => {
       setStored(next);
       persist(next);
     },
-    [persist],
+    [persist, setStored],
   );
 
   return {
@@ -71,6 +71,8 @@ export function useZipTies(projectId: string, liveEdges: ReadonlySet<string>) {
     remove: (id: string) => change(untie(shown, id)),
   };
 }
+
+const NONE: ZipTie[] = [];
 
 function newTieId(): string {
   return typeof crypto !== "undefined" && "randomUUID" in crypto
