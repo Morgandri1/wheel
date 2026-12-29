@@ -109,11 +109,20 @@ module is identical on both. The host now lives in `crates/wheel-engine/src/host
    redeploy of the host and every API replica, which in practice means it will not happen.
 6. **Tighten the guard, not just the flag — NOT DONE.** There is no `WHEEL_HOST_EXPECTED_DOMAIN`. Under
    `ALLOW_PUBLIC_DOMAIN=1`, a second accidental `railway domain` will NOT stop the boot.
-7. **Alert on the host's 401/429 rate — operational, not code.** The log line exists; wiring an alert to it is part
-   of the migration, not of this PR.
+7. **Alert on the host's 401/429 rate — operational, not code, and live AT cutover.** The log line exists. Since the
+   limiter is now only an alerting device, an internet-facing host with no alert on it has no guess-detection at all,
+   so the alert is wired before the domain exists (checklist step 13), not after.
 
-**Open for adversary:** 1-4 remove the outage lever that made this a blocker. 5 and 6 were listed as prerequisites in
-#138's review; whether they still gate the migration, or can follow it, is adversary's call, not this doc's.
+**Adversary's ruling (2026-12-29, review of 4847ca8):** 1-4 verified in code. **5 and 6 do not gate the migration.**
+- **5 follows the migration, on one condition already in the runbook:** the cutover is itself a rotation — step 5
+  mints a fresh secret and step 13 sets it on `wheel-api` — and that step is **mandatory**: the old secret, which lived
+  for months on a network sandboxes could reach, must never be accepted on the public domain. Without two accepted
+  secrets a post-compromise rotation is a coordinated redeploy with a short outage; acceptable for an incident, not
+  made worse by the migration. Wanted soon after it all the same, because a leaked secret now works from anywhere.
+- **6 is follow-up hygiene.** Once the host is public by design, a second accidental domain is the same host behind
+  the same bearer and TLS; the guard's value was catching an accidental FIRST exposure, which `ALLOW_PUBLIC_DOMAIN=1`
+  deliberately disables.
+- **7 goes live at cutover** (above).
 
 What bearer+TLS on a public domain does and does not buy: sandboxes lose the private route to Postgres and to
 `wheel-api.railway.internal:8080` (which also matters for #136's trusted-proxy header). It does NOT stop a sandboxed
@@ -127,8 +136,8 @@ Do NOT let the old `wheel-host` run again after cutover (two hosts would both st
 agents); rollback means re-pointing `WHEEL_HOST_URL`, not restarting it (see Rollback).
 
 Prerequisite: limiter items 1-4 above are in the code the OLD host runs (they are on `origin/main`; confirm the
-running deploy is at or after e6dcce5), whichever of items 5-6 adversary rules required have landed, and the new
-image builds.
+running deploy is at or after e6dcce5) and the new image builds. Items 5-6 do not gate (adversary's ruling above);
+item 7's alert must exist before step 13.
 
 **A. Prepare (no downtime)**
 1. [ ] Record the baseline: `railway link -w "Morgan Metz's Projects" -p wheel -e production -s wheel-host`, then
@@ -150,9 +159,13 @@ image builds.
    to the OLD project. Copy verbatim: `SANDBOX_BACKEND=process`, `WHEEL_DATA_DIR=/data`,
    `WHEEL_HARNESS_AUTH_OAUTH_PROJECTS`, `PORT=7100`, plus any others `--kv` shows.
    **New/changed:** `ALLOW_PUBLIC_DOMAIN=1` (must be set BEFORE any domain exists or the host refuses to
-   boot); `WHEEL_HOST_SECRET` = a **fresh** `openssl rand -hex 32` — the host is about to be
-   internet-reachable, so do not carry the old 16+-char secret across; set the same value on `wheel-api`
-   in step 13.
+   boot); `WHEEL_HOST_SECRET` = a **fresh** `openssl rand -hex 32` — **mandatory, not optional**: this is the
+   rotation adversary's ruling on limiter item 5 depends on. The old secret lived for months on a network
+   sandboxes could reach and must never be accepted on the public domain, so do not carry it across; set the
+   same new value on `wheel-api` in step 13.
+   Also set `WHEEL_MIGRATION_KEY` (a fresh `openssl rand -hex 32`, used only by steps 9-10) on BOTH the old and
+   the new `wheel-host` service, the same way — never argv. It decrypts the archive holding every tenant's
+   `engine_secret` and `vault_key`, so it is unset again at the end of step 11, not left for step 15.
 6. [ ] Park the new service so restoring data doesn't race a running host: in the dashboard, new service →
    Settings → Deploy: set **Custom Start Command** `sleep infinity` and clear the healthcheck path
    (a failing check fails the deploy), then deploy. Confirm `railway ssh -s wheel-host 'ps aux | head'` shows
@@ -166,11 +179,12 @@ image builds.
 8. [ ] Checksum on the old side: `railway ssh -s wheel-host 'tar --numeric-owner -czf - -C / data | sha256sum'`. Save it.
 9. [ ] **Encrypt before it leaves the container.** The tarball holds every tenant's decrypted secrets (`host.db` stores
    `engine_secret` and `vault_key` as plaintext, beside the vault ciphertext). Generate a key locally and keep it out of
-   the archive's path; the transfer is then, e.g. (key passed via the remote environment, never argv):
-   `railway ssh -s wheel-host 'tar --numeric-owner -czf - -C / data | openssl enc -aes-256-cbc -pbkdf2 -pass env:K | base64 -w0' | tr -d '\r\n' | base64 -d > wheel-data.enc`
+   the archive's path; the transfer is then, e.g. (key passed via the remote environment as step 5's
+   `WHEEL_MIGRATION_KEY`, never argv):
+   `railway ssh -s wheel-host 'tar --numeric-owner -czf - -C / data | openssl enc -aes-256-cbc -pbkdf2 -pass env:WHEEL_MIGRATION_KEY | base64 -w0' | tr -d '\r\n' | base64 -d > wheel-data.enc`
    (base64 because a tty in `railway ssh` corrupts raw binary; the prune script's `tr -d '\r'` is the same fix). Compare
    `sha256sum wheel-data.enc` with the same pipeline's hash computed remotely — must be equal; mismatch = stop.
-10. [ ] Push it up and decrypt on the new volume: `base64 -w0 wheel-data.enc | railway ssh -s wheel-host 'base64 -d | openssl enc -d -aes-256-cbc -pbkdf2 -pass env:K | tar --numeric-owner -xzpf - -C /'`.
+10. [ ] Push it up and decrypt on the new volume: `base64 -w0 wheel-data.enc | railway ssh -s wheel-host 'base64 -d | openssl enc -d -aes-256-cbc -pbkdf2 -pass env:WHEEL_MIGRATION_KEY | tar --numeric-owner -xzpf - -C /'`.
     **Unverified that `railway ssh` forwards stdin — test with a 1 MB file to `/data/.probe` first.** If it does not, the
     fallback is a private bucket + short-lived presigned URL carrying the ENCRYPTED file only; the object is deleted in step 15.
 11. [ ] Verify the RESTORE, not just the transfer, on BOTH sides (old volume before, new volume after) and compare:
@@ -180,11 +194,16 @@ image builds.
     recovery is safe because `-wal`/`-shm` travel with the tree). `find /data -type s` first: sockets are not archived
     (`/run/wheel` is not on the volume; engines recreate theirs). **Go/no-go for step 14, decided before starting:** every
     project reconciles to its step-1 state and `projects_running` equals step 1's value.
+    **As soon as this verification passes, unset `WHEEL_MIGRATION_KEY` on BOTH services** (adversary): otherwise the
+    new host runs tenant workloads through the whole soak with the key to every tenant's secrets in its environment.
+    Agents get an `env_clear`'d environment, so this is not an open hole — it is not left lying around either.
 12. [ ] Unpark the new host: clear the Custom Start Command, restore the healthcheck (`./infra/railway/apply-settings.sh`
     after filling `settings.json` — its `wheel-host` entry now needs the new `project`/`environment`/`serviceId`),
     redeploy. `railway logs -s wheel-host` should show reconcile restoring the projects; wait for
     `projects_running` = step 1's value (project routes answer 503 `starting` until then — README "Gotchas").
-13. [ ] Give it its address and repoint the API: `railway domain -s wheel-host` (with the NEW project linked and
+13. [ ] **First, confirm the alert on the host's 401/429 rate is live** (limiter item 7 — the only guess-detection a
+    public host has). Do not add the domain until it is.
+    Then give it its address and repoint the API: `railway domain -s wheel-host` (with the NEW project linked and
     `-s` first — README warns `railway domain` acts on whatever is linked), target port 7100. Then, linked to the
     `wheel` project: `railway variables --set 'WHEEL_HOST_URL=https://<new-domain>' --set 'WHEEL_HOST_SECRET=<new secret>' -s wheel-api`.
     The API reads `WHEEL_HOST_URL` once at boot (`config.rs`), so this redeploys both replicas — watch
@@ -198,7 +217,8 @@ image builds.
     measure — never reported as isolated); it probes as root AND as a sandbox uid, with a public-name positive control, and is
     itself tested against a stub `railway` (`infra/tests/verify-network-isolation.test.sh`).
 15. [ ] Leave the OLD service parked (`sleep infinity`) and its volume alone for a soak period (your call, days not
-    hours). **Then, as a step not a suggestion: delete `wheel-data.enc` from the laptop, any bucket object, and the key.**
+    hours). **Then, as a step not a suggestion: delete `wheel-data.enc` from the laptop, any bucket object, and the
+    local copy of `WHEEL_MIGRATION_KEY`** (it is already off both services since step 11).
     Only then delete the old service + volume. Update
     `infra/prune-probe-projects.railway.sh` (its TODO) and README topology text in the same PR that fills in `settings.json`.
 
@@ -218,10 +238,10 @@ Data written on the new host after cutover is not on the old volume — decide b
 
 ## Open questions for review (adversary + PM)
 
-1. Bearer+TLS on a public domain: the lockout lever that made it **not acceptable as-is** is closed (limiter
-   items 1-4 above), and a 32-character secret is enforced. Remaining: do items 5 (secret rotation) and 6
-   (`WHEEL_HOST_EXPECTED_DOMAIN`) gate the migration, and is there anything further you want on the domain
-   (IP allowlist is not available on Railway's edge, so likely no)?
+1. Bearer+TLS on a public domain — **answered (adversary, 2026-12-29):** acceptable. The lockout lever is closed
+   (limiter items 1-4), a 32-character secret is enforced, items 5-6 follow the migration on the conditions in the
+   limiter section (the cutover's secret rotation is mandatory; the 401/429 alert is live before the domain
+   exists), and an IP allowlist is not available on Railway's edge.
 2. The checklist above is a real maintenance window (every tenant engine down during the volume copy).
    Confirm that's acceptable, or whether a live-migration approach (stand up the new host, replicate
    ongoing writes, cut over with a much shorter freeze) is worth the extra complexity for this one
