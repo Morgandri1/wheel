@@ -67,7 +67,13 @@ A vault wire from an agent, script or tool gains a **mode** (an mcp → vault wi
     reason, on create, update and apply.
   - An mcp → vault wire without `inject` is refused.
   - On a tool wire, `env` names are refused, since there is no env. The list only limits which keys fills may name,
-    and a fill naming an unselected key is refused when the tool is saved or imported.
+    and a fill naming an unselected key is refused when the tool is saved or imported. That is the early error. The
+    control is at **call time**: the wire can be drawn or narrowed after the tool is saved, so each call resolves
+    only selected keys and fails naming the key otherwise.
+  - **Engine-side uses over an agent's wire are limited the same way.** A workspace `git.vault_ref` resolved
+    through an agent's `inject` wire must name a selected key. Otherwise the start fails naming the key. `inject`
+    never lets a node use more than it lists. Endpoint bearer auth has its own endpoint → vault wire and is
+    unchanged.
 - **Env var names.** The *effective* name of an injected key is its `env` if given, otherwise the key itself. Every
   effective name must match `^[A-Z_][A-Z0-9_]*$`. It may not be a name the engine sets or relies on, nor one that
   changes how a process loads code, where its traffic goes, or what TLS it trusts. A collision could silently
@@ -195,6 +201,8 @@ agent inspector shows each injected env var with its vault and key.
 7. A script on an `inject` wire gets only the selected keys, and `secret get` is refused.
 7a. A tool on an `inject` wire resolves fills only from the selected keys. A fill naming another key is refused at
     save/import. An `env` name on a tool wire is refused.
+7a2. Narrowing a tool's inject list after save makes the next call naming a dropped key fail with that key named.
+     A workspace `vault_ref` naming an unselected key fails the start.
 7b. `mcp → vault` is accepted only with `inject`. Its keys reach the MCP process env once MCP attachment exists.
 7c. Script laundering: an agent that can't read a value runs a script that can, and the script prints it. The agent
     receives no listed form of the value. A caller that can read the value receives it unmasked. A script that uses
