@@ -1297,6 +1297,7 @@ question is not "does it run" but "what can it reach".
 | ID | Criterion |
 |---|---|
 | `BACK-docker` | Full suite passes with `SANDBOX_BACKEND=docker`. |
+| `BACK-process-root` | The process backend's root-only provisioning tests (`crates/wheel-engine/tests/host_sandbox_process.rs`, `require_root!`) run **as root** in CI with `WHEEL_CI_HAS_ROOT=1`, so a non-root run panics rather than skipping. Scoped to that target: `engine_nondumpable` requires non-root. |
 | `BACK-process` | **The entire suite re-runs unchanged with `SANDBOX_BACKEND=process`** and passes. The suite is parameterised on this from day one, so M3 is a CI matrix flip, not a rewrite. *(M3)* |
 | `BACK-parity` | Any behaviour that legitimately differs between backends is documented and asserted as a difference, not quietly tolerated. *(M3)* |
 | `PERF-200-nodes` | A board of 200 nodes loads and renders; `GET /v1/board` stays within a documented budget. *(M3)* |
