@@ -82,7 +82,10 @@ including vaults it has no wire to, by these paths:
 **E1, defence in depth for P1:** the host stops passing `WHEEL_VAULT_KEY` and `WHEEL_ENGINE_SECRET` in the engine's environment.
 It hands them over on an inherited pipe fd that the engine reads once and closes. `/proc/<pid>/environ` shows the exec-time environment,
 so `unsetenv` would not remove them. Then a single Landlock bypass no longer yields the master key from environ (memory stays
-behind the ptrace rule).
+behind the ptrace rule). **The secrets pipe is the one fd that crosses an exec without
+`CLOEXEC`** (adversary): the engine reads it and closes it before anything else starts, and the V5 child-fd test runs with E1 in
+place. Belt and braces: every child's `pre_exec` calls `close_range(3, ~0U, CLOSE_RANGE_CLOEXEC)`. That marks rather than closes,
+so Rust's own exec-error pipe still works.
 
 **Requirements (adversary's V1–V6, 2026-12-29; R2, R3, R5 and R6 from the earlier review stand; R1 becomes "per-node uid is out of scope"):**
 - **V1 (PM calls it E0), now, in the engine itself:** `prctl(PR_SET_DUMPABLE, 0)` + `RLIMIT_CORE=0` at engine startup. It must be the engine calling
@@ -138,6 +141,12 @@ behind the ptrace rule).
 - *Host level:* `/data/host.db*` holds every project's engine secret and vault key. It was found world-readable on prod (2026-12-29),
   and a hotfix is in flight separately from this plan.
 
+**Loopback residual (adversary, vault-relevant).** A vault-wired agent running a loopback server that reflects its env or files (a dev
+server, jupyter, an HTTP MCP) hands those values to any sibling. Loopback is shared and Landlock can't filter it. That is the holder's
+own disclosure, but it is easy to do by accident, so it is stated here and in `isolation()`. Ingress is checked: `/ingress/*` is public
+by design, and its endpoint bearer comparison is constant-time (`api/ingress.rs:343`), so a child reaching it directly gains nothing a
+webhook caller lacks.
+
 **Known interim (adversary):** until H2's ABI-6 signal scoping lands, a same-uid child can still `kill` its engine. That is denial of
 service only, not a vault path.
 
@@ -148,6 +157,8 @@ The H1 allowlist may still leave some of these out where that's free, but no tes
 (`api/script_routes.rs`) refuses every script, because the child's uid always equals the engine's. With F007 dropped that check can
 never pass. The gate existed because a script child could read sibling tokens and the engine's secrets, so its token didn't bound it
 to its own wires. V1–V4 close exactly that, for scripts the same as for agents, which already run arbitrary code under the same conditions.
+- A script in a workspace shared across vault classes (possible only through the P7 opt-in) counts as **unproven** (refused). That's
+  the P7 residual applied to the gate.
 - **Replacement predicate:** this spawned script child is in its own nested Landlock domain (`restrict_self` returned success in its
   `pre_exec`, under the script profile, which excludes `wheel.db*`, token and vault files, and other nodes' dirs) **and** the engine is
   non-dumpable (V1). It is reported per spawn.
