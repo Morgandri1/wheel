@@ -58,3 +58,5 @@ Reviewer: adversary. Branch: `sdk/releases-flags-plan`.
   owner, so Railway has no operator. Define it (recommended: an env-pinned operator user id).
 - Open (low): the Live-flag cache across replicas needs a TTL bound.
 - Still open: A (exact env stored for rollback) and B (stale ruleset text).
+
+## 5bb6d73: B cleared (rulesets recorded; server-side and client-side halves). Still open: A, 1, 2, 3.
