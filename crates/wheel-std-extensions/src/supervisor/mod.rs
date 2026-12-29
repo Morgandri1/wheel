@@ -305,6 +305,20 @@ type AgentSlots = Arc<AsyncMutex<HashMap<Uuid, AgentSlot>>>;
 /// call sites and tests name it as `supervisor::child_command`.
 pub use wheel_kernel::spawn::child_command;
 
+/// The provider and git credentials in `cmd`'s environment, by name.
+fn credential_names(cmd: &tokio::process::Command) -> Vec<String> {
+    let mut names: Vec<String> = cmd
+        .as_std()
+        .get_envs()
+        .filter(|(_, value)| value.is_some())
+        .filter_map(|(name, _)| name.to_str())
+        .filter(|name| wheel_kernel::vault::PROXY_PENDING_KEYS.contains(name))
+        .map(str::to_string)
+        .collect();
+    names.sort();
+    names
+}
+
 /// Write the harness's MCP config: one stdio server, `wheel mcp-serve`.
 ///
 /// The engine URL and the token FILE are passed as env on the server entry
@@ -1126,23 +1140,27 @@ impl Supervisor {
         // refused earlier, but only this one is guaranteed to run before a
         // child exists — a board restored from an export, or wires written
         // before this rule existed, reach here without passing either.
-        let vault_env = match &self.vault_key {
+        let fallback_id = fallback.as_ref().map(|(id, _)| *id);
+        // Redaction covers every wired value, the brokered ones included.
+        let (vault_env, secrets) = match &self.vault_key {
             Some(vk) => {
+                use wheel_kernel::vault::{env_for_spawn, values_for_engine_use};
                 let conn = self.db.lock().unwrap();
-                wheel_kernel::vault::env_for_spawn(
-                    &conn,
-                    vk,
-                    agent,
-                    fallback.as_ref().map(|(id, _)| *id),
-                    use_fallback,
-                )?
+                let given = env_for_spawn(&conn, vk, agent, fallback_id, use_fallback)?;
+                let held = values_for_engine_use(&conn, vk, agent, fallback_id, use_fallback)?;
+                (given, held.into_iter().map(|(_, v)| v).collect::<Vec<_>>())
             }
-            None => Vec::new(),
+            None => (Vec::new(), Vec::new()),
         };
-        let secrets: Vec<String> = vault_env.iter().map(|(_, v)| v.clone()).collect();
         for (k, v) in vault_env {
             cmd.env(k, v);
         }
+        let exposed = credential_names(&cmd);
+        wheel_kernel::db::board::set_exposed_credentials(
+            &self.db.lock().unwrap(),
+            agent,
+            &exposed,
+        )?;
 
         let run_id = Uuid::new_v4();
         // The driver spawns the child and hands back a live session. It is
@@ -1157,6 +1175,8 @@ impl Supervisor {
                 );
                 let conn = self.db.lock().unwrap();
                 let _ = wheel_kernel::db::tokens::revoke(&conn, agent);
+                // No child was given anything.
+                let _ = wheel_kernel::db::board::set_exposed_credentials(&conn, agent, &[]);
                 return Err(error).context("spawning the harness");
             }
         };
@@ -3355,6 +3375,7 @@ mod tests {
         driver: Option<Box<dyn FnOnce(String) -> Arc<dyn crate::harness::Harness> + 'static>>,
         harness_auth: wheel_kernel::config::HarnessAuthPolicy,
     ) -> (Arc<Supervisor>, Uuid, std::path::PathBuf) {
+        use base64::Engine;
         use std::os::unix::fs::PermissionsExt;
 
         let dir = std::env::temp_dir().join(format!(
@@ -3389,7 +3410,7 @@ mod tests {
         let cfg = Arc::new(Config {
             project_id: Uuid::new_v4(),
             engine_secret: "0123456789abcdef".into(),
-            vault_key: None,
+            vault_key: Some(base64::engine::general_purpose::STANDARD.encode([7u8; 32])),
             data_dir: dir.clone(),
             listen: wheel_board::ListenAddr::parse("tcp://127.0.0.1:7999").unwrap(),
             json_logs: false,
@@ -4218,6 +4239,108 @@ done
         board::add_wire(&conn, agent, v.id, wheel_board::WireType::Read, None).unwrap();
         wheel_kernel::vault::put(&conn, sup.vault_key().unwrap(), v.id, key, value).unwrap();
         v.id
+    }
+
+    fn expose(sup: &Supervisor, agent: Uuid, vault: Uuid) {
+        let conn = sup.db.lock().unwrap();
+        let read = wheel_board::WireType::Read;
+        board::set_wire_expose(&conn, agent, vault, read, true, "test", None).unwrap();
+    }
+
+    /// Start the env-dumping harness and return what it was given, leaving the agent stopped.
+    async fn env_of_a_spawn(sup: &Arc<Supervisor>, id: Uuid, dir: &std::path::Path) -> String {
+        let dumped = dir.join("child-env");
+        std::fs::remove_file(&dumped).ok();
+        sup.start(id).await.unwrap();
+        until("the child to report its environment", || dumped.exists()).await;
+        sup.stop(id, StopReason::User).await.unwrap();
+        std::fs::read_to_string(&dumped).unwrap()
+    }
+
+    /// Task 31: a brokered wire puts only the harness's and git's credentials in the child, at
+    /// every spawn, and the state names exactly those.
+    #[tokio::test]
+    async fn a_brokered_vault_reaches_a_child_only_as_the_credentials_it_cannot_run_without() {
+        let (sup, id, dir) = shim_supervisor("brokered-env", ENV_DUMP_HARNESS);
+        wired_vault(&sup, id, "db", "DATABASE_URL", "brokered-database-value");
+        wired_vault(&sup, id, "git", "GITHUB_TOKEN", "brokered-git-value");
+        wired_vault(
+            &sup,
+            id,
+            "model",
+            "ANTHROPIC_API_KEY",
+            "brokered-model-value",
+        );
+        let open = wired_vault(&sup, id, "open", "STRIPE_KEY", "exposed-value-here");
+        expose(&sup, id, open);
+
+        for spawn in ["first", "again"] {
+            let env = env_of_a_spawn(&sup, id, &dir).await;
+            assert!(!env.contains("brokered-database-value"), "{spawn}: {env}");
+            assert!(!env.contains("DATABASE_URL="), "{spawn}");
+            for given in [
+                "GITHUB_TOKEN=brokered-git-value",
+                "ANTHROPIC_API_KEY=brokered-model-value",
+                "STRIPE_KEY=exposed-value-here",
+            ] {
+                assert!(env.contains(given), "{spawn}: {given} is missing");
+            }
+            assert_eq!(
+                state_of(&sup, id).exposed_credentials,
+                ["ANTHROPIC_API_KEY", "GITHUB_TOKEN"],
+                "{spawn}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_spawn_given_no_credential_names_none() {
+        let (sup, id, dir) = shim_supervisor("no-credential", ENV_DUMP_HARNESS);
+        let db = wired_vault(&sup, id, "db", "DATABASE_URL", "the-database-value");
+        expose(&sup, id, db);
+        board::set_exposed_credentials(&sup.db.lock().unwrap(), id, &["GH_TOKEN".into()]).unwrap();
+
+        let env = env_of_a_spawn(&sup, id, &dir).await;
+
+        assert!(env.contains("DATABASE_URL=the-database-value"), "{env}");
+        assert!(state_of(&sup, id).exposed_credentials.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A spawn on the fallback account is filtered like any other.
+    #[tokio::test]
+    async fn a_fallback_spawn_is_brokered_too() {
+        let (sup, id, dir) = shim_supervisor("brokered-fallback", ENV_DUMP_HARNESS);
+        wired_vault(
+            &sup,
+            id,
+            "primary",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "primary-login-value",
+        );
+        let standby = wired_vault(
+            &sup,
+            id,
+            "standby",
+            "ANTHROPIC_API_KEY",
+            "standby-key-value",
+        );
+        wired_vault(&sup, id, "db", "DATABASE_URL", "brokered-database-value");
+        choose_fallback(&sup, id, standby);
+        let later = time::OffsetDateTime::now_utc() + time::Duration::hours(1);
+        board::set_fallback_until(&sup.db.lock().unwrap(), id, Some(later.into()));
+
+        let env = env_of_a_spawn(&sup, id, &dir).await;
+
+        assert!(env.contains("ANTHROPIC_API_KEY=standby-key-value"), "{env}");
+        assert!(!env.contains("primary-login-value"), "{env}");
+        assert!(!env.contains("brokered-database-value"), "{env}");
+        assert_eq!(
+            state_of(&sup, id).exposed_credentials,
+            ["ANTHROPIC_API_KEY"]
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn choose_fallback(sup: &Supervisor, agent: Uuid, vault: Uuid) {
@@ -5073,7 +5196,7 @@ done
         let vk = {
             use base64::Engine as _;
             wheel_kernel::vault::VaultKey::from_base64(
-                &base64::engine::general_purpose::STANDARD.encode([9u8; 32]),
+                &base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
             )
             .unwrap()
         };

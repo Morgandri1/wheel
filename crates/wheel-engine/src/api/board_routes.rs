@@ -4,7 +4,11 @@
 
 //! Board routes: `/v1/board`, `/v1/nodes`, `/v1/wires`.
 
-use axum::{extract::State, http::StatusCode, Json};
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    Json,
+};
 use uuid::Uuid;
 use wheel_board::node::RedactCredentials;
 use wheel_board::{Event, Node, NodeState, NodeType, NodeWithState, Timestamp, WireSpec};
@@ -62,9 +66,16 @@ pub async fn get_board(
         })
         .collect();
 
+    // The wires the upgrade left readable, for the one-time notice.
+    let exposed_by_upgrade: Vec<serde_json::Value> = board::exposed_by_upgrade(&conn)
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .into_iter()
+        .map(|(from, to)| serde_json::json!({ "from": from, "to": to }))
+        .collect();
+
     Ok(Json(serde_json::json!({
         "nodes": with_state,
-        "project": { "id": s.cfg.project_id },
+        "project": { "id": s.cfg.project_id, "exposed_by_upgrade": exposed_by_upgrade },
     })))
 }
 
@@ -380,9 +391,16 @@ fn rename_is_refused(node_type: NodeType, status: wheel_board::AgentStatus) -> b
 
 /// `DELETE /v1/nodes/:id` — cascades wires in both directions, plus the node's
 /// rows, blobs and queued messages.
-pub async fn delete_node(State(s): State<AppState>, Path(id): Path<Uuid>) -> ApiResult<StatusCode> {
+pub async fn delete_node(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let by = Attribution::of(&headers);
     let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
-    let existed = board::delete(&conn, id).map_err(|e| ApiError::internal(e.to_string()))?;
+    let actor = by.actor.as_deref().unwrap_or("system:cascade");
+    let existed = board::delete_by(&conn, id, actor, by.tier)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     if existed {
         s.events.publish(Event::BoardChanged {
             at: Timestamp::now(),
@@ -393,18 +411,83 @@ pub async fn delete_node(State(s): State<AppState>, Path(id): Path<Uuid>) -> Api
     }
 }
 
+/// Who a control-plane write is for, as the expose audit records it. From the headers the API
+/// stamps, never from the body.
+struct Attribution {
+    actor: Option<String>,
+    tier: Option<&'static str>,
+}
+
+impl Attribution {
+    fn of(headers: &HeaderMap) -> Self {
+        use super::actor::{from_headers, tier_from_headers, ActorTier};
+        let tier =
+            headers
+                .contains_key("x-wheel-actor-tier")
+                .then(|| match tier_from_headers(headers) {
+                    ActorTier::Admin => "admin",
+                    ActorTier::Prompter => "prompter",
+                    ActorTier::Guest => "guest",
+                });
+        Self {
+            actor: from_headers(headers),
+            tier,
+        }
+    }
+
+    fn actor_or_unattributed(&self) -> &str {
+        self.actor.as_deref().unwrap_or("system:unattributed")
+    }
+}
+
+/// `GET /v1/wires/expose-events?since=<id>` — the audit of `expose`, oldest first. Kept in the
+/// database, so a reader that was away, or an engine restart, loses nothing.
+pub async fn expose_events(
+    State(s): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<SinceQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
+    let page = board::expose_events_since(&conn, q.since)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let mut body = serde_json::to_value(page).map_err(|e| ApiError::internal(e.to_string()))?;
+    for event in body["events"].as_array_mut().into_iter().flatten() {
+        event["type"] = "wire.expose".into();
+    }
+    Ok(Json(body))
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct SinceQuery {
+    #[serde(default)]
+    pub since: i64,
+}
+
 /// `POST /v1/wires` — validated against the §3 matrix. Idempotent.
+///
+/// `expose` is set only when the body names it, here and nowhere else in the engine; refused, it
+/// takes a newly made wire back with it.
 ///
 /// Usually `{}`; a declared-credential overlap across two vaults (028 face 5)
 /// comes back as `{"warning": "..."}` on the same 200 — the wire is created
 /// either way, since only a STORED clash is refused (409).
 pub async fn add_wire(
     State(s): State<AppState>,
+    headers: HeaderMap,
     Json(w): Json<WireSpec>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let by = Attribution::of(&headers);
     let warning = {
         let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
-        board::add_wire(&conn, w.from, w.to, w.wire_type, None)?
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let warning = board::add_wire(&tx, w.from, w.to, w.wire_type, None)?;
+        if let Some(expose) = w.expose {
+            let actor = by.actor_or_unattributed();
+            board::set_wire_expose(&tx, w.from, w.to, w.wire_type, expose, actor, by.tier)?;
+        }
+        tx.commit().map_err(|e| ApiError::internal(e.to_string()))?;
+        warning
     };
     s.events.publish(Event::BoardChanged {
         at: Timestamp::now(),
@@ -418,10 +501,13 @@ pub async fn add_wire(
 /// `DELETE /v1/wires`
 pub async fn remove_wire(
     State(s): State<AppState>,
+    headers: HeaderMap,
     Json(w): Json<WireSpec>,
 ) -> ApiResult<StatusCode> {
+    let by = Attribution::of(&headers);
     let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
-    let existed = board::remove_wire(&conn, w.from, w.to, w.wire_type)
+    let actor = by.actor_or_unattributed();
+    let existed = board::remove_wire_by(&conn, w.from, w.to, w.wire_type, actor, by.tier)
         .map_err(|e| ApiError::internal(e.to_string()))?;
     if existed {
         s.events.publish(Event::BoardChanged {
@@ -665,6 +751,7 @@ mod wire_warning_tests {
 
         let resp = add_wire(
             State(state.clone()),
+            HeaderMap::new(),
             Json(WireSpec {
                 from: agent,
                 to: v2,
@@ -713,6 +800,7 @@ mod wire_warning_tests {
 
         let resp = add_wire(
             State(state),
+            HeaderMap::new(),
             Json(WireSpec {
                 from: agent,
                 to: v,
@@ -1295,5 +1383,188 @@ mod extension_route_tests {
         };
         let renamed = patch_node(State(state.clone()), Path(node.id), Json(rename)).await;
         assert_eq!(renamed.unwrap().0.name.to_string(), "renamed");
+    }
+}
+
+/// Task 31: `expose` is set through `POST /v1/wires` alone, and every change is on the audit.
+#[cfg(test)]
+mod expose_tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+    use wheel_board::{AgentConfig, CtxConfig, NodeConfig, Position, VaultConfig};
+
+    fn mk(state: &AppState, name: &str, config: NodeConfig) -> Uuid {
+        let node = Node::new(
+            Uuid::new_v4(),
+            name.parse().unwrap(),
+            Position::default(),
+            config,
+        );
+        board::create(&state.db.lock().unwrap(), &node).unwrap();
+        node.id
+    }
+
+    fn agent_and_vault(state: &AppState) -> (Uuid, Uuid) {
+        (
+            mk(state, "worker", NodeConfig::Agent(AgentConfig::default())),
+            mk(
+                state,
+                "creds",
+                NodeConfig::Vault(VaultConfig { keys: vec![] }),
+            ),
+        )
+    }
+
+    async fn call(
+        state: &AppState,
+        method: &str,
+        uri: &str,
+        bearer: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let request = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("content-type", "application/json")
+            .header("x-wheel-actor-id", "user_2abc")
+            .header("x-wheel-actor-tier", "admin")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let response = crate::api::router(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn operator(
+        state: &AppState,
+        method: &str,
+        uri: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let secret = state.cfg.engine_secret.clone();
+        call(state, method, uri, &secret, body).await
+    }
+
+    fn exposed(state: &AppState, from: Uuid, to: Uuid) -> Option<bool> {
+        board::wires_from(&state.db.lock().unwrap(), from)
+            .unwrap()
+            .iter()
+            .find(|w| w.to == to)
+            .map(|w| w.expose)
+    }
+
+    async fn audit(state: &AppState, since: i64) -> Value {
+        let uri = format!("/v1/wires/expose-events?since={since}");
+        let (status, body) = operator(state, "GET", &uri, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+
+    #[tokio::test]
+    async fn expose_is_set_only_when_named_and_each_change_is_audited() {
+        let state = crate::api::test_state();
+        let (agent, vault) = agent_and_vault(&state);
+        let wire = |expose: Option<bool>| {
+            let mut body = json!({ "from": agent, "to": vault, "type": "read" });
+            if let Some(expose) = expose {
+                body["expose"] = expose.into();
+            }
+            body
+        };
+
+        operator(&state, "POST", "/v1/wires", wire(None)).await;
+        assert_eq!(exposed(&state, agent, vault), Some(false));
+        assert_eq!(audit(&state, 0).await["events"], json!([]));
+
+        operator(&state, "POST", "/v1/wires", wire(Some(true))).await;
+        operator(&state, "POST", "/v1/wires", wire(None)).await;
+        operator(&state, "POST", "/v1/wires", wire(Some(true))).await;
+        assert_eq!(exposed(&state, agent, vault), Some(true));
+        let page = audit(&state, 0).await;
+        assert_eq!(page["events"].as_array().unwrap().len(), 1, "{page}");
+        let first = &page["events"][0];
+        for (field, expected) in [
+            ("type", json!("wire.expose")),
+            ("from", json!(agent)),
+            ("to", json!(vault)),
+            ("expose", json!(true)),
+            ("reason", json!("changed")),
+            ("actor", json!("user_2abc")),
+            ("tier", json!("admin")),
+        ] {
+            assert_eq!(first[field], expected, "{field}");
+        }
+        assert!(first["at"].is_string(), "{first}");
+
+        operator(&state, "DELETE", "/v1/wires", wire(None)).await;
+        let cursor = page["last_id"].as_i64().unwrap();
+        let later = audit(&state, cursor).await;
+        assert_eq!(later["events"].as_array().unwrap().len(), 1, "{later}");
+        assert_eq!(later["events"][0]["reason"], "removed");
+        assert_eq!(later["events"][0]["actor"], "user_2abc");
+    }
+
+    #[tokio::test]
+    async fn deleting_a_node_attributes_the_exposed_wires_it_takes() {
+        let state = crate::api::test_state();
+        let (agent, vault) = agent_and_vault(&state);
+        let body = json!({ "from": agent, "to": vault, "type": "read", "expose": true });
+        operator(&state, "POST", "/v1/wires", body).await;
+
+        operator(&state, "DELETE", &format!("/v1/nodes/{vault}"), Value::Null).await;
+
+        let events = audit(&state, 1).await["events"].clone();
+        assert_eq!(events[0]["reason"], "removed", "{events}");
+        assert_eq!(events[0]["actor"], "user_2abc");
+    }
+
+    #[tokio::test]
+    async fn a_refused_expose_leaves_no_wire_behind() {
+        let state = crate::api::test_state();
+        let agent = mk(&state, "worker", NodeConfig::Agent(AgentConfig::default()));
+        let markdown = String::new();
+        let notes = mk(&state, "notes", NodeConfig::Ctx(CtxConfig { markdown }));
+        let body = json!({ "from": agent, "to": notes, "type": "read", "expose": true });
+
+        let (status, _) = operator(&state, "POST", "/v1/wires", body).await;
+
+        assert!(status.is_client_error(), "{status}");
+        assert_eq!(exposed(&state, agent, notes), None);
+    }
+
+    #[tokio::test]
+    async fn a_node_token_cannot_expose_a_wire_or_read_the_audit() {
+        let state = crate::api::test_state();
+        let (agent, vault) = agent_and_vault(&state);
+        let token = {
+            let conn = state.db.lock().unwrap();
+            board::add_wire(&conn, agent, vault, wheel_board::WireType::Read, None).unwrap();
+            crate::db::tokens::mint(&conn, agent).unwrap().plaintext
+        };
+        let body = json!({ "from": agent, "to": vault, "type": "read", "expose": true });
+
+        let (status, _) = call(&state, "POST", "/v1/wires", &token, body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = call(
+            &state,
+            "GET",
+            "/v1/wires/expose-events",
+            &token,
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(exposed(&state, agent, vault), Some(false));
     }
 }

@@ -348,6 +348,18 @@ pub async fn secret_get(
     if !matches!(node.config, wheel_board::NodeConfig::Vault(_)) {
         return Err(ApiError::invalid(format!("{} is not a vault", node.name)));
     }
+    // Before the lookup, so a brokered vault answers the same whether or not the key is set.
+    let exposed = crate::db::board::wires_from(&conn, me.node.id)
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .iter()
+        .any(|w| w.to == node.id && w.wire_type == WireType::Read && w.expose);
+    if !exposed {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "wire_denied",
+            "this vault is brokered: its values are not given to the agent",
+        ));
+    }
 
     let value = crate::vault::get(&conn, vk, node.id, key)
         .map_err(|e| ApiError::internal(e.to_string()))?
@@ -1965,6 +1977,89 @@ mod usage_tests {
     ///
     /// Mutation-checked: drop the refusal and `wheel secret get` hands an
     /// agent the whole login, refresh token included.
+    fn expose(state: &AppState, from: uuid::Uuid, vault: &str) {
+        let conn = state.db.lock().unwrap();
+        let to = crate::db::board::get_by_name(&conn, vault)
+            .unwrap()
+            .unwrap()
+            .id;
+        crate::db::board::set_wire_expose(&conn, from, to, WireType::Read, true, "test", None)
+            .unwrap();
+    }
+
+    /// Task 31: agents and scripts alike are refused a brokered vault's values, whether or not
+    /// the key is set, and given them once the wire is exposed.
+    #[tokio::test]
+    async fn a_brokered_vault_gives_no_value_to_an_agent_or_a_script() {
+        use wheel_board::{NodeConfig, ScriptConfig};
+        let holders = [
+            NodeConfig::Agent(wheel_board::AgentConfig::default()),
+            NodeConfig::Script(ScriptConfig {
+                language: wheel_board::ScriptLanguage::Python,
+                source: "print(1)".into(),
+                timeout_secs: None,
+            }),
+        ];
+        for config in holders {
+            let state = crate::api::test_state();
+            let (holder, headers) = {
+                let conn = state.db.lock().unwrap();
+                let node = |name: &str, config| {
+                    let node = wheel_board::Node::new(
+                        uuid::Uuid::new_v4(),
+                        name.parse().unwrap(),
+                        wheel_board::Position::default(),
+                        config,
+                    );
+                    crate::db::board::create(&conn, &node).unwrap();
+                    node.id
+                };
+                let holder = node("holder", config);
+                let keys = vec![];
+                let vault = node(
+                    "store",
+                    NodeConfig::Vault(wheel_board::VaultConfig { keys }),
+                );
+                crate::db::board::add_wire(&conn, holder, vault, WireType::Read, None).unwrap();
+                let vk = state.supervisor.vault_key().unwrap();
+                for key in ["DATABASE_URL", "GITHUB_TOKEN"] {
+                    crate::vault::put(&conn, vk, vault, key, "the-value").unwrap();
+                }
+                let token = crate::db::tokens::mint(&conn, holder).unwrap().plaintext;
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    header::AUTHORIZATION,
+                    format!("Bearer {token}").parse().unwrap(),
+                );
+                (holder, headers)
+            };
+            let get = |key: &str| {
+                let query = axum::extract::Query(AddrQuery {
+                    addr: format!("store/{key}"),
+                    limit: None,
+                    offset: None,
+                });
+                secret_get(State(state.clone()), headers.clone(), query)
+            };
+
+            for key in ["DATABASE_URL", "GITHUB_TOKEN", "NOT_SET"] {
+                let refused = get(key).await.expect_err("brokered");
+                assert_eq!(refused.0, StatusCode::FORBIDDEN, "{key}");
+                // The code the CLI turns into exit 3.
+                assert_eq!(refused.1, "wire_denied", "{key}");
+                assert!(
+                    refused.2.contains("this vault is brokered"),
+                    "{}",
+                    refused.2
+                );
+            }
+
+            expose(&state, holder, "store");
+            let given = get("DATABASE_URL").await.expect("an exposed wire");
+            assert_eq!(given.0["value"], "the-value");
+        }
+    }
+
     #[tokio::test]
     async fn an_agent_cannot_read_the_refresh_token_of_a_vaulted_login() {
         use axum::http::HeaderValue;
@@ -2002,7 +2097,6 @@ mod usage_tests {
                 crate::db::tokens::mint(&conn, agent).unwrap().plaintext,
             )
         };
-        let _ = agent;
         let mut headers = HeaderMap::new();
         headers.insert(
             header::AUTHORIZATION,
@@ -2023,8 +2117,9 @@ mod usage_tests {
         assert_eq!(err.0, StatusCode::FORBIDDEN);
         assert_eq!(err.1, "not_readable");
 
-        // An ordinary secret in the same vault still works, so this is the one
+        // On an exposed wire an ordinary secret in the same vault works, so this is the one
         // key that is refused and not the wire.
+        expose(&state, agent, "anthropic");
         let ok = secret_get(
             State(state),
             headers,

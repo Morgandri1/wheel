@@ -400,6 +400,43 @@ mod tests {
     // What these tests are FOR is the mechanics: does stdout/stderr/exit-code/timeout capture
     // actually work, independent of whether it is safe to reach in production.
 
+    /// Task 31: a script's environment carries no vault value on any wire, exposed or not; it
+    /// asks for one with its own token.
+    #[tokio::test]
+    async fn a_script_is_spawned_with_no_vault_value_in_its_environment() {
+        let s = test_state();
+        let source = "import os\nprint(dict(os.environ))\n";
+        let id = script_node(&s, ScriptLanguage::Python, source, 10);
+        {
+            let conn = s.db.lock().unwrap();
+            let vk = s.supervisor.vault_key().unwrap();
+            for (name, key, expose) in [
+                ("brokered", "DATABASE_URL", false),
+                ("model", "ANTHROPIC_API_KEY", false),
+                ("open", "STRIPE_KEY", true),
+            ] {
+                let vault = wheel_board::Node::new(
+                    Uuid::new_v4(),
+                    name.parse().unwrap(),
+                    wheel_board::Position::default(),
+                    NodeConfig::Vault(wheel_board::VaultConfig { keys: vec![] }),
+                );
+                board::create(&conn, &vault).unwrap();
+                let read = wheel_board::WireType::Read;
+                board::add_wire(&conn, id, vault.id, read, None).unwrap();
+                board::set_wire_expose(&conn, id, vault.id, read, expose, "test", None).unwrap();
+                crate::vault::put(&conn, vk, vault.id, key, "a-vaulted-value").unwrap();
+            }
+        }
+        let cfg = script_cfg(ScriptLanguage::Python, source, 10);
+
+        let out = execute(&s, id, &cfg, &[], false).await.unwrap().0;
+
+        let env = out["stdout"].as_str().unwrap();
+        assert!(env.contains("PATH"), "{out}");
+        assert!(!env.contains("a-vaulted-value"), "{env}");
+    }
+
     #[tokio::test]
     async fn a_python_script_returns_its_stdout_stderr_and_exit_code() {
         let s = test_state();

@@ -229,6 +229,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/wires", post(board_routes::add_wire))
         .route("/wires", delete(board_routes::remove_wire))
+        .route("/wires/expose-events", get(board_routes::expose_events))
         .route("/agents/{id}/start", post(agent_routes::start))
         .route("/agents/{id}/stop", post(agent_routes::stop))
         .route("/agents/{id}/restart", post(agent_routes::restart))
