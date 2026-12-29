@@ -131,8 +131,8 @@ so Rust's own exec-error pipe still works.
   agent chooses to share.
 - *Ruled (adversary, 2026-12-29):* `D/.cargo/credentials.toml` and any auth a tool cache stores. **Closed by M1, no extra rule.**
   Only a vault-wired agent can hold a vault value, and under M1 it runs on its **own** `CARGO_HOME`/pnpm store (decided per spawn), so
-  `cargo login` with a vault value writes into a store no sibling shares. A `credentials.toml` in the shared `CARGO_HOME` can only hold a
-  token a non-vault agent was given some other way, which falls under the accepted limit above. Option (a), allowlisting `CARGO_HOME`'s
+  `cargo login` with a vault value writes into a store no sibling shares. A `credentials.toml` in the empty class's `CARGO_HOME` can only hold a
+  token a non-vault agent was given some other way, which is that agent's own disclosure within its class. Option (a), allowlisting `CARGO_HOME`'s
   subdirs, is **not** adopted: cargo creates `.package-cache`, `.package-cache-mutate` and `.global-cache` at the `CARGO_HOME` root, so
   it would break builds for no vault gain.
 - *Harmonised with V2:* `D/chest` and `D/scripts` are **excluded** from the child allowlist (agents reach chest through the engine,
@@ -148,8 +148,8 @@ by design, and its endpoint bearer comparison is constant-time (`api/ingress.rs:
 webhook caller lacks.
 
 **Docker arm (accepted follow-up, not prod; PM, 2026-12-29).** V1 closes P1 for the process backend only. On the docker arm, tini
-(agent uid, dumpable) holds the engine secret/vault key in its environ until it runs as root and drops inside it
-(`tini -- setpriv --reuid … wheel-engine`) or E1 lands.
+(agent uid, dumpable) holds the engine secret/vault key in its environ until E1 lands. A root tini is not the fix: with every
+capability dropped it can't signal a non-root engine (no `CAP_KILL`), so clean shutdown would break.
 
 **Known interim (adversary):** until H2's ABI-6 signal scoping lands, a same-uid child can still `kill` its engine. That is denial of
 service only, not a vault path.
