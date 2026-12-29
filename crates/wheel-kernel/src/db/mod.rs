@@ -98,6 +98,11 @@ fn migrate(conn: &Connection) -> Result<()> {
     add_column(conn, "agent_state", "skipped_env TEXT")?;
     add_column(
         conn,
+        "agent_state",
+        "env_pending INTEGER NOT NULL DEFAULT 0",
+    )?;
+    add_column(
+        conn,
         "messages",
         "limit_requeues INTEGER NOT NULL DEFAULT 0",
     )?;

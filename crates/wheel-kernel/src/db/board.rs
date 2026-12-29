@@ -1083,7 +1083,8 @@ pub fn agent_state(conn: &Connection, node_id: Uuid) -> Result<AgentState> {
     let s = conn
         .prepare(
             "SELECT status, session_id, last_activity, last_error, hosted_on, turns, usd,
-                    resets_at, resume_at, quota, fallback_until, skipped_env
+                    resets_at, resume_at, quota, fallback_until, skipped_env,
+                    env_pending
              FROM agent_state WHERE node_id = ?1",
         )?
         .query_row(params![node_id.to_string()], |r| {
@@ -1116,6 +1117,7 @@ pub fn agent_state(conn: &Connection, node_id: Uuid) -> Result<AgentState> {
                     .get::<_, Option<String>>(11)?
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_default(),
+                env_pending: r.get(12)?,
             })
         })
         .optional()?;
@@ -1173,6 +1175,13 @@ pub fn set_skipped_env(conn: &Connection, node: Uuid, skipped: &[SkippedEnv]) {
             node.to_string(),
             serde_json::to_string(skipped).expect("names serialize")
         ],
+    );
+}
+
+pub fn set_env_pending(conn: &Connection, node: Uuid, pending: bool) {
+    let _ = conn.execute(
+        "UPDATE agent_state SET env_pending = ?2 WHERE node_id = ?1",
+        params![node.to_string(), pending],
     );
 }
 
@@ -1433,6 +1442,19 @@ mod tests {
 
         set_skipped_env(&conn, a.id, &[]);
         assert_eq!(listed(), []);
+    }
+
+    #[test]
+    fn env_pending_is_false_until_set_and_clears() {
+        let conn = mem();
+        let a = agent("stale");
+        create(&conn, &a).unwrap();
+        let pending = || agent_state(&conn, a.id).unwrap().env_pending;
+        assert!(!pending());
+        set_env_pending(&conn, a.id, true);
+        assert!(pending());
+        set_env_pending(&conn, a.id, false);
+        assert!(!pending());
     }
 
     #[test]

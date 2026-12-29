@@ -124,6 +124,10 @@ pub struct AgentState {
     /// Vault keys the last spawn left out of the environment.
     #[serde(default)]
     pub skipped_env: Vec<SkippedEnv>,
+    /// The vault environment changed after this process started, so it still
+    /// holds the old one until it next spawns.
+    #[serde(default)]
+    pub env_pending: bool,
 }
 
 /// One vault key a child was not given. Names only, never the value.
