@@ -623,6 +623,9 @@ impl Supervisor {
     /// agent independently discovering this by hitting ENOSPC and pointing
     /// its own `CARGO_TARGET_DIR` at `/tmp` (as happened live on wheel-dev,
     /// more than once) is the same fix done N times instead of once, here.
+    ///
+    /// The `/tmp/wheel-scratch` fallback is for runs with no host only: `/tmp` is shared by
+    /// everyone on the machine, and nothing there separates one project from another.
     fn scratch_root(&self) -> std::path::PathBuf {
         self.host_scratch.clone().unwrap_or_else(|| {
             let project = &self.cfg.project_id.simple().to_string()[..12];
