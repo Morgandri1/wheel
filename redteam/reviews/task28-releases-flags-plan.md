@@ -60,3 +60,5 @@ Reviewer: adversary. Branch: `sdk/releases-flags-plan`.
 - Still open: A (exact env stored for rollback) and B (stale ruleset text).
 
 ## 5bb6d73: B cleared (rulesets recorded; server-side and client-side halves). Still open: A, 1, 2, 3.
+
+## 2e9a0bc: A and B cleared. Still open: 1cdf32d items 1–3, and a nit (the F7 row wording).
