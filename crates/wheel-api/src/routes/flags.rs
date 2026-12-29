@@ -325,6 +325,9 @@ async fn diverged(
 #[serde(deny_unknown_fields)]
 pub struct Resolve {
     pub keep: flags::Keep,
+    /// Host-wide only: lets `keep: "host"` adopt `true` for an `off`-stage flag, as a save needs.
+    #[serde(default)]
+    pub confirm_experimental: bool,
 }
 
 /// `POST /v1/admin/flags/resolve` — settle a host-wide layer that diverged from the host.
@@ -334,7 +337,14 @@ pub async fn admin_resolve(
     Json(body): Json<Resolve>,
 ) -> ApiResult<Json<flags::Resolved>> {
     Ok(Json(
-        flags::resolve(&state, user.id(), None, body.keep).await?,
+        flags::resolve(
+            &state,
+            user.id(),
+            None,
+            body.keep,
+            body.confirm_experimental,
+        )
+        .await?,
     ))
 }
 
@@ -344,8 +354,20 @@ pub async fn project_resolve(
     owner: ProjectAdmin,
     Json(body): Json<Resolve>,
 ) -> ApiResult<Json<flags::Resolved>> {
+    if body.confirm_experimental {
+        return Err(ApiError::BadRequest(
+            "confirm_experimental applies to host-wide settings only".into(),
+        ));
+    }
     Ok(Json(
-        flags::resolve(&state, owner.user.id(), Some(&owner.project.id), body.keep).await?,
+        flags::resolve(
+            &state,
+            owner.user.id(),
+            Some(&owner.project.id),
+            body.keep,
+            false,
+        )
+        .await?,
     ))
 }
 
