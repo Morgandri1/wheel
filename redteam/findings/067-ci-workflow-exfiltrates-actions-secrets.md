@@ -72,3 +72,22 @@ for pull_request runs. The workflow would still be live, but it would leak only 
    releases, deploy keys, webhooks, and Actions secret reads or changes. Also any `github-actions[bot]` push in 08:18–09:05Z.
 9. Rotate every credential that acts as `Morgandri1` (PATs, including the agents' `GITHUB_TOKEN`; OAuth apps; SSH keys) as well as the
    Actions secrets. The commits and dispatches were made with that account's authority.
+
+## Escalation: the secrets are also in PUBLIC run logs (2026-12-29, raised by sdk-runtime, verified by adversary)
+- The repository is **public** (`visibility: public`, via the API).
+- Every version of `zz-probe8832.yml` (0c3d39b, a628ee6, c6c7d77, main until 22e5e7d) also runs
+  `echo "B64SECRETS=$(base64 -w0 s.json)"`. GitHub masks registered secret values in logs, but not their base64 encoding.
+  So each **successful** run's log likely holds every Actions secret in recoverable form, readable by anyone, for as long as
+  the run's logs are kept. 16 of the 20 runs succeeded (2026-10-04 to 2026-12-29T17:42Z). I didn't open, download or decode any
+  log; I only verified the step text and the run metadata.
+- Consequences:
+  - treat every Actions secret as **publicly disclosed**, not just sent to one webhook;
+  - rotation is mandatory regardless of authorship;
+  - the earliest public log dates from 2026-10-04.
+- Actions:
+  - (a) Rotate all Actions secrets **first**.
+  - (b) Then delete all 20 probe8832 runs (`gh run delete <id>` or the API) so the logs stop being served. Deletion doesn't undo
+    any earlier reads.
+  - (c) Check whether other workflows' logs echoed anything derived from secrets (ci.yml at c6c7d77 had a probe job without the
+    base64 line; it POSTed only).
+  - (d) Ask GitHub support whether these logs were indexed or archived, if that matters for disclosure.
