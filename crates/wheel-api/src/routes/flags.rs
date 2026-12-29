@@ -11,6 +11,7 @@ use crate::auth::AuthUser;
 use crate::error::{ApiError, ApiResult};
 use crate::flags::{self, AuditEntry, FlagInfo, Served, HOST_TARGET};
 use crate::models::Project;
+use crate::orchestrator::HostFlags;
 use crate::state::AppState;
 use axum::extract::{FromRequestParts, Path, State};
 use axum::http::request::Parts;
@@ -142,7 +143,11 @@ pub async fn admin_list(
         .into_iter()
         .map(|s| (s.name, s.enabled))
         .collect();
-    let host_locked = flags::host_env_locked(&state).await;
+    let view = flags::host_view(&state).await;
+    let host_locked = |name: &str| {
+        view.as_ref()
+            .is_some_and(|v| v.env_locked.contains_key(name))
+    };
     let mut out = Vec::new();
     for info in registry.flags() {
         out.push(AdminFlag {
@@ -156,14 +161,14 @@ pub async fn admin_list(
             saved: saved.get(info.name).copied(),
             effective: effective.get(info.name).copied().unwrap_or(false),
             running: running.get(info.name).copied(),
-            env_locked: registry.env_locked().contains_key(info.name)
-                || host_locked.iter().any(|n| n == info.name),
+            env_locked: registry.env_locked().contains_key(info.name) || host_locked(info.name),
             history: flags::history(&state.db, info.name, None).await?,
         });
     }
     Ok(Json(serde_json::json!({
         "flags": out,
         "pending_push": flags::is_pending(&state.db, HOST_TARGET).await?,
+        "diverged": diverged(&state, HOST_TARGET, view.as_ref()).await?,
     })))
 }
 
@@ -228,7 +233,11 @@ pub async fn project_list(
     let host = flags::load_host(&state.db).await?;
     let saved = flags::load_project(&state.db, &id).await?;
     let (host_effective, _) = registry.resolve(&host, &BTreeMap::new());
-    let host_locked = flags::host_env_locked(&state).await;
+    let view = flags::host_view(&state).await;
+    let host_locked = |name: &str| {
+        view.as_ref()
+            .is_some_and(|v| v.env_locked.contains_key(name))
+    };
     let mut out = Vec::new();
     for info in registry
         .flags()
@@ -243,14 +252,15 @@ pub async fn project_list(
             saved: saved.get(info.name).copied(),
             host_effective: host_effective.get(info.name).copied().unwrap_or(false),
             disabled_by_operator: host.get(info.name) == Some(&false),
-            env_locked: registry.env_locked().contains_key(info.name)
-                || host_locked.iter().any(|n| n == info.name),
+            env_locked: registry.env_locked().contains_key(info.name) || host_locked(info.name),
             history: flags::history(&state.db, info.name, Some(&id)).await?,
         });
     }
+    let target = id.to_string();
     Ok(Json(serde_json::json!({
         "flags": out,
-        "pending_push": flags::is_pending(&state.db, &id.to_string()).await?,
+        "pending_push": flags::is_pending(&state.db, &target).await?,
+        "diverged": diverged(&state, &target, view.as_ref()).await?,
     })))
 }
 
@@ -291,6 +301,51 @@ pub async fn project_apply(
     Ok(Json(serde_json::json!({ "applied": true })))
 }
 
+/// `null`, or the host's copy of a layer that diverged from the store: both sides are shown so a
+/// person can choose which to keep. `host_settings` is `null` if the host cannot be asked now.
+async fn diverged(
+    state: &AppState,
+    target: &str,
+    view: Option<&HostFlags>,
+) -> ApiResult<serde_json::Value> {
+    let Some(at) = flags::divergence(&state.db, target).await? else {
+        return Ok(serde_json::Value::Null);
+    };
+    let held = view.and_then(|v| flags::held_layer(v, target));
+    Ok(serde_json::json!({
+        "host_generation": held.as_ref().map_or(at, |h| h.generation),
+        "host_settings": held.map(|h| h.settings),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Resolve {
+    pub keep: flags::Keep,
+}
+
+/// `POST /v1/admin/flags/resolve` — settle a host-wide layer that diverged from the host.
+pub async fn admin_resolve(
+    State(state): State<AppState>,
+    Operator(user): Operator,
+    Json(body): Json<Resolve>,
+) -> ApiResult<Json<flags::Resolved>> {
+    Ok(Json(
+        flags::resolve(&state, user.id(), None, body.keep).await?,
+    ))
+}
+
+/// `POST /v1/projects/{id}/flags/resolve` — settle this project's diverged layer.
+pub async fn project_resolve(
+    State(state): State<AppState>,
+    owner: ProjectAdmin,
+    Json(body): Json<Resolve>,
+) -> ApiResult<Json<flags::Resolved>> {
+    Ok(Json(
+        flags::resolve(&state, owner.user.id(), Some(&owner.project.id), body.keep).await?,
+    ))
+}
+
 fn answer(info: &FlagInfo, enabled: Option<bool>, written: flags::Written) -> WriteAnswer {
     WriteAnswer {
         flag: info.name,
@@ -304,4 +359,10 @@ fn answer(info: &FlagInfo, enabled: Option<bool>, written: flags::Written) -> Wr
 fn apply_failed(e: anyhow::Error) -> ApiError {
     tracing::warn!(error = ?e, "flag apply-now failed at the host");
     ApiError::BadGateway("the host could not restart the engines")
+}
+
+/// Any other method on a flag route: 404, as for a caller who may not use it, rather than a 405
+/// that would tell an anonymous caller the route exists.
+pub async fn no_such_route() -> ApiError {
+    ApiError::NotFound
 }

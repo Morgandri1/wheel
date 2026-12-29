@@ -993,11 +993,39 @@ registry default (from the flag's stage), the **host-wide** setting, the **per-p
 show it and refuse to change it.
 
 The API stores both UI layers, audits every change, and pushes each layer to the host as a full
-replace (`PUT /host/v1/flags`, and `flags` on `PUT /host/v1/projects/{id}`). The host re-checks names,
-the narrow form and the host-off cap when it resolves, so the validation here is there to tell a user
-no; it is not the security boundary. If a push fails, the write still stands: the response says
-`"pushed": false`, the layer is marked pending, and the API retries it after the next write and at
-every boot until the host has it.
+replace. The ordering contract is the plan's §2.4a:
+
+- **One generation counter**, shared by every layer, strictly increasing and never reset. Every
+  change (a clear included) takes the next value in the same transaction as the setting and its
+  audit row; a layer's generation is that of its last change. It is a counter row, not a sequence,
+  so it has no gaps; the host would not care if it did, only that newer is larger. Generations stay
+  within 1..2^53.
+- **A push is a snapshot**: the layer's settings and its generation, read in one transaction.
+  `PUT /host/v1/flags {"generation", "settings"}` for the host-wide layer, and
+  `PUT /host/v1/projects/{id}/flags {"generation", "settings"}` for a project. The project route
+  updates an existing record only and never carries the engine secret or vault key; a `404` there
+  means the project is gone, and the API drops its pending push. Provisioning
+  (`PUT /host/v1/projects/{id}`) never carries flags.
+- **The host is the arbiter.** It applies a newer generation, accepts the same generation with the
+  same settings as a retry, and answers an older one `409 stale_generation {"current": g}`. A layer
+  counts as pushed only when the host's `200` echoes the generation sent or a newer one; a stale
+  answer means the push was overtaken, not failed. `"pushed": true` therefore means "the host holds
+  this change or a newer one".
+- **The counter never goes backwards.** At boot and before every push the API reads
+  `GET /host/v1/flags` and moves the counter past every generation the host holds.
+- **A restore is surfaced, never silently reverted.** If the host holds a newer generation for a
+  layer than this store has, the store lost writes the host has (restored from a backup). The API
+  writes one audit row per differing flag with actor `system:restore` (`from` = the host's value,
+  `to` = the store's), logs one error line naming the layer, marks it **diverged**, and pushes
+  nothing. The host's copy stays in effect. Ordinary writes to that layer answer `409 diverged`
+  until someone resolves it (below). If the host instead holds an *older* generation than it once
+  acknowledged (its volume was rebuilt), the layer is simply pushed again.
+
+The host re-checks names, the narrow form and the host-off cap when it resolves, so the validation
+here is there to tell a user no; it is not the security boundary. If a push fails, the write still
+stands: the response says `"pushed": false`, the layer stays pending, and the API retries it after
+the next write and at every boot until the host has it. Starting a project re-sends its record and
+then its flags layer, so a host that lost the record gets both back.
 
 No engine route, `/v1/cli/*`, the `wheel` CLI or MCP reads or writes flag state. The engine proxy
 (`/v1/projects/{id}/engine/*`) is bounded to that project's engine prefix on the host, so it cannot
@@ -1007,13 +1035,16 @@ reach `/host/v1/flags` (`tests/flags.rs` tries the traversal spellings).
 
 Every flag write route answers **404**, never 403, to anyone who may not use it: unauthenticated,
 a node or otherwise unrecognised credential, a non-member, and every tier below the one required.
-The check runs before the body is read.
+The check runs before the body is read. A method the route does not serve is a 404 as well, never a 405,
+so a wrong guess does not confirm that the route exists.
 
 - **Host-wide routes: the deployment operator only.** The operator is
   - the user whose id equals `WHEEL_OPERATOR_USER_ID`, compared as an **exact string**. It is never
-    parsed, trimmed or case-folded, because `jwks` and `external` subjects are not UUIDs. Unset or
-    empty names nobody, so on a deployment that has not set it the host-wide routes are 404 for
-    everyone and `WHEEL_FLAGS` is the only lever; **or**
+    parsed, trimmed or case-folded, because `jwks` and `external` subjects are not UUIDs. Set it in
+    the form the active `AUTH_MODE` produces: a local account's uuid under `local`, the provider's
+    subject under `jwks` or `external`. It matches any credential that authenticates as that id.
+    Unset or empty names nobody, so on a deployment that has not set it the host-wide routes are 404
+    for everyone and `WHEEL_FLAGS` is the only lever; **or**
   - a **token-only** account. Only `api_token::bootstrap_owner` creates one, and only on a store
     with no users at all, which in practice means wheeld's first boot. That account is the holder of
     wheeld's operator token. A store that already has users (Railway) never gets one, and
@@ -1051,7 +1082,7 @@ Response `200`:
 ```
 
 A write that changes nothing writes no audit row. Every change commits, in one transaction, the
-new setting, the mark that its layer must be pushed to the host, and one audit row
+new setting, its layer's new generation, and one audit row
 `{ts, actor, scope, project_id, flag, from, to, apply}` and one `flag setting changed` log line.
 `apply: "restart"` means the change is **pending** until the affected engines restart (the
 apply-now routes below); `"live"` means it takes effect without a restart (API- and web-gated flags
@@ -1066,13 +1097,15 @@ only).
 | 409 | `env_locked` | The flag is fixed by `WHEEL_FLAGS` (this API's, or the host's when it can be asked). |
 | 409 | `experimental_unconfirmed` | Host-wide `enabled: true` on an `off`-stage flag without `"confirm_experimental": true`. |
 | 409 | `disabled_by_operator` | A project opt-in while the host-wide setting is an explicit `false`. |
+| 409 | `diverged` | The layer has diverged from the host (a restore); resolve it first. |
+| 409 | `not_diverged` | Resolve only: there is nothing to resolve. |
 | 422 | — | Missing `enabled`, a non-boolean value, or an unknown field (axum's plain-text rejection; malformed JSON is a plain-text 400). |
-| 502 | `bad_gateway` | Apply-now only: the host refused or was unreachable. |
+| 502 | `bad_gateway` | Apply-now: the host refused or was unreachable. Resolve: the host could not be read. |
 
 ### `GET /v1/admin/flags` (operator)
 
 ```json
-{"pending_push": false,
+{"pending_push": false, "diverged": null,
  "flags": [{"name": "trial", "stage": "off"|"beta"|"on", "scope": "host"|"project",
             "apply": "restart"|"live", "owner": "sdk-runtime", "introduced_in": "0.4.0",
             "summary": "…", "saved": true|false|null, "effective": true, "running": true|null,
@@ -1086,6 +1119,9 @@ only).
 - `history`: the 20 most recent host-wide changes to that flag, newest first. An `AuditEntry` is
   `{ts, actor, scope, project_id, flag, from, to, apply}`, with `from`/`to` `null` for "unset".
 - `pending_push`: the host-wide layer has a change the host has not acknowledged yet.
+- `diverged`: `null`, or `{"host_generation": 9, "host_settings": {"<name>": bool, …}}` when the
+  layer diverged from the host. Shown beside `saved` so the operator can see both sides;
+  `host_settings` is `null` if the host cannot be asked right now.
 
 ### `PUT /v1/admin/flags/{name}` (operator)
 Body, response and errors above.
@@ -1095,11 +1131,21 @@ Body optional: `{"project_id": "<uuid>"}` restarts that project's engine; no bod
 `project_id`) is a rolling restart of every engine. The host drains first, so no turn is cut off.
 `200 {"applied": true}`; `502` if the host could not do it.
 
+### `POST /v1/admin/flags/resolve` (operator)
+Settles a diverged host-wide layer: `{"keep": "stored" | "host"}`. `stored` sends the store's
+settings; `host` adopts the host's settings into the store, but only those an ordinary write could
+set today: an unknown name, an env-locked flag, or (for a project) a setting outside the narrow form
+or an opt-in under a host-wide off is not adopted. Each of those keeps the store's value, is listed
+in `dropped` with the reason, logged and audited. Either way it is an ordinary write: audited under the caller, at a new generation past
+the host's, then pushed. `200 {"keep", "differing": ["<name>", …], "dropped": [{"flag", "reason"}, …], "pushed": true}`; `409
+not_diverged` if there is nothing to settle; `502` if the host cannot be read. `resolve` (like
+`apply`) is a reserved flag name, since the static route shadows `PUT …/flags/{name}`.
+
 ### `GET /v1/projects/{id}/flags` (project admin)
 The `scope: project` flags only:
 
 ```json
-{"pending_push": false,
+{"pending_push": false, "diverged": null,
  "flags": [{"name": "trial", "stage": "beta", "apply": "restart", "summary": "…",
             "saved": true|false|null, "host_effective": false,
             "disabled_by_operator": false, "env_locked": false, "history": [AuditEntry, …]}]}
@@ -1113,6 +1159,9 @@ Body, response and errors above. `PATCH /v1/projects/{id}` does not take flags.
 
 ### `POST /v1/projects/{id}/flags/apply` (project admin)
 Restarts this project's engine, drained. `200 {"applied": true}`.
+
+### `POST /v1/projects/{id}/flags/resolve` (project admin)
+As the host-wide resolve, for this project's layer.
 
 ### `GET /v1/flags` (any signed-in user)
 `200 {"flags": [FlagState, …]}` — the API- and web-gated flags (owner `api` or `web`) as this API

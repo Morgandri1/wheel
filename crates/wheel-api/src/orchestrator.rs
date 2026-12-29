@@ -39,28 +39,33 @@ pub trait Orchestrator: Send + Sync {
     /// public domain, so nothing outside this API can ask it directly.
     async fn host_alive(&self) -> Result<()>;
 
-    // Feature flags (docs/plans/releases-and-flags.md §2.4). The API is the only writer; every
-    // write is a FULL replace, so a retried or reordered push converges on whatever it carries.
-    // The defaults do nothing, for a runtime with no host behind it.
+    // Feature flags (docs/plans/releases-and-flags.md §2.4, §2.4a). The API is the only writer.
+    // Every push is a FULL replace of one layer at a generation from a counter that only grows; the
+    // host keeps the newest and answers an older push `409 stale_generation`. The defaults stand in
+    // for a runtime with no host: every push is applied and there is nothing to read back.
 
-    /// `PUT /host/v1/flags`: the complete host-wide UI layer.
-    async fn put_host_flags(&self, _settings: &BTreeMap<String, bool>) -> Result<()> {
-        Ok(())
+    /// `PUT /host/v1/flags`: the complete host-wide UI layer, at `generation`.
+    async fn put_host_flags(
+        &self,
+        _settings: &BTreeMap<String, bool>,
+        generation: i64,
+    ) -> Result<Pushed> {
+        Ok(Pushed::Applied(generation))
     }
 
-    /// `PUT /host/v1/projects/:id` carrying `flags`: the project's complete UI layer. The host's
-    /// PUT is create-or-update, so the project's record travels with it, as `provision` sends it.
+    /// `PUT /host/v1/projects/:id/flags`: the project's complete UI layer, at `generation`. Only
+    /// ever updates an existing project record, and never carries its secrets.
     async fn put_project_flags(
         &self,
         _project_id: &Uuid,
-        _secrets: &EngineSecrets,
-        _capabilities: &crate::models::Capabilities,
-        _flags: &BTreeMap<String, bool>,
-    ) -> Result<()> {
-        Ok(())
+        _settings: &BTreeMap<String, bool>,
+        generation: i64,
+    ) -> Result<Pushed> {
+        Ok(Pushed::Applied(generation))
     }
 
-    /// `GET /host/v1/flags`. `None` from a runtime that has no host to ask.
+    /// `GET /host/v1/flags`: every layer the host holds, with its generation. `None` from a runtime
+    /// that has no host to ask.
     async fn host_flags(&self) -> Result<Option<HostFlags>> {
         Ok(None)
     }
@@ -71,16 +76,57 @@ pub trait Orchestrator: Send + Sync {
     }
 }
 
-/// The host's own view of the host-wide flag layer.
+/// What the host did with a flag push.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pushed {
+    /// It holds the layer at this generation (it echoed it; equal to or newer than the one sent).
+    Applied(i64),
+    /// It already holds a newer generation, `current`; this push was dropped.
+    Stale { current: i64 },
+    /// No such project on the host: it was deleted. Only a per-project push can answer this.
+    Gone,
+}
+
+/// One flag layer as the host holds it. A layer it never received reads generation 0, empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct HostLayer {
+    #[serde(default)]
+    pub generation: i64,
+    #[serde(default)]
+    pub settings: BTreeMap<String, bool>,
+}
+
+/// `GET /host/v1/flags`: the host-wide layer, the host's env lock, and every project layer it holds.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct HostFlags {
-    /// What the host has stored, which is what the API last pushed.
+    #[serde(default)]
+    pub generation: i64,
     #[serde(default)]
     pub settings: BTreeMap<String, bool>,
     /// Flags the host's own `WHEEL_FLAGS` fixes. The host's lock governs every engine it spawns, so
     /// it counts toward "env-locked" alongside the API's.
     #[serde(default)]
-    pub env_locked: Vec<String>,
+    pub env_locked: BTreeMap<String, bool>,
+    #[serde(default)]
+    pub projects: BTreeMap<String, HostLayer>,
+}
+
+impl HostFlags {
+    /// The host-wide layer as a [`HostLayer`].
+    pub fn host_layer(&self) -> HostLayer {
+        HostLayer {
+            generation: self.generation,
+            settings: self.settings.clone(),
+        }
+    }
+
+    /// The highest generation the host holds for any layer.
+    pub fn max_generation(&self) -> i64 {
+        self.projects
+            .values()
+            .map(|l| l.generation)
+            .fold(self.generation, i64::max)
+    }
 }
 
 /// A refusal the caller can act on, as opposed to a failure they cannot.
@@ -142,10 +188,14 @@ mod tests {
             vault_key: crate::crypto::Secret::new("v"),
         };
         let layer = BTreeMap::from([("trial".to_string(), true)]);
-        noop.put_host_flags(&layer).await.unwrap();
-        noop.put_project_flags(&id, &secrets, &Default::default(), &layer)
-            .await
-            .unwrap();
+        assert_eq!(
+            noop.put_host_flags(&layer, 1).await.unwrap(),
+            Pushed::Applied(1)
+        );
+        assert_eq!(
+            noop.put_project_flags(&id, &layer, 2).await.unwrap(),
+            Pushed::Applied(2)
+        );
         assert!(noop.host_flags().await.unwrap().is_none());
         noop.apply_flags(None).await.unwrap();
         noop.apply_flags(Some(&id)).await.unwrap();

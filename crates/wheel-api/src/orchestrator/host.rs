@@ -119,7 +119,7 @@ impl Orchestrator for HostClient {
         self.with_retry(3, || async {
             let r = self
                 .req(reqwest::Method::PUT, self.url(project_id, ""))
-                .json(&project_record(secrets, &Capabilities::default(), None))
+                .json(&project_record(secrets, &Capabilities::default()))
                 .send()
                 .await
                 .context("host: provision request failed")?;
@@ -205,17 +205,21 @@ impl Orchestrator for HostClient {
         })
     }
 
-    async fn put_host_flags(&self, settings: &BTreeMap<String, bool>) -> Result<()> {
+    async fn put_host_flags(
+        &self,
+        settings: &BTreeMap<String, bool>,
+        generation: i64,
+    ) -> Result<super::Pushed> {
         // A full replace, so a retry or a late duplicate converges rather than compounds.
         self.with_retry(2, || async {
             let r = self
                 .req(reqwest::Method::PUT, format!("{}/host/v1/flags", self.base))
                 .timeout(Duration::from_secs(10))
-                .json(&json!({ "settings": settings }))
+                .json(&json!({ "settings": settings, "generation": generation }))
                 .send()
                 .await
                 .context("host: flags push failed")?;
-            ensure_ok(r).await
+            flag_push_outcome(r, generation).await
         })
         .await
     }
@@ -223,22 +227,23 @@ impl Orchestrator for HostClient {
     async fn put_project_flags(
         &self,
         project_id: &Uuid,
-        secrets: &EngineSecrets,
-        capabilities: &Capabilities,
-        flags: &BTreeMap<String, bool>,
-    ) -> Result<()> {
-        // The same create-or-update record `provision` sends, plus `flags`. `provision` itself
-        // never carries `flags`, so creating a project does not depend on the host understanding
-        // them.
+        settings: &BTreeMap<String, bool>,
+        generation: i64,
+    ) -> Result<super::Pushed> {
+        // The dedicated route updates an existing record only: a late push after a DELETE is a 404
+        // and recreates nothing, and a flag write never re-sends the project's secrets.
         self.with_retry(2, || async {
             let r = self
-                .req(reqwest::Method::PUT, self.url(project_id, ""))
+                .req(reqwest::Method::PUT, self.url(project_id, "/flags"))
                 .timeout(Duration::from_secs(10))
-                .json(&project_record(secrets, capabilities, Some(flags)))
+                .json(&json!({ "generation": generation, "settings": settings }))
                 .send()
                 .await
                 .context("host: project flags push failed")?;
-            ensure_ok(r).await
+            if r.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(super::Pushed::Gone);
+            }
+            flag_push_outcome(r, generation).await
         })
         .await
     }
@@ -277,6 +282,40 @@ impl Orchestrator for HostClient {
     }
 }
 
+/// How the host answered a flag push (§2.4a). `409 stale_generation` means it already holds a newer
+/// generation, `current`: this push was overtaken, which is not a failure. A success counts only if
+/// it echoes a generation at least as new as the one sent; anything else is an error, so the layer
+/// stays pending and is pushed again.
+async fn flag_push_outcome(r: reqwest::Response, sent: i64) -> Result<super::Pushed> {
+    let status = r.status();
+    if status == reqwest::StatusCode::CONFLICT {
+        let body: serde_json::Value = r.json().await.unwrap_or_default();
+        let code = body["error"]["code"]
+            .as_str()
+            .or_else(|| body["error"].as_str())
+            .unwrap_or_default();
+        if code == "stale_generation" {
+            let current = body["current"]
+                .as_i64()
+                .or_else(|| body["error"]["current"].as_i64());
+            if let Some(current) = current.filter(|c| *c > sent) {
+                return Ok(super::Pushed::Stale { current });
+            }
+            bail!("host answered stale_generation without a newer current generation");
+        }
+        bail!("host refused the flag push with 409 {code}");
+    }
+    if !status.is_success() {
+        ensure_ok(r).await?;
+        bail!("host answered a flag push with {status}");
+    }
+    let body: serde_json::Value = r.json().await.unwrap_or_default();
+    match body["generation"].as_i64() {
+        Some(echo) if echo >= sent => Ok(super::Pushed::Applied(echo)),
+        _ => bail!("host acknowledged a flag push without echoing generation {sent} or newer"),
+    }
+}
+
 /// Turn a non-2xx host response into an error, without letting the host's body leak to our client.
 async fn ensure_ok(r: reqwest::Response) -> Result<()> {
     let status = r.status();
@@ -295,20 +334,11 @@ async fn ensure_ok(r: reqwest::Response) -> Result<()> {
     bail!("host returned {status}: {snippet}");
 }
 
-/// The project record `PUT /host/v1/projects/:id` carries. One builder for every caller, so a
-/// flag push can never send different capabilities from the ones the project has.
-fn project_record(
-    secrets: &EngineSecrets,
-    capabilities: &Capabilities,
-    flags: Option<&BTreeMap<String, bool>>,
-) -> serde_json::Value {
-    let mut record = json!({
+/// The project record `PUT /host/v1/projects/:id` carries. Flags never travel on it (§2.4a).
+fn project_record(secrets: &EngineSecrets, capabilities: &Capabilities) -> serde_json::Value {
+    json!({
         "engine_secret": secrets.engine_secret.expose(),
         "vault_key": secrets.vault_key.expose(),
         "capabilities": capabilities,
-    });
-    if let Some(flags) = flags {
-        record["flags"] = json!(flags);
-    }
-    record
+    })
 }
