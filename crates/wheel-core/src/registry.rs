@@ -28,7 +28,6 @@ use crate::{
     agent::Agent,
     packet::{PacketCodec, VecCodec},
     program::Program,
-    socket::{SocketDialer, SocketListener},
 };
 
 /// Every extension the engine knows about.
@@ -40,8 +39,6 @@ pub struct Extensions {
     agents: BTreeMap<String, Arc<dyn Agent>>,
     programs: BTreeMap<String, Arc<dyn Program>>,
     codecs: BTreeMap<String, Arc<dyn PacketCodec>>,
-    listeners: BTreeMap<String, Arc<dyn SocketListener>>,
-    dialers: BTreeMap<String, Arc<dyn SocketDialer>>,
     /// Which registered agent a caller gets when it does not name one.
     default_agent: Option<String>,
     /// The same for programs.
@@ -100,24 +97,6 @@ impl Extensions {
         self
     }
 
-    pub fn register_listener(
-        &mut self,
-        name: impl Into<String>,
-        listener: Arc<dyn SocketListener>,
-    ) -> &mut Self {
-        self.listeners.entry(name.into()).or_insert(listener);
-        self
-    }
-
-    pub fn register_dialer(
-        &mut self,
-        name: impl Into<String>,
-        dialer: Arc<dyn SocketDialer>,
-    ) -> &mut Self {
-        self.dialers.entry(name.into()).or_insert(dialer);
-        self
-    }
-
     // --- lookup ------------------------------------------------------------
 
     /// The agent registered under `name`, or `None`.
@@ -168,14 +147,6 @@ impl Extensions {
             .unwrap_or_else(|| Arc::new(VecCodec) as Arc<dyn PacketCodec>)
     }
 
-    pub fn listener(&self, name: &str) -> Option<Arc<dyn SocketListener>> {
-        self.listeners.get(name).cloned()
-    }
-
-    pub fn dialer(&self, name: &str) -> Option<Arc<dyn SocketDialer>> {
-        self.dialers.get(name).cloned()
-    }
-
     /// Names registered, by category. For `GET /v1/engine` capability
     /// reporting, so an operator can see what a build actually carries.
     pub fn agent_names(&self) -> Vec<String> {
@@ -197,8 +168,6 @@ impl std::fmt::Debug for Extensions {
             .field("agents", &self.agent_names())
             .field("programs", &self.program_names())
             .field("codecs", &self.codec_names())
-            .field("listeners", &self.listeners.keys().collect::<Vec<_>>())
-            .field("dialers", &self.dialers.keys().collect::<Vec<_>>())
             .field("default_agent", &self.default_agent)
             .field("default_program", &self.default_program)
             .finish()
@@ -223,16 +192,6 @@ impl ExtensionsBuilder {
 
     pub fn codec(mut self, name: impl Into<String>, codec: Arc<dyn PacketCodec>) -> Self {
         self.ext.register_codec(name, codec);
-        self
-    }
-
-    pub fn listener(mut self, name: impl Into<String>, listener: Arc<dyn SocketListener>) -> Self {
-        self.ext.register_listener(name, listener);
-        self
-    }
-
-    pub fn dialer(mut self, name: impl Into<String>, dialer: Arc<dyn SocketDialer>) -> Self {
-        self.ext.register_dialer(name, dialer);
         self
     }
 
@@ -425,45 +384,6 @@ mod tests {
     }
 
     #[test]
-    fn a_deployment_registers_its_own_listeners_and_dialers() {
-        // A dialer needs no live socket to be registered — the registry holds
-        // it, the caller dials through it. The implementation is a local mock
-        // rather than the bundled TCP one: this test is about the REGISTRY's
-        // shape, and the bundled adapters now live in `wheel-std-extensions`,
-        // which is above this crate and must not be a dependency of it.
-        struct MockDialer;
-
-        impl crate::socket::SocketDialer for MockDialer {
-            fn kind(&self) -> &str {
-                "tcp"
-            }
-            fn dial<'a>(
-                &'a self,
-                _to: &'a crate::Address,
-            ) -> crate::BoxFuture<
-                'a,
-                Result<Box<dyn crate::socket::Socket>, crate::socket::SocketError>,
-            > {
-                Box::pin(async {
-                    Err(crate::socket::SocketError::Unreachable {
-                        kind: "tcp".into(),
-                        address: crate::Address::new("tcp", "nowhere"),
-                        reason: "the mock dialer reaches nothing".into(),
-                    })
-                })
-            }
-        }
-
-        let ex = Extensions::builder()
-            .dialer("tcp", Arc::new(MockDialer))
-            .build();
-        assert!(ex.dialer("tcp").is_some());
-        assert!(ex.dialer("unix").is_none());
-        // A listener is registered the same way.
-        assert!(ex.listener("tcp").is_none());
-    }
-
-    #[test]
     fn a_registry_with_no_agent_has_no_default() {
         let ex = Extensions::new();
         assert!(ex.default_agent().is_none());
@@ -474,137 +394,15 @@ mod tests {
 
     #[test]
     fn a_custom_codec_can_replace_the_identity_one_under_its_own_name() {
-        use crate::packet::JsonCodec;
         let ex = Extensions::builder()
-            .codec("json", Arc::new(JsonCodec))
+            .codec("custom", Arc::new(VecCodec))
             .build();
-        assert!(ex.codec("json").is_some());
+        assert!(ex.codec("custom").is_some());
         assert!(
             ex.codec("vec").is_some(),
             "the identity codec is always present"
         );
-        assert!(ex.codec_names().contains(&"json".to_string()));
-    }
-
-    /// A listener is registered and looked up by name, and its address is
-    /// reachable — the whole point of registering one is that a caller can
-    /// then find it and learn where to connect.
-    #[test]
-    fn a_registered_listener_is_found_by_name_and_knows_its_address() {
-        struct MockListener;
-
-        impl crate::socket::SocketListener for MockListener {
-            fn kind(&self) -> &str {
-                "mock"
-            }
-
-            fn local_addr(&self) -> crate::Address {
-                crate::Address::new("mock", "127.0.0.1:0")
-            }
-
-            fn accept(
-                &mut self,
-            ) -> crate::BoxFuture<
-                '_,
-                Result<Option<Box<dyn crate::socket::Socket>>, crate::socket::SocketError>,
-            > {
-                Box::pin(async { Ok(None) })
-            }
-
-            fn close(&mut self) -> crate::BoxFuture<'_, Result<(), crate::socket::SocketError>> {
-                Box::pin(async { Ok(()) })
-            }
-        }
-
-        let ex = Extensions::builder()
-            .listener("mock", Arc::new(MockListener))
-            .build();
-        let listener = ex.listener("mock").expect("registered by name");
-        assert_eq!(listener.kind(), "mock");
-        assert_eq!(listener.local_addr().value, "127.0.0.1:0");
-        assert!(
-            ex.listener("other").is_none(),
-            "an unregistered name is absent"
-        );
-    }
-
-    /// The dialer's error path is what a caller sees when the address cannot
-    /// be reached, so the shape of that error is part of the contract.
-    #[tokio::test]
-    async fn a_dial_that_cannot_reach_its_target_says_which_address() {
-        struct MockDialer;
-
-        impl crate::socket::SocketDialer for MockDialer {
-            fn kind(&self) -> &str {
-                "tcp"
-            }
-
-            fn dial<'a>(
-                &'a self,
-                to: &'a crate::Address,
-            ) -> crate::BoxFuture<
-                'a,
-                Result<Box<dyn crate::socket::Socket>, crate::socket::SocketError>,
-            > {
-                Box::pin(async move {
-                    Err(crate::socket::SocketError::Unreachable {
-                        kind: "tcp".into(),
-                        address: to.clone(),
-                        reason: "nothing is listening".into(),
-                    })
-                })
-            }
-        }
-
-        let ex = Extensions::builder()
-            .dialer("tcp", Arc::new(MockDialer))
-            .build();
-        let dialer = ex.dialer("tcp").expect("registered by name");
-        let target = crate::Address::new("tcp", "127.0.0.1:1");
-        let Err(err) = dialer.dial(&target).await else {
-            panic!("the mock dialer reaches nothing, so it must fail");
-        };
-        let msg = err.to_string();
-        assert!(
-            msg.contains("127.0.0.1:1"),
-            "the address must be named: {msg}"
-        );
-        assert!(
-            msg.contains("nothing is listening"),
-            "the reason too: {msg}"
-        );
-    }
-
-    /// A deployment registers a listener under a name it already uses. First
-    /// registration wins, so a deployment's own implementation is not
-    /// silently replaced — the same rule the other registrations follow.
-    #[test]
-    fn the_first_registration_of_a_name_wins() {
-        struct MockListener;
-        impl crate::socket::SocketListener for MockListener {
-            fn kind(&self) -> &str {
-                "first"
-            }
-            fn local_addr(&self) -> crate::Address {
-                crate::Address::new("mock", "first")
-            }
-            fn accept(
-                &mut self,
-            ) -> crate::BoxFuture<
-                '_,
-                Result<Option<Box<dyn crate::socket::Socket>>, crate::socket::SocketError>,
-            > {
-                Box::pin(async { Ok(None) })
-            }
-            fn close(&mut self) -> crate::BoxFuture<'_, Result<(), crate::socket::SocketError>> {
-                Box::pin(async { Ok(()) })
-            }
-        }
-
-        let mut ex = Extensions::new();
-        ex.register_listener("mock", Arc::new(MockListener));
-        ex.register_listener("mock", Arc::new(MockListener));
-        assert_eq!(ex.listener("mock").unwrap().kind(), "first");
+        assert!(ex.codec_names().contains(&"custom".to_string()));
     }
 
     /// An agent is found by the KIND its source declares, so a node that says
