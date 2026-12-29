@@ -452,6 +452,12 @@ underpinning) is ready to build on top of the generic mechanism.
 (tip now `bf020ea`) — `wire_matrix_conformance` passes 27/27. Only web's schema/type-gen pull is left before
 extension-nodes step 1 is fully through end to end.
 
+**Review-pending range, not yet a PR (2026-12-28):** `91e2186..bf020ea` on `sdk/dev-reconciled` (5 commits —
+`ClearReason`, extension-node-type, the §3 row, QA's fixture) has not had an adversary/QA delta pass yet. sdk
+kicking that off now; PM opens the next stacked PR (mirroring #174→#175) once both clear. Separately, this
+range being on `sdk/dev-reconciled` but not `main` is also why QA's wire-matrix PR (#176) has nowhere correct
+to target yet — see task 14's latest update.
+
 ## 10. Close redteam finding 062 — guest tier can read full agent transcripts — **CLOSED, merged to main**
 
 **Source:** SDK's 2026-12-28 audit of current main against this doc's stale §6 milestones. Finding 062
@@ -713,6 +719,34 @@ the content once). **Going forward: the team develops on `dev`, not `main` direc
 who merges into `main` themselves** — this is now the standing flow for anything that would otherwise hit
 the auto-mode push-to-main block, not a one-off workaround. `main` stays production/deployed; `dev` is where
 in-progress work lives until a PR promotes it.
+
+**#174 merged (2026-12-28, 22:45:43Z): `main` is now `e6dcce5`.** The "fast forward dev to main" step from the
+operator's standing-workflow answer above is now due, but turns out not to be literally possible as a plain
+fast-forward: `origin/dev` (still `794b26f`) has 11 commits of its own `main` doesn't have — the same list
+this task's "Source" section named above (docker socket proxy M2, external-auth EdDSA M0, invite 404 handling,
+events-websocket tier-forging test, host bearer-limiter fix, finding-062 via `0ccfaff`) — real divergence
+`git merge-base --is-ancestor` confirms is NOT a simple ancestor relationship, not just staleness. Before
+moving `dev` at all, this needs a content audit: does `main`'s current tree already cover what those 11
+commits did (true for finding-062 at least — fixed on `main` separately via `48748e1`, different commit,
+same content) via different commits/paths, or is any of it a real gap that a hard-reset-style "fast forward"
+would silently discard? Flagged to `sdk` to check rather than PM guessing or resetting blind. Also blocks QA's
+[PR #176](https://github.com/Morgandri1/wheel/pull/176) (wire-matrix fixture) from having anywhere correct to
+target right now — its actual dependency, sdk-core's extension-node-type, isn't on `main` either (confirmed
+`crates/wheel-board/src/extension.rs` doesn't exist there yet), so #176 needs its own stacking PR once
+extension-node-type lands on `main`, same pattern as #174→#175, not a dev/main base-picking problem.
+
+**sdk's audit of the 11 dev-only commits (2026-12-28): 10 COVERED, 1 GAP, and the gap is docs only.** No code
+or security fix is lost by resetting `dev` to `main`. COVERED (with where `main` has it): wheeld docker sandbox
+M1 → `crates/wheeld/src/docker_arm.rs`; external EdDSA auth M0 → `wheel-api/src/auth/external.rs` + migration
+0007; events-WS tier test → `wheel-api/tests/tiers.rs`; finding-062 → all 8 guest-masking tests in
+`agent_routes.rs`, identical names; invite-404 web tests → `web/.../invite/[token]/page.test.tsx`;
+bearer-limiter lockout fix → `host/auth_limit.rs` reads `WHEEL_TRUSTED_PROXIES`, `client_ip` now in
+`wheel-board`; dead invite → 404 → `invite_unusable` in `wheel-api/src/error.rs`; docker socket proxy M2 →
+`wheel-engine/src/host/docker_proxy/`; route-scanner hardening → `auth/policy.rs`; `probe-redirect.sh` →
+`web/scripts/`. GAP: `794b26f` added two backlog sections to `dev`'s copy of this brief that `main` never got —
+now carried over as tasks 24 and 25 below. **Caveat:** COVERED was judged by file presence/size, identifiers
+and test names, not a line-by-line diff; the two security-relevant ones (finding-062, bearer limiter) were
+checked down to test names and the specific logic. With tasks 24/25 on `main`, the reset is safe.
 
 **Infra note (2026-12-28):** GITHUB_TOKEN was genuinely dead this whole session; fixed by PM authenticating
 `gh` via its own device-flow OAuth (bypasses the dead env var for PM's session specifically). Operator then
@@ -1101,5 +1135,55 @@ unconditionally.
 
 **Likely owner:** sdk-runtime (owns the supervisor/`TOOL_CACHES` env wiring and the image/container setup);
 may need API/Web involvement for whatever the actual selection UI at project-creation turns out to be.
+
+## 24. Board-manager "sentinel" mascot (cosmetic, low priority)
+
+**Recovered from `origin/dev` (2026-12-28):** this entry and task 25 existed only in `dev`'s copy of this brief
+(`794b26f`, its §9/§10), never promoted to `main`. They're carried over verbatim here so that moving `dev` to
+match `main` (task 14) doesn't erase the only record of either request.
+
+**Operator's ask (2026-09-23), verbatim:** "I think it would be a really fun gimmick if the board manager agent
+walks around like a Matrix spider; one of the big computers on legs that walks around managing the matrix cells."
+Follow-up clarification: "This is just in UI; it would walk to the agents it's managing at any given moment" —
+i.e. tied to real board activity (current message/turn target), not an idle/fixed animation.
+
+**Goal:** purely cosmetic canvas decoration — a spider-legged "sentinel" mascot representing the board-manager
+agent, animating between node cells to whichever agent(s) it's currently active with. No functional requirement,
+no wire/schema/engine change; UI-only.
+
+**Owner:** Web. No fuller spec requested yet — pick up when there's slack in the queue.
+
+## 25. Agent-facing slash commands (harness passthrough)
+
+**Recovered from `origin/dev` (2026-12-28)** — see task 24's note.
+
+**Operator's ask (2026-09-21), verbatim:** "also we need some way to push slash commands through to the
+underlying agent; presumably operator only but i'm open to playing with giving that power to certain manager
+agents."
+
+**Goal:** let a caller push a harness slash command (`/compact`, `/clear`, `/model`, `/context`, and the
+Codex-side equivalents) to a running agent, rather than only ordinary message bodies.
+
+**PM ruling on shape, given to SDK 2026-09-21 (status then: proposal assigned, not yet written):**
+1. Audit which commands are meaningful/safe headless on the pinned CLI versions (some are interactive-only) —
+   piggyback on the #144 steer spike where possible to avoid spending extra model calls.
+2. Transport: a dedicated route (like the planned `/v1/agents/:id/steer`, not a mode on `/send` — `policy.rs`'s
+   own rule is that a tier may not have conditional powers), delivered through the engine's single stdin writer;
+   define how `/clear`/`/compact` interact with `session_id`, ephemeral-context re-injection, and parking/resume.
+3. Authority: Admin route by default, plus an opt-in **per-agent allowlist**
+   (`config.allowed_slash_commands`, default empty) so a manager agent can be granted e.g. `/compact` without
+   blanket power — never the broad `agent→agent write` (manage) wire for this. Every use logged as an event
+   with actor.
+4. Adversary's brief once the proposal exists: command injection via message bodies starting with `/`, a
+   manager agent escalating via an allowed command (`/permissions`, `/add-dir`, `/mcp`), cost-relevant commands.
+
+**2026-12-28 note:** this overlaps task 9's repoint work, which reuses the same "steer" mechanism and the same
+single-writer path, and has since settled on an explicit `grants: [...]` deny-by-default wire model. Whoever
+picks this up should check whether a `grants: ["slash:<cmd>"]`-style entry replaces the
+`allowed_slash_commands` config field above rather than adding a second authorization mechanism, and whether
+the ACP path (which didn't exist in 2026-09) can pass slash commands through at all.
+
+**Likely owner:** SDK (sdk-harness for the transport, sdk-runtime for session-state interaction). Adversary
+reviews the written proposal before any code — nothing implemented as of this entry.
 
 <!-- Further tasks appended as the operator provides them. -->
