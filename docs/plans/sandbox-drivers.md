@@ -123,6 +123,10 @@ reported by `isolation()`). That is a PM/adversary decision; this plan proposes 
 **Truthful reporting (R7).** `isolation()` derives each layer from what the syscalls returned (the `restrict_self` return value,
 `Seccomp: 2` in the child's `/proc/<pid>/status`), never from config. The unauthenticated `/healthz` returns only `{ok, meets_minimum}`.
 Layer and ABI detail sit behind the host bearer, because the host becomes public under 048.
+**Two reporters (sdk-runtime review):** the host can vouch only for what it applied to the engine (and V1 is applied by the engine
+itself). The child layers (V2/V3) are applied by the engine, so the **engine** reports them, per spawn kind: agent, script, MCP, builder.
+It reports them on its bearer-gated health/status route. The host's `isolation()` merges the two, and the minimum check requires
+**both**: a host that has applied its part but runs an engine that can't apply child layers does not meet the minimum.
 
 - **H1 Landlock filesystem: an explicit allowlist (R2).** Landlock can only allow. It can't subtract a subdirectory from an allowed
   parent, so every ruleset is written out as an allowlist.
@@ -131,7 +135,11 @@ Layer and ABI detail sit behind the host bearer, because the host becomes public
   - *Child domain, nested under the engine's, always its own layer even when the rules are identical:*
     - read-only: the image paths;
     - read/write: its own config dir, its own and shared workspaces, its own tmp dir, and the project `CARGO_HOME`;
-    - devices: `/dev/null`, `/dev/zero`, `/dev/urandom` and the pty devices.
+    - devices: `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/tty` and `/dev/pts`;
+    - `/proc` read-only. Tools need `/proc/self`. Another process's `environ`/`mem` stays closed by V1 (engine) and V3 (siblings),
+      because those are ptrace-mode checks, not filesystem rules;
+    - `/tmp` read/write, for compatibility. Each child's `TMPDIR` points at its own tmp dir, so well-behaved tools stay private. Making
+      the shared `/tmp` itself private is the later R4 work (out of vault scope).
 
     It does **not** include `wheel.db`, the vault or token files, other nodes' dirs, `chest/` or `scripts/`.
   - *Named, mutation-checked tests:*
@@ -171,7 +179,10 @@ Layer and ABI detail sit behind the host bearer, because the host becomes public
     entry still earns its place: it keeps us safe if Railway loosens its profile.
 - **H4 per-project cgroup (R8).** This closes 060 on Railway, if the cgroupfs is writable (§7.3).
   - Create `wheel/<project>` with `memory.max`, `memory.swap.max=0`, `pids.max` (which counts threads) and `cpu.weight`. The host
-    moves the engine in before exec (`clone3` with `CLONE_INTO_CGROUP`; the host itself is not under the H3 filter).
+    moves the engine in by writing its pid to the project's `cgroup.procs` in `pre_exec` **before** the uid drop (tokio's `Command`
+    can't use `CLONE_INTO_CGROUP`). The path is opened before fork, so `pre_exec` only calls `write`.
+  - The no-internal-processes rule: enabling controllers in `subtree_control` requires the host itself to move into a leaf first
+    (e.g. `wheel/host`). The §7 probe must check that this move is possible, not just that the cgroupfs is writable.
   - **Never chown** the cgroup dir or its `cgroup.procs` to the project uid. Test: a child writing to `../cgroup.procs` gets `EACCES`.
   - If the cgroupfs isn't writable, `isolation()` says `cgroup: unavailable` and 060 stays open with that reason.
 
