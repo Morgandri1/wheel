@@ -171,6 +171,16 @@ struct HostInner {
     /// While set, apply each flag push but answer 200 with this body instead of the honest echo:
     /// a host that misreports what it applied.
     misecho: Mutex<Option<Value>>,
+    /// Apply the next flag push, then hold its answer this long, so a later push's answer arrives
+    /// first.
+    delay_answer_next_ms: std::sync::atomic::AtomicU64,
+    /// When that held answer is finally sent, start failing every flag call, so nothing after it can
+    /// read the host or push again and repair a mark the late answer moved.
+    fail_after_late_answer: AtomicBool,
+    /// Refuse flag pushes (PUT) with 503 while reads still answer.
+    fail_flag_puts: AtomicBool,
+    /// Answer this many more flag reads (GET), then refuse every one with 503. `None`: never refuse.
+    reads_left: Mutex<Option<u32>>,
 }
 
 #[derive(Clone, Default)]
@@ -265,6 +275,19 @@ async fn recording_host() -> (String, Host) {
             }
             let reply =
                 |status: StatusCode, body: Value| (status, axum::Json(body)).into_response_pair();
+            if target.is_some() {
+                if method == "PUT" && host.0.fail_flag_puts.load(Ordering::SeqCst) {
+                    return reply(StatusCode::SERVICE_UNAVAILABLE, json!({}));
+                }
+                if method == "GET" {
+                    let mut left = host.0.reads_left.lock().unwrap();
+                    match left.as_mut() {
+                        Some(0) => return reply(StatusCode::SERVICE_UNAVAILABLE, json!({})),
+                        Some(n) => *n -= 1,
+                        None => {}
+                    }
+                }
+            }
             match (method.as_str(), target) {
                 ("PUT", Some(target)) => {
                     let delay = host.0.delay_next_ms.swap(0, Ordering::SeqCst);
@@ -294,6 +317,7 @@ async fn recording_host() -> (String, Host) {
                             .unwrap()
                             .push((target.clone(), n, status.as_u16()));
                     };
+                    {
                     let mut held = host.0.held.lock().unwrap();
                     let g = held.get(&target).map_or(0, |(g, _)| *g);
                     if n < g {
@@ -312,7 +336,14 @@ async fn recording_host() -> (String, Host) {
                     }
                     decide(StatusCode::OK);
                     held.insert(target.clone(), (n, settings));
-                    drop(held);
+                    }
+                    let hold_answer = host.0.delay_answer_next_ms.swap(0, Ordering::SeqCst);
+                    if hold_answer > 0 {
+                        tokio::time::sleep(Duration::from_millis(hold_answer)).await;
+                        if host.0.fail_after_late_answer.swap(false, Ordering::SeqCst) {
+                            host.0.fail_flags.store(true, Ordering::SeqCst);
+                        }
+                    }
                     if host.0.lose_next_response.swap(false, Ordering::SeqCst) {
                         return reply(StatusCode::SERVICE_UNAVAILABLE, json!({}));
                     }
@@ -2822,4 +2853,263 @@ async fn the_generation_counter_refuses_to_pass_its_bound() {
         wheel_api::db_fetch_one!(&w.state.db, "SELECT value FROM flag_counter").unwrap();
     assert_eq!(value, 9007199254740992);
     assert!(w.host.decided("host").is_empty());
+}
+
+/// QA (F4 8208f22): two pushes of one layer whose answers come back in the opposite order. The host
+/// applies generation N and holds its answer; N+1 is applied and acknowledged; then N's honest
+/// "applied N" arrives. The acknowledged mark must stay at N+1. The host is unreachable from then
+/// on, so nothing can read it again and quietly repair a mark the late answer moved back.
+#[tokio::test]
+async fn a_late_answer_for_an_older_push_never_moves_the_acknowledged_mark_back() {
+    let w = world().await;
+    settle(&w.host).await;
+    let before = w.host.decided("host").len();
+    w.host.0.delay_answer_next_ms.store(800, Ordering::SeqCst);
+    w.host
+        .0
+        .fail_after_late_answer
+        .store(true, Ordering::SeqCst);
+    let (app, token) = (w.app.clone(), w.operator.clone());
+    let older = tokio::spawn(async move {
+        call(
+            &app,
+            "PUT",
+            "/v1/admin/flags/kill_switch",
+            Some(&token),
+            Some(json!({"enabled": false})),
+        )
+        .await
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while w.host.decided("host").len() == before {
+        assert!(
+            Instant::now() < deadline,
+            "the first push never reached the host"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let (status, newer) = call(
+        &w.app,
+        "PUT",
+        "/v1/admin/flags/kill_switch",
+        Some(&w.operator),
+        Some(json!({"enabled": null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{newer}");
+    assert_eq!(newer["pushed"], true, "{newer}");
+    let acknowledged = pushed_generation(&w.state, "host").await;
+    let (status, _) = older.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        w.host.0.fail_flags.load(Ordering::SeqCst),
+        "the late answer was never sent"
+    );
+
+    assert_eq!(
+        pushed_generation(&w.state, "host").await,
+        acknowledged,
+        "the late answer moved the acknowledged mark back"
+    );
+    assert!(
+        !wheel_api::flags::is_pending(&w.state.db, wheel_api::flags::HOST_TARGET)
+            .await
+            .unwrap()
+    );
+    let (_, list) = call(&w.app, "GET", "/v1/admin/flags", Some(&w.operator), None).await;
+    assert_eq!(list["pending_push"], false, "{list}");
+    w.host.0.fail_flags.store(false, Ordering::SeqCst);
+}
+
+/// Keeping the host's copy writes what it adopts: a host-wide flag the host no longer holds is
+/// cleared from the store, and a project's opt-in the host holds is set in it.
+#[tokio::test]
+async fn keeping_the_hosts_settings_clears_and_sets_what_it_adopts() {
+    let w = world().await;
+    let op = Some(w.operator.as_str());
+    let (status, _) = call(
+        &w.app,
+        "PUT",
+        "/v1/admin/flags/api_restart",
+        op,
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    settle(&w.host).await;
+    w.host.seed("host", 500, json!({}));
+    wheel_api::flags::sync_all(&w.state).await;
+    let (status, got) = call(
+        &w.app,
+        "POST",
+        "/v1/admin/flags/resolve",
+        op,
+        Some(json!({"keep": "host"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert!(
+        wheel_api::flags::load_host(&w.state.db)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the host's cleared setting was not adopted"
+    );
+
+    let p = w.project.clone();
+    let id: uuid::Uuid = p.parse().unwrap();
+    settle(&w.host).await;
+    w.host.seed(&p, 600, json!({"web_new": true}));
+    wheel_api::flags::sync_all(&w.state).await;
+    let (status, got) = call(
+        &w.app,
+        "POST",
+        &format!("/v1/projects/{p}/flags/resolve"),
+        Some(&w.owner),
+        Some(json!({"keep": "host"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["dropped"], json!([]), "{got}");
+    assert_eq!(
+        wheel_api::flags::load_project(&w.state.db, &id)
+            .await
+            .unwrap(),
+        std::collections::BTreeMap::from([("web_new".to_string(), true)])
+    );
+    let (generation, layer) = w.host.holds(&p).unwrap();
+    assert!(generation > 600, "{generation}");
+    assert_eq!(layer, json!({"web_new": true}));
+}
+
+/// Starting a project re-provisions its host record and sends its flag layer back, so a host that
+/// rebuilt the record (and lost the layer) has it again before the engine starts.
+#[tokio::test]
+async fn starting_a_project_sends_its_flag_layer_again() {
+    let w = world().await;
+    let p = w.project.clone();
+    let (status, got) = call(
+        &w.app,
+        "PUT",
+        &format!("/v1/projects/{p}/flags/trial"),
+        Some(&w.owner),
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    settle(&w.host).await;
+    let (generation, _) = w.host.holds(&p).expect("the opt-in was pushed");
+    w.host.0.held.lock().unwrap().remove(&p);
+
+    let (status, got) = call(
+        &w.app,
+        "POST",
+        &format!("/v1/projects/{p}/start"),
+        Some(&w.owner),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(
+        w.host.holds(&p),
+        Some((generation, json!({"trial": true}))),
+        "the start did not send the layer back"
+    );
+}
+
+/// QA (F4): a host that lost a layer it had acknowledged, and then can't take the resend. The layer
+/// must read as pending (not delivered) without the acknowledged mark moving back, and the next
+/// reconcile must resend it. (With a real host a reconcile never runs without a view: a failed read
+/// aborts it, so "retry without a view" only arises with no host at all.)
+#[tokio::test]
+async fn a_layer_the_host_lost_stays_pending_until_a_resend_lands() {
+    let w = world().await;
+    let op = Some(w.operator.as_str());
+    let (status, got) = call(
+        &w.app,
+        "PUT",
+        "/v1/admin/flags/kill_switch",
+        op,
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    settle(&w.host).await;
+    let acknowledged = pushed_generation(&w.state, "host").await;
+    assert_eq!(
+        w.host.holds("host"),
+        Some((acknowledged, json!({"kill_switch": false})))
+    );
+
+    w.host.0.held.lock().unwrap().remove("host");
+    w.host.0.fail_flag_puts.store(true, Ordering::SeqCst);
+    wheel_api::flags::sync_all(&w.state).await;
+    assert!(
+        wheel_api::flags::is_pending(&w.state.db, wheel_api::flags::HOST_TARGET)
+            .await
+            .unwrap(),
+        "a layer the host lost read as delivered"
+    );
+    let (_, list) = call(&w.app, "GET", "/v1/admin/flags", op, None).await;
+    assert_eq!(list["pending_push"], true, "{list}");
+    assert_eq!(
+        pushed_generation(&w.state, "host").await,
+        acknowledged,
+        "the acknowledged mark moved back"
+    );
+
+    w.host.0.fail_flag_puts.store(false, Ordering::SeqCst);
+    wheel_api::flags::sync_all(&w.state).await;
+    assert_eq!(
+        w.host.holds("host"),
+        Some((acknowledged, json!({"kill_switch": false}))),
+        "the next reconcile did not resend the lost layer"
+    );
+    assert!(
+        !wheel_api::flags::is_pending(&w.state.db, wheel_api::flags::HOST_TARGET)
+            .await
+            .unwrap()
+    );
+}
+
+/// Adversary (Low on ecbb55b): keep=host decides the host's env lock from resolve's own read of the
+/// host. A second read that fails must not turn a host-locked value into an adoptable one.
+#[tokio::test]
+async fn keeping_the_hosts_settings_uses_the_lock_it_read_not_a_second_ask() {
+    let w = world().await;
+    let op = Some(w.operator.as_str());
+    w.host
+        .0
+        .env_locked
+        .lock()
+        .unwrap()
+        .push("host_locked".into());
+    w.host.seed("host", 5, json!({"host_locked": true}));
+    wheel_api::flags::sync_all(&w.state).await;
+    settle(&w.host).await;
+
+    *w.host.0.reads_left.lock().unwrap() = Some(1);
+    let (status, got) = call(
+        &w.app,
+        "POST",
+        "/v1/admin/flags/resolve",
+        op,
+        Some(json!({"keep": "host"})),
+    )
+    .await;
+    *w.host.0.reads_left.lock().unwrap() = None;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(
+        got["dropped"],
+        json!([{"flag": "host_locked", "reason": "env_locked"}]),
+        "{got}"
+    );
+    assert!(
+        wheel_api::flags::load_host(&w.state.db)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a host-locked value was adopted"
+    );
 }
