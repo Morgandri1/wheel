@@ -13,6 +13,16 @@
       "type": "string",
       "format": "uuid"
     },
+    "inject": {
+      "description": "See [`InjectChange`].",
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "$ref": "#/definitions/InjectKey"
+      }
+    },
     "to": {
       "type": "string",
       "format": "uuid"
@@ -22,6 +32,27 @@
     }
   },
   "definitions": {
+    "InjectKey": {
+      "description": "One vault key an `inject` wire selects.",
+      "type": "object",
+      "required": [
+        "key"
+      ],
+      "properties": {
+        "env": {
+          "description": "The variable it arrives as, when not the key itself.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "description": "The key in the vault.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
     "WireType": {
       "description": "What a wire permits. Wires are directional and stored on the *source* node.",
       "oneOf": [

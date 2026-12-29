@@ -23,6 +23,7 @@
 
 pub mod client_ip;
 pub mod engine;
+pub mod env_names;
 pub mod event;
 pub mod extension;
 pub mod host;
@@ -45,6 +46,7 @@ pub mod wire;
 pub use wheel_core::{sha256, sha256_hex, Timestamp};
 
 pub use engine::EngineInfo;
+pub use env_names::{reserved_env_name, valid_env_name};
 pub use event::{Event, LogLine, LogStream, WireDenial, LAGGED_HINT};
 pub use extension::{
     ExtensionConfig, ExtensionId, IdError, KindId, KindWire, NodeKindSpec, Settings,
@@ -85,7 +87,10 @@ pub use validate::{
     normalize_chest_key, url_host, url_host_port, validate_config, validate_config_with,
     validate_endpoint_path, ConfigError,
 };
-pub use wire::{allowed_wires, check_wire, wire_allowed, Wire, WireError, WireSpec, WireType};
+pub use wire::{
+    allowed_wires, check_inject, check_wire, wire_allowed, InjectChange, InjectKey, Wire,
+    WireError, WireSpec, WireType,
+};
 
 /// The implicit primary-key column every `table` node has, in addition to its
 /// configured columns (ARCHITECTURE.md §3: "Table nodes therefore always have

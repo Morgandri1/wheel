@@ -108,6 +108,8 @@ fn migrate(conn: &Connection) -> Result<()> {
     // 0 = not requested, 1 = requested, 2 = sent. See messages::claim_notification.
     add_column(conn, "messages", "notify INTEGER NOT NULL DEFAULT 0")?;
     add_column(conn, "messages", "result TEXT")?;
+    // NULL is `read` mode, so wires from before the column keep their meaning.
+    add_column(conn, "wires", "inject TEXT")?;
     snap_positions_to_cells(conn)?;
     Ok(())
 }

@@ -13,8 +13,8 @@ use super::tables;
 use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 use wheel_board::{
-    check_wire, AgentState, EndpointAuth, Node, NodeConfig, NodeName, NodeType, Position,
-    Timestamp, Wire, WireType,
+    check_inject, check_wire, AgentState, EndpointAuth, InjectChange, InjectKey, Node, NodeConfig,
+    NodeName, NodeType, Position, Timestamp, Wire, WireType,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -362,20 +362,22 @@ pub fn list(conn: &Connection) -> Result<Vec<Node>> {
 }
 
 pub fn wires_from(conn: &Connection, from: Uuid) -> Result<Vec<Wire>> {
-    let mut stmt =
-        conn.prepare("SELECT to_id, type FROM wires WHERE from_id = ?1 ORDER BY to_id, type")?;
+    let mut stmt = conn
+        .prepare("SELECT to_id, type, inject FROM wires WHERE from_id = ?1 ORDER BY to_id, type")?;
     let rows = stmt.query_map(params![from.to_string()], |r| {
         let to: String = r.get(0)?;
         let ty: String = r.get(1)?;
-        Ok((to, ty))
+        Ok((to, ty, r.get::<_, Option<String>>(2)?))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (to, ty) = row?;
-        out.push(Wire::new(
+        let (to, ty, inject) = row?;
+        let mut wire = Wire::new(
             to.parse()?,
             serde_json::from_value(serde_json::Value::String(ty))?,
-        ));
+        );
+        wire.inject = parse_inject(inject);
+        out.push(wire);
     }
     Ok(out)
 }
@@ -416,7 +418,27 @@ pub fn delete(conn: &Connection, id: Uuid) -> Result<bool> {
         }
     }
     // Wires, agent_state, messages, tokens and logs all cascade via the schema.
-    let n = conn.execute("DELETE FROM nodes WHERE id = ?1", params![id.to_string()])?;
+    let n = atomically(conn, || {
+        // What this node granted goes with it; the schema would only forget
+        // who granted it.
+        let vaults: Vec<String> = conn
+            .prepare("SELECT to_id FROM wires WHERE from_id=?1 AND type='read'")
+            .and_then(|mut s| {
+                s.query_map(params![id.to_string()], |r| r.get(0))?
+                    .collect()
+            })
+            .map_err(storage)?;
+        conn.execute(
+            "DELETE FROM wires WHERE from_id=?1 AND type='read'",
+            params![id.to_string()],
+        )
+        .map_err(storage)?;
+        for vault in vaults.iter().filter_map(|v| v.parse().ok()) {
+            clamp_grants(conn, id, vault)?;
+        }
+        conn.execute("DELETE FROM nodes WHERE id = ?1", params![id.to_string()])
+            .map_err(storage)
+    })?;
     Ok(n > 0)
 }
 
@@ -528,11 +550,104 @@ fn endpoint_agent_ctx_warning(
 /// 043 and its addendum: an unauthenticated endpoint reaching, directly or
 /// via one more ctx-write hop, a capable agent); it is not an error and must
 /// not be treated as one.
+///
+/// A vault wire starts in `read` mode, and an existing wire keeps its mode. A
+/// wire `granted_by` a node is that node's to give, so a vault one takes the
+/// grantor's mode ([`grant_vault_wire`]).
 pub fn add_wire(
     conn: &Connection,
     from: Uuid,
     to: Uuid,
     ty: WireType,
+    granted_by: Option<Uuid>,
+) -> Result<Option<String>, BoardError> {
+    let is_vault = get(conn, to)
+        .ok()
+        .flatten()
+        .is_some_and(|n| n.node_type() == NodeType::Vault);
+    match granted_by {
+        Some(grantor) if is_vault && ty == WireType::Read => {
+            grant_vault_wire(conn, grantor, from, to, None)?;
+            Ok(None)
+        }
+        _ => write_wire(conn, from, to, ty, None, granted_by),
+    }
+}
+
+/// Create a wire, or change an existing vault wire's mode: the control plane's
+/// route and board apply. `inject` left out changes nothing on an existing
+/// wire, so only an explicit `null` can make it `read`.
+///
+/// Narrowing a wire narrows every wire granted from it, in the same
+/// transaction.
+pub fn set_wire(
+    conn: &Connection,
+    from: Uuid,
+    to: Uuid,
+    ty: WireType,
+    inject: InjectChange,
+) -> Result<Option<String>, BoardError> {
+    write_wire(conn, from, to, ty, inject, None)
+}
+
+/// The wire `from -> to`: `None` if there is none, else its mode.
+fn wire_mode(
+    conn: &Connection,
+    from: Uuid,
+    to: Uuid,
+    ty: WireType,
+) -> Result<Option<Option<Vec<InjectKey>>>, BoardError> {
+    conn.query_row(
+        "SELECT inject FROM wires WHERE from_id=?1 AND to_id=?2 AND type=?3",
+        params![from.to_string(), to.to_string(), ty.as_str()],
+        |r| r.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .map(|row| row.map(parse_inject))
+    .map_err(storage)
+}
+
+/// A stored mode that cannot be read selects nothing, never everything.
+fn parse_inject(stored: Option<String>) -> Option<Vec<InjectKey>> {
+    stored.map(|s| serde_json::from_str(&s).unwrap_or_default())
+}
+
+fn store_mode(inject: Option<&[InjectKey]>) -> Option<String> {
+    inject.map(|keys| serde_json::to_string(keys).expect("strings serialize"))
+}
+
+fn storage(e: impl std::fmt::Display) -> BoardError {
+    BoardError::Storage(e.to_string())
+}
+
+fn refused(why: String) -> BoardError {
+    BoardError::Wire(wheel_board::WireError::Inject(why))
+}
+
+/// Run writes that must land together. A savepoint, not a transaction: the
+/// caller may already be in one.
+fn atomically<T>(
+    conn: &Connection,
+    write: impl FnOnce() -> Result<T, BoardError>,
+) -> Result<T, BoardError> {
+    conn.execute_batch("SAVEPOINT board_write")
+        .map_err(storage)?;
+    let result = write().and_then(|v| {
+        conn.execute_batch("RELEASE board_write").map_err(storage)?;
+        Ok(v)
+    });
+    if result.is_err() {
+        let _ = conn.execute_batch("ROLLBACK TO board_write; RELEASE board_write");
+    }
+    result
+}
+
+fn write_wire(
+    conn: &Connection,
+    from: Uuid,
+    to: Uuid,
+    ty: WireType,
+    change: InjectChange,
     granted_by: Option<Uuid>,
 ) -> Result<Option<String>, BoardError> {
     let from_node = get(conn, from)
@@ -552,23 +667,48 @@ pub fn add_wire(
         )));
     }
 
-    let is_vault_read = from_node.node_type() == NodeType::Agent
-        && to_node.node_type() == NodeType::Vault
-        && ty == WireType::Read;
+    let existing = wire_mode(conn, from, to, ty)?;
+    let mode = match &change {
+        Some(asked) => asked.clone(),
+        None => existing.clone().flatten(),
+    };
+    // Re-stating a wire is not re-judged: a board that predates a rule must
+    // still be able to apply itself.
+    let unchanged = existing.as_ref() == Some(&mode);
 
-    // Refuse a second vault that ACTUALLY HOLDS a key the agent already gets
+    let vault_read = to_node.node_type() == NodeType::Vault && ty == WireType::Read;
+    let takes_env = matches!(
+        from_node.node_type(),
+        NodeType::Agent | NodeType::Script | NodeType::Mcp
+    );
+    if !unchanged {
+        check_inject(
+            from_node.node_type(),
+            to_node.node_type(),
+            ty,
+            mode.as_deref(),
+        )?;
+        if vault_read && takes_env && mode.is_none() {
+            check_read_names(conn, to)?;
+        }
+    }
+
+    // Refuse a second vault that ACTUALLY HOLDS a key the node already gets
     // from another one. Caught here, at the moment the operator makes the
     // wire, because the alternative is an agent that looks correctly
     // configured and silently runs as whichever account won. A vault that
     // only DECLARES the key does not compete for real (028 face 5) — see the
     // warning below instead.
-    if is_vault_read {
-        if let Ok(Some(a)) = crate::vault::find_ambiguity(conn, from, Some(to)) {
+    let collides = vault_read && takes_env;
+    if collides {
+        if let Some(a) =
+            crate::vault::find_ambiguity_with(conn, from, to, mode.as_deref()).map_err(storage)?
+        {
             return Err(BoardError::Ambiguous(a.to_string()));
         }
     }
-    let warning = if is_vault_read {
-        crate::vault::find_declared_overlap(conn, from, Some(to))
+    let warning = if collides {
+        crate::vault::find_declared_overlap_with(conn, from, to, mode.as_deref())
             .ok()
             .flatten()
             .map(|a| a.to_string())
@@ -581,20 +721,198 @@ pub fn add_wire(
             .flatten()
     });
 
-    // Idempotent: re-creating an existing wire is a no-op, not an error.
-    conn.execute(
-        "INSERT OR IGNORE INTO wires (from_id,to_id,type,granted_by,created_at)
-         VALUES (?1,?2,?3,?4,?5)",
-        params![
-            from.to_string(),
-            to.to_string(),
-            ty.as_str(),
-            granted_by.map(|g| g.to_string()),
-            Timestamp::now().to_rfc3339()
-        ],
-    )
-    .map_err(|e| BoardError::NotFound(e.to_string()))?;
+    atomically(conn, || {
+        // Idempotent: re-creating an existing wire is a no-op, not an error.
+        if existing.is_none() {
+            conn.execute(
+                "INSERT INTO wires (from_id,to_id,type,granted_by,created_at,inject)
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![
+                    from.to_string(),
+                    to.to_string(),
+                    ty.as_str(),
+                    granted_by.map(|g| g.to_string()),
+                    Timestamp::now().to_rfc3339(),
+                    store_mode(mode.as_deref())
+                ],
+            )
+            .map_err(|e| BoardError::NotFound(e.to_string()))?;
+        } else if !unchanged {
+            update_mode(conn, from, to, mode.as_deref())?;
+            if vault_read {
+                clamp_grants(conn, from, to)?;
+            }
+        }
+        Ok(())
+    })?;
     Ok(warning)
+}
+
+/// A `read` wire exports every key, so none it holds may have a reserved name.
+fn check_read_names(conn: &Connection, vault: Uuid) -> Result<(), BoardError> {
+    for key in crate::vault::list_keys(conn, vault).map_err(storage)? {
+        if let Some(why) = wheel_board::reserved_env_name(crate::vault::slot(&key)) {
+            return Err(refused(format!(
+                "the vault holds {key}, a reserved name ({why}); delete it, or wire as inject \
+                 without it"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn update_mode(
+    conn: &Connection,
+    from: Uuid,
+    vault: Uuid,
+    mode: Option<&[InjectKey]>,
+) -> Result<(), BoardError> {
+    conn.execute(
+        "UPDATE wires SET inject=?3 WHERE from_id=?1 AND to_id=?2 AND type='read'",
+        params![from.to_string(), vault.to_string(), store_mode(mode)],
+    )
+    .map_err(storage)?;
+    Ok(())
+}
+
+/// Give `grantee` what `grantor` has of `vault`, or less: the same mode, or
+/// with `keys` only those, under the grantor's own names. Never wider, and a
+/// wire the grantee already has is left as it is.
+///
+/// For the agent grant route when there is one; nothing else makes a granted
+/// vault wire.
+pub fn grant_vault_wire(
+    conn: &Connection,
+    grantor: Uuid,
+    grantee: Uuid,
+    vault: Uuid,
+    keys: Option<&[String]>,
+) -> Result<(), BoardError> {
+    let Some(held) = wire_mode(conn, grantor, vault, WireType::Read)? else {
+        return Err(refused(
+            "you cannot grant a vault you have no wire to".into(),
+        ));
+    };
+    let mode = match (held, keys) {
+        (held, None) => held,
+        (held, Some(asked)) => {
+            let mut chosen = Vec::new();
+            for key in asked {
+                match &held {
+                    None => chosen.push(InjectKey {
+                        key: key.clone(),
+                        env: None,
+                    }),
+                    Some(list) => {
+                        let before = chosen.len();
+                        chosen.extend(list.iter().filter(|k| &k.key == key).cloned());
+                        if chosen.len() == before {
+                            return Err(refused(format!(
+                                "you cannot grant {key}: your wire does not select it"
+                            )));
+                        }
+                    }
+                }
+            }
+            Some(chosen)
+        }
+    };
+    if wire_mode(conn, grantee, vault, WireType::Read)?.is_some() {
+        return Ok(());
+    }
+    write_wire(
+        conn,
+        grantee,
+        vault,
+        WireType::Read,
+        Some(mode),
+        Some(grantor),
+    )?;
+    Ok(())
+}
+
+/// Hold every wire granted from `grantor`'s wire to `vault` within what that
+/// wire now gives, and so on down. A wire left with nothing is removed.
+fn clamp_grants(conn: &Connection, grantor: Uuid, vault: Uuid) -> Result<(), BoardError> {
+    let held = wire_mode(conn, grantor, vault, WireType::Read)?;
+    let granted: Vec<String> = conn
+        .prepare("SELECT from_id FROM wires WHERE to_id=?1 AND granted_by=?2 AND type='read'")
+        .and_then(|mut s| {
+            s.query_map(params![vault.to_string(), grantor.to_string()], |r| {
+                r.get(0)
+            })?
+            .collect()
+        })
+        .map_err(storage)?;
+    for grantee in granted.iter().filter_map(|id| id.parse::<Uuid>().ok()) {
+        let Some(mode) = wire_mode(conn, grantee, vault, WireType::Read)? else {
+            continue;
+        };
+        let narrowed = match &held {
+            // The grantor's wire is gone.
+            None => Some(Vec::new()),
+            Some(None) => continue,
+            Some(Some(list)) => Some(match &mode {
+                None => list.clone(),
+                Some(own) => own
+                    .iter()
+                    .filter(|k| {
+                        list.iter()
+                            .any(|g| g.key == k.key && g.env_name() == k.env_name())
+                    })
+                    .cloned()
+                    .collect(),
+            }),
+        };
+        let nothing_left = narrowed.as_ref().is_some_and(Vec::is_empty);
+        if nothing_left {
+            conn.execute(
+                "DELETE FROM wires WHERE from_id=?1 AND to_id=?2 AND type='read'",
+                params![grantee.to_string(), vault.to_string()],
+            )
+            .map_err(storage)?;
+        } else if narrowed != mode {
+            update_mode(conn, grantee, vault, narrowed.as_deref())?;
+        } else {
+            continue;
+        }
+        clamp_grants(conn, grantee, vault)?;
+    }
+    Ok(())
+}
+
+/// A tool saved with a new vault fill must name a key its wire selects. The
+/// early error only: the executor checks at each call, since the wire can be
+/// drawn or narrowed later.
+fn check_new_fills(conn: &Connection, node: &Node, was: Option<&Node>) -> Result<(), BoardError> {
+    let refs = |n: &Node| -> Vec<String> {
+        match &n.config {
+            NodeConfig::Tool(t) => t
+                .operations
+                .iter()
+                .flat_map(|op| op.vault_refs().map(str::to_string))
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let before = was.map(refs).unwrap_or_default();
+    for r in refs(node).iter().filter(|r| !before.contains(r)) {
+        let Some((vault, key)) = wheel_board::Fill::parse_vault_ref(r) else {
+            continue;
+        };
+        let Some(vault) = get_by_name(conn, vault).map_err(storage)? else {
+            continue;
+        };
+        if let Some(Some(selected)) = wire_mode(conn, node.id, vault.id, WireType::Read)? {
+            if !selected.iter().any(|k| k.key == key) {
+                return Err(refused(format!(
+                    "key {key} is not selected on the inject wire to vault {}",
+                    vault.name
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Update a node's name, position and config in place. The node's TYPE is not
@@ -620,6 +938,7 @@ pub fn update_with(
     // nothing on the board addressing them -- and then the next table node to
     // claim that name inherits a stranger's data.
     let was = get(conn, node.id).ok().flatten();
+    check_new_fills(conn, node, was.as_ref())?;
     // Only when it CHANGES. A wire removed later leaves a dangling fallback
     // that spawn ignores; refusing every unrelated edit (a drag, a rename)
     // until it is repaired would punish the operator for the spawn check.
@@ -872,11 +1191,20 @@ pub fn set_last_error(conn: &Connection, node: Uuid, err: Option<&str>) {
     );
 }
 
+/// Removing a vault wire takes every wire granted from it.
 pub fn remove_wire(conn: &Connection, from: Uuid, to: Uuid, ty: WireType) -> Result<bool> {
-    let n = conn.execute(
-        "DELETE FROM wires WHERE from_id=?1 AND to_id=?2 AND type=?3",
-        params![from.to_string(), to.to_string(), ty.as_str()],
-    )?;
+    let n = atomically(conn, || {
+        let n = conn
+            .execute(
+                "DELETE FROM wires WHERE from_id=?1 AND to_id=?2 AND type=?3",
+                params![from.to_string(), to.to_string(), ty.as_str()],
+            )
+            .map_err(storage)?;
+        if n > 0 && ty == WireType::Read {
+            clamp_grants(conn, from, to)?;
+        }
+        Ok(n)
+    })?;
     Ok(n > 0)
 }
 
@@ -1698,3 +2026,7 @@ mod extension_tests {
         assert!(loaded.wires.is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "inject_tests.rs"]
+mod inject_tests;

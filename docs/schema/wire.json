@@ -8,6 +8,16 @@
     "type"
   ],
   "properties": {
+    "inject": {
+      "description": "On a vault wire: absent is `read` mode, every value, `secret get` included. A list is `inject` mode: only these, as environment variables (for a tool, only these may its fills name).",
+      "type": [
+        "array",
+        "null"
+      ],
+      "items": {
+        "$ref": "#/definitions/InjectKey"
+      }
+    },
     "to": {
       "description": "Target node id.",
       "type": "string",
@@ -18,6 +28,27 @@
     }
   },
   "definitions": {
+    "InjectKey": {
+      "description": "One vault key an `inject` wire selects.",
+      "type": "object",
+      "required": [
+        "key"
+      ],
+      "properties": {
+        "env": {
+          "description": "The variable it arrives as, when not the key itself.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "description": "The key in the vault.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
     "WireType": {
       "description": "What a wire permits. Wires are directional and stored on the *source* node.",
       "oneOf": [

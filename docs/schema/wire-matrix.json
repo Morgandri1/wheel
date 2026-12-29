@@ -127,6 +127,11 @@
       "type": "read"
     },
     {
+      "from": "mcp",
+      "to": "vault",
+      "type": "read"
+    },
+    {
       "from": "tool",
       "to": "vault",
       "type": "read"

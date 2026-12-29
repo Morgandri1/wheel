@@ -30,6 +30,7 @@ use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
+use wheel_board::InjectKey;
 use wheel_board::{NodeType, WireType};
 
 use crate::db::board;
@@ -100,6 +101,9 @@ pub fn put_with_expiry(
     value: &str,
     expires_at: Option<wheel_board::Timestamp>,
 ) -> Result<()> {
+    if let Some(why) = wheel_board::reserved_env_name(slot(key)) {
+        bail!("{key} cannot be stored: the name is reserved, {why}");
+    }
     let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
     let ct = vk
         .cipher
@@ -160,32 +164,25 @@ pub fn credential_detail(
     harness: wheel_board::Harness,
 ) -> Result<Option<(String, String, Option<wheel_board::Timestamp>)>> {
     let recognised: &[&str] = match harness {
-        wheel_board::Harness::Claude => &[
-            wheel_board::CLAUDE_OAUTH_SESSION,
-            "CLAUDE_CODE_OAUTH_TOKEN",
-            "ANTHROPIC_API_KEY",
-        ],
+        wheel_board::Harness::Claude => &["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"],
         wheel_board::Harness::Codex => &["CODEX_API_KEY"],
     };
     // The account an agent normally runs as, so not its standby.
     let standby = fallback_vault(conn, agent)?.map(|(id, _)| id);
-    for (id, name) in wired_vaults(conn, agent)? {
-        if Some(id) == standby {
+    for wire in wired_vaults(conn, agent)? {
+        if Some(wire.id) == standby {
             continue;
         }
-        // STORED values only, not declared keys. A vault that lists
-        // ANTHROPIC_API_KEY in its config but holds no value for it supplies
-        // nothing: reporting it as a credential tells the operator the agent
-        // is authenticated, and then starts a child with no credential at all,
-        // which fails on its first request for a reason the UI has just denied.
-        //
-        // [`find_ambiguity`] agrees: presence is stored-based everywhere (028
-        // face 5). A declared-but-empty key can still overlap another vault's
-        // declaration — see [`find_declared_overlap`] — but that is a warning,
-        // never a block, and never this function's business.
-        for key in list_keys(conn, id)? {
-            if recognised.contains(&key.as_str()) {
-                return Ok(Some((name, key.clone(), expiry_of(conn, id, &key)?)));
+        // STORED values only, not declared or merely selected keys. A vault
+        // that lists ANTHROPIC_API_KEY but holds no value for it supplies
+        // nothing: reporting it tells the operator the agent is authenticated,
+        // and then starts a child with no credential at all, which fails on
+        // its first request for a reason the UI has just denied.
+        let stored = list_keys(conn, wire.id)?;
+        for (name, key) in wire.delivers(&stored) {
+            if recognised.contains(&name) {
+                let expires = expiry_of(conn, wire.id, key)?;
+                return Ok(Some((wire.name.clone(), key.to_string(), expires)));
             }
         }
     }
@@ -292,11 +289,42 @@ pub fn agents_reading(conn: &Connection, vault: Uuid) -> Result<Vec<Uuid>> {
     Ok(out)
 }
 
-/// Vaults an agent may read, by (id, name), ordered by name so the ambiguity
-/// an operator is shown is the same one every time rather than depending on
-/// wire insertion order.
-fn wired_vaults(conn: &Connection, agent: Uuid) -> Result<Vec<(Uuid, String)>> {
-    let Some(node) = board::get(conn, agent)? else {
+/// One vault a node reads, and how.
+struct Wired {
+    id: Uuid,
+    name: String,
+    /// `None` is `read` mode.
+    inject: Option<Vec<InjectKey>>,
+}
+
+impl Wired {
+    /// `(variable, vault key)` for each of `stored` this wire delivers.
+    fn delivers<'a>(&'a self, stored: &'a [String]) -> Vec<(&'a str, &'a str)> {
+        match &self.inject {
+            None => stored.iter().map(|k| (slot(k), k.as_str())).collect(),
+            Some(keys) => keys
+                .iter()
+                .filter(|k| stored.contains(&k.key))
+                .map(|k| (k.env_name(), k.key.as_str()))
+                .collect(),
+        }
+    }
+
+    /// The variables this wire claims, given what the vault `offers`. A
+    /// selection claims its names whether or not the value is there yet.
+    fn claims(&self, offers: &[String]) -> Vec<String> {
+        match &self.inject {
+            None => offers.iter().map(|k| slot(k).to_string()).collect(),
+            Some(keys) => keys.iter().map(|k| k.env_name().to_string()).collect(),
+        }
+    }
+}
+
+/// Vaults a node may read, ordered by name so the ambiguity an operator is
+/// shown is the same one every time rather than depending on wire insertion
+/// order.
+fn wired_vaults(conn: &Connection, node: Uuid) -> Result<Vec<Wired>> {
+    let Some(node) = board::get(conn, node)? else {
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
@@ -306,36 +334,153 @@ fn wired_vaults(conn: &Connection, agent: Uuid) -> Result<Vec<(Uuid, String)>> {
         }
         if let Some(t) = board::get(conn, w.to)? {
             if t.node_type() == NodeType::Vault {
-                out.push((t.id, t.name.to_string()));
+                out.push(Wired {
+                    id: t.id,
+                    name: t.name.to_string(),
+                    inject: w.inject.clone(),
+                });
             }
         }
     }
-    out.sort_by(|a, b| a.1.cmp(&b.1));
+    out.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(out)
 }
 
-/// The name of a vault, other than `exclude`, that already HOLDS a value for
-/// `key` for this agent.
+/// The wire `node` has to `vault`, or why it has none.
+fn wire_to(conn: &Connection, node: Uuid, vault: Uuid) -> Result<Option<Wired>> {
+    Ok(wired_vaults(conn, node)?
+        .into_iter()
+        .find(|w| w.id == vault))
+}
+
+/// May `node` fetch `vault`'s values itself (`secret get`)? Only over a `read`
+/// wire, whether the caller is the CLI, MCP or a script.
+pub fn check_secret_get(conn: &Connection, node: Uuid, vault: Uuid) -> Result<(), String> {
+    match wire_to(conn, node, vault).map_err(|e| e.to_string())? {
+        Some(w) if w.inject.is_none() => Ok(()),
+        Some(w) => Err(format!(
+            "vault {} is wired as inject: its values are given only as environment variables",
+            w.name
+        )),
+        None => Err("no wire to that vault".into()),
+    }
+}
+
+/// The key names `secret list` shows: all of them on a `read` wire, only the
+/// selected ones on an `inject` wire.
+pub fn listable_keys(conn: &Connection, node: Uuid, vault: Uuid) -> Result<Vec<String>> {
+    let Some(wire) = wire_to(conn, node, vault)? else {
+        return Ok(Vec::new());
+    };
+    let mut keys = list_keys(conn, vault)?;
+    if let Some(selected) = &wire.inject {
+        keys.retain(|k| selected.iter().any(|s| &s.key == k));
+    }
+    Ok(keys)
+}
+
+/// May the engine use `key` of `vault` on `node`'s behalf (a tool fill, a
+/// workspace's git credential)? `inject` never lets a node use more than it
+/// lists. Call it each time, since a wire can be narrowed at any moment.
+pub fn check_key_selected(
+    conn: &Connection,
+    node: Uuid,
+    vault: Uuid,
+    key: &str,
+) -> Result<(), String> {
+    let Some(wire) = wire_to(conn, node, vault).map_err(|e| e.to_string())? else {
+        return Err("no wire to that vault".into());
+    };
+    match &wire.inject {
+        Some(keys) if !keys.iter().any(|k| k.key == key) => Err(format!(
+            "key {key} is not selected on the inject wire to vault {}",
+            wire.name
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The name of a vault, other than `exclude`, that already supplies this agent
+/// the variable a new `key` in `exclude` would arrive as.
 ///
-/// Stored-only (028 face 5, extended to the PUT path): a vault that merely
-/// *declares* `key` is not a competing credential, so it must not block a PUT
-/// of the real value into another vault. See [`declares_key`] for the
-/// non-blocking declared-declared signal.
+/// Stored-only on a `read` wire (028 face 5, extended to the PUT path): a vault
+/// that merely *declares* `key` is not a competing credential. An `inject`
+/// wire's selection counts either way. A vault the agent takes by `inject`
+/// adds nothing on a PUT: its selection was judged when the wire was set.
 pub fn supplies_key(
     conn: &Connection,
     agent: Uuid,
     key: &str,
     exclude: Uuid,
 ) -> Result<Option<String>> {
-    for (id, name) in wired_vaults(conn, agent)? {
-        if id == exclude {
-            continue;
-        }
-        if list_keys(conn, id)?.iter().any(|k| slot(k) == slot(key)) {
-            return Ok(Some(name));
+    competing(conn, agent, key, exclude, list_keys)
+}
+
+fn competing(
+    conn: &Connection,
+    node: Uuid,
+    key: &str,
+    exclude: Uuid,
+    offers: impl Fn(&Connection, Uuid) -> Result<Vec<String>>,
+) -> Result<Option<String>> {
+    let wired = wired_vaults(conn, node)?;
+    if wired.iter().any(|w| w.id == exclude && w.inject.is_some()) {
+        return Ok(None);
+    }
+    for wire in wired {
+        if wire.id != exclude
+            && wire
+                .claims(&offers(conn, wire.id)?)
+                .iter()
+                .any(|n| n == slot(key))
+        {
+            return Ok(Some(wire.name));
         }
     }
     Ok(None)
+}
+
+/// Why `key` may not be stored in `vault`: its name is reserved, or a node
+/// reading this vault would get one variable from two places. The control
+/// plane refuses a PUT on either (the second is a 409).
+pub fn check_put(conn: &Connection, vault: Uuid, key: &str) -> Result<Result<(), PutRefusal>> {
+    if let Some(why) = wheel_board::reserved_env_name(slot(key)) {
+        return Ok(Err(PutRefusal::Reserved {
+            key: key.to_string(),
+            why,
+        }));
+    }
+    for (node, _) in board::wires_to(conn, vault)? {
+        // A tool or an endpoint gets no environment to collide in.
+        let takes_env = board::get(conn, node)?.is_some_and(|n| {
+            matches!(
+                n.node_type(),
+                NodeType::Agent | NodeType::Script | NodeType::Mcp
+            )
+        });
+        if !takes_env {
+            continue;
+        }
+        if let Some(other) = competing(conn, node, key, vault, list_keys)? {
+            let name = |id| -> Result<String> {
+                Ok(board::get(conn, id)?.map_or_else(|| id.to_string(), |n| n.name.to_string()))
+            };
+            return Ok(Err(PutRefusal::Collision(Ambiguity::new(
+                slot(key),
+                other,
+                name(vault)?,
+            ))));
+        }
+    }
+    Ok(Ok(()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PutRefusal {
+    #[error("{key} cannot be stored: the name is reserved, {why}")]
+    Reserved { key: String, why: &'static str },
+    #[error(transparent)]
+    Collision(Ambiguity),
 }
 
 /// The environment variable a vault key ends up as in a child. Two keys with
@@ -360,15 +505,7 @@ pub fn declares_key(
     key: &str,
     exclude: Uuid,
 ) -> Result<Option<String>> {
-    for (id, name) in wired_vaults(conn, agent)? {
-        if id == exclude {
-            continue;
-        }
-        if declared_keys(conn, id)?.iter().any(|k| k == key) {
-            return Ok(Some(name));
-        }
-    }
-    Ok(None)
+    competing(conn, agent, key, exclude, declared_keys)
 }
 
 /// A key offered to one agent by two vaults.
@@ -384,46 +521,54 @@ pub struct Ambiguity {
     pub second: String,
 }
 
-/// Find a duplicated key among the vaults an agent can read, judging on
-/// `keys_of` — the caller decides whether "offers" means declared or stored.
+impl Ambiguity {
+    fn new(name: &str, first: String, second: String) -> Self {
+        Self {
+            what: if wheel_board::is_credential_key(name) {
+                "credential"
+            } else {
+                "vault key"
+            },
+            key: name.to_string(),
+            first,
+            second,
+        }
+    }
+}
+
+/// Find a variable two of a node's vaults would both supply, judging what a
+/// `read` wire offers by `keys_of` (declared or stored).
 ///
-/// `adding` lets a wire be judged BEFORE it exists, which is what makes the
-/// check at wire-creation time possible at all.
+/// `adding` judges a wire BEFORE it is set, as `(vault, mode)`, replacing
+/// whatever wire the node has to that vault now.
 fn find_ambiguity_by(
     conn: &Connection,
-    agent: Uuid,
-    adding: Option<Uuid>,
+    node: Uuid,
+    adding: Option<Proposed<'_>>,
     keys_of: impl Fn(&Connection, Uuid) -> Result<Vec<String>>,
 ) -> Result<Option<Ambiguity>> {
-    let mut vaults = wired_vaults(conn, agent)?;
-    if let Some(new) = adding {
-        if !vaults.iter().any(|(id, _)| *id == new) {
-            if let Some(n) = board::get(conn, new)? {
-                if n.node_type() == NodeType::Vault {
-                    vaults.push((n.id, n.name.to_string()));
-                    vaults.sort_by(|a, b| a.1.cmp(&b.1));
-                }
+    let mut vaults = wired_vaults(conn, node)?;
+    if let Some((new, inject)) = adding {
+        if let Some(n) = board::get(conn, new)? {
+            if n.node_type() == NodeType::Vault {
+                vaults.retain(|w| w.id != new);
+                vaults.push(Wired {
+                    id: new,
+                    name: n.name.to_string(),
+                    inject: inject.map(<[_]>::to_vec),
+                });
+                vaults.sort_by(|a, b| a.name.cmp(&b.name));
             }
         }
     }
 
     let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    for (id, name) in vaults {
-        for key in keys_of(conn, id)? {
-            let key = slot(&key).to_string();
-            if let Some(first) = seen.get(&key) {
-                return Ok(Some(Ambiguity {
-                    what: if wheel_board::is_credential_key(&key) {
-                        "credential"
-                    } else {
-                        "vault key"
-                    },
-                    key,
-                    first: first.clone(),
-                    second: name,
-                }));
+    for wire in vaults {
+        for name in wire.claims(&keys_of(conn, wire.id)?) {
+            if let Some(first) = seen.get(&name) {
+                return Ok(Some(Ambiguity::new(&name, first.clone(), wire.name)));
             }
-            seen.insert(key, name.clone());
+            seen.insert(name, wire.name.clone());
         }
     }
     Ok(None)
@@ -437,13 +582,38 @@ fn find_ambiguity_by(
 /// only ambiguity that blocks — a wire creation or an agent start.
 pub fn find_ambiguity(
     conn: &Connection,
-    agent: Uuid,
+    node: Uuid,
     adding: Option<Uuid>,
 ) -> Result<Option<Ambiguity>> {
-    find_ambiguity_by(conn, agent, adding, list_keys)
+    find_ambiguity_by(conn, node, unwired(conn, node, adding)?, list_keys)
 }
 
-/// Find a key two of an agent's vaults both DECLARE, whether or not either
+/// A wire not yet set: the vault and its mode.
+type Proposed<'a> = (Uuid, Option<&'a [InjectKey]>);
+
+/// `adding` as a `read` wire, when the node has none to that vault yet.
+fn unwired(
+    conn: &Connection,
+    node: Uuid,
+    adding: Option<Uuid>,
+) -> Result<Option<Proposed<'static>>> {
+    Ok(match adding {
+        Some(vault) if wire_to(conn, node, vault)?.is_none() => Some((vault, None)),
+        _ => None,
+    })
+}
+
+/// [`find_ambiguity`] as it would be with a wire to `vault` in mode `inject`.
+pub(crate) fn find_ambiguity_with(
+    conn: &Connection,
+    node: Uuid,
+    vault: Uuid,
+    inject: Option<&[InjectKey]>,
+) -> Result<Option<Ambiguity>> {
+    find_ambiguity_by(conn, node, Some((vault, inject)), list_keys)
+}
+
+/// Find a variable two of a node's vaults both DECLARE, whether or not either
 /// has a value yet.
 ///
 /// Non-blocking by design (PM ruling on 028 face 5): declaring a key is a
@@ -452,58 +622,100 @@ pub fn find_ambiguity(
 /// [`find_ambiguity`] already refuses, since that case never reaches here.
 pub fn find_declared_overlap(
     conn: &Connection,
-    agent: Uuid,
+    node: Uuid,
     adding: Option<Uuid>,
 ) -> Result<Option<Ambiguity>> {
-    find_ambiguity_by(conn, agent, adding, declared_keys)
+    find_ambiguity_by(conn, node, unwired(conn, node, adding)?, declared_keys)
 }
 
-/// The environment an agent gets from its wired vaults.
+/// [`find_declared_overlap`] with a wire to `vault` in mode `inject`.
+pub(crate) fn find_declared_overlap_with(
+    conn: &Connection,
+    node: Uuid,
+    vault: Uuid,
+    inject: Option<&[InjectKey]>,
+) -> Result<Option<Ambiguity>> {
+    find_ambiguity_by(conn, node, Some((vault, inject)), declared_keys)
+}
+
+/// What a node's vault wires put in its environment.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SpawnEnv {
+    /// Apply these BEFORE the engine's own variables, so the engine wins.
+    pub vars: Vec<(String, String)>,
+    /// Values a wire delivers that were left out for their name, which the
+    /// inspector reports.
+    pub skipped: Vec<Skipped>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    pub vault: Uuid,
+    pub key: String,
+    pub name: String,
+    pub reason: &'static str,
+}
+
+/// The environment a node's wired vaults give it, per each wire's mode.
 ///
-/// Every key is exported, not only credentials: a vault is how an agent gets
-/// any secret it needs. An ambiguity here is an error rather than a choice —
-/// refusing to start is unhelpful, but an agent quietly running as the wrong
-/// account is worse.
+/// An ambiguity is an error rather than a choice: refusing to start is
+/// unhelpful, but running quietly as the wrong account is worse.
 pub fn env_for_agent(
     conn: &Connection,
     vk: &VaultKey,
     agent: Uuid,
 ) -> Result<Vec<(String, String)>> {
-    if let Some(a) = find_ambiguity(conn, agent, None)? {
+    Ok(node_env(conn, vk, agent, |_, _| true)?.vars)
+}
+
+fn node_env(
+    conn: &Connection,
+    vk: &VaultKey,
+    node: Uuid,
+    include: impl Fn(Uuid, &str) -> bool,
+) -> Result<SpawnEnv> {
+    if let Some(a) = find_ambiguity(conn, node, None)? {
         bail!(a);
     }
-    let mut env = Vec::new();
-    for (id, _) in wired_vaults(conn, agent)? {
-        for key in list_keys(conn, id)? {
-            let Some(v) = get(conn, vk, id, &key)? else {
+    let mut env = SpawnEnv::default();
+    for wire in wired_vaults(conn, node)? {
+        let stored = list_keys(conn, wire.id)?;
+        for (name, key) in wire.delivers(&stored) {
+            if !include(wire.id, name) {
                 continue;
-            };
-            env.push(env_pair(&key, v)?);
+            }
+            if let Some(reason) = wheel_board::reserved_env_name(name) {
+                env.skipped.push(Skipped {
+                    vault: wire.id,
+                    key: key.to_string(),
+                    name: name.to_string(),
+                    reason,
+                });
+                continue;
+            }
+            if let Some(v) = get(conn, vk, wire.id, key)? {
+                env.vars.push((name.to_string(), env_value(key, v)?));
+            }
         }
     }
     Ok(env)
 }
 
-/// Turn one stored `(key, value)` into what actually reaches a child's
-/// environment. Shared by every spawn-env builder so the OAuth-session
-/// unpacking cannot re-diverge between them — `env_for_spawn` shipped without
-/// it once already, exporting a raw `CLAUDE_OAUTH_SESSION` (the whole stored
-/// session JSON, refresh token included) instead of the access token under
-/// `CLAUDE_CODE_OAUTH_TOKEN`, which every vault-authenticated spawn on that
-/// path silently failed to log in with (QA, tracing the refresh.rs hangs).
-fn env_pair(key: &str, value: String) -> Result<(String, String)> {
-    if key == wheel_board::CLAUDE_OAUTH_SESSION {
-        // The access token only. The refresh token stays with the engine: a
-        // child that held it would be a second refresher racing the first
-        // for a single-use token.
-        let session = crate::auth::OauthSession::from_vault_value(&value)?;
-        let token = session
-            .access_token()
-            .ok_or_else(|| anyhow::anyhow!("the stored login has no access token"))?;
-        Ok((slot(key).to_string(), token.to_string()))
-    } else {
-        Ok((key.to_string(), value))
+/// What of a stored value reaches a child. Decided by the VAULT key, whatever
+/// variable it arrives as, so a stored login can never be exported whole,
+/// refresh token included, by injecting it under another name.
+fn env_value(key: &str, value: String) -> Result<String> {
+    if key != wheel_board::CLAUDE_OAUTH_SESSION {
+        return Ok(value);
     }
+    // The access token only. The refresh token stays with the engine: a child
+    // that held it would be a second refresher racing the first for a
+    // single-use token.
+    let session = crate::auth::OauthSession::from_vault_value(&value)?;
+    let token = session
+        .access_token()
+        .ok_or_else(|| anyhow::anyhow!("the stored login has no access token"))?;
+    Ok(token.to_string())
 }
 
 /// Milliseconds since the epoch, as the credential stores speak, to the
@@ -514,14 +726,16 @@ pub fn millis_to_timestamp(ms: i64) -> Option<wheel_board::Timestamp> {
         .map(wheel_board::Timestamp::from)
 }
 
-/// The vault supplying this agent a refreshable login, if one does.
+/// The vault supplying this agent a refreshable login as its credential, if
+/// one does.
 pub fn session_vault_for(conn: &Connection, agent: Uuid) -> Result<Option<Uuid>> {
-    for (id, _) in wired_vaults(conn, agent)? {
-        if list_keys(conn, id)?
-            .iter()
-            .any(|k| k == wheel_board::CLAUDE_OAUTH_SESSION)
-        {
-            return Ok(Some(id));
+    let login = (
+        slot(wheel_board::CLAUDE_OAUTH_SESSION),
+        wheel_board::CLAUDE_OAUTH_SESSION,
+    );
+    for wire in wired_vaults(conn, agent)? {
+        if wire.delivers(&list_keys(conn, wire.id)?).contains(&login) {
+            return Ok(Some(wire.id));
         }
     }
     Ok(None)
@@ -631,11 +845,11 @@ pub fn fallback_vault(conn: &Connection, agent: Uuid) -> Result<Option<(Uuid, St
 /// The environment one spawn gets from its wired vaults, with the credential
 /// half chosen by which account this spawn runs as.
 ///
-/// Only CREDENTIAL keys are switched; every other key is exported as
+/// Only CREDENTIAL variables are switched; everything else is exported as
 /// [`env_for_agent`] would. A normal spawn withholds the fallback vault's
 /// credentials, or the harness would pick between two accounts by its own
 /// precedence. A fallback spawn exports ONLY the fallback vault's credentials.
-/// The ambiguity rule runs first and is unchanged.
+/// The ambiguity rule runs first.
 pub fn env_for_spawn(
     conn: &Connection,
     vk: &VaultKey,
@@ -643,22 +857,21 @@ pub fn env_for_spawn(
     fallback: Option<Uuid>,
     use_fallback: bool,
 ) -> Result<Vec<(String, String)>> {
-    if let Some(a) = find_ambiguity(conn, agent, None)? {
-        bail!(a);
-    }
-    let mut env = Vec::new();
-    for (id, _) in wired_vaults(conn, agent)? {
-        let is_fallback = Some(id) == fallback;
-        for key in list_keys(conn, id)? {
-            if wheel_board::is_credential_key(&key) && is_fallback != use_fallback {
-                continue;
-            }
-            if let Some(v) = get(conn, vk, id, &key)? {
-                env.push(env_pair(&key, v)?);
-            }
-        }
-    }
-    Ok(env)
+    Ok(spawn_env(conn, vk, agent, fallback, use_fallback)?.vars)
+}
+
+/// [`env_for_spawn`], also saying what was left out. Scripts and MCP servers
+/// take their environment from here too, with no fallback.
+pub fn spawn_env(
+    conn: &Connection,
+    vk: &VaultKey,
+    node: Uuid,
+    fallback: Option<Uuid>,
+    use_fallback: bool,
+) -> Result<SpawnEnv> {
+    node_env(conn, vk, node, |vault, name| {
+        !wheel_board::is_credential_key(name) || (Some(vault) == fallback) == use_fallback
+    })
 }
 
 /// Blank out any secret that appears in a line bound for a log or transcript.

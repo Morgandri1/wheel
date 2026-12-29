@@ -32,6 +32,8 @@ const EXPECTED_ALLOWED: &[(N, W, N)] = &[
     (N::Endpoint, W::Write, N::Table),
     (N::Endpoint, W::Send, N::Script),
     (N::Endpoint, W::Read, N::Vault),
+    // mcp → (task 31: selected keys for the server's environment)
+    (N::Mcp, W::Read, N::Vault),
     // script →
     (N::Script, W::Send, N::Agent),
     (N::Script, W::Read, N::Ctx),
@@ -76,13 +78,13 @@ fn every_cell_matches_the_contract() {
 #[test]
 fn allowed_count_is_exactly_the_documented_set() {
     assert_eq!(allowed_wires().len(), EXPECTED_ALLOWED.len());
-    assert_eq!(EXPECTED_ALLOWED.len(), 27);
+    assert_eq!(EXPECTED_ALLOWED.len(), 28);
 }
 
 #[test]
 fn container_types_have_no_outgoing_wires() {
-    // "ctx, table, vault, chest, mcp have no other outgoing wires."
-    for from in [N::Table, N::Vault, N::Chest, N::Mcp] {
+    // "ctx, table, vault, chest have no other outgoing wires."
+    for from in [N::Table, N::Vault, N::Chest] {
         for to in N::ALL {
             for ty in W::ALL {
                 assert!(

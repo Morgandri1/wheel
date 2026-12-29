@@ -669,6 +669,7 @@ mod wire_warning_tests {
                 from: agent,
                 to: v2,
                 wire_type: WireType::Read,
+                inject: None,
             }),
         )
         .await
@@ -716,6 +717,7 @@ mod wire_warning_tests {
                 from: agent,
                 to: v,
                 wire_type: WireType::Read,
+                inject: None,
             }),
         )
         .await

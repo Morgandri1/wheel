@@ -88,11 +88,53 @@ pub struct Wire {
     pub to: Uuid,
     #[serde(rename = "type")]
     pub wire_type: WireType,
+    /// On a vault wire: absent is `read` mode, every value, `secret get`
+    /// included. A list is `inject` mode: only these, as environment
+    /// variables (for a tool, only these may its fills name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inject: Option<Vec<InjectKey>>,
+}
+
+/// One vault key an `inject` wire selects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InjectKey {
+    /// The key in the vault.
+    pub key: String,
+    /// The variable it arrives as, when not the key itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
+}
+
+impl InjectKey {
+    /// The variable this arrives as. A stored login is always exported as its
+    /// access token, so by default it takes that token's name.
+    pub fn env_name(&self) -> &str {
+        match &self.env {
+            Some(name) => name,
+            None if self.key == crate::state::CLAUDE_OAUTH_SESSION => "CLAUDE_CODE_OAUTH_TOKEN",
+            None => &self.key,
+        }
+    }
+}
+
+/// What a create or update asks of a wire's mode. Absent leaves it as it is (a
+/// new wire starts as `read`), an explicit `null` makes it `read`, and a list
+/// makes it `inject`, so that leaving the field out never widens a wire.
+pub type InjectChange = Option<Option<Vec<InjectKey>>>;
+
+/// Keeps an explicit `null` apart from a missing field.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<InjectChange, D::Error> {
+    Option::deserialize(d).map(Some)
 }
 
 impl Wire {
     pub fn new(to: Uuid, wire_type: WireType) -> Self {
-        Self { to, wire_type }
+        Self {
+            to,
+            wire_type,
+            inject: None,
+        }
     }
 }
 
@@ -104,6 +146,14 @@ pub struct WireSpec {
     pub to: Uuid,
     #[serde(rename = "type")]
     pub wire_type: WireType,
+    /// See [`InjectChange`].
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<Vec<InjectKey>>")]
+    pub inject: InjectChange,
 }
 
 /// **The wire matrix.** `true` iff a wire `from -> to` of type `ty` may exist.
@@ -136,6 +186,11 @@ pub const fn wire_allowed(from: NodeType, to: NodeType, ty: WireType) -> bool {
 
         // MCP-style tool operations are attached to the agent at next start.
         (N::Agent, N::Tool, W::Read) => true,
+
+        // --- mcp outgoing ---------------------------------------------------
+        // Selected values for the server's own environment. `inject` only,
+        // which [`check_inject`] enforces.
+        (N::Mcp, N::Vault, W::Read) => true,
 
         // --- tool outgoing --------------------------------------------------
         // A `vault` fill on an operation resolves at call time; the tool node
@@ -176,7 +231,7 @@ pub const fn wire_allowed(from: NodeType, to: NodeType, ty: WireType) -> bool {
         (N::Extension, N::Agent, W::Send) => true,
 
         // --- everything else is denied --------------------------------------
-        // In particular: table, vault, chest and mcp have NO outgoing wires;
+        // In particular: table, vault and chest have NO outgoing wires;
         // nothing may write to a vault or to an agent; no node may wire to an
         // endpoint; a tool's only outgoing wire is read->vault.
         _ => false,
@@ -209,6 +264,64 @@ pub enum WireError {
     },
     #[error("a node may not be wired to itself")]
     SelfWire,
+    /// A vault wire's mode or key list was refused; says why.
+    #[error("{0}")]
+    Inject(String),
+}
+
+/// Validate the mode a wire would have. `None` is `read`.
+///
+/// Says nothing about the matrix ([`check_wire`]) or about other wires: two
+/// wires supplying one name is judged with the board in hand.
+pub fn check_inject(
+    from: NodeType,
+    to: NodeType,
+    wire_type: WireType,
+    inject: Option<&[InjectKey]>,
+) -> Result<(), WireError> {
+    let refused = |why: String| Err(WireError::Inject(why));
+    let vault_read = to == NodeType::Vault && wire_type == WireType::Read;
+    let Some(keys) = inject else {
+        if from == NodeType::Mcp && vault_read {
+            return refused("an mcp node's vault wire must be inject: name the keys".into());
+        }
+        return Ok(());
+    };
+    let takes_env = matches!(from, NodeType::Agent | NodeType::Script | NodeType::Mcp);
+    if !vault_read || !(takes_env || from == NodeType::Tool) {
+        return refused(format!(
+            "inject applies only to an agent, script, tool or mcp node's read wire to a vault, \
+             not a {from} node's {wire_type} wire to a {to}"
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for k in keys {
+        if k.key.is_empty() {
+            return refused("an inject entry names no key".into());
+        }
+        if !takes_env {
+            if k.env.is_some() {
+                return refused(format!(
+                    "a tool wire takes no env name (key {}): the engine makes the request",
+                    k.key
+                ));
+            }
+        } else {
+            let name = k.env_name();
+            if !crate::env_names::valid_env_name(name) {
+                return refused(format!(
+                    "{name:?} is not a variable name: use A-Z, 0-9 and _, not starting with a digit"
+                ));
+            }
+            if let Some(why) = crate::env_names::reserved_env_name(name) {
+                return refused(format!("{name} is reserved: {why}"));
+            }
+        }
+        if !seen.insert(if takes_env { k.env_name() } else { &k.key }) {
+            return refused(format!("{} is listed twice", k.env_name()));
+        }
+    }
+    Ok(())
 }
 
 /// Validate a proposed wire: rejects self-wires and anything the matrix denies.
