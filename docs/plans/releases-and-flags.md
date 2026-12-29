@@ -224,6 +224,9 @@ Every `FlagDef` declares `apply`:
     setting it is a rolling restart of every engine.
   - Restarts go through the existing drain, so no turn is killed.
   - `GET /v1/engine` keeps showing the running set until the restart, and the UI shows saved vs running.
+  - On the host-wide admin page each flag shows `saved` (the API store), `effective` (what a restart resolves to:
+    defaults + saved + env), and `running`: the API's own value for api/web flags, `null` for engine-side flags.
+    Each project's engine reports its own running set, on its board and project panel.
   - Changing `WHEEL_FLAGS` itself needs a process restart (wheeld, host, API), as before.
 - **`Live`** is allowed only for flags gated entirely in the API or the web, such as a UI entry point or an
   API-only route.
@@ -261,8 +264,10 @@ built-in API locally. Neither goes through an engine.
 **Per-project settings** (narrow form, as approved):
 - Only flags with `scope: Project`, and only an opt-in to `beta` or an opt-out of `on`. An `off`-stage flag stays
   operator-only.
-- Written only by the project **owner tier**: `PATCH /v1/projects/:id {flags: {name: bool | null}}`. Members and
-  guests get 404, as on every owner route.
+- Written only by the project's **admin tier** (`Tier::Admin`, which can already rename and delete the project)
+  through a dedicated route, `PUT /v1/projects/:id/flags/:name {enabled: bool | null}`. It mirrors the admin route,
+  writes one audit row per call, and its extractor returns 404 below the admin tier.
+  `PATCH /v1/projects/:id` is not used for flags: it keeps its existing tier-before-body 403 contract.
 - Stored with the project record (API side → host `PUT /host/v1/projects/:id` → host.db, or the wheeld store).
   Never in the project's own `wheel.db`.
 
