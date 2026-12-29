@@ -25,6 +25,10 @@ Tested with a random 256-bit URL-safe token, base URL `http://127.0.0.1:<port>` 
 | Codex, ChatGPT | `auth.json` `access_token` | `authorization: Bearer <token>` | access token: none. **`id_token` must parse as a JWT** with the account claims; an unsigned fake is accepted. A non-JWT gives "Authentication required" |
 | gh | `GH_TOKEN` | `Authorization: token <token>` | none |
 
+**Fake `id_token` for M2:** the accepted payload was `exp`, `email` and
+`"https://api.openai.com/auth": {"chatgpt_account_id", "chatgpt_plan_type"}`, with an unsigned header
+and dummy signature. Which of these are strictly required was not isolated, so mint all four.
+
 The token was not found in any file either CLI wrote, in adapter stderr, or in replies.
 
 Proxy notes:
