@@ -41,7 +41,7 @@ subprocesses: they are the same domain by design.
 
 - A git credential helper that asks the engine is not enough on its own. The agent can run the same helper.
 - So the rule is that **no real credential is ever in the harness's env or readable files**. What is left there is:
-  - a placeholder credential;
+  - a placeholder credential, which is a per-agent token for its own proxies only (§5.1);
   - the URL of the agent's own proxy;
   - the node token, which grants only that node's wires and so reveals no vault value unless a wire is exposed.
 - An agent that reads all of that and calls the proxy directly gets exactly what its harness already gets: model
