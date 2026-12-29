@@ -10,6 +10,10 @@ The release PR turns `[Unreleased]` into `[X.Y.Z] - YYYY-MM-DD`.
 
 Sections: Added, Changed, Fixed, Security, Flags (stage moves such as `name: off → beta`), Removed.
 
+The repository is public and `[Unreleased]` is written before a fix reaches production. So until the release
+that ships it, a Security line stays generic (for example "hardened host file permissions"): no finding number,
+path, exploit or affected configuration. The release PR adds the detail when it cuts the version.
+
 ## [Unreleased]
 
 ### Added
