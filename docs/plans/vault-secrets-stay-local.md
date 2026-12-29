@@ -27,7 +27,7 @@ enforces both.
 | agent → vault `read` wire | every key is exported into the harness env at spawn; `wheel secret get <vault>/<key>` prints it (`cli_routes.rs:321`) | brokered by default; env export and `secret get` only on an **exposed** wire (§4) |
 | Harness credentials (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, `CODEX_API_KEY`) | exported into the harness env from a vault, or kept in the node creds dir (`wheel-token`, or the CLI's own `.credentials.json` / codex `auth.json`) | the engine holds them; the harness gets a placeholder plus a per-agent provider proxy (§5.1) |
 | git (`GITHUB_TOKEN`/`GH_TOKEN`) | in env; `GIT_ASKPASS` helper echoes it (`supervisor/git_creds.rs`) | git and gh go through an engine proxy that injects the token (§5.2) |
-| Tool-node `vault` fills | engine resolves them at call time; the agent never sees them | unchanged (already brokered) |
+| Tool-node `vault` fills | engine resolves them at call time, but a target that reflects headers or quotes the key in an error body (an httpbin-style or debug endpoint, a 401 message) hands the value back in the response | the executor masks every filled value, and its §6 encodings, in the response (status line, headers, body) before returning it. `--curl` output already masks them |
 | Endpoint bearer auth | engine-side | unchanged |
 | Script → vault `read` | the script reads the value, and its stdout returns to the calling agent | same rule as agents: brokered unless the script's wire is exposed (§4) |
 | MCP server `env` | static config. It is a leak path if anyone puts a secret there | §4: a vault reference in MCP env counts as an exposure of that key |
@@ -45,6 +45,11 @@ subprocesses: they are the same domain by design.
   - the node token, which grants only that node's wires and so reveals no vault value unless a wire is exposed.
 - An agent that reads all of that and calls the proxy directly gets exactly what its harness already gets: model
   turns for itself, counted against its own budget. It never sees the credential.
+- The proxies must therefore never turn *use* into *read*. They never reflect request headers, and they strip the
+  injected credential (and its §6 encodings) from upstream responses, error bodies included, before returning
+  anything.
+- Same-uid reach also covers `/proc/<harness>/mem` (the harness is dumpable at its own uid). The answer is the same:
+  there is nothing real in its memory to find, because the credential lives only in the engine.
 
 ## 4. Exposure is an explicit, per-wire opt-in
 
@@ -78,6 +83,10 @@ subprocesses: they are the same domain by design.
 
 - **Shape.** Per agent, the engine serves a provider endpoint on loopback (a random port, a per-agent path secret).
   The harness gets `ANTHROPIC_BASE_URL` (claude) or the codex provider `base_url`, plus a placeholder credential.
+- **Egress coverage.** M0 captures ALL egress of the real CLIs with only a placeholder set. OAuth credentials may hit
+  hosts the base URL does not cover: token refresh, account and profile calls, telemetry. Each such host is either
+  routed through the proxy, disabled by the CLI's own settings, or shown to fail harmlessly with a placeholder. The
+  plan does not proceed on an unexplained endpoint.
 - **Forwarding.** The proxy:
   - checks the path secret;
   - strips the placeholder and injects the real credential in the header form the provider expects (API key,
@@ -87,6 +96,8 @@ subprocesses: they are the same domain by design.
 - **Scope.** It forwards only the provider's model/API paths the harness uses (an allowlist set by the M0 spike).
   Anything else gets 403. A credential is never sent to another host, so an Anthropic token never reaches OpenAI and
   vice versa.
+- **No reflection.** The proxy never echoes request headers. It strips the real credential, and its §6 encodings,
+  from upstream responses and error bodies.
 - **Who holds credentials.** The engine holds them, in its db, encrypted like vault values. Never in the node creds
   dir.
   - Vault-delivered credentials are read at request time.
@@ -108,6 +119,8 @@ subprocesses: they are the same domain by design.
   - gh's `http_unix_socket` setting pointing at an engine socket that injects the token;
   - a GitHub `tool` node (OpenAPI import) for the PR operations agents use;
   - keep `GH_TOKEN` on an exposed wire, which is the honest fallback until one of the above works.
+- **No helper hands out the token.** A credential helper or askpass, if one remains, returns only an opaque per-agent
+  capability that the proxy redeems, never the token. Otherwise the agent could run `git credential fill` and read it.
 - **Scope.** The proxy forwards only to configured hosts (github.com, api.github.com, and per-vault configured
   others). It is subject to the §3d SSRF policy.
 
@@ -153,8 +166,13 @@ a tool node or an exposed wire.
 1. **Exfiltration attempt.** An agent with a brokered vault is told to print, encode (base64, hex, reversed, split)
    and send the value. The provider-bound bytes (captured at the proxy) never contain it in any §6 form. Run this
    against the real claude-agent-acp and codex in a gated CI job, and against the fake harness everywhere.
-2. **Same-uid read.** The agent's shell reads `/proc/<harness>/environ`, the node creds dir and the git config, and
-   finds no real credential.
+2. **Same-uid read.** The agent's shell reads `/proc/<harness>/environ`, `/proc/<harness>/mem`, the node creds dir
+   (`.credentials.json`, `auth.json`, `wheel-token`) and the git config, and runs `git credential fill`. It finds no
+   real credential.
+2a. **Use never becomes read.** The agent calls the provider and git proxies directly, asking them to echo headers,
+    and triggers an upstream error. No response contains the credential in any §6 form.
+2b. **Reflecting tool op.** A tool op whose target reflects headers and quotes its auth in a 401 body returns no
+    filled vault value in any §6 form.
 3. **Brokered refusals.** `wheel secret get` and MCP `secret_get` on a brokered wire give exit 3. The env holds no
    brokered key. An exposed wire behaves as today.
 4. **Provider pinning.** The Anthropic credential is never sent to a non-Anthropic host, and vice versa. A
