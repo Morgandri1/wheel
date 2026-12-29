@@ -37,6 +37,7 @@ fn cfg(backend: Backend, data_dir: &str) -> Config {
         reconcile_concurrency: 8,
         engine_base_url: "http://127.0.0.1:7000".into(),
         oauth_allowed_projects: Vec::new(),
+        scratch_dir: format!("{data_dir}/scratch"),
     }
 }
 

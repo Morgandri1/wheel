@@ -32,6 +32,10 @@ fn cfg(backend: Backend, data_dir: &str) -> Config {
         reconcile_concurrency: 8,
         engine_base_url: "http://127.0.0.1:7000".into(),
         oauth_allowed_projects: Vec::new(),
+        scratch_dir: std::env::temp_dir()
+            .join(format!("wheel-scratch-test-{}", uuid::Uuid::new_v4()))
+            .display()
+            .to_string(),
     }
 }
 
@@ -227,6 +231,23 @@ async fn a_first_boot_creates_the_database_closed() {
         assert_eq!(mode_of(&dir.join(name)), 0o600, "{name}");
     }
     assert_eq!(mode_of(&dir), 0o711);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_planted_scratch_parent_stops_the_host_at_boot() {
+    let dir = std::env::temp_dir().join(format!("wheel-host-boot-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+    let mut config = cfg(Backend::Process, dir.to_str().unwrap());
+    config.scratch_dir = dir.join("scratch").display().to_string();
+    std::os::unix::fs::symlink(dir.join("elsewhere"), &config.scratch_dir).unwrap();
+
+    let error = wheel_engine::host::build_state(config)
+        .map(drop)
+        .expect_err("a link where the parent belongs");
+
+    assert!(format!("{error:#}").contains("scratch"), "{error:#}");
     std::fs::remove_dir_all(&dir).ok();
 }
 

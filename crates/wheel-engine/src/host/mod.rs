@@ -374,6 +374,12 @@ mod shared_dir_tests {
 pub fn build_state(cfg: config::Config) -> anyhow::Result<HostState> {
     prepare_dirs(&cfg)?;
     let store = Arc::new(store::Store::open(&format!("{}/host.db", cfg.data_dir))?);
+    #[cfg(unix)]
+    if cfg.backend == config::Backend::Process {
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        let host = unsafe { libc::geteuid() };
+        sandbox::process::prepare_scratch_parent(cfg.scratch_dir.as_ref(), host)?;
+    }
     let sandbox = build_sandbox(&cfg, store.clone())?;
     Ok(HostState {
         cfg,

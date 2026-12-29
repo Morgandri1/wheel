@@ -49,6 +49,10 @@ fn cfg(data_dir: &str, run_dir: &str) -> Config {
         reconcile_concurrency: 8,
         engine_base_url: "unused".into(),
         oauth_allowed_projects: Vec::new(),
+        scratch_dir: std::env::temp_dir()
+            .join(format!("wheel-scratch-test-{}", uuid::Uuid::new_v4()))
+            .display()
+            .to_string(),
     }
 }
 
@@ -124,6 +128,7 @@ async fn provision_creates_private_dirs_and_is_idempotent() {
     s.provision(&id, &secrets())
         .await
         .expect("provision is called on every PUT; must be a no-op");
+    assert!(s.scratch_dir(&id).is_dir(), "no scratch directory was made");
 
     for dir in [s.project_dir(&id), s.tmp_dir(&id), s.run_dir(&id)] {
         assert!(dir.is_dir(), "{} was not created", dir.display());

@@ -58,6 +58,9 @@ pub struct Config {
     /// policy.md`, wow-agent-brief task 4). Deliberately host config, never a project-reachable
     /// value — see [`Config::harness_auth_for`].
     pub oauth_allowed_projects: Vec<uuid::Uuid>,
+    /// The process backend's build scratch, one directory per project. The host's alone to create
+    /// in: whoever owns it can swap another project's directory for their own.
+    pub scratch_dir: String,
 }
 
 fn var(k: &str) -> Result<String> {
@@ -199,6 +202,7 @@ impl Config {
             reconcile_concurrency: parse_or("RECONCILE_CONCURRENCY", 8usize)?,
             engine_base_url: var_or("ENGINE_BASE_URL", "http://127.0.0.1:7000"),
             oauth_allowed_projects: parse_oauth_allowlist()?,
+            scratch_dir: var_or("WHEEL_SCRATCH_ROOT", "/tmp/wheel-scratch"),
         })
     }
 
@@ -231,6 +235,7 @@ impl Config {
             reconcile_concurrency: 8,
             engine_base_url: "http://127.0.0.1:7000".into(),
             oauth_allowed_projects: Vec::new(),
+            scratch_dir: format!("{data_dir}/scratch"),
         }
     }
 

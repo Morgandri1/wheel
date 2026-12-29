@@ -150,6 +150,10 @@ impl ProcessSandbox {
             ),
             ("WHEEL_DATA_DIR", self.project_dir(id).display().to_string()),
             ("WHEEL_LISTEN", format!("unix://{}", socket.display())),
+            (
+                crate::supervisor::ENV_HOST_SCRATCH,
+                self.scratch_dir(id).display().to_string(),
+            ),
             ("WHEEL_LOG", "json".to_string()),
             ("TMPDIR", self.tmp_dir(id).display().to_string()),
             ("HOME", self.project_dir(id).display().to_string()),
@@ -169,6 +173,10 @@ impl ProcessSandbox {
     /// metadata. Each project gets its own TMPDIR so nothing it writes is visible to a neighbour.
     pub fn tmp_dir(&self, id: &Uuid) -> PathBuf {
         self.project_dir(id).join("tmp")
+    }
+
+    pub fn scratch_dir(&self, id: &Uuid) -> PathBuf {
+        PathBuf::from(&self.cfg.scratch_dir).join(id.to_string())
     }
 
     pub fn run_dir(&self, id: &Uuid) -> PathBuf {
@@ -239,6 +247,45 @@ fn restore_tenant_umask(cmd: &mut tokio::process::Command) {
             libc::umask(TENANT_UMASK as libc::mode_t);
             Ok(())
         });
+    }
+}
+
+/// Make the scratch parent, or take over the one already there if it is `owner`'s.
+///
+/// It sits in a shared `/tmp`, so anyone may have got there first. Creation is not what proves it
+/// ours; the look afterwards is, and `/tmp`'s sticky bit keeps it that way.
+#[cfg(unix)]
+pub(crate) fn prepare_scratch_parent(path: &std::path::Path, owner: u32) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    std::fs::create_dir_all(path).with_context(|| format!("creating {}", path.display()))?;
+    let found = std::fs::symlink_metadata(path)
+        .with_context(|| format!("inspecting {}", path.display()))?;
+    anyhow::ensure!(
+        found.is_dir() && found.uid() == owner,
+        "refusing to start: {} is not a directory owned by uid {owner}, so a tenant may have made \
+         it; remove it",
+        path.display()
+    );
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o711))
+        .with_context(|| format!("restricting {}", path.display()))
+}
+
+/// Create a project's scratch directory. One already there must be exactly as this would have made
+/// it: it is refused, not repaired, because what it holds could be anyone's.
+#[cfg(unix)]
+fn prepare_scratch_dir(path: &std::path::Path, uid: u32, gid: u32) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => make_owned_dir(path, uid, gid, 0o700),
+        Err(e) => Err(e).with_context(|| format!("inspecting {}", path.display())),
+        Ok(found) => {
+            anyhow::ensure!(
+                found.is_dir() && found.uid() == uid && found.mode() & 0o777 == 0o700,
+                "refusing to start: {} exists but is not a directory owned by uid {uid} at mode 700",
+                path.display()
+            );
+            Ok(())
+        }
     }
 }
 
@@ -392,6 +439,12 @@ impl Sandbox for ProcessSandbox {
         // 0700 so only this project's uids can reach the socket inside. Combined with a 0600
         // pathname socket, that is what makes unix-socket ownership sufficient isolation.
         make_owned_dir(&self.run_dir(id), uid, gid, 0o700)?;
+        #[cfg(unix)]
+        {
+            // SAFETY: geteuid takes no arguments and cannot fail.
+            prepare_scratch_parent(self.cfg.scratch_dir.as_ref(), unsafe { libc::geteuid() })?;
+            prepare_scratch_dir(&self.scratch_dir(id), uid, gid)?;
+        }
         Ok(())
     }
 
@@ -500,6 +553,14 @@ impl Sandbox for ProcessSandbox {
 
     async fn destroy(&self, id: &Uuid) -> Result<()> {
         self.stop(id).await?;
+        // Does not follow symlinks, so a tenant cannot aim this at anything else.
+        let scratch = self.scratch_dir(id);
+        match std::fs::remove_dir_all(&scratch) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("removing {}", scratch.display()))
+            }
+            _ => {}
+        }
         // The uid allocation deliberately survives in the store: see `Store::allocate_uid`, a
         // recycled uid would inherit any file this project left behind.
         let _ = std::fs::remove_dir_all(self.project_dir(id));
@@ -740,6 +801,73 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0022");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_scratch_parent_someone_else_made_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        let root = tempdir();
+        let mode_of = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+
+        let parent = root.join("scratch");
+        prepare_scratch_parent(&parent, me).expect("created");
+        assert_eq!(mode_of(&parent), 0o711);
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o777)).unwrap();
+        prepare_scratch_parent(&parent, me).expect("ours, so closed");
+        assert_eq!(mode_of(&parent), 0o711);
+
+        // The same directory, to a host running as somebody else.
+        let error = prepare_scratch_parent(&parent, me + 1).unwrap_err();
+        assert!(error.to_string().contains("tenant"), "{error}");
+
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&parent, &link).unwrap();
+        assert!(prepare_scratch_parent(&link, me).is_err(), "a symlink");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_scratch_dir_that_is_not_as_the_host_makes_it_is_refused_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: neither call takes arguments or can fail.
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        let dir = tempdir().join("project");
+        let mode_of = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        prepare_scratch_dir(&dir, uid, gid).expect("created");
+        assert_eq!(mode_of(&dir), 0o700);
+        prepare_scratch_dir(&dir, uid, gid).expect("and found again");
+        assert!(
+            prepare_scratch_dir(&dir, uid + 1, gid).is_err(),
+            "wrong owner"
+        );
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(prepare_scratch_dir(&dir, uid, gid).is_err(), "wrong mode");
+        assert_eq!(mode_of(&dir), 0o755, "a refused directory was changed");
+    }
+
+    #[tokio::test]
+    async fn the_engine_is_told_its_scratch_dir_and_destroy_takes_it_away() {
+        let dir = tempdir();
+        let sb = sandbox_in(&dir);
+        let id = Uuid::new_v4();
+        let secrets = Secrets {
+            engine_secret: "engine-secret-at-least-16-chars".into(),
+            vault_key: "dmF1bHQta2V5".into(),
+        };
+        let env = sb.engine_env(&id, &secrets, std::path::Path::new("/run/x.sock"));
+        let told = env
+            .iter()
+            .find(|(k, _)| *k == crate::supervisor::ENV_HOST_SCRATCH)
+            .map(|(_, v)| v.clone());
+        assert_eq!(told, Some(sb.scratch_dir(&id).display().to_string()));
+
+        std::fs::create_dir_all(sb.scratch_dir(&id).join("cargo-target")).unwrap();
+        sb.destroy(&id).await.expect("destroy");
+        assert!(!sb.scratch_dir(&id).exists());
+    }
+
     /// The bug this pins: the vault key reached the host and stopped there, so every vault write in
     /// production failed with "this engine started without WHEEL_VAULT_KEY". The spawn env is the
     /// contract between host and engine, and nothing else asserts its contents.
@@ -810,6 +938,7 @@ mod tests {
                 "WHEEL_LOG",
                 "WHEEL_PROJECT_ID",
                 "WHEEL_ROLE",
+                "WHEEL_SCRATCH_DIR",
                 "WHEEL_VAULT_KEY",
             ]
         );
