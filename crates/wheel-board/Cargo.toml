@@ -1,6 +1,6 @@
 [package]
 name = "wheel-board"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 description = "The Wheel board domain model: nodes, wires, messages, events, and the wire matrix. The source of truth for the engine, api and web; sits above wheel-core's primitives."

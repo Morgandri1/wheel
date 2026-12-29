@@ -1,0 +1,20 @@
+# Changelog
+
+All notable changes to Wheel are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow semantic versioning as described in
+`docs/plans/releases-and-flags.md` §1: one workspace version for the whole deployment, `vX.Y.Z` tags only on `main`,
+and while the version is 0.x a breaking change bumps the minor and is marked **BREAKING**.
+
+Every PR that changes `crates/` or `web/` adds one line under `[Unreleased]`, naming its flag if it has one.
+The release PR turns `[Unreleased]` into `[X.Y.Z] - YYYY-MM-DD`.
+
+Sections: Added, Changed, Fixed, Security, Flags (stage moves such as `name: off → beta`), Removed.
+
+## [Unreleased]
+
+### Added
+- One workspace version (`[workspace.package] version`) shared by every crate, and this changelog.
+
+## [0.1.0]
+
+Everything before release tagging began. There is no tag for 0.1.0; v0.2.0 is the first tag.
