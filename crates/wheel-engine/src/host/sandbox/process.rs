@@ -93,11 +93,11 @@ impl ProcessSandbox {
     /// project's own allocated range, which is unique to it and never recycled; and `sweep_range`
     /// refuses uid 0 outright. The real fix belongs in the engine's shutdown path — this is the
     /// backstop for when that path does not get to run.
-    async fn reap_leftovers(&self, id: &Uuid, uid_base: u32) {
+    async fn reap_leftovers(&self, id: &Uuid, uid_base: u32) -> Result<()> {
         let range = uid_base..uid_base.saturating_add(self.cfg.uid_stride);
         let leftovers = leftover_pids(&self.proc_root, &range);
         if leftovers.is_empty() {
-            return;
+            return Ok(());
         }
 
         // SIGTERM first, always. One of these may be a live engine we simply lost the handle to
@@ -113,17 +113,32 @@ impl ProcessSandbox {
         let deadline = Instant::now() + Duration::from_secs(self.cfg.reap_grace_secs);
         while Instant::now() < deadline {
             if leftover_pids(&self.proc_root, &range).is_empty() {
-                return;
+                return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
 
         // Whatever is still there ignored SIGTERM or was never going to handle it. It cannot be
         // supervised — we hold no handle to it — so leaving it would mean a second process for
-        // this project's nodes the moment the new engine starts.
-        for pid in leftover_pids(&self.proc_root, &range) {
-            tracing::warn!(project = %id, pid, "killing a process that outlived its engine");
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+        // this project's nodes the moment the new engine starts. Rescanned until nothing is left,
+        // because one that forks leaves a child that no earlier scan saw.
+        let deadline =
+            Instant::now() + Duration::from_secs(self.cfg.reap_grace_secs) + Duration::from_secs(1);
+        loop {
+            let alive = leftover_pids(&self.proc_root, &range);
+            if alive.is_empty() {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "{} processes left by a previous engine survived SIGKILL; not starting beside them",
+                alive.len()
+            );
+            for pid in alive {
+                tracing::warn!(project = %id, pid, "killing a process that outlived its engine");
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -385,7 +400,7 @@ impl Sandbox for ProcessSandbox {
         let uid = self.uid_for(id).await?;
         let gid = uid;
         self.provision(id, secrets).await?;
-        self.reap_leftovers(id, uid).await;
+        self.reap_leftovers(id, uid).await?;
 
         let socket = self.socket_path(id);
         // A stale socket from an unclean shutdown would make bind fail.
@@ -526,7 +541,7 @@ pub(crate) async fn healthz_over_socket(socket: &std::path::Path) -> bool {
     }
 }
 
-/// Pids under `proc_root` whose real uid falls inside `range`.
+/// Pids under `proc_root` whose real uid falls inside `range` and that can still run.
 ///
 /// Split out from the killing so the selection rule is testable without privileges and without a
 /// real /proc: this is the function that decides what dies, so it is the one that must be pinned.
@@ -549,8 +564,9 @@ fn leftover_pids(proc_root: &Path, range: &std::ops::Range<u32>) -> Vec<i32> {
         if pid == me || pid <= 1 {
             continue;
         }
-        if let Some(uid) = real_uid(&entry.path().join("status")) {
-            if range.contains(&uid) {
+        let status = entry.path().join("status");
+        if let Some(uid) = real_uid(&status) {
+            if range.contains(&uid) && !is_dead(&status) {
                 out.push(pid);
             }
         }
@@ -568,6 +584,20 @@ fn real_uid(status: &Path) -> Option<u32> {
         .next()?
         .parse()
         .ok()
+}
+
+/// A zombie waiting to be collected: nothing SIGKILL can do to it, and nothing it can do. A leader
+/// that exited while its other threads run reads as a zombie too, so the thread count is checked.
+fn is_dead(status: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(status) else {
+        return false;
+    };
+    let field = |name| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name))
+            .and_then(|v| v.split_whitespace().next())
+    };
+    field("State:") == Some("Z") && field("Threads:") == Some("1")
 }
 
 #[cfg(test)]
@@ -903,23 +933,113 @@ mod tests {
         cfg.uid_stride = 1;
         cfg.reap_grace_secs = 1;
         let store = Arc::new(Store::open(&dir.join("host.db").display().to_string()).unwrap());
-        let sb = ProcessSandbox::new(cfg, store).with_proc_root(proc);
+        let sb = ProcessSandbox::new(cfg, store).with_proc_root(proc.clone());
 
         assert!(
             child.try_wait().unwrap().is_none(),
             "the victim should be running before the sweep"
         );
 
-        sb.reap_leftovers(&Uuid::new_v4(), me).await;
+        // As /proc does, the table forgets the victim once it has exited and been waited for.
+        let waiter = tokio::spawn(async move {
+            let exited = child.wait().await.expect("wait");
+            std::fs::remove_dir_all(proc.join(pid.to_string())).unwrap();
+            exited
+        });
 
-        let exited = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        sb.reap_leftovers(&Uuid::new_v4(), me).await.expect("reap");
+
+        let exited = tokio::time::timeout(Duration::from_secs(5), waiter)
             .await
             .expect("a process left behind by a previous engine was never reaped")
-            .expect("wait");
+            .expect("waiter");
         assert!(
             !exited.success(),
             "the victim should have died by signal, not exited cleanly: {exited:?}"
         );
+    }
+
+    fn reaper(proc: PathBuf, uid: u32) -> ProcessSandbox {
+        let dir = tempdir();
+        let mut cfg = Config::for_tests(&dir.display().to_string());
+        cfg.uid_range_start = uid;
+        cfg.uid_stride = 1;
+        cfg.reap_grace_secs = 1;
+        let store = Arc::new(Store::open(&dir.join("host.db").display().to_string()).unwrap());
+        ProcessSandbox::new(cfg, store).with_proc_root(proc)
+    }
+
+    /// A process that forks leaves a child no earlier scan saw. Here the second victim enters the
+    /// table only once the first has died, as a child forked during the sweep would.
+    #[tokio::test]
+    async fn a_process_that_appears_during_the_sweep_is_killed_too() {
+        use tokio::io::AsyncBufReadExt;
+        let me = unsafe { libc::getuid() };
+        let mut first = tokio::process::Command::new("sh")
+            .args(["-c", "trap '' TERM; echo ready; exec sleep 30"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn the first victim");
+        let mut ready = String::new();
+        tokio::io::BufReader::new(first.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .await
+            .unwrap();
+        let mut late = tokio::process::Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn the late victim");
+
+        let first_pid = first.id().unwrap().to_string();
+        let late_pid = late.id().unwrap().to_string();
+        let proc = fake_proc(&[(&first_pid, &status_for(me))]);
+        let table = proc.clone();
+        let appear = tokio::spawn(async move {
+            first.wait().await.unwrap();
+            std::fs::create_dir(table.join(&late_pid)).unwrap();
+            std::fs::write(table.join(&late_pid).join("status"), status_for(me)).unwrap();
+            std::fs::remove_dir_all(table.join(&first_pid)).unwrap();
+            let status = late.wait().await.unwrap();
+            std::fs::remove_dir_all(table.join(&late_pid)).unwrap();
+            status
+        });
+
+        reaper(proc, me)
+            .reap_leftovers(&Uuid::new_v4(), me)
+            .await
+            .expect("reap");
+
+        let late = tokio::time::timeout(Duration::from_secs(5), appear)
+            .await
+            .expect("the process that appeared mid-sweep was left running")
+            .unwrap();
+        assert!(!late.success(), "{late:?}");
+    }
+
+    /// Starting beside a process that will not die is the thing the sweep exists to prevent. The
+    /// pid is above any the kernel hands out, so the signals reach nothing.
+    #[tokio::test]
+    async fn a_process_that_cannot_be_killed_fails_the_sweep() {
+        let me = unsafe { libc::getuid() };
+        let proc = fake_proc(&[(&(i32::MAX - 1).to_string(), &status_for(me))]);
+
+        let error = reaper(proc, me)
+            .reap_leftovers(&Uuid::new_v4(), me)
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("survived SIGKILL"), "{error}");
+    }
+
+    #[test]
+    fn a_zombie_is_not_waited_for_but_a_live_thread_group_is() {
+        let range = 20_000..20_001;
+        let zombie = "State:\tZ (zombie)\nUid:\t20000\t0\t0\t0\nThreads:\t1\n";
+        let leader_gone = "State:\tZ (zombie)\nUid:\t20000\t0\t0\t0\nThreads:\t3\n";
+        let proc = fake_proc(&[("41", zombie), ("42", leader_gone)]);
+
+        assert_eq!(leftover_pids(&proc, &range), vec![42]);
     }
 
     /// The sweep must do nothing when there is nothing to sweep — it runs on every start, including
@@ -934,7 +1054,9 @@ mod tests {
 
         // Chiefly: this must return promptly rather than waiting out the grace period.
         let started = Instant::now();
-        sb.reap_leftovers(&Uuid::new_v4(), 20_000).await;
+        sb.reap_leftovers(&Uuid::new_v4(), 20_000)
+            .await
+            .expect("reap");
         assert!(started.elapsed() < Duration::from_millis(500));
     }
 
@@ -959,7 +1081,9 @@ mod tests {
         let store = Arc::new(Store::open(&dir.join("host.db").display().to_string()).unwrap());
         let sb = ProcessSandbox::new(cfg, store).with_proc_root(proc);
 
-        sb.reap_leftovers(&Uuid::new_v4(), me + 1000).await;
+        sb.reap_leftovers(&Uuid::new_v4(), me + 1000)
+            .await
+            .expect("reap");
         assert!(
             child.try_wait().unwrap().is_none(),
             "a bystander outside the uid range was killed"
