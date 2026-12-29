@@ -2,7 +2,9 @@
 
 **Status:** runbook for future multi-tenant deployments; **not run for the 2026-12-29 incident.** The Railway deployment ran
 exactly one project when the exposure was found, and that project's own agents could already read the same values from the
-engine's environ (P1, closed by V1), so nothing crossed tenants and Morgan cancelled the rotation. The vault-key rotation code
+engine's environ (P1, closed by V1), so nothing crossed tenants and Morgan cancelled the rotation. **Do not run this for that incident.** One caveat (adversary):
+`/data/projects` also holds a stopped second project dir (`84fb2214-…`, 0700); if `host.db` has a row for it, "single-project"
+needs Morgan's confirmation. The vault-key rotation code
 below is backlogged as a follow-up task, not built. The file-mode hotfix ships regardless. **Owner:** sdk (plan); api (API
 tooling); sdk-runtime (host/engine).
 
@@ -18,8 +20,8 @@ What each stolen value is worth on its own:
 | Secret | Use without a second boundary | Second boundary still required |
 |---|---|---|
 | `engine_secret` (of project B, read by a tenant of A) | none | reaching B's engine control plane: a unix socket in B's 0700 run dir, or the host proxy, which needs `WHEEL_HOST_SECRET` (not in `host.db`) |
-| `vault_key` (of B) | none | B's vault ciphertext, in B's `wheel.db` inside B's 0700 project dir, or in any copy of it (volume snapshot, backup) |
-| own project's values | same as P1 in `docs/plans/sandbox-drivers.md` | none (already reachable via `/proc/<engine>/environ` until V1 ships) |
+| `vault_key` (of B) | none | B's vault ciphertext, in B's `wheel.db` inside B's 0700 project dir. **For anyone holding a volume snapshot or backup of `/data` there is no second boundary:** that one copy holds `host.db` and every `wheel.db`, so the boundary is operator access to backups, not a tenant uid |
+| own project's values | same as P1 in `docs/plans/sandbox-drivers.md` | none: already reachable via `/proc/<engine>/environ` until V1 ships, and the agent can read its own `wheel.db` directly (same uid). After the chmod and V1 the key is out of reach, but any vault value already read stays read (decision 3) |
 
 So this is one boundary from full cross-tenant compromise, not a compromise by itself. The keys still have to be treated as
 disclosed: we can't prove nobody read them, and copies of the ciphertext (backups, snapshots) outlive the 0700 dirs.
