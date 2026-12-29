@@ -884,6 +884,25 @@ mod tests {
         assert_eq!(mode_of(&dir), 0o755, "a refused directory was changed");
     }
 
+    /// The names are short because they are uids, so two projects cannot arrive at one. A
+    /// directory already there under a project's name but owned by someone else is still refused:
+    /// see `a_project_scratch_dir_that_is_not_as_the_host_makes_it_is_refused_untouched`.
+    #[tokio::test]
+    async fn no_two_projects_share_a_scratch_name_even_when_their_ids_start_alike() {
+        let dir = tempdir();
+        let sb = sandbox_in(&dir);
+        let ids = [
+            Uuid::from_u128(0x0123_4567_0000_0000_0000_0000_0000_0001),
+            Uuid::from_u128(0x0123_4567_0000_0000_0000_0000_0000_0002),
+        ];
+        let mut names = Vec::new();
+        for id in ids {
+            sb.store.upsert(&id, "s", "v").await.unwrap();
+            names.push(sb.scratch_dir(sb.uid_for(&id).await.unwrap()));
+        }
+        assert_ne!(names[0], names[1]);
+    }
+
     #[tokio::test]
     async fn the_engine_is_told_its_scratch_dir_and_destroy_takes_it_away() {
         let dir = tempdir();
