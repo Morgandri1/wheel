@@ -433,6 +433,7 @@ async fn booting_the_host_kills_only_strays_and_sweeps_only_unheld_scratch() {
     let mut config = cfg(data.to_str().unwrap(), run.to_str().unwrap());
     // Two blocks ending at 65536, so the reserved uid falls in the dropped project's.
     config.uid_range_start = 65_536 - 2 * config.uid_stride;
+    config.uid_range_end = 65_536;
     let scratch_root = std::path::PathBuf::from(&config.scratch_dir);
     let mut left = Leftovers {
         children: Vec::new(),
@@ -455,6 +456,10 @@ async fn booting_the_host_kills_only_strays_and_sweeps_only_unheld_scratch() {
         (kept_base, dropped_base)
     };
     assert!((dropped_base..dropped_base + config.uid_stride).contains(&65_534));
+    assert!(
+        dropped_base + config.uid_stride <= config.uid_range_end,
+        "the dropped block passes the end of the range, so its scratch would be ignored"
+    );
 
     // A scratch directory the host will not accept stops the restore before it reaps the
     // project's own processes, so what survives the boot shows what the stray sweep spared.
