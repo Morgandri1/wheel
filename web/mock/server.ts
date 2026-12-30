@@ -16,7 +16,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { randomUUID } from "node:crypto";
 import { TicketStore } from "./tickets";
 import { WebSocketServer, type WebSocket } from "ws";
-import type { AgentNode, EngineEvent, WheelNode, WireType } from "@/lib/schema";
+import type { AgentNode, EngineEvent, InjectKey, NodeState, WheelNode, WireType } from "@/lib/schema";
 import {
   EngineRefusal,
   OWNER,
@@ -206,19 +206,29 @@ async function engine(
     }
   }
 
-  if (path === "/v1/wires" && (method === "POST" || method === "DELETE")) {
-    const body = await readJson<{ from: string; to: string; type: WireType }>(req);
+  if (path === "/v1/wires" && (method === "POST" || method === "DELETE" || method === "PATCH")) {
+    const body = await readJson<{ from: string; to: string; type: WireType; inject?: InjectKey[] | null }>(req);
     const from = findNode(record, body.from);
     const to = findNode(record, body.to);
     if (!from || !to) throw new EngineRefusal(404, "node not found");
+    const existing = from.wires!.find((w) => w.to === to.id && w.type === body.type);
 
     if (method === "POST") {
       assertWireLegal(from, to, body.type);
-      if (from.wires!.some((w) => w.to === to.id && w.type === body.type)) {
+      if (existing) {
+        if (body.inject !== undefined) throw new EngineRefusal(409, "that wire already exists", "wire_exists");
         throw new EngineRefusal(409, "that wire already exists");
       }
       assertNoAmbiguousCredential(record, from, to, body.type);
-      from.wires!.push({ to: to.id, type: body.type });
+      const inject = assertInjectAllowed(from, to, body.type, body.inject ?? undefined);
+      from.wires!.push(inject ? { to: to.id, type: body.type, inject } : { to: to.id, type: body.type });
+    } else if (method === "PATCH") {
+      if (!existing) throw new EngineRefusal(404, "no such wire", "wire_not_found");
+      const inject = assertInjectAllowed(from, to, body.type, body.inject ?? undefined);
+      if (!inject && from.type === "mcp") throw new EngineRefusal(400, "an mcp → vault wire is always inject", "inject_required");
+      if (inject) existing.inject = inject;
+      else delete existing.inject;
+      parkAfterTurn(record, from);
     } else {
       from.wires! = from.wires!.filter((w) => !(w.to === to.id && w.type === body.type));
     }
@@ -425,6 +435,7 @@ async function engine(
     keys.add(key);
     record.vaults.set(node.id, keys);
     node.config = { keys: [...keys] };
+    parkReadersOf(record, node);
     boardChanged(record);
     noContent(res); // The value is never echoed back. Not even here.
     return true;
@@ -509,6 +520,48 @@ async function engine(
  * rather than silently picking one. Modelled here so the UI's refusal path is exercised in
  * development instead of discovered against the real engine.
  */
+/**
+ * Task 31 I1: `inject` only on a read wire to a vault from an agent, script, tool or MCP server; an
+ * MCP wire must carry it; a tool takes no env names; an env name must look like one. The engine's
+ * reserved-name and one-name-one-source checks are not mirrored here.
+ */
+/**
+ * Task 31 I3: a running agent's env catches up only when the engine parks it after the current
+ * turn. The mock stands in for that turn with a short delay, then parks and emits node.state.
+ */
+function parkAfterTurn(record: ProjectRecord, node: WheelNode) {
+  const status = node.type === "agent" ? node.state?.status : undefined;
+  if (status !== "running" && status !== "idle" && status !== "starting") return;
+  setAgentState(record, node as AgentNode, { env_pending: true } as Partial<NodeState>);
+  setTimeout(() => {
+    setAgentState(record, node as AgentNode, { status: "parked", env_pending: false } as Partial<NodeState>);
+    boardChanged(record);
+  }, PARK_AFTER_TURN_MS);
+}
+
+function parkReadersOf(record: ProjectRecord, vault: WheelNode) {
+  for (const node of record.nodes) {
+    if (node.wires?.some((w) => w.to === vault.id && w.type === "read")) parkAfterTurn(record, node);
+  }
+}
+
+const PARK_AFTER_TURN_MS = Number(process.env.MOCK_PARK_AFTER_TURN_MS ?? 3000);
+
+function assertInjectAllowed(from: WheelNode, to: WheelNode, type: WireType, inject: InjectKey[] | undefined) {
+  const vaultWire = to.type === "vault" && type === "read" && ["agent", "script", "tool", "mcp"].includes(from.type);
+  if (inject && !vaultWire) throw new EngineRefusal(400, "inject is only for a read wire to a vault", "inject_not_allowed");
+  if (vaultWire && from.type === "mcp" && !inject) {
+    throw new EngineRefusal(400, "an mcp → vault wire is always inject", "inject_required");
+  }
+  for (const pick of inject ?? []) {
+    if (pick.env && from.type === "tool") throw new EngineRefusal(400, "a tool wire takes no env names", "inject_env_on_tool");
+    if (pick.env && !/^[A-Z_][A-Z0-9_]*$/.test(pick.env)) {
+      throw new EngineRefusal(400, `env name ${pick.env} must match ^[A-Z_][A-Z0-9_]*$`, "inject_env_invalid");
+    }
+  }
+  return inject;
+}
+
 function assertNoAmbiguousCredential(record: ProjectRecord, from: WheelNode, to: WheelNode, type: WireType) {
   if (type !== "read" || from.type !== "agent" || to.type !== "vault") return;
   const incoming = new Set(keysOf(record, to));
