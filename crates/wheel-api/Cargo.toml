@@ -55,5 +55,8 @@ password-hash = { version = "0.5", features = ["rand_core"] }
 async-trait = "0.1"
 
 [dev-dependencies]
+# The plan-digest test must bite in every build: with preserve_order a map keeps insertion order,
+# which is the case canonicalisation exists for (adversary D1).
+serde_json = { workspace = true, features = ["preserve_order"] }
 rsa = { version = "0.9", features = ["pem"] }
 tower = { version = "0.5", features = ["util"] }
