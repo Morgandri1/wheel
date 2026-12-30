@@ -110,8 +110,24 @@ pub(crate) fn sweep_scratch(scratch_root: &Path, uids: &Range<u32>, bases: &[u32
         tracing::warn!(path = %path.display(), owner, "removing scratch no project holds");
         // As the stray uid itself, never root: one owner is known here (adversary M2).
         if let Err(e) = remove_as(&path, Some((owner, owner))) {
-            tracing::error!(path = %path.display(), error = %e, "could not remove it");
+            if !unlink_emptied(&path) {
+                tracing::error!(path = %path.display(), error = %e, "could not remove it");
+            }
         }
+    }
+}
+
+/// The stray uid can empty its tree but not unlink its top-level name, which needs write on
+/// root's scratch root (adversary SW-1). What is left is unlinked by root, one entry only: an
+/// emptied dir by rmdir, which removes nothing else, or a non-dir by unlink, which follows no
+/// link. A dir that is not empty stays. Only root can change names in the scratch root, so the
+/// name cannot be swapped between rm and this.
+#[cfg(unix)]
+fn unlink_emptied(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir(path).is_ok(),
+        Ok(_) => std::fs::remove_file(path).is_ok(),
     }
 }
 
@@ -192,12 +208,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wheel-sweep-{}", uuid::Uuid::new_v4()));
         let (scratch, outside) = (dir.join("scratch"), dir.join("outside"));
         std::fs::create_dir_all(scratch.join("left")).unwrap();
+        std::fs::write(scratch.join("left/f"), "").unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("kept"), "").unwrap();
         std::os::unix::fs::symlink(&outside, scratch.join("link")).unwrap();
         // SAFETY: geteuid takes no arguments and cannot fail.
         if unsafe { libc::geteuid() } == 0 {
             std::os::unix::fs::chown(scratch.join("left"), Some(30_000), None).unwrap();
+            std::os::unix::fs::chown(scratch.join("left/f"), Some(30_000), None).unwrap();
             std::os::unix::fs::lchown(scratch.join("link"), Some(30_000), None).unwrap();
         }
         let owner = std::fs::metadata(scratch.join("left")).unwrap().uid();
@@ -214,6 +232,8 @@ mod tests {
             "a directory owned past the range was removed"
         );
 
+        // Under root, rm as 30_000 empties "left" but cannot unlink it from root's dir: root
+        // finishes it (adversary SW-1).
         sweep_scratch(&scratch, &(1..u32::MAX), &[], 64);
         assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
         assert!(outside.join("kept").exists(), "the link was followed");
