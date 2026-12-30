@@ -3,7 +3,7 @@
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
 //! `wheel-host engine-entry`: the docker backend's root step inside a project's container
-//! (finding 070 H7, plan "Docker").
+//! (plan H7, "Docker").
 //!
 //! The container starts as root holding only [`crate::host::sandbox::docker::CAP_ADD`], under
 //! Docker's default seccomp profile and `no-new-privileges`. This step does what the process
@@ -22,6 +22,10 @@ use crate::host::config::SCRATCH_ROOT;
 use crate::host::prepare::Block;
 
 pub const SUBCOMMAND: &str = "engine-entry";
+/// Tells the engine it was started by this entry, after the root step, so it may listen on the
+/// container's `tcp://0.0.0.0:7000` under a block (plan L1 scope). Set here on every exec, never
+/// taken from the container's env; the docker proxy refuses it in a container create.
+pub const ENV_ENGINE_ENTRY: &str = "WHEEL_ENGINE_ENTRY";
 
 const TINI: &str = "/usr/bin/tini";
 const ENGINE: &str = "/usr/local/bin/wheel-engine";
@@ -102,15 +106,22 @@ fn run(args: &[String]) -> Result<std::convert::Infallible> {
 
     prepare(&block, &filter)?;
 
+    let mut cmd = engine_command(args, &block);
+    become_engine_on_exec(&mut cmd, base, filter);
+    Err(cmd.exec()).context("exec tini")
+}
+
+/// The engine under tini, with what the root step decided. Everything else is the container's env.
+fn engine_command(args: &[String], block: &Block<'_>) -> std::process::Command {
     let mut cmd = std::process::Command::new(TINI);
     cmd.arg("--")
         .arg(ENGINE)
         .args(args)
-        .env(crate::supervisor::ENV_HOST_SCRATCH, &scratch)
+        .env(crate::supervisor::ENV_HOST_SCRATCH, block.scratch)
         .env("TMPDIR", block.engine_tmp())
-        .env("HOME", &data);
-    become_engine_on_exec(&mut cmd, base, filter);
-    Err(cmd.exec()).context("exec tini")
+        .env("HOME", block.data)
+        .env(ENV_ENGINE_ENTRY, "docker");
+    cmd
 }
 
 /// Everything before the engine: the scratch root is root's, the migration (once), the layout,
@@ -205,6 +216,29 @@ fn become_engine_on_exec(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The marker is the entry's own value: a container env that already carries one is
+    /// overridden, never passed through (plan L1 scope).
+    #[test]
+    fn the_engine_is_marked_as_started_by_the_entry_whatever_the_container_env_says() {
+        let (data, scratch) = (Path::new("/data"), Path::new("/tmp/wheel-scratch/10001"));
+        let block = Block {
+            data,
+            scratch,
+            proc_root: Path::new("/proc"),
+            base: 10_001,
+            stride: 64,
+            label: "p",
+        };
+        let cmd = engine_command(&["--x".into()], &block);
+        let envs: Vec<_> = cmd
+            .get_envs()
+            .filter(|(k, _)| *k == ENV_ENGINE_ENTRY)
+            .map(|(_, v)| v.map(|v| v.to_owned()))
+            .collect();
+        assert_eq!(envs, [Some("docker".into())]);
+        assert_eq!(cmd.get_program(), TINI);
+    }
 
     #[test]
     fn the_block_must_be_given_and_whole() {

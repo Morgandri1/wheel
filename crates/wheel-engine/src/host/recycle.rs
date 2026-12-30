@@ -2,7 +2,7 @@
 // Licensed under the PolyForm Noncommercial License 1.0.0.
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
-//! Recycling a deleted node's uid (finding 070 H6, plan "Delete and slot reuse").
+//! Recycling a deleted node's uid (plan H6, plan "Delete and slot reuse").
 //!
 //! Deleting a node retires its slot; the engine lists retired slots in `engine-tmp/uid-retired.json`.
 //! At the project's next start, before the engine runs, root removes everything the old node left:
@@ -21,7 +21,7 @@ use super::layout::{Ids, ENGINE_TMP, NODE_PARENTS};
 use super::migrate::{
     block_process, check_header, cstr, fstat, kind, last_os, lstat_at, names, open_dir,
     open_dir_at, read_engine_file, rm_at, validate_nodes, walk, walk_counting, Chown, Distinct,
-    NodeEntry,
+    NodeEntry, Walked,
 };
 
 /// Written by the engine at every retire and at boot.
@@ -192,6 +192,7 @@ fn recycle_one(
                 places.scratch,
                 (node.uid, ids.agent_gid),
                 false,
+                SWEEP_MAX_UNCOUNTED,
                 notes,
             )?;
         }
@@ -371,8 +372,14 @@ fn sweep(root: &Path, slot: (u32, u32), notes: &mut Vec<String>) -> Result<()> {
         Err(e) if missing(&e) => return Ok(()),
         Err(e) => return Err(e.context(format!("opening {}", root.display()))),
     };
-    sweep_owned(dir.as_fd(), root, slot, true, notes)
+    sweep_owned(dir.as_fd(), root, slot, true, SWEEP_MAX_UNCOUNTED, notes)
 }
+
+/// How many entries of other uids one sweep visits before it stops that root with a note
+/// (adversary WC-1): a tenant with millions of files in a shared dir costs each recycle bounded
+/// time. Whatever the swept uid left past that point is the same named residual as below the
+/// depth cap.
+const SWEEP_MAX_UNCOUNTED: u64 = 4 * super::migrate::REMOVE_MAX_ENTRIES;
 
 /// Every entry under `root` that `uid` owns is removed, at any depth, without following a link or
 /// entering another filesystem; with `skip_scratch`, the root-owned scratch root and its
@@ -387,14 +394,16 @@ fn sweep_owned(
     shown: &Path,
     slot: (u32, u32),
     skip_scratch: bool,
+    uncounted_cap: u64,
     notes: &mut Vec<String>,
 ) -> Result<()> {
     let dev = fstat(root)?.st_dev;
     let top = open_dir_at(root, &cstr(".")?)?;
-    walk_counting(
+    let walked = walk_counting(
         top,
         &shown.display().to_string(),
         |st| st.st_uid == slot.0,
+        uncounted_cap,
         |dir, entry, st, depth| {
             if depth == 0 && skip_scratch && is_scratch_root_entry(entry.to_bytes(), st) {
                 return Ok(false);
@@ -421,7 +430,14 @@ fn sweep_owned(
             }
             Ok(true)
         },
-    )
+    )?;
+    if walked == Walked::StoppedAtUncounted {
+        notes.push(format!(
+            "stopped sweeping {} after {uncounted_cap} entries of other uids",
+            shown.display()
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -1071,6 +1087,29 @@ mod tests {
             None,
         )
         .unwrap();
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// Past its ceiling of other uids' entries a sweep stops that root with a note, never an
+    /// error, so a tenant with millions of files costs each recycle bounded time (adversary WC-1).
+    #[test]
+    fn a_sweep_stops_with_a_note_after_its_ceiling_of_other_uids_entries() {
+        let tmp = tempdir();
+        for n in ["a", "b", "c"] {
+            write(&tmp.join(n), "x");
+        }
+        let mut notes = Vec::new();
+        let dir = open_dir(&tmp).unwrap();
+        sweep_owned(dir.as_fd(), &tmp, (me() + 1, 0), false, 2, &mut notes).unwrap();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("after 2 entries of other uids")),
+            "{notes:?}"
+        );
+        notes.clear();
+        sweep_owned(dir.as_fd(), &tmp, (me() + 1, 0), false, 3, &mut notes).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
         std::fs::remove_dir_all(tmp).unwrap();
     }
 

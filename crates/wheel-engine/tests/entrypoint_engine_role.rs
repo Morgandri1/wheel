@@ -1,4 +1,4 @@
-//! `docker/entrypoint.sh`, engine role, started unprivileged (finding 070). The script is run
+//! `docker/entrypoint.sh`, engine role, started unprivileged. The script is run
 //! with `echo` in place of tini, so no engine is ever started.
 
 use std::process::{Command, Output};

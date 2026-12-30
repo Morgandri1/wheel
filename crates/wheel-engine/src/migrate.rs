@@ -10,7 +10,7 @@
 //! database it comes from was agent-writable before the split.
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
@@ -20,8 +20,8 @@ use serde::Serialize;
 use uuid::Uuid;
 use wheel_board::{Node, NodeConfig, NodeType};
 use wheel_kernel::db::{self, board, slots};
-use wheel_kernel::layout;
-use wheel_kernel::spawn::UidBlock;
+use wheel_kernel::layout::{self, Owner};
+use wheel_kernel::spawn::{SystemUid, UidBlock};
 use wheel_std_extensions::supervisor::scratch_key;
 
 use crate::migrate_repos;
@@ -95,6 +95,12 @@ fn distinct_scratch_keys(nodes: &[Node]) -> Result<()> {
 /// a release can run it against a live project before stopping it.
 pub fn check_uids(data_dir: &Path, block: UidBlock) -> Result<()> {
     let data_dir = &std::fs::canonicalize(data_dir)?;
+    // Before the first open.
+    database_names(data_dir)?;
+    anyhow::ensure!(
+        wal_fits(data_dir)?,
+        "database_untrusted: wheel.db-wal does not fit wheel.db, and is not opened"
+    );
     let nodes = board_of(data_dir)?;
     distinct_scratch_keys(&nodes)?;
     enough_slots(data_dir, &nodes, block)?;
@@ -163,8 +169,20 @@ fn anonymous_workspaces(nodes: &[Node]) -> impl Iterator<Item = String> + '_ {
 /// writes the manifest into `engine-tmp/`, which the host has made. Safe to repeat: a node keeps
 /// the slot it has.
 pub fn migrate_uids(data_dir: &Path, block: UidBlock) -> Result<Vec<NodeEntry>> {
+    migrate_uids_seeing(data_dir, block, Path::new("/proc"))
+}
+
+fn migrate_uids_seeing(
+    data_dir: &Path,
+    block: UidBlock,
+    proc_root: &Path,
+) -> Result<Vec<NodeEntry>> {
+    // Everything moved below was written by agents, so none may still be writing.
+    quiet(proc_root, block)?;
     // Git records real paths, and the workspaces' pointers are matched against them.
     let data_dir = &std::fs::canonicalize(data_dir)?;
+    database_names(data_dir)?;
+    set_aside_unfit_wal(data_dir)?;
     // Everything that can refuse is asked first, so a refused board is left as it was.
     check_uids(data_dir, block)?;
     // Before anything writes to it.
@@ -176,7 +194,7 @@ pub fn migrate_uids(data_dir: &Path, block: UidBlock) -> Result<Vec<NodeEntry>> 
     nodes.sort_by_key(|node| node.id);
     distinct_scratch_keys(&nodes)?;
     // Before the listing below, so each node's new store is in the manifest.
-    migrate_repos::privatise(data_dir, &agents(&nodes))?;
+    let stored = migrate_repos::privatise(data_dir, &agents(&nodes))?;
     for node in nodes {
         if !matches!(node.node_type(), NodeType::Agent | NodeType::Script) {
             continue;
@@ -185,7 +203,11 @@ pub fn migrate_uids(data_dir: &Path, block: UidBlock) -> Result<Vec<NodeEntry>> 
             .with_context(|| format!("giving {} a uid", node.name))?;
         let uid = block.base() + 2 + slot;
         let id = node.id.to_string();
-        let per_node = PER_NODE.iter().map(|parent| format!("{parent}/{id}"));
+        let per_node = PER_NODE
+            .iter()
+            // A store this run did not make could have been planted: the host quarantines it.
+            .filter(|parent| **parent != "repos" || stored.contains(&node.id))
+            .map(|parent| format!("{parent}/{id}"));
         let workspace = (node.node_type() == NodeType::Agent).then(|| format!("ws/{}", node.name));
         let paths = per_node
             .chain(workspace)
@@ -217,6 +239,108 @@ pub fn migrate_uids(data_dir: &Path, block: UidBlock) -> Result<Vec<NodeEntry>> 
         &serde_json::to_vec(&manifest)?,
     )?;
     Ok(manifest.nodes)
+}
+
+/// No process but this one may hold any uid or the group of the block's.
+fn quiet(proc_root: &Path, block: UidBlock) -> Result<()> {
+    let last = Owner::System(SystemUid::Builder).ids(block).0;
+    let ours = block.base()..=last;
+    let listed = || format!("uid_block_unknown: cannot list {}", proc_root.display());
+    for entry in std::fs::read_dir(proc_root).with_context(listed)? {
+        let entry = entry.with_context(listed)?;
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if pid == std::process::id() {
+            continue;
+        }
+        let status = match std::fs::read_to_string(entry.path().join("status")) {
+            Ok(status) => status,
+            // Exited since it was listed.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                continue
+            }
+            Err(e) => anyhow::bail!("uid_block_unknown: pid {pid}: {e}"),
+        };
+        let field = |name| {
+            status
+                .lines()
+                .find_map(|line: &str| line.strip_prefix(name))
+        };
+        if field("State:").is_some_and(|state| state.trim_start().starts_with('Z')) {
+            continue;
+        }
+        let held = field("Uid:").is_some_and(|ids| {
+            ids.split_whitespace()
+                .filter_map(|id| id.parse().ok())
+                .any(|id| ours.contains(&id))
+        });
+        anyhow::ensure!(
+            !held,
+            "uid_block_busy: pid {pid} is still running under this project's uids"
+        );
+    }
+    Ok(())
+}
+
+/// Whether SQLite may be shown the log beside the database: a log of another page size makes it
+/// read memory it never filled (RUSTSEC-2026-0459). No log, or an empty one, fits.
+fn wal_fits(data_dir: &Path) -> Result<bool> {
+    let header = |name: &str, len: usize| -> Result<Option<Vec<u8>>> {
+        let mut read = Vec::new();
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(data_dir.join(name))
+        {
+            Ok(file) => file.take(len as u64).read_to_end(&mut read)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("opening {name}")),
+        };
+        Ok(Some(read))
+    };
+    let Some(wal) = header("wheel.db-wal", 32)?.filter(|wal| !wal.is_empty()) else {
+        return Ok(true);
+    };
+    let Some(db) = header("wheel.db", 100)?.filter(|db| db.len() == 100) else {
+        return Ok(false);
+    };
+    let db_page = match u16::from_be_bytes([db[16], db[17]]) {
+        1 => 65536,
+        size => u32::from(size),
+    };
+    let word = |at: usize| {
+        wal.get(at..at + 4)
+            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    Ok(wal.len() == 32
+        && matches!(word(0), Some(0x377f_0682 | 0x377f_0683))
+        && word(8) == Some(db_page))
+}
+
+/// Renamed, so that nothing opens it, with the index built over it.
+fn set_aside_unfit_wal(data_dir: &Path) -> Result<()> {
+    if wal_fits(data_dir)? {
+        return Ok(());
+    }
+    let suffix = Uuid::new_v4().simple().to_string();
+    for name in ["wheel.db-wal", "wheel.db-shm"] {
+        let aside = format!("{name}.set-aside-{suffix}");
+        match std::fs::rename(data_dir.join(name), data_dir.join(&aside)) {
+            Ok(()) => tracing::warn!(
+                event = "database_log_set_aside",
+                file = name,
+                now = aside,
+                "wheel.db-wal does not fit wheel.db; it was not opened, and what only it held is lost"
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("setting {name} aside")),
+        }
+    }
+    Ok(())
 }
 
 fn effective_uid() -> u32 {

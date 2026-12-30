@@ -2,7 +2,7 @@
 // Licensed under the PolyForm Noncommercial License 1.0.0.
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
-//! A script program's child under a uid split keeps its temporary files to the node (finding 070).
+//! A script program's child under a uid split keeps its temporary files to the node.
 //!
 //! Needs root, to own the work root as a node's uid and drop the child to it:
 //! `cargo test -p wheel-std-extensions --test uid_split_program -- --ignored`. Its own binary

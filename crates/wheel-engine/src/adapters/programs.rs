@@ -45,8 +45,22 @@ impl ScriptProgram {
     /// Build it from a node's script config. `None` when this build carries no
     /// program for that language — reported to the caller, never a silent
     /// fallback to a different interpreter (which would execute authored code
-    /// the operator did not write for that runtime).
+    /// the operator did not write for that runtime) — and `None` without a uid
+    /// split that gives `run_as` a uid of its own, the same gate the engine's
+    /// script route has.
     pub fn from_config(
+        name: impl Into<String>,
+        config: &ScriptConfig,
+        work_root: PathBuf,
+        run_as: NodeUid,
+    ) -> Option<Self> {
+        if wheel_kernel::spawn::uid_block().is_none() || run_as.uid().is_none() {
+            return None;
+        }
+        Self::ungated(name, config, work_root, run_as)
+    }
+
+    fn ungated(
         name: impl Into<String>,
         config: &ScriptConfig,
         work_root: PathBuf,
@@ -156,13 +170,23 @@ mod tests {
     }
 
     #[test]
+    fn authored_code_gets_no_program_without_a_split() {
+        let cfg = ScriptConfig {
+            language: ScriptLanguage::Python,
+            source: "print('hi')".into(),
+            timeout_secs: None,
+        };
+        assert!(ScriptProgram::from_config("s", &cfg, root(), me()).is_none());
+    }
+
+    #[test]
     fn a_script_node_becomes_a_script_over_a_program() {
         let cfg = ScriptConfig {
             language: ScriptLanguage::Python,
             source: "print('hi')".into(),
             timeout_secs: None,
         };
-        let script = ScriptProgram::from_config("s", &cfg, root(), me()).unwrap();
+        let script = ScriptProgram::ungated("s", &cfg, root(), me()).unwrap();
         assert_eq!(script.language(), "python");
         assert_eq!(script.source(), "print('hi')");
         assert_eq!(script.program().language(), "python");
@@ -184,7 +208,7 @@ mod tests {
                 source: String::new(),
                 timeout_secs: None,
             };
-            let script = ScriptProgram::from_config("s", &cfg, root(), me()).unwrap();
+            let script = ScriptProgram::ungated("s", &cfg, root(), me()).unwrap();
             assert_eq!(script.language(), expected);
         }
     }
@@ -196,7 +220,7 @@ mod tests {
             source: "print('from a real python')".into(),
             timeout_secs: Some(10),
         };
-        let script = ScriptProgram::from_config("s", &cfg, root(), me()).unwrap();
+        let script = ScriptProgram::ungated("s", &cfg, root(), me()).unwrap();
         let outcome = script.run(vec![]).await.unwrap();
         assert_eq!(outcome.stdout.trim(), "from a real python");
     }

@@ -2,7 +2,7 @@
 // Licensed under the PolyForm Noncommercial License 1.0.0.
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
-//! Kernel settings the uid split depends on (finding 070 criterion 7).
+//! Kernel settings the uid split depends on (plan criterion 7).
 //!
 //! Without `fs.protected_hardlinks`, an agent can hardlink a file the engine owns (`wheel.db`, the
 //! vault material) into a directory it controls, and a later chown or chmod through that link

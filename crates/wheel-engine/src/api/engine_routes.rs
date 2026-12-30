@@ -54,7 +54,7 @@ pub async fn engine_info(State(s): State<AppState>) -> Json<EngineInfo> {
             .collect(),
         profiles: vec!["sandboxed".into()],
         features: features(s.cfg.harness_auth).map(String::from).collect(),
-        isolation: wheel_kernel::spawn::isolation().as_str().into(),
+        isolation: crate::split::measured_isolation().as_str().into(),
     })
 }
 

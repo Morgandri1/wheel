@@ -132,6 +132,7 @@ mod prompt;
 mod quota;
 mod refresh;
 mod room;
+mod script_runs;
 pub mod workspace;
 pub use prompt::compose_prompt;
 
@@ -288,15 +289,13 @@ impl Running {
 /// SIGKILL everything running as a node. A `setsid` child leaves its process
 /// group but not its uid. Does nothing on a shared uid, where it would reach the
 /// engine: what left the group there is not reached.
-async fn kill_left_behind(run_as: NodeUid) {
+async fn kill_left_behind(run_as: NodeUid) -> std::io::Result<()> {
     if run_as.uid().is_none() {
-        return;
+        return Ok(());
     }
     match wheel_kernel::as_node::signal_all(run_as, libc::SIGKILL).await {
-        Err(e) if e.raw_os_error() != Some(libc::ESRCH) => {
-            tracing::error!(uid = ?run_as.uid(), error = %e, "could not kill what a node left behind");
-        }
-        _ => {}
+        Err(e) if e.raw_os_error() != Some(libc::ESRCH) => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -312,7 +311,10 @@ enum Sweep {
 
 /// What kills everything under a uid; [`kill_left_behind`] outside tests.
 type Sweeper = Arc<
-    dyn Fn(NodeUid) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+    dyn Fn(
+            NodeUid,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>
         + Send
         + Sync,
 >;
@@ -532,6 +534,11 @@ pub struct Supervisor {
     /// Here because a sweep of a node's uid has to know about its sign-in.
     logins: Arc<wheel_kernel::oauth::LoginSessions>,
     sweeper: Mutex<Sweeper>,
+    /// Nodes whose last sweep failed, and why: something of theirs may still be
+    /// running, so they stay in error until a sweep succeeds.
+    unswept: Mutex<HashMap<Uuid, String>>,
+    /// Each script node's turn to run.
+    script_runs: Mutex<HashMap<Uuid, Arc<AsyncMutex<()>>>>,
     /// Bumped by every `stop`. `start` releases the slot across a renewal, so
     /// without this a stop that lands in that window takes the empty slot, sets
     /// `stopped`, and the renewal then spawns a child anyway: the operator's
@@ -614,6 +621,8 @@ impl Supervisor {
             shutdown_drain_ms: AtomicU64::new(SHUTDOWN_DRAIN.as_millis() as u64),
             broker: refresh::Broker::default(),
             logins: Arc::default(),
+            unswept: Mutex::default(),
+            script_runs: Mutex::default(),
             sweeper: Mutex::new(Arc::new(|run_as| Box::pin(kill_left_behind(run_as)))),
             stops: Mutex::new(HashMap::new()),
             awaits: Arc::default(),
@@ -908,8 +917,8 @@ impl Supervisor {
     }
 
     /// Make a new node's own directories as that node, so that under a split
-    /// no other node can take those names first. Failure is only logged: the
-    /// spawn makes them again, and refuses anything it does not own.
+    /// no other node can take those names first. A failure here is only logged;
+    /// the start makes them again and refuses the node if it cannot.
     pub async fn provision_node(&self, node: &wheel_board::Node) {
         if wheel_kernel::spawn::uid_block().is_none()
             || !matches!(node.node_type(), NodeType::Agent | NodeType::Script)
@@ -963,10 +972,11 @@ impl Supervisor {
     /// End a deleted node's sign-in and kill every process it left,
     /// backgrounded ones included: a survivor would be the next node given its
     /// uid.
-    pub async fn kill_all_of(&self, node: Uuid, run_as: Option<NodeUid>) {
+    pub async fn kill_all_of(&self, node: Uuid, run_as: Option<NodeUid>) -> std::io::Result<()> {
         self.logins.cancel(node).await;
-        if let Some(run_as) = run_as {
-            self.sweep(node, run_as, Sweep::Everything).await;
+        match run_as {
+            Some(run_as) => self.sweep(node, run_as, Sweep::Everything).await,
+            None => Ok(()),
         }
     }
 
@@ -974,15 +984,37 @@ impl Supervisor {
         self.logins.clone()
     }
 
-    async fn sweep(&self, node: Uuid, run_as: NodeUid, how: Sweep) {
+    async fn sweep(&self, node: Uuid, run_as: NodeUid, how: Sweep) -> std::io::Result<()> {
         let sweeper = self.sweeper.lock().unwrap().clone();
         let sweep = sweeper(run_as);
-        match how {
-            Sweep::Everything => sweep.await,
+        let swept = match how {
+            Sweep::Everything => Some(sweep.await),
             Sweep::SpareSignIn => {
                 self.logins
                     .sweep_unless_signing_in(node, run_as, sweep)
                     .await
+            }
+        };
+        match swept {
+            // Spared: nothing was learnt either way.
+            None => Ok(()),
+            Some(Ok(())) => {
+                self.unswept.lock().unwrap().remove(&node);
+                Ok(())
+            }
+            Some(Err(e)) => {
+                let reason =
+                    format!("kill_failed: processes of this node may still be running: {e}");
+                tracing::error!(%node, uid = ?run_as.uid(), error = %e, "could not kill what a node left behind");
+                self.unswept.lock().unwrap().insert(node, reason);
+                let agent = {
+                    let conn = self.db.lock().unwrap();
+                    matches!(board::get(&conn, node), Ok(Some(found)) if found.node_type() == NodeType::Agent)
+                };
+                if agent {
+                    self.set_status(node, AgentStatus::Error, None);
+                }
+                Err(e)
             }
         }
     }
@@ -994,10 +1026,10 @@ impl Supervisor {
     /// killing only the process we spawned orphaned every one of them.
     async fn end(&self, node: Uuid, running: &mut Running, how: Sweep) -> std::io::Result<()> {
         running.signal_group(libc::SIGKILL);
-        self.sweep(node, running.run_as, how).await;
+        let swept = self.sweep(node, running.run_as, how).await;
         running.interrupt();
         running.wait_exit().await;
-        Ok(())
+        swept
     }
 
     /// What `stop` does for a node with no process: end its sign-in and kill
@@ -1005,7 +1037,8 @@ impl Supervisor {
     async fn end_idle(&self, node: Uuid) {
         self.logins.cancel(node).await;
         match self.store_uid(node) {
-            Ok(Some(run_as)) => self.sweep(node, run_as, Sweep::Everything).await,
+            // A failure is kept against the node by the sweep itself.
+            Ok(Some(run_as)) => drop(self.sweep(node, run_as, Sweep::Everything).await),
             Ok(None) => {}
             Err(e) => tracing::error!(%node, error = %e, "could not look up a node's uid"),
         }
@@ -1192,6 +1225,21 @@ impl Supervisor {
             anyhow::bail!(reason);
         }
 
+        // Nothing starts beside what could not be killed: try again first.
+        if self.unswept.lock().unwrap().contains_key(&agent) {
+            let _ = self.sweep(agent, run_as, Sweep::SpareSignIn).await;
+            let still = self.unswept.lock().unwrap().get(&agent).cloned();
+            if let Some(reason) = still {
+                self.set_status(agent, AgentStatus::Error, None);
+                anyhow::bail!(reason);
+            }
+        }
+        // A node that could not be given its own directories does not start.
+        if let Err(e) = self.make_own_dirs(&node).await {
+            let reason = format!("provisioning_failed: {e:#}");
+            self.set_status(agent, AgentStatus::Error, Some(reason.clone()));
+            anyhow::bail!(reason);
+        }
         let run_dir = self.cfg.node_run_dir(agent);
         make_node_dir(run_as, &run_dir).await?;
         // The agent's own working copy (§3e), not the data root. See
@@ -2622,7 +2670,7 @@ impl Supervisor {
         if running.run_as.uid().is_some() {
             running.signal_group(libc::SIGKILL);
         }
-        self.sweep(agent, running.run_as, Sweep::SpareSignIn).await;
+        let _ = self.sweep(agent, running.run_as, Sweep::SpareSignIn).await;
         let in_flight = running.in_flight;
         drop(guard);
 
@@ -2933,6 +2981,11 @@ impl Supervisor {
     }
 
     fn set_status(&self, agent: Uuid, status: AgentStatus, err: Option<String>) {
+        // Whatever the caller was about to report, an unkilled process outranks it.
+        let (status, err) = match self.unswept.lock().unwrap().get(&agent) {
+            Some(reason) => (AgentStatus::Error, Some(reason.clone())),
+            None => (status, err),
+        };
         let conn = self.db.lock().unwrap();
         set_status_db(&conn, agent, status, err);
         publish_state(&self.events, &conn, agent);
@@ -6971,6 +7024,7 @@ done
             Box::pin(async move {
                 let held = slot.try_lock().is_err();
                 seen.lock().unwrap().push((runs(&dir), held));
+                Ok(())
             })
         });
         sweeps
@@ -7052,6 +7106,49 @@ done
             [(1, true), (2, true), (3, true)],
             "interrupt"
         );
+    }
+
+    #[tokio::test]
+    async fn a_node_that_cannot_be_provisioned_does_not_start() {
+        let (sup, id, dir) = shim_supervisor("unprovisioned", SLOW_TURN_HARNESS);
+        std::fs::create_dir_all(dir.join("tmp")).unwrap();
+        std::fs::write(dir.join("tmp").join(id.to_string()), "in the way").unwrap();
+
+        let why = sup.start(id).await.unwrap_err();
+
+        assert!(why.to_string().contains("provisioning_failed"), "{why:#}");
+        assert_eq!(status_of(&sup, id), AgentStatus::Error);
+        assert_eq!(runs(&dir), 0);
+    }
+
+    #[tokio::test]
+    async fn an_agent_whose_processes_could_not_be_killed_stays_in_error() {
+        let (sup, id, dir) = shim_supervisor("unkillable", SLOW_TURN_HARNESS);
+        sup.start(id).await.unwrap();
+        until("the agent to start", || runs(&dir) == 1).await;
+        let refuses = Arc::new(AtomicBool::new(true));
+        let fail = refuses.clone();
+        *sup.sweeper.lock().unwrap() = Arc::new(move |_| {
+            let failed = fail.load(Ordering::SeqCst);
+            Box::pin(async move {
+                match failed {
+                    true => Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+                    false => Ok(()),
+                }
+            })
+        });
+
+        sup.stop(id, StopReason::User).await.unwrap();
+        assert_eq!(status_of(&sup, id), AgentStatus::Error);
+        let why = sup.start(id).await.unwrap_err();
+        assert!(why.to_string().contains("kill_failed"), "{why:#}");
+        assert_eq!(runs(&dir), 1, "started beside what was not killed");
+
+        refuses.store(false, Ordering::SeqCst);
+        sup.start(id).await.unwrap();
+        until("the agent to start again", || runs(&dir) == 2).await;
+        assert_ne!(status_of(&sup, id), AgentStatus::Error);
+        sup.stop(id, StopReason::User).await.unwrap();
     }
 
     fn send_user(sup: &Supervisor, to: Uuid, body: &str) -> Uuid {

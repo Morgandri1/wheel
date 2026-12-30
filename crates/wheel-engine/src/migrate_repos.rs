@@ -10,9 +10,10 @@
 //! alternates stay behind. `--check` walks a live board, so every component is opened without
 //! following a link and judged on the descriptor that is then read.
 
+use std::collections::HashSet;
 use std::ffi::{CString, OsStr};
 use std::fs::File;
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -32,6 +33,7 @@ pub struct Agent {
 }
 
 struct Worktree {
+    node: Uuid,
     /// The name of the node whose workspace this is.
     agent: String,
     store: PathBuf,
@@ -254,8 +256,9 @@ pub fn check(data_dir: &Path, agents: &[Agent]) -> Result<()> {
 }
 
 /// Either every agent's worktrees are copied and then repointed, or nothing is written: copies are
-/// staged in `engine-tmp/` and renamed into place only once all of them have passed.
-pub fn privatise(data_dir: &Path, agents: &[Agent]) -> Result<()> {
+/// staged in `engine-tmp/` and renamed into place only once all of them have passed. Returns the
+/// nodes whose `repos/` directory this call made.
+pub fn privatise(data_dir: &Path, agents: &[Agent]) -> Result<HashSet<Uuid>> {
     let (found, mut failed) = worktrees(data_dir, agents)?;
     failed.extend(taken(data_dir, &found));
     let repos = data_dir.join("repos");
@@ -273,7 +276,7 @@ pub fn privatise(data_dir: &Path, agents: &[Agent]) -> Result<()> {
         if let Err(e) = remove_staging(&staging) {
             tracing::warn!(error = %e, "could not remove the refused copies");
         }
-        return refuse(&failed);
+        return refuse(&failed).map(|()| HashSet::new());
     }
     let mut nodes: Vec<_> = found.iter().filter_map(|wt| wt.private.parent()).collect();
     nodes.sort();
@@ -284,13 +287,31 @@ pub fn privatise(data_dir: &Path, agents: &[Agent]) -> Result<()> {
     }
     for wt in &found {
         let gitdir = wt.private.join("worktrees").join(&wt.entry);
-        let next = wt.pointer.with_extension("uid-split");
-        remove_if_there(&next)?;
-        std::fs::write(&next, format!("gitdir: {}\n", gitdir.display()))?;
-        std::fs::rename(&next, &wt.pointer)
+        repoint(data_dir, &wt.pointer, &gitdir)
             .with_context(|| format!("repointing {}", wt.pointer.display()))?;
     }
-    remove_staging(&staging)
+    remove_staging(&staging)?;
+    Ok(found.iter().map(|wt| wt.node).collect())
+}
+
+/// Replaces the pointer through its directory's descriptor, reached without following a link.
+fn repoint(data_dir: &Path, pointer: &Path, gitdir: &Path) -> Result<()> {
+    let (parent, name) = pointer
+        .parent()
+        .zip(pointer.file_name())
+        .context("a pointer is in a directory")?;
+    let dir =
+        open_beneath(data_dir, parent.strip_prefix(data_dir)?)?.context("the workspace is gone")?;
+    let next = at(&dir, Path::new(name).with_extension("uid-split"));
+    remove_if_there(&next)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&next)?
+        .write_all(format!("gitdir: {}\n", gitdir.display()).as_bytes())?;
+    std::fs::rename(&next, at(&dir, name))?;
+    Ok(())
 }
 
 /// A rename that fails rather than replace anything.
@@ -393,6 +414,7 @@ fn worktrees(data_dir: &Path, agents: &[Agent]) -> Result<(Vec<Worktree>, Vec<St
                 continue;
             };
             found.push(Worktree {
+                node: agent.node,
                 agent: agent.name.clone(),
                 private: repos.join(agent.node.to_string()).join(store_name),
                 entry: entry.file_name().unwrap_or_default().to_os_string(),

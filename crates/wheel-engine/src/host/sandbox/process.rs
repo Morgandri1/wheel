@@ -93,6 +93,9 @@ impl ProcessSandbox {
     /// project's own allocated range, which is unique to it and never recycled; and `sweep_range`
     /// refuses uid 0 outright. The real fix belongs in the engine's shutdown path — this is the
     /// backstop for when that path does not get to run.
+    /// On linux the start and destroy paths use [`Self::end_block`] instead, which signals as
+    /// each uid of the block and never by pid.
+    #[cfg(any(test, not(target_os = "linux")))]
     async fn reap_leftovers(&self, id: &Uuid, uid_base: u32) -> Result<()> {
         let range = uid_base..uid_base.saturating_add(self.cfg.uid_stride);
         let leftovers = leftover_pids(&self.proc_root, &range)?;
@@ -501,7 +504,7 @@ pub(crate) fn prepare_scratch_parent(path: &std::path::Path, owner: u32) -> Resu
 
 /// The engine for the block at `base`: the uid drop that keeps ambient SETUID/SETGID
 /// ([`crate::host::engine_drop`]), then rlimits, then the seccomp filter that confines those two
-/// capabilities to the block (finding 070). The filter goes last so nothing after it needs a
+/// capabilities to the block. The filter goes last so nothing after it needs a
 /// syscall it refuses.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn become_engine(base: u32, limits: &Rlimits, filter: &[libc::sock_filter]) -> std::io::Result<()> {
@@ -709,7 +712,7 @@ impl Sandbox for ProcessSandbox {
             bail!("{why}");
         }
         // Leftovers first: nothing of an earlier run may be alive while the layout is checked.
-        self.reap_leftovers(id, uid).await?;
+        self.end_block(uid).await?;
         self.migrate_if_needed(id, secrets, uid, how).await?;
         self.provision(id, secrets).await?;
         crate::host::blocking(|| self.recycle_retired(id, uid))?;
@@ -1563,7 +1566,7 @@ mod tests {
     }
 
     /// The engine learns its uid block from the host and refuses to start without one on this
-    /// backend (finding 070). `WHEEL_ISOLATION` is wheeld's alone, so the host never sets it.
+    /// backend. `WHEEL_ISOLATION` is wheeld's alone, so the host never sets it.
     #[test]
     fn the_engine_is_told_its_uid_block_and_never_that_it_may_share_a_uid() {
         let dir = tempdir();
@@ -1585,6 +1588,8 @@ mod tests {
         assert_eq!(env[wheel_kernel::config::ENV_UID_BASE], "20128");
         assert_eq!(env[wheel_kernel::config::ENV_UID_STRIDE], "64");
         assert!(!env.contains_key("WHEEL_ISOLATION"));
+        // The docker entry's marker lets an engine listen on TCP under a block; never here.
+        assert!(!env.contains_key("WHEEL_ENGINE_ENTRY"));
     }
 
     /// The operator's engine disk limits reach the engine as set (plan "Disk").
@@ -2033,7 +2038,7 @@ mod tests {
         std::fs::remove_dir_all(run).ok();
     }
 
-    /// Finding 070 criterion 7: without hardlink protection an agent could link the engine's files
+    /// Plan criterion 7: without hardlink protection an agent could link the engine's files
     /// into its own tree, so no project starts, and nothing is provisioned or spawned.
     #[tokio::test]
     async fn start_refuses_on_a_kernel_without_hardlink_protection() {
