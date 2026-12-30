@@ -490,22 +490,33 @@ fn reset_scratch_root(root: &std::path::Path) {
         ),
         Err(e) => tracing::error!(error = ?e, "could not make the scratch root the host's own"),
     }
+    let unfinished = migrate::leftover_resets(root).unwrap_or_default();
     // Unconditionally, every boot: a block may be handed out again after a lost host.db
     // (finding 069), and no scratch may carry over into it. Removal runs in the background;
     // the holding dir is root's 0700, so nothing a project runs can reach it meanwhile.
     match migrate::reset_project_scratches(root, &mut migrate::Kernel, 0) {
-        Ok(None) => {}
         Ok(Some(hold)) => {
             tracing::info!(held = %hold, "set every project scratch aside; each start makes it anew");
-            let root = root.to_path_buf();
-            std::thread::spawn(move || {
-                if let Err(e) = migrate::remove_reset(&root, &hold) {
-                    tracing::error!(error = ?e, held = %hold, "could not remove old project scratch; root's 0700, delete it by hand");
-                }
-            });
+            remove_in_background(root, std::iter::once(hold).chain(unfinished).collect());
         }
+        Ok(None) => remove_in_background(root, unfinished),
         Err(e) => tracing::error!(error = ?e, "could not set project scratch aside"),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn remove_in_background(root: &std::path::Path, holds: Vec<String>) {
+    if holds.is_empty() {
+        return;
+    }
+    let root = root.to_path_buf();
+    std::thread::spawn(move || {
+        for hold in holds {
+            if let Err(e) = migrate::remove_reset(&root, &hold) {
+                tracing::error!(error = ?e, held = %hold, "could not remove old project scratch; root's 0700, delete it by hand");
+            }
+        }
+    });
 }
 
 /// Restart whatever was running before we went down.

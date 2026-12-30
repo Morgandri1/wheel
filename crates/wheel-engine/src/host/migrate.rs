@@ -1093,7 +1093,7 @@ pub fn reset_project_scratches(
     if entries.is_empty() {
         return Ok(None);
     }
-    let hold = format!(".reset-{}", Uuid::new_v4().simple());
+    let hold = format!("{RESET_PREFIX}{}", Uuid::new_v4().simple());
     let hold_c = cstr(&hold)?;
     // SAFETY: valid fd and name.
     if unsafe { libc::mkdirat(root_fd.as_raw_fd(), hold_c.as_ptr(), 0o700) } != 0 {
@@ -1124,11 +1124,41 @@ pub fn reset_project_scratches(
     Ok(Some(hold))
 }
 
-/// Removes a holding dir made by [`reset_project_scratches`]: no link followed, no mount crossed,
-/// within [`remove_tree`]'s caps. Nothing outside root can reach it while it is removed.
+/// Prefix of the holding dirs [`reset_project_scratches`] makes.
+pub const RESET_PREFIX: &str = ".reset-";
+
+/// Removes a holding dir made by [`reset_project_scratches`], or one an earlier boot left: first
+/// the capped walk; past its caps, `rm -rf --one-file-system`, which walks with fts (no stack
+/// depth, no link followed). Root runs it, since the scratches inside belong to many uids; the
+/// holding dir is root's 0700, so nothing a project runs can reach or race it.
 pub fn remove_reset(root: &Path, hold: &str) -> Result<()> {
+    anyhow::ensure!(
+        hold.starts_with(RESET_PREFIX) && component_ok(hold),
+        "{hold} is not a reset dir"
+    );
     let root_fd = open_dir(root)?;
-    remove_tree(root_fd.as_fd(), &cstr(hold)?)
+    if remove_tree(root_fd.as_fd(), &cstr(hold)?).is_ok() {
+        return Ok(());
+    }
+    let status = std::process::Command::new("/bin/rm")
+        .args(["-rf", "--one-file-system", "--"])
+        .arg(root.join(hold))
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .status()
+        .with_context(|| format!("deleting {hold}"))?;
+    anyhow::ensure!(status.success(), "deleting {hold}: {status}");
+    Ok(())
+}
+
+/// Holding dirs an earlier boot did not finish removing.
+pub fn leftover_resets(root: &Path) -> Result<Vec<String>> {
+    let root_fd = open_dir(root)?;
+    Ok(names(root_fd.as_fd())?
+        .into_iter()
+        .filter_map(|n| n.into_string().ok())
+        .filter(|n| n.starts_with(RESET_PREFIX))
+        .collect())
 }
 
 /// Renames `name` in `parent` to `<name>.quarantine-<random>`, never replacing anything, then
@@ -1874,8 +1904,10 @@ mod tests {
             std::fs::metadata(root.join(&hold)).unwrap().mode() & 0o7777,
             0o700
         );
+        assert_eq!(leftover_resets(&root).unwrap(), [hold.clone()]);
         remove_reset(&root, &hold).unwrap();
         assert!(!root.join(&hold).exists());
+        assert!(remove_reset(&root, "../etc").is_err(), "only a reset dir");
         assert!(
             outside.join("keep").exists(),
             "a link is removed, never followed"
@@ -1907,6 +1939,12 @@ mod tests {
         assert!(tree_bytes(data.as_fd(), &cstr("t").unwrap()).is_err());
         let e = remove_tree(data.as_fd(), &cstr("t").unwrap()).unwrap_err();
         assert!(e.to_string().contains("deeper than"), "{e}");
+        std::fs::rename(root.join("t"), root.join(".reset-deep")).unwrap();
+        remove_reset(&root, ".reset-deep").unwrap();
+        assert!(
+            !root.join(".reset-deep").exists(),
+            "past the caps, rm finishes the job"
+        );
         // The test's own cleanup has no cap.
         std::process::Command::new("rm")
             .arg("-rf")
