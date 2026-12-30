@@ -159,6 +159,17 @@ describe("workspace sources in the plan (finding 070)", () => {
     );
   });
 
+  it("says a git ref change old → new, a newly pinned ref, and an unpinned one", () => {
+    expect(workspaceGitLine({ ...change, field: "ref", old: "main", new: "evil-branch" })).toBe("worker repo: ref main → evil-branch");
+    expect(workspaceGitLine({ ...change, field: "ref", old: null, new: "v1.2" })).toBe("worker repo: checks out v1.2");
+    expect(workspaceGitLine({ ...change, field: "ref", old: "v1.2", new: null })).toBe(
+      "worker repo: no longer pins v1.2 (default branch)",
+    );
+    expect(workspaceGitLine({ ...change, field: "ref", old: HIDDEN, new: "main" })).toBe("worker repo: ref hidden → main");
+    const o = readOutcome(200, { plan: { workspace_git: [{ ...change, field: "ref", old: "main", new: "dev" }] } });
+    expect(o.kind === "plan" && [o.plan.workspace_git.length, o.plan.workspace_git_unreadable]).toEqual([1, 0]);
+  });
+
   it("names a new git workspace and its token vault, and what a removal takes away", () => {
     expect(workspaceGitLine({ ...change, field: "url", old: null, new: "https://g/a" })).toBe("worker repo: clones https://g/a");
     expect(workspaceGitLine({ ...change, field: "vault_ref", old: null, new: "v1/T" })).toBe(
