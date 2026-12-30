@@ -36,8 +36,10 @@ use agent_client_protocol::{Agent, Client};
 use futures_util::future::Either;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
+use wheel_kernel::as_node::KillGuard;
+use wheel_kernel::spawn::NodeUid;
 
-use super::super::driver::{BoxFuture, DriverEvent, DriverSession};
+use super::super::driver::{kill_session, BoxFuture, DriverEvent, DriverSession};
 use super::super::{SpawnSpec, StartupFailure};
 use super::AcpAdapter;
 
@@ -92,6 +94,9 @@ pub struct AcpSession {
     /// The process group the adapter leads, so an `interrupt` can reach
     /// everything it started.
     pgid: Option<libc::pid_t>,
+    run_as: NodeUid,
+    /// Kills the group if the session is dropped.
+    guard: KillGuard,
     /// Commands into the session task.
     commands: tokio::sync::mpsc::UnboundedSender<Cmd>,
     /// Events out of the session task.
@@ -126,6 +131,8 @@ impl AcpSession {
         adapter: AcpAdapter,
         spec: &SpawnSpec,
     ) -> std::io::Result<Box<dyn DriverSession>> {
+        // Made first, so a launch that fails below cannot leave the child.
+        let guard = KillGuard::group(&child, spec.run_as);
         let (commands, command_rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
         let (event_tx, events) = tokio::sync::mpsc::unbounded_channel::<Ev>();
 
@@ -162,13 +169,14 @@ impl AcpSession {
             }
         });
 
-        let mcp_servers = read_mcp_servers(spec.mcp_config.as_deref())?;
+        let mcp_servers = parse_mcp_servers(spec.mcp_servers.as_deref())?;
         let cwd = spec.cwd.clone();
-        let prompt_file = spec.prompt_file.clone();
+        let prompt = spec.prompt.clone().filter(|p| !p.trim().is_empty());
         let model = spec.model.clone();
         let resume = spec.resume.clone();
         let config_dir = spec.config_dir.clone();
         let node_name = spec.node_name.clone();
+        let run_as = spec.run_as;
         let mut command_rx = command_rx;
 
         let failure_tx = event_tx.clone();
@@ -223,7 +231,7 @@ impl AcpSession {
                     let mut cost_baseline = 0.0;
                     if let Some(id) = resume.as_deref().filter(|_| adapter == AcpAdapter::Claude) {
                         let version = init.agent_info.as_ref().map(|i| i.version.as_str());
-                        match cost::baseline(&config_dir, id, version) {
+                        match cost::baseline(run_as, &config_dir, id, version).await {
                             Ok(total) => cost_baseline = total,
                             Err(why) => warn(&event_tx, why),
                         }
@@ -241,7 +249,7 @@ impl AcpSession {
                         .session_capabilities
                         .system_prompt
                         .is_some()
-                        .then(|| read_prompt(&prompt_file))
+                        .then_some(prompt)
                         .flatten()
                         .map(system_prompt_of);
                     let config_options: Vec<_> = model
@@ -362,6 +370,8 @@ impl AcpSession {
         let session = Self {
             child,
             pgid,
+            run_as: spec.run_as,
+            guard,
             commands,
             events,
             session_id: None,
@@ -398,14 +408,7 @@ impl DriverSession for AcpSession {
             // it reaps the child and re-spawns it on the next message. Killing
             // the group is what that means here, exactly as the Claude session
             // does it.
-            if let Some(pgid) = self.pgid {
-                // SAFETY: killpg only delivers a signal, to the group this
-                // session's own child leads.
-                unsafe { libc::killpg(pgid, libc::SIGKILL) };
-            }
-            if !matches!(self.child.try_wait(), Ok(Some(_))) {
-                let _ = self.child.kill().await;
-            }
+            kill_session(&mut self.child, self.pgid, self.run_as, &mut self.guard).await;
             // The SDK connection can remain waiting for session updates after
             // its transport closes. Stop its producers and close our receiver
             // so next_event reports Exited and the supervisor can finish stop.
@@ -553,13 +556,6 @@ async fn read_update(dispatch: agent_client_protocol::v1::Dispatch, expected: &s
     event
 }
 
-/// The prompt file's contents, if it is there.
-fn read_prompt(path: &std::path::Path) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-}
-
 /// The system prompt, in the shape ACP expects.
 fn system_prompt_of(text: String) -> agent_client_protocol::v1::schema::SystemPrompt {
     agent_client_protocol::v1::schema::SystemPrompt::new(vec![ContentBlock::Text(
@@ -587,20 +583,15 @@ fn io_error(message: String) -> std::io::Error {
 
 impl Drop for AcpSession {
     fn drop(&mut self) {
-        if let Some(pgid) = self.pgid {
-            // SAFETY: this is the group created for this session.
-            unsafe {
-                libc::killpg(pgid, libc::SIGKILL);
-            }
-        }
+        // `guard` kills the process group.
         for task in &self.tasks {
             task.abort();
         }
     }
 }
 
-fn read_mcp_servers(
-    path: Option<&std::path::Path>,
+fn parse_mcp_servers(
+    json: Option<&str>,
 ) -> std::io::Result<Vec<agent_client_protocol::v1::schema::McpServer>> {
     use agent_client_protocol::v1::schema::{EnvVariable, McpServer, McpServerStdio};
     #[derive(serde::Deserialize)]
@@ -616,10 +607,10 @@ fn read_mcp_servers(
         #[serde(default)]
         env: std::collections::BTreeMap<String, String>,
     }
-    let Some(path) = path else {
+    let Some(json) = json else {
         return Ok(Vec::new());
     };
-    let config: Config = serde_json::from_slice(&std::fs::read(path)?)?;
+    let config: Config = serde_json::from_str(json)?;
     Ok(config
         .servers
         .into_iter()

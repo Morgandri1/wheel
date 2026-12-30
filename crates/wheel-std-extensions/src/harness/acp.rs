@@ -266,7 +266,6 @@ impl HarnessDriver for AcpDriver {
             cmd.stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true)
                 .process_group(0);
             let mut child = cmd.spawn()?;
             let stdin = child.stdin.take().expect("stdin was piped");
@@ -329,13 +328,17 @@ for line in sys.stdin:
                     resume: None,
                     config_dir: dir.clone(),
                     cwd: dir.clone(),
+                    run_as: wheel_kernel::spawn::NodeUid::for_slot(0).unwrap(),
+                    prompt: None,
+                    mcp_servers: None,
                 };
                 let driver = AcpDriver::with_program(
                     adapter,
                     "python3",
                     vec!["-u".into(), "-c".into(), AGENT.into()],
                 );
-                let cmd = wheel_kernel::spawn::child_command(driver.program());
+                let cmd =
+                    wheel_kernel::spawn::child_command(driver.program(), spec.run_as, &spec.cwd);
                 let mut session = driver.launch(cmd, &spec).await.unwrap();
                 let mut stderr = false;
                 loop {
@@ -402,10 +405,10 @@ for line in sys.stdin:
         tokio::time::timeout(Duration::from_secs(5), async {
             let dir = std::env::temp_dir();
             let spec = SpawnSpec { node_id: uuid::Uuid::nil(), node_name: "test".into(), model: None,
-                prompt_file: dir.join("unused"), mcp_config: None, resume: None, config_dir: dir.clone(), cwd: dir };
+                prompt_file: dir.join("unused"), mcp_config: None, resume: None, config_dir: dir.clone(), cwd: dir, run_as: wheel_kernel::spawn::NodeUid::for_slot(0).unwrap(), prompt: None, mcp_servers: None };
             let driver = AcpDriver::with_program(AcpAdapter::Codex, "python3", vec!["-u".into(), "-c".into(),
                 "import sys,json; r=json.loads(sys.stdin.readline()); print(json.dumps({'jsonrpc':'2.0','id':r['id'],'error':{'code':-32000,'message':'authentication required'}}),flush=True); sys.stdin.read()".into()]);
-            let mut session = driver.launch(wheel_kernel::spawn::child_command(driver.program()), &spec).await.unwrap();
+            let mut session = driver.launch(wheel_kernel::spawn::child_command(driver.program(), spec.run_as, &spec.cwd), &spec).await.unwrap();
             loop {
                 if let DriverEvent::Exited { startup_failure, .. } = session.next_event().await {
                     assert_eq!(startup_failure, Some(StartupFailure::NeedsAuth));
@@ -438,17 +441,18 @@ for line in sys.stdin:
         let dir = std::env::temp_dir().join(format!("wheel-acp-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("requests");
-        let prompt_file = dir.join("prompt");
-        std::fs::write(&prompt_file, "board preamble").unwrap();
         let spec = SpawnSpec {
             node_id: uuid::Uuid::new_v4(),
             node_name: "test".into(),
             model: Some("chosen-model".into()),
-            prompt_file,
+            prompt_file: dir.join("prompt"),
             mcp_config: None,
             resume: resume.map(str::to_string),
             config_dir: dir.clone(),
             cwd: dir.clone(),
+            run_as: wheel_kernel::spawn::NodeUid::for_slot(0).unwrap(),
+            prompt: Some("board preamble".into()),
+            mcp_servers: None,
         };
         let capability = if advertise { "advertise" } else { "omit" };
         let driver = AcpDriver::with_program(
@@ -462,7 +466,7 @@ for line in sys.stdin:
                 capability.into(),
             ],
         );
-        let cmd = wheel_kernel::spawn::child_command(driver.program());
+        let cmd = wheel_kernel::spawn::child_command(driver.program(), spec.run_as, &spec.cwd);
         let mut session = driver.launch(cmd, &spec).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -554,13 +558,16 @@ for line in sys.stdin:
             resume: None,
             config_dir: dir.clone(),
             cwd: dir.clone(),
+            run_as: wheel_kernel::spawn::NodeUid::for_slot(0).unwrap(),
+            prompt: None,
+            mcp_servers: None,
         };
         let driver = AcpDriver::with_program(
             AcpAdapter::Claude,
             "python3",
             vec!["-u".into(), "-c".into(), USAGE_AGENT.into()],
         );
-        let cmd = wheel_kernel::spawn::child_command(driver.program());
+        let cmd = wheel_kernel::spawn::child_command(driver.program(), spec.run_as, &spec.cwd);
         let mut session = driver.launch(cmd, &spec).await.unwrap();
         let events = tokio::time::timeout(Duration::from_secs(5), async {
             let mut events = Vec::new();
@@ -619,6 +626,9 @@ for line in sys.stdin:
             resume: Some("s1".into()),
             config_dir: dir.clone(),
             cwd: dir.clone(),
+            run_as: wheel_kernel::spawn::NodeUid::for_slot(0).unwrap(),
+            prompt: None,
+            mcp_servers: None,
         };
         let driver = AcpDriver::with_program(
             AcpAdapter::Claude,
@@ -630,7 +640,7 @@ for line in sys.stdin:
                 version.into(),
             ],
         );
-        let cmd = wheel_kernel::spawn::child_command(driver.program());
+        let cmd = wheel_kernel::spawn::child_command(driver.program(), spec.run_as, &spec.cwd);
         let mut session = driver.launch(cmd, &spec).await.unwrap();
         let outcome = tokio::time::timeout(Duration::from_secs(5), async {
             let mut warnings = Vec::new();
