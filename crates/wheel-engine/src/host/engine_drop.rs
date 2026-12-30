@@ -59,15 +59,17 @@ fn refuse(what: &'static str) -> io::Error {
 /// report an exec failure still works.
 const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
 
-/// Every open fd from `first` up to the soft `RLIMIT_NOFILE` gets `FD_CLOEXEC`, one `fcntl` each:
-/// the fallback for kernels before 5.11, which lack `close_range` (adversary on adf02fcb).
+/// Every open fd from `first` up to the HARD `RLIMIT_NOFILE` gets `FD_CLOEXEC`, one `fcntl` each:
+/// the fallback for kernels before 5.11, which lack `close_range` (adversary on adf02fcb). The
+/// hard limit, because an fd opened before the soft limit was lowered can sit above it (FD-1);
+/// the kernel caps the hard limit at `fs.nr_open`, so the loop stays finite.
 /// Async-signal-safe: no `/proc` walk, no allocation.
 pub(crate) fn mark_cloexec_from(first: libc::c_int) -> io::Result<()> {
     // SAFETY: raw syscalls on plain values and a stack struct.
     unsafe {
         let mut lim: libc::rlimit = std::mem::zeroed();
         check(libc::getrlimit(libc::RLIMIT_NOFILE as _, &mut lim))?;
-        let end = lim.rlim_cur.min(libc::c_int::MAX as libc::rlim_t) as libc::c_int;
+        let end = lim.rlim_max.min(libc::c_int::MAX as libc::rlim_t) as libc::c_int;
         for fd in first..end {
             let flags = libc::fcntl(fd, libc::F_GETFD);
             if flags < 0 {
@@ -171,6 +173,33 @@ mod tests {
             mark_cloexec_from(a).unwrap();
             assert_ne!(libc::fcntl(b, libc::F_GETFD) & libc::FD_CLOEXEC, 0);
             libc::close(b);
+        }
+    }
+
+    /// An fd above the soft limit, opened before the limit was lowered, is marked too (FD-1).
+    /// In a child, so the lowered limit touches no other test.
+    #[test]
+    fn the_fallback_reaches_an_fd_above_a_lowered_soft_limit() {
+        // SAFETY: the child runs only raw, async-signal-safe syscalls and _exits; the parent
+        // waits on that child's own pid.
+        unsafe {
+            let pid = libc::fork();
+            assert!(pid >= 0);
+            if pid == 0 {
+                let high = 200;
+                let mut low: libc::rlimit = std::mem::zeroed();
+                libc::getrlimit(libc::RLIMIT_NOFILE as _, &mut low);
+                low.rlim_cur = 64;
+                let ok = libc::dup2(1, high) == high
+                    && libc::fcntl(high, libc::F_SETFD, 0) == 0
+                    && libc::setrlimit(libc::RLIMIT_NOFILE as _, &low) == 0
+                    && mark_cloexec_from(3).is_ok()
+                    && libc::fcntl(high, libc::F_GETFD) & libc::FD_CLOEXEC != 0;
+                libc::_exit(if ok { 0 } else { 1 });
+            }
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
         }
     }
 

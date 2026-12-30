@@ -1093,6 +1093,17 @@ mod quarantine_tests {
             .unwrap_err()
             .to_string();
         assert!(!e.chars().any(char::is_control), "{e:?}");
+        let e = migrate_outcome(
+            failed,
+            "node \u{202e}gpj.exe\u{2066}x\u{200b}y\u{feff}\n".as_bytes(),
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("\\u{202e}gpj.exe\\u{2066}x\\u{200b}y\\u{feff}"),
+            "{e:?}"
+        );
         let long = vec![b'x'; CHECK_REPORT_MAX * 2];
         let e = migrate_outcome(failed, &long, true)
             .unwrap_err()
