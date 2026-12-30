@@ -102,6 +102,10 @@ token, or swap a turn directory between creation and use. The Builder's state th
 - Migration: `creds/builder` moves to `builder/token` only if it is engine-owned, a regular file, not a
   link and `nlink == 1`. Anything else goes to quarantine. `run/builder` is wiped. Both old paths are on the U1 allowlist with
   these mappings.
+- `base + 63` is excluded from slot allocation, from slot recycling and from the migration manifest, and
+  cli.sock refuses it by name. It stays inside the seccomp `set*uid` range only so the engine can drop to
+  it. Node cap: 61. Gate test: cli.sock refuses a peer with uid `base + 63`, and allocating all 61 slots
+  never yields `base + 63`.
 - Gate test: with `creds/builder` and `run/builder` pre-created by an agent, the Builder neither reads
   nor writes them, and migration quarantines them. A Builder child reports uid `base + 63` and cannot open `wheel.db`.
 
