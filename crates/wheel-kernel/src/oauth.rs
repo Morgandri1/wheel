@@ -170,6 +170,7 @@ impl LoginSessions {
             // and not to every agent in the sandbox.
             .env("CLAUDE_CONFIG_DIR", config_dir)
             .env("HOME", config_dir)
+            .env("TMPDIR", config_dir)
             .env("IS_SANDBOX", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -432,6 +433,7 @@ pub async fn refresh_via_cli(
     cmd.args(["auth", "login"])
         .env("CLAUDE_CONFIG_DIR", dir)
         .env("HOME", dir)
+        .env("TMPDIR", dir)
         .env("CLAUDE_CODE_OAUTH_REFRESH_TOKEN", refresh_token)
         .env("CLAUDE_CODE_OAUTH_SCOPES", scopes.join(" "))
         .stdin(Stdio::null())
@@ -839,6 +841,38 @@ mod tests {
             "the reason must lead with the reason: {reason}"
         );
         assert!(!reason.contains("Paste code here"));
+    }
+
+    #[tokio::test]
+    async fn login_and_renewal_children_keep_temporary_files_in_their_own_dir() {
+        let dir = std::env::temp_dir().join(format!("wheel-oauth-tmpdir-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("claude-stub");
+        write_stub(
+            &program,
+            "#!/bin/sh\n\
+             [ \"$TMPDIR\" = \"$CLAUDE_CONFIG_DIR\" ] || exit 1\n\
+             [ -n \"$CLAUDE_CODE_OAUTH_REFRESH_TOKEN\" ] && exit 0\n\
+             echo 'visit: https://claude.com/cai/oauth/authorize?state=tmp'\n\
+             read code\n",
+        );
+        let program = program.display().to_string();
+
+        LoginSessions::default()
+            .begin(Uuid::new_v4(), &program, &dir.join("creds"), node_uid())
+            .await
+            .expect("the login child's TMPDIR");
+        refresh_via_cli(
+            &program,
+            &dir.join("renew"),
+            "refresh-token",
+            &[],
+            Duration::from_secs(10),
+            node_uid(),
+        )
+        .await
+        .expect("the renewal child's TMPDIR");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]

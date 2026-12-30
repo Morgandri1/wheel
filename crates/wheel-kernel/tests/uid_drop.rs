@@ -18,14 +18,19 @@ use wheel_kernel::spawn::{
 /// shows that nothing is spawned or signalled as the engine.
 #[tokio::test]
 async fn once_set_every_child_and_signal_drops_first() {
+    std::env::set_var("TMPDIR", "/engine-only-tmp");
+    let tmpdir = |cmd: &tokio::process::Command| {
+        cmd.as_std()
+            .get_envs()
+            .find(|(key, _)| *key == "TMPDIR")
+            .and_then(|(_, value)| value.map(|v| v.to_owned()))
+    };
     assert_eq!(isolation(), Isolation::SharedUid);
     let shared = NodeUid::for_slot(u32::MAX).unwrap();
     assert_eq!(shared.uid(), None);
-    let plain = child_command("true", shared, Path::new("/"))
-        .status()
-        .await
-        .unwrap();
-    assert!(plain.success());
+    let mut plain = child_command("true", shared, Path::new("/"));
+    assert_eq!(tmpdir(&plain), Some("/engine-only-tmp".into()));
+    assert!(plain.status().await.unwrap().success());
 
     // SAFETY: cannot fail.
     let base = match unsafe { libc::geteuid() } {
@@ -53,6 +58,12 @@ async fn once_set_every_child_and_signal_drops_first() {
         [61, 62, 63]
     );
     assert!(node.in_workspaces([59]).is_err());
+    for run_as in [node, NodeUid::system(SystemUid::Builder)] {
+        let mut split = child_command("true", run_as, Path::new("/"));
+        assert_eq!(tmpdir(&split), None, "the engine's TMPDIR was inherited");
+        split.env("TMPDIR", "/its-own");
+        assert_eq!(tmpdir(&split), Some("/its-own".into()));
+    }
     let stale = child_command("true", shared, Path::new("/")).status().await;
     assert_eq!(stale.unwrap_err().kind(), ErrorKind::PermissionDenied);
 
