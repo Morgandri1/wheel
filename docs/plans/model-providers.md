@@ -84,7 +84,6 @@ The types are sdk-core's (§4.3): a manifest, pinned by its own SHA-256, that pi
     "config_dir_env": "ACME_HOME",
     "credential_keys": [{ "env": "ACME_API_KEY", "kind": "api_key" }],
     "engine_env": ["ACME_TRACE"],
-    "probe": { "args": ["--auth-status"], "timeout_secs": 10 },
     "models": [{ "id": "acme-large", "label": "Acme Large" }]
   }]
 }
@@ -188,7 +187,7 @@ already requires. Output is untrusted and goes through the normal envelope escap
 ### 4.2 Registry (no fork of task 30)
 - New kind "provider" in wheel_core::Extensions: `register_provider(id, Arc<dyn Provider>)`, `provider(id)`,
   `provider_names()`; same claim/Duplicate/freeze rules. No default provider.
-- wheel-core holds only the trait: `id()` and data (credential names, engine env names). Driver, probe and auth
+- wheel-core holds only the trait: `id()` and data (credential names, engine env names). Driver and auth
   behaviour stay in the harness crates (sdk-harness/runtime to specify). Built-ins register claude and codex first, so
   an extension cannot take those ids.
 - Gap in 7444de1d: `Registration` is a `fn` pointer and cannot capture a loaded manifest. Recommend widening `install`
@@ -202,11 +201,12 @@ already requires. Output is untrusted and goes through the normal envelope escap
 - ExtensionManifest { manifest_version: u32, id: ExtensionId (same grammar), version: semver string,
   artifacts: [Artifact { platform, url, sha256, size, entrypoint }], providers: [ProviderManifest] }
 - ProviderManifest { id: ProviderId, label, credential_keys: [{ env, kind: CredentialKind }], engine_env: [String],
-  probe: { args: [String], timeout_secs }, models: [{ id, label }] }, plus the fields below
+  models: [{ id, label }] }, plus the fields below
 - sha256 pins: the host's installed set stores { id, version, manifest_sha256 }; each artifact is checked against its
-  sha at fetch and again before exec. probe is argv for the pinned entrypoint, never a shell string. A manifest never
+  sha at fetch and again before exec. A manifest never
   holds a value.
-- Artifacts receive an agent's credentials, so they run as the node uid, never as the engine. Enable shows the declared
+- Artifacts receive an agent's credentials, so they run as the agent child, never as the engine. There is no per-node
+  uid today: the boundary is the project until task 26 V3 (§8.2). Enable shows the declared
   credential names.
 
 **Agents, per provider**
@@ -228,11 +228,13 @@ already requires. Output is untrusted and goes through the normal envelope escap
 - `engine_env` is the OTHER names the provider's code sets or relies on: reserved, and given no value by the engine.
 - Artifact gains `runtime: "node" | "binary"`, required. node: the engine runs its own node with `entrypoint` as the
   script. binary: the engine execs `entrypoint` directly and refuses a file starting `#!`. A shebang never chooses the
-  interpreter. probe runs the same way, with probe.args.
+  interpreter.
 
 **Forward keys (§3.3)**
 - ExtensionManifest gains `languages`, `codecs`, `dialers`, `listeners`: arrays, default empty. v1 refuses a non-empty
-  one, naming the key and saying it needs a newer engine. Their element types are defined when each milestone lands.
+  one, naming the key and saying it needs a newer engine. `probe` on a provider is out of v1 (sdk ruling) and is a
+  forward key too: present, it is refused the same way. A provider is authenticated only when an accepted credential
+  key is wired. Their element types are defined when each milestone lands.
 - Read `manifest_version` before the strict parse, so a v2 manifest on a v1 engine reports the version, not a stray
   unknown field.
 
@@ -245,8 +247,8 @@ already requires. Output is untrusted and goes through the normal envelope escap
 ### 4.5 Credential names and task 31 checks
 - One-name-one-source is keyed on the effective env name, so it needs no provider knowledge. Two providers may declare
   the same credential name.
-- At manifest load, refuse: a credential name that fails valid_env_name or is reserved; CLAUDE_OAUTH_SESSION (the
-  session conversion stays built-in and claude-only); an engine_env name equal to any provider's credential name
+- At manifest load, refuse: a credential name that fails valid_env_name or is reserved; CLAUDE_OAUTH_SESSION or
+  CLAUDE_CODE_OAUTH_TOKEN (sdk ruling, §8.3; the session conversion stays built-in and claude-only); an engine_env name equal to any provider's credential name
   (otherwise one extension could reserve ANTHROPIC_API_KEY and break claude).
 - engine_env names of enabled providers join the reserved set. This is how T31's "what the engine sets is reserved"
   holds for code the source scan cannot see. A stored key that becomes reserved is skipped at spawn and reported in
@@ -392,7 +394,8 @@ reserved env names (5) and item 7 are requirements the plan must add. No manifes
    content is never parsed as an event. Every new driver runs both conformance assertions in harness/driver.rs.
 4. Turn completion only from the protocol response, with the engine's own timeout and kill. A provider's "done" is not
    otherwise trusted.
-5. env_clear spawn, per-node uid and config dir, secrets never in argv or logs; reserved env names refused (PATH, HOME,
+5. env_clear spawn, per-node config dir (**not** a per-node uid: none exists today, the boundary is the project until
+   task 26 V3),  secrets never in argv or logs; reserved env names refused (PATH, HOME,
    IS_SANDBOX, NODE_OPTIONS, LD_*, WHEEL_*).
 6. Wire checks on every CLI/MCP call: the capability is the node token, never anything the provider states.
 7. Credential rules: Claude subscription credentials (CLAUDE_OAUTH_SESSION, CLAUDE_CODE_OAUTH_TOKEN) never exported to
@@ -425,16 +428,16 @@ auth, no `fallback_vault`, in v1. (5) Store the provider id beside `session_id` 
 (sdk-runtime, sdk-core). (6) Order: snapshot tests; registry and id type with the built-ins; capability enforcement;
 operator file; options to API and web.
 
-### 6.5 Disagreements for sdk to rule on (editor)
+### 6.5 Rulings by sdk
 
-| Point | §4 (sdk-core) | §6 (sdk-harness) or editor | Plan assumes |
-|---|---|---|---|
-| Id pattern | `^[a-z][a-z0-9-]{0,62}$` | `^[a-z0-9][a-z0-9-]{0,31}$` | §4 |
-| Claude subscription keys | refuses only `CLAUDE_OAUTH_SESSION` in a manifest | **Ruled:** rule 7 (§6.3): neither ever goes to a non-built-in, engine-enforced | the ruling |
-| Auth probe | `probe` field in the manifest | none for file providers | §6; the field is unused in v1 |
-| `per-node uid` (§6.3 item 5) | | listed with env_clear | per-node uids are not in place (§8.2): the boundary today is the project |
-| Agent adapters per provider (goal 1) | **Resolved:** sdk-core added `agents`, `default_agent`, `config_dir_env`, `runtime` (§4.3) | | §4.3 |
-| Where the enable record lives (§4.6 c) | **Ruled:** host authoritative, enablement in the API, no kernel table | | the ruling |
+| Point | Ruling |
+|---|---|
+| Id pattern, for providers, extensions and per-provider agents | `^[a-z][a-z0-9-]{0,62}$` |
+| Claude subscription keys | sdk-harness's rule, `read` mode included (§8.3) |
+| Auth probe | Out of v1; `probe` is a forward key (§4.3) |
+| Per-node uid | Does not exist today; the boundary is the project until task 26 V3 |
+| Agent adapters per provider | `agents`, `default_agent`, `config_dir_env`, `runtime` (§4.3) |
+| Enable record | Host authoritative, enablement in the API, no kernel table (§4.6 c) |
 
 ## 7. Host fetch and enable (API and CLI)
 
@@ -505,7 +508,7 @@ It gets exactly what an agent of a built-in provider gets, and no more:
 - no engine secret, vault key, host socket or other project.
 
 Honest limits, to state in the UI and docs:
-- **The sandbox boundary today is the project.** Until task 26's profiles land, a child can read what the project uid
+- **The sandbox boundary today is the project.** There is no per-node uid: until task 26 V3, a child can read what the project uid
   can read, including sibling nodes' credential dirs. An installed provider is as exposed, and as dangerous, as a
   prompt-injected agent. On wheeld without uid separation it can reach the operator's files, and could modify installed
   files between loads (the load-time digest check detects this; it does not prevent it).
@@ -521,11 +524,12 @@ with looping, allocating and oversized modules. A connector's frames are untrust
 length, no sender or wire fields), and its network reach is a child's, outside SSRF policy.
 
 ### 8.3 Credential keys and vault rules
-- The rules are §4.5, plus sdk-harness rule 7 (§6.3 item 7), **enforced by the engine, not merely shown**: an installed
-  provider may not declare `CLAUDE_OAUTH_SESSION` or
-  `CLAUDE_CODE_OAUTH_TOKEN`, and its agents are never given either, by env or `secret get`, even over a `read` wire.
-  This narrows task 31's `read` mode for those agents. A provider's names join the credential set, so auth detection and
-  redaction apply. It has no `fallback_vault`.
+- The rules are §4.5, plus sdk-harness rule 7 (§6.3 item 7). No installed provider may declare
+  `CLAUDE_OAUTH_SESSION` or `CLAUDE_CODE_OAUTH_TOKEN`, and the engine **never exports or serves** them (env,
+  `secret get`, fallback) to an agent whose provider is not built-in, over `read` wires too. **This deliberately
+  narrows task 31's `read` mode** for those agents. sdk-core owns the kernel work, in M2; installed providers cannot
+  ship without it. A provider's names join the credential set, so auth detection and redaction apply. It has no
+  `fallback_vault`.
 - Two providers may declare the same name, including `ANTHROPIC_API_KEY`. Declaring grants nothing: values still arrive
   only over the node's own wires. Claude subscription credentials never reach an installed provider (rule 7 above).
   Wiring a vault holding `ANTHROPIC_API_KEY` to one is the user's explicit choice and hands that code the key, so it is
@@ -545,7 +549,8 @@ a failure is surfaced on the agent. Context is never discarded silently (Q9).
 ### 8.5 Security tests (QA assigns IDs)
 Wrong manifest or artifact hash stores nothing; each unpack refusal; tampered installed file is not loaded; reserved names and claimed
 provider ids refused; node token gets 404 on every extension route and exit 3 from the CLI; admin cannot enable a non-installed
-hash; the extension child's env equals the built-in child's env shape (no engine variables); no install script runs.
+hash; neither Claude subscription key reaches a non-built-in agent by env, `secret get` or fallback, over a `read` wire
+too; a manifest with `probe` is refused; the extension child's env equals the built-in child's env shape (no engine variables); no install script runs.
 
 ## 9. Rollback and flags (task 28)
 
@@ -568,7 +573,7 @@ M0 to M2 follow sdk-harness's delivery order (§6.4).
 |---|---|---|
 | M0 | Needs task 30 M0 merged. Snapshot tests taken first; then the provider registry and `ProviderId` (unknown ids load and refuse to run) with Claude and Codex as built-ins; `DriverRegistry` keyed by it, the ACP override explicit. Auth still matched by built-in id (§4.6 e). No argv, env or stored-value change. **Release boundary: the rollback floor.** | sdk-core, sdk-harness, sdk-runtime |
 | M1 | Capability enforcement (§6.2); session ownership by provider id; registry-derived name sets; schema string; `providers` in engine info; web reads the list; validate route (task 30 M3). | sdk-core, sdk-harness, sdk-runtime, web, api |
-| M2 | The operator's declaration (file, then manifest), verifying loader, generic ACP provider, `WHEEL_EXTENSIONS`, behind the flag. Tested with `qa/harness/fake-acp`. Options to API and web. | sdk-core, sdk-extensions, sdk-harness, sdk-runtime |
+| M2 | The operator's declaration (file, then manifest), verifying loader, generic ACP provider, `WHEEL_EXTENSIONS`, behind the flag. Kernel withholding of the Claude subscription keys from non-built-in providers' agents (§8.3, sdk-core). Tested with `qa/harness/fake-acp`. Options to API and web. | sdk-core, sdk-extensions, sdk-harness, sdk-runtime |
 | M3 | Host store and fetch, API routes, CLI, web. | sdk-runtime, api, sdk-extensions, web |
 | M4 | Engine call sites resolve codecs by name; WASM codec host with the §3.3 limits. | sdk-core, sdk-runtime, sdk-extensions |
 | M5 | WASM-socket spike; call sites for dialers and listeners; component supervisor and frame protocol. | sdk-runtime, sdk-extensions, sdk-core |
@@ -583,12 +588,12 @@ Every milestone: adversary and QA review, coverage at least 90 % per touched cra
 | Q2 | Script languages from manifests? | Later; reserve the key. |
 | Q3 | wheel-core holds provider data only (§4.2). Where do drivers live, and how does a compiled extension supply one? | A driver table in the harness crates, built once from the same frozen registry. (sdk-harness, sdk-runtime) |
 | Q4 | Providers that need a custom base URL? | Built into the extension's own files or args, visible in `show`. No routing variables from vaults or manifests (§4.6 d). |
-| Q5 | Auth probe? | None for installed providers in v1 (§6.1): authenticated means an accepted key is wired; an ACP auth error maps to `needs_auth`. |
+| Q5 | Auth probe? | Out of v1 (ruled): an installed provider is authenticated only when an accepted credential key is wired; an ACP auth error maps to `needs_auth`. |
 | Q6 | A listed extension fails verification: stop the engine or skip it? | Skip and report. |
 | Q7 | Per-node choice of a provider's agent? (goal 1) | Not in v1: `default_agent` runs. Add the AgentConfig field when a provider ships two (§4.3). (Morgan) |
 | Q8 | Signatures? | Not in v1; hash pinning by the operator. |
 | Q9 | Resume after the provider's version changes? | Try, and surface a failure. |
-| Q10 | Wait for task 26 profiles before shipping installed providers on a shared host? | Do not block: only the deployment operator can install, and the flag is off. State the limit. Morgan may prefer to wait. |
+| Q10 | Wait for task 26 V3 before shipping installed providers on a shared host? | Do not block: only the deployment operator can install, and the flag is off. State the limit. Morgan may prefer to wait. |
 | Q11 | May an extension node read a vault (`inject` only), so a listener or dialer can authenticate? | Yes, after its own security review; without it M5 connectors are of little use. (PM owns the matrix) |
 | Q12 | Accept wasmtime as an engine dependency? | Yes, behind a Cargo feature, decided with a measured build cost before M4. |
 | Q13 | Which engine paths should go through these seams first? | Endpoint payload codec, then an extension node's listener. Morgan's use case should pick; none is named yet. |
