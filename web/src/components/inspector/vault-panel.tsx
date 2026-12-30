@@ -10,6 +10,23 @@ import { toast, toastError } from "@/components/ui/toast";
 import type { EngineApi } from "@/lib/api";
 import type { VaultNode } from "@/lib/schema";
 
+export const WHEEL_TOKEN_WARNING =
+  "This looks like a Wheel API token. Any agent able to read this vault gets your full authority on Wheel: whatever you can do, it can do.";
+
+/** A Wheel API token, by its prefix. Values are write-only, so this is the only chance to check. */
+export function looksLikeWheelToken(value: string): boolean {
+  return value.trimStart().startsWith("wht_");
+}
+
+function WheelTokenWarning({ value, testId }: { value: string; testId: string }) {
+  if (!looksLikeWheelToken(value)) return null;
+  return (
+    <p className="text-micro text-[var(--danger)]" role="alert" data-testid={testId}>
+      {WHEEL_TOKEN_WARNING}
+    </p>
+  );
+}
+
 /**
  * Vault values are write-only, and this panel is the proof rather than the promise: there is no
  * getter in the API client to call, so nothing here can render a secret even by mistake. What
@@ -117,6 +134,7 @@ export function VaultPanel({
             onChange={(e) => setValue(e.target.value)}
           />
         </Field>
+        <WheelTokenWarning value={value} testId="vault-wht-warning" />
         <div className="flex justify-end">
           <Button
             type="submit"
@@ -207,39 +225,42 @@ function KeyRow({
   }
 
   return (
-    <div className="flex items-center gap-2 px-2.5 py-1.5">
-      <span className="ident w-[38%] shrink-0 truncate text-micro text-ink" title={name}>
-        {name}
-      </span>
-      <Input
-        type="password"
-        mono
-        autoComplete="off"
-        placeholder="new value"
-        aria-label={`New value for ${name}`}
-        data-testid={`vault-value-${name}`}
-        value={value}
-        onChange={(e) => setValue(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Enter") {
-            e.preventDefault();
-            void save();
-          }
-        }}
-      />
-      <Button
-        size="sm"
-        tone="ghost"
-        data-testid={`btn-vault-set-${name}`}
-        disabled={!value || saving || removing}
-        onClick={save}
-      >
-        {saving ? "…" : "Set"}
-      </Button>
-      <Button size="sm" tone="danger" aria-label={`Remove ${name}`} disabled={saving || removing}
-        onClick={() => setConfirmRemove(true)}>
-        Remove
-      </Button>
+    <div className="flex flex-col gap-1 px-2.5 py-1.5">
+      <div className="flex items-center gap-2">
+        <span className="ident w-[38%] shrink-0 truncate text-micro text-ink" title={name}>
+          {name}
+        </span>
+        <Input
+          type="password"
+          mono
+          autoComplete="off"
+          placeholder="new value"
+          aria-label={`New value for ${name}`}
+          data-testid={`vault-value-${name}`}
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              void save();
+            }
+          }}
+        />
+        <Button
+          size="sm"
+          tone="ghost"
+          data-testid={`btn-vault-set-${name}`}
+          disabled={!value || saving || removing}
+          onClick={save}
+        >
+          {saving ? "…" : "Set"}
+        </Button>
+        <Button size="sm" tone="danger" aria-label={`Remove ${name}`} disabled={saving || removing}
+          onClick={() => setConfirmRemove(true)}>
+          Remove
+        </Button>
+      </div>
+      <WheelTokenWarning value={value} testId={`vault-wht-warning-${name}`} />
     </div>
   );
 }
