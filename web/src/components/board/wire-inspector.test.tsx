@@ -28,7 +28,8 @@ function show({
   tier = "admin",
   onSetInject = vi.fn().mockResolvedValue(undefined),
   onWireGone = vi.fn(),
-  onStopAgent = vi.fn(),
+  api = { agent: vi.fn(() => ({ interrupt: vi.fn().mockResolvedValue({ status: "parked" }), stop: vi.fn() })) },
+  onAgentStopped = vi.fn(),
 }: {
   from?: WheelNode;
   to?: WheelNode;
@@ -36,7 +37,8 @@ function show({
   tier?: string;
   onSetInject?: ReturnType<typeof vi.fn>;
   onWireGone?: ReturnType<typeof vi.fn>;
-  onStopAgent?: ReturnType<typeof vi.fn>;
+  api?: { agent: ReturnType<typeof vi.fn> };
+  onAgentStopped?: ReturnType<typeof vi.fn>;
 } = {}) {
   render(
     <WireInspector
@@ -46,10 +48,11 @@ function show({
       tier={tier}
       onSetInject={onSetInject}
       onWireGone={onWireGone}
-      onStopAgent={onStopAgent}
+      api={api as never}
+      onAgentStopped={onAgentStopped}
     />,
   );
-  return { onSetInject, onWireGone, onStopAgent };
+  return { onSetInject, onWireGone, onAgentStopped };
 }
 
 const wording = () => screen.getByTestId("wire-mode-wording").textContent;
@@ -176,14 +179,30 @@ it("says nothing about modes on a wire that is not a vault wire", () => {
 });
 
 describe("a change made while the agent runs", () => {
-  it("says it applies after the current turn, with Stop beside it, while the engine reports env_pending", () => {
+  it("says it applies after the current turn, with Stop beside it, while the engine reports env_pending", async () => {
     const pending = { ...node("agent", "builder"), state: { kind: "agent", status: "running", env_pending: true } } as unknown as WheelNode;
-    const { onStopAgent } = show({ from: pending, wire: injecting([]) });
+    const { onAgentStopped } = show({ from: pending, wire: injecting([]) });
     expect(screen.getByTestId("wire-env-pending").textContent).toContain(
       "Applies after the current turn: the agent keeps its old environment until the engine parks it.",
     );
     fireEvent.click(screen.getByTestId("btn-wire-env-pending-stop"));
-    expect(onStopAgent).toHaveBeenCalledOnce();
+    await waitFor(() => expect(onAgentStopped).toHaveBeenCalledOnce());
+  });
+
+  it("Stop now is one interrupt to the wire's agent, never /stop, and names Stop when it narrowed", async () => {
+    const narrowing = {
+      ...node("agent", "builder"),
+      state: { kind: "agent", status: "idle", env_pending: true, env_pending_narrows: true },
+    } as unknown as WheelNode;
+    const actions = { interrupt: vi.fn().mockResolvedValue({ status: "idle" }), stop: vi.fn() };
+    const api = { agent: vi.fn(() => actions) };
+    show({ from: narrowing, wire: injecting([]), api });
+    fireEvent.click(screen.getByTestId("btn-wire-env-pending-stop"));
+    await waitFor(() => expect(toast).toHaveBeenCalledOnce());
+    expect(api.agent).toHaveBeenCalledWith("builder");
+    expect(actions.interrupt).toHaveBeenCalledOnce();
+    expect(actions.stop).not.toHaveBeenCalled();
+    expect(toast.mock.calls[0]![0]).toContain("To cut it off now, use Stop (ends the session).");
   });
 
   it("says nothing once it has applied", () => {

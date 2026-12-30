@@ -3,12 +3,18 @@
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Inspector } from "@/components/inspector";
 import { PanelBoundary } from "@/components/inspector/panel-boundary";
 import type { EngineApi } from "@/lib/api";
 import type { NodeType, Project, WheelNode } from "@/lib/schema";
+import { toast } from "@/components/ui/toast";
+
+vi.mock("@/components/ui/toast", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/components/ui/toast")>()),
+  toast: vi.fn(),
+}));
 
 /**
  * Every inspector, against the shapes the ENGINE actually sends.
@@ -219,5 +225,17 @@ describe("the agent panel's pending env (task 31)", () => {
     fireEvent.click(screen.getByTestId("btn-env-pending-stop"));
     expect(agentActions.interrupt).toHaveBeenCalledOnce();
     expect(agentActions.stop).not.toHaveBeenCalled();
+  });
+
+  it("names Stop in the toast when the agent may still hold narrowed values", async () => {
+    agentActions.interrupt.mockResolvedValueOnce({ status: "idle" });
+    const narrowing = {
+      ...node("agent"),
+      state: { kind: "agent", status: "idle", env_pending: true, env_pending_narrows: true },
+    } as unknown as WheelNode;
+    renderInspector(narrowing);
+    fireEvent.click(screen.getByTestId("btn-env-pending-stop"));
+    await waitFor(() => expect(toast).toHaveBeenCalled());
+    expect(vi.mocked(toast).mock.calls.at(-1)![0]).toContain("To cut it off now, use Stop (ends the session).");
   });
 });

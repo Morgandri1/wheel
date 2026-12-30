@@ -23,7 +23,8 @@ import {
   type VaultWireSource,
 } from "@/lib/vault-wire";
 import type { InjectKey, WheelNode, Wire } from "@/lib/schema";
-import { EnvPending } from "@/components/inspector/env-pending";
+import { EnvPending, stopTurnAndReport } from "@/components/inspector/env-pending";
+import type { EngineApi } from "@/lib/api";
 
 /**
  * One picked wire: what it is and, for a vault wire, its mode (task 31): `read` gives every value,
@@ -36,7 +37,8 @@ export function WireInspector({
   tier,
   onSetInject,
   onWireGone,
-  onStopAgent,
+  api,
+  onAgentStopped,
 }: {
   from: WheelNode;
   to: WheelNode;
@@ -47,8 +49,10 @@ export function WireInspector({
   onSetInject: (inject: InjectKey[] | null) => Promise<void>;
   /** The engine no longer has this wire; the caller refreshes the board and closes this. */
   onWireGone: () => void;
-  /** Stop the wire's agent now, so a pending env change (`state.env_pending`) applies at once. */
-  onStopAgent: () => void;
+  /** Where Stop now sends the wire's agent its interrupt, so a pending env change applies at once. */
+  api: Pick<EngineApi, "agent">;
+  /** Stop now ran; the caller refreshes the board. */
+  onAgentStopped: () => void;
 }) {
   const source = vaultWireSource(from.type, to.type, wire.type);
   return (
@@ -70,7 +74,7 @@ export function WireInspector({
         />
       ) : null}
       {source ? (
-        <EnvPending node={from} onStop={onStopAgent} testId="wire-env-pending" stopTestId="btn-wire-env-pending-stop" />
+        <EnvPending node={from} onStop={() => void stopTurnAndReport(api, from, onAgentStopped)} testId="wire-env-pending" stopTestId="btn-wire-env-pending-stop" />
       ) : null}
     </div>
   );
