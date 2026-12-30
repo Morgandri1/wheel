@@ -25,8 +25,7 @@ mod host {
     /// Returns the HTTP status, or the negative `wheel.call` code.
     #[cfg(target_arch = "wasm32")]
     pub fn status_of(request: &str) -> i32 {
-        // Ample for a send receipt. A send is never retried on -2, because
-        // that could deliver the message twice.
+        // Only the status is needed, so a truncated body does not matter.
         let mut response = [0u8; 4096];
         let mut response_len = 0usize;
         // SAFETY: each pointer is valid for the length passed with it, and the
@@ -84,10 +83,6 @@ fn send(agent: &str, text: &str) -> Result<(), Failure> {
         200..=299 => Ok(()),
         403 => Err(failure(3, format!("no send wire to {agent}"))),
         -1 => Err(failure(1, "the call was refused before sending")),
-        -2 => Err(failure(
-            1,
-            "the reply was too large; the send may have happened",
-        )),
         -3 => Err(failure(1, "the runner could not make the call")),
         status => Err(failure(1, format!("send to {agent}: status {status}"))),
     }

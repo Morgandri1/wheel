@@ -207,6 +207,9 @@ wheel extension disable <id> --project <id>
 wheel extension rm <id>@<sha256>              refused while any project enables it
 ```
 
+On a single-user `wheeld`, `enable` and `disable` here return an error that
+points to `sudo wheeld extension enable|disable` (4.3).
+
 They use an operator or admin API token, given as `--api-url` /
 `WHEEL_API_URL` and `--token-file` / `WHEEL_API_TOKEN_FILE`, never on the
 command line. Exit codes: 3 denied, 4 not found, 1 other. Inside a node, without
@@ -236,27 +239,29 @@ system package:
 
 ```sh
 sudo wheeld extension install <manifest url> --sha256 <hex>
+sudo wheeld extension enable <id>@<sha256> --project <id>
+sudo wheeld extension disable <id> --project <id>
 sudo wheeld extension remove <id>@<sha256>
 ```
 
 - Run it only from a `wheeld` binary owned by root. `sudo` on a binary an agent
   can write would run the agent's code as root.
 - It ignores your user config, `$HOME`, proxy variables and other inherited
-  environment, and writes only to the store.
+  environment, and writes only to the store or the root config.
 - The store is then root-owned. Fetch and `rm` through the API or CLI answer
-  with an error that says to use `sudo`; enable and disable work.
+  with an error that says to use `sudo`.
 - The store path is read **only** from a root-owned config file, for example
   `/etc/wheel/wheeld.toml` (name and keys: open). The file and its parent
   directories must be root-owned and not writable by your user. Without it, no
   installed extensions load.
-- With `wheel extension enable` (M3), agents can still change which installed
-  versions a project enables, or disable them, because the daemon's own records
-  are yours to write. They cannot add code to the store.
+- What is enabled is recorded in the root-owned config, so agents cannot switch
+  versions or add code. The daemon's other data and settings are still yours, and
+  so an agent's, to write.
 
-In M2, before the `wheel extension` commands exist, you enable an installed
-extension by listing its `id@sha256` for a project in the root-owned config
-under `/etc/wheel` (file and key names: open). On a hosted deployment the host
-passes the enabled list to the engine.
+You enable an installed extension with the command above, at every milestone;
+the config file's name and keys are open. On a hosted deployment the host passes
+the enabled list to the engine. A change applies when the project's engine next
+starts.
 
 **A store owned by your user gives no protection; use the root-owned store.**
 `wheeld` refuses to load from one, and from a store with even one file your user
@@ -352,19 +357,22 @@ request: {"method": "POST", "path": "/v1/cli/msg",
           "body": {"to": "planner", "body": "hello"}}
 ```
 
-`path` must start with `/v1/cli/`; anything else is refused.
+The path is normalised and then checked. A `.` or `..` segment, a
+percent-encoded dot or slash, a backslash, a double slash or a fragment is
+refused, and the path must then start with `/v1/cli/`. These rules cover the
+part before `?`; a query string may hold percent-encoded values.
 
 | Result | Meaning |
 |---|---|
-| 100 and above | the HTTP status; the response is in `resp_ptr` |
+| 100 and above | the HTTP status; the response body is in `resp_ptr` |
 | `-1` | refused before sending: bad path, or call depth |
-| `-2` | the response is larger than `resp_cap`; `*resp_len_ptr` is the size needed |
 | `-3` | runner error |
 
-`*resp_len_ptr` is always written. After `-2` you may call again with a larger
-buffer, but **assume the first request was carried out**: retrying a call that
-changes something, such as sending a message, may do it twice. Give such calls a
-large enough buffer the first time.
+`*resp_len_ptr` always receives the full length of the response. A body longer
+than `resp_cap` is cut to `resp_cap`, so `*resp_len_ptr > resp_cap` means it was
+truncated. **The runner never re-sends a call, and a truncated response does not
+mean the call failed.** Do not repeat a call that changes something, such as
+sending a message, just to read more of its reply.
 
 ## 7. What an extension can and cannot reach (M2)
 
