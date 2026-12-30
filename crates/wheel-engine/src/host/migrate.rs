@@ -58,8 +58,6 @@ pub struct Manifest {
     pub nodes: Vec<NodeEntry>,
     #[serde(default)]
     pub shared_workspaces: Vec<SharedWorkspace>,
-    #[serde(default)]
-    pub retired: Vec<u32>,
 }
 
 impl Manifest {
@@ -70,7 +68,6 @@ impl Manifest {
             base,
             nodes: Vec::new(),
             shared_workspaces: Vec::new(),
-            retired: Vec::new(),
         }
     }
 }
@@ -116,27 +113,59 @@ fn split_path(path: &str) -> Result<(&str, &str), String> {
 /// Every rule from the plan; the first broken one is the error. Nothing is touched until this
 /// passes for the whole manifest.
 pub fn validate(m: &Manifest, base: u32) -> Result<(), String> {
-    if m.version != 1 {
-        return Err(format!("manifest version {} is not 1", m.version));
+    check_header(m.version, m.base, base)?;
+    let mut paths = HashSet::new();
+    let uids = validate_nodes(&m.nodes, base, &mut paths)?;
+    let mut gids = HashSet::new();
+    for s in &m.shared_workspaces {
+        let (parent, _) = split_path(&s.path)?;
+        if parent != "ws" {
+            return Err(format!("shared {:?} is not a workspace", s.path));
+        }
+        if !uids.contains(&s.uid) {
+            return Err(format!("shared {:?} is owned by no node", s.path));
+        }
+        if !slots(base).contains(&s.gid) || !gids.insert(s.gid) {
+            return Err(format!("shared {:?} has a bad or repeated gid", s.path));
+        }
+        if !paths.insert(s.path.clone()) {
+            return Err(format!("{:?} is claimed twice", s.path));
+        }
     }
-    if m.base != base {
-        return Err(format!("manifest is for block {}, not {base}", m.base));
+    Ok(())
+}
+
+/// The node slots of a block: never the engine, the agent group or a system uid.
+pub(crate) fn slots(base: u32) -> std::ops::Range<u32> {
+    base + 2..base + 61
+}
+
+pub(crate) fn check_header(version: u32, found: u32, base: u32) -> Result<(), String> {
+    if version != 1 {
+        return Err(format!("version {version} is not 1"));
     }
-    let slots = base + 2..base + 61;
-    let (mut uids, mut nodes, mut keys, mut paths) = (
-        HashSet::new(),
-        HashSet::new(),
-        HashSet::new(),
-        HashSet::new(),
-    );
-    for n in &m.nodes {
-        if !slots.contains(&n.uid) {
+    if found != base {
+        return Err(format!("written for block {found}, not {base}"));
+    }
+    Ok(())
+}
+
+/// Each node: a slot uid, and a uid, node and key of its own; each path its own and claimed once.
+/// Returns the uids.
+pub(crate) fn validate_nodes(
+    nodes: &[NodeEntry],
+    base: u32,
+    paths: &mut HashSet<String>,
+) -> Result<HashSet<u32>, String> {
+    let (mut uids, mut ids, mut keys) = (HashSet::new(), HashSet::new(), HashSet::new());
+    for n in nodes {
+        if !slots(base).contains(&n.uid) {
             return Err(format!(
                 "node {} has uid {} outside the slots",
                 n.node, n.uid
             ));
         }
-        if !uids.insert(n.uid) || !nodes.insert(n.node) || !keys.insert(n.key.as_str()) {
+        if !uids.insert(n.uid) || !ids.insert(n.node) || !keys.insert(n.key.as_str()) {
             return Err(format!("node {} repeats a uid, node or key", n.node));
         }
         if !component_ok(&n.key) || n.key == OLD_BUILDER {
@@ -150,46 +179,24 @@ pub fn validate(m: &Manifest, base: u32) -> Result<(), String> {
                     n.node
                 ));
             }
-            if !paths.insert(p.as_str()) {
+            if !paths.insert(p.clone()) {
                 return Err(format!("{p:?} is claimed twice"));
             }
         }
     }
-    let mut gids = HashSet::new();
-    for s in &m.shared_workspaces {
-        let (parent, _) = split_path(&s.path)?;
-        if parent != "ws" {
-            return Err(format!("shared {:?} is not a workspace", s.path));
-        }
-        if !uids.contains(&s.uid) {
-            return Err(format!("shared {:?} is owned by no node", s.path));
-        }
-        if !slots.contains(&s.gid) || !gids.insert(s.gid) {
-            return Err(format!("shared {:?} has a bad or repeated gid", s.path));
-        }
-        if !paths.insert(s.path.as_str()) {
-            return Err(format!("{:?} is claimed twice", s.path));
-        }
-    }
-    let mut retired = HashSet::new();
-    for r in &m.retired {
-        if !slots.contains(r) || uids.contains(r) || !retired.insert(*r) {
-            return Err(format!("retired uid {r} is out of range, live or repeated"));
-        }
-    }
-    Ok(())
+    Ok(uids)
 }
 
-fn cstr(name: &str) -> Result<CString> {
+pub(crate) fn cstr(name: &str) -> Result<CString> {
     CString::new(name).context("name contains a nul")
 }
 
-fn last_os(what: impl std::fmt::Display) -> anyhow::Error {
+pub(crate) fn last_os(what: impl std::fmt::Display) -> anyhow::Error {
     anyhow::Error::new(std::io::Error::last_os_error()).context(what.to_string())
 }
 
 /// `name` in `dir` as a directory fd; a symlink or non-directory fails.
-fn open_dir_at(dir: BorrowedFd, name: &CStr) -> std::io::Result<OwnedFd> {
+pub(crate) fn open_dir_at(dir: BorrowedFd, name: &CStr) -> std::io::Result<OwnedFd> {
     // SAFETY: valid fd and nul-terminated name; the returned fd is owned below.
     let fd = unsafe {
         libc::openat(
@@ -212,7 +219,7 @@ pub fn open_dir(path: &Path) -> Result<OwnedFd> {
     open_dir_at(cwd, &c).with_context(|| format!("opening {}", path.display()))
 }
 
-fn lstat_at(dir: BorrowedFd, name: &CStr) -> std::io::Result<Option<libc::stat>> {
+pub(crate) fn lstat_at(dir: BorrowedFd, name: &CStr) -> std::io::Result<Option<libc::stat>> {
     // SAFETY: zeroed stat is a valid out-parameter.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: valid fd, name and out-pointer.
@@ -235,7 +242,7 @@ fn lstat_at(dir: BorrowedFd, name: &CStr) -> std::io::Result<Option<libc::stat>>
     }
 }
 
-fn fstat(fd: BorrowedFd) -> std::io::Result<libc::stat> {
+pub(crate) fn fstat(fd: BorrowedFd) -> std::io::Result<libc::stat> {
     // SAFETY: as above.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
@@ -244,12 +251,12 @@ fn fstat(fd: BorrowedFd) -> std::io::Result<libc::stat> {
     Ok(st)
 }
 
-fn kind(st: &libc::stat) -> u32 {
+pub(crate) fn kind(st: &libc::stat) -> u32 {
     st.st_mode & libc::S_IFMT
 }
 
 /// The names in a directory, without `.` and `..`.
-fn names(dir: BorrowedFd) -> std::io::Result<Vec<CString>> {
+pub(crate) fn names(dir: BorrowedFd) -> std::io::Result<Vec<CString>> {
     // SAFETY: dup gives fdopendir its own fd, which closedir closes.
     let dup = unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
     if dup < 0 {
@@ -310,7 +317,7 @@ impl Chown for Kernel {
     }
 }
 
-fn fchmod(fd: BorrowedFd, mode: u32) -> Result<()> {
+pub(crate) fn fchmod(fd: BorrowedFd, mode: u32) -> Result<()> {
     // SAFETY: valid fd.
     if unsafe { libc::fchmod(fd.as_raw_fd(), mode) } != 0 {
         return Err(last_os(format_args!("chmod {mode:o}")));
@@ -348,40 +355,8 @@ impl<'a> Migration<'a> {
     /// following links, and the file must be a single-link regular file the engine owns, under the
     /// size cap, that parses strictly and passes [`validate`].
     pub fn manifest(&self) -> Result<Manifest> {
-        let tmp =
-            open_dir_at(self.data.as_fd(), &cstr(ENGINE_TMP)?).context("opening engine-tmp")?;
-        let name = cstr(MANIFEST)?;
-        // SAFETY: valid fd and name; the fd is owned below.
-        let fd = unsafe {
-            libc::openat(
-                tmp.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(last_os("opening the uid manifest"));
-        }
-        // SAFETY: just opened, owned by nobody else.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        let st = fstat(fd.as_fd()).context("inspecting the uid manifest")?;
-        if kind(&st) != libc::S_IFREG
-            || st.st_nlink != 1
-            || st.st_uid != self.ids.engine_uid
-            || st.st_size as u64 > MANIFEST_MAX
-        {
-            bail!(
-                "the uid manifest is not a single-link regular file of the engine's under {MANIFEST_MAX} bytes"
-            );
-        }
-        let mut text = Vec::new();
-        std::fs::File::from(fd)
-            .take(MANIFEST_MAX + 1)
-            .read_to_end(&mut text)
-            .context("reading the uid manifest")?;
-        if text.len() as u64 > MANIFEST_MAX {
-            bail!("the uid manifest grew past {MANIFEST_MAX} bytes");
-        }
+        let text = read_engine_file(self.data.as_fd(), MANIFEST, self.ids.engine_uid)?
+            .context("the engine wrote no uid manifest")?;
         let m: Manifest = serde_json::from_slice(&text).context("parsing the uid manifest")?;
         validate(&m, self.ids.engine_uid).map_err(|e| anyhow::anyhow!("uid manifest: {e}"))?;
         Ok(m)
@@ -640,6 +615,54 @@ impl<'a> Migration<'a> {
     }
 }
 
+/// A file the engine wrote into its own `engine-tmp/`, or `None` if there is none. Neither the dir
+/// nor the file is followed through a link; the file must be a single-link regular file the engine
+/// owns, under the size cap.
+pub(crate) fn read_engine_file(
+    data: BorrowedFd,
+    name: &str,
+    engine_uid: u32,
+) -> Result<Option<Vec<u8>>> {
+    let tmp = open_dir_at(data, &cstr(ENGINE_TMP)?).context("opening engine-tmp")?;
+    let n = cstr(name)?;
+    // SAFETY: valid fd and name; the fd is owned below.
+    let fd = unsafe {
+        libc::openat(
+            tmp.as_raw_fd(),
+            n.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(anyhow::Error::new(e).context(format!("opening {name}")));
+    }
+    // SAFETY: just opened, owned by nobody else.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let st = fstat(fd.as_fd()).with_context(|| format!("inspecting {name}"))?;
+    if kind(&st) != libc::S_IFREG
+        || st.st_nlink != 1
+        || st.st_uid != engine_uid
+        || st.st_size as u64 > MANIFEST_MAX
+    {
+        bail!(
+            "{name} is not a single-link regular file of the engine's under {MANIFEST_MAX} bytes"
+        );
+    }
+    let mut text = Vec::new();
+    std::fs::File::from(fd)
+        .take(MANIFEST_MAX + 1)
+        .read_to_end(&mut text)
+        .with_context(|| format!("reading {name}"))?;
+    if text.len() as u64 > MANIFEST_MAX {
+        bail!("{name} grew past {MANIFEST_MAX} bytes");
+    }
+    Ok(Some(text))
+}
+
 /// Records that this data dir is in the split layout, so no later start migrates it again.
 pub fn write_marker(data: BorrowedFd, owner: &mut dyn Chown, ids: Ids) -> Result<()> {
     let n = cstr(MARKER)?;
@@ -670,7 +693,7 @@ pub fn is_marked(data_dir: &Path) -> bool {
 }
 
 /// Deletes a tree without following links or leaving the directory's filesystem.
-fn remove_tree(dir: BorrowedFd, name: &CStr) -> Result<()> {
+pub(crate) fn remove_tree(dir: BorrowedFd, name: &CStr) -> Result<()> {
     let Some(st) = lstat_at(dir, name)? else {
         return Ok(());
     };
@@ -913,7 +936,6 @@ mod tests {
             base: BASE,
             nodes,
             shared_workspaces: vec![],
-            retired: vec![],
         }
     }
 
@@ -932,7 +954,6 @@ mod tests {
             uid: BASE + 2,
             gid: BASE + 3,
         });
-        m.retired.push(BASE + 4);
         assert_eq!(validate(&m, BASE), Ok(()));
     }
 
@@ -968,9 +989,6 @@ mod tests {
             ("one path twice", |m| {
                 m.nodes[1].paths.push("ws/a-ws".into())
             }),
-            ("retired live", |m| m.retired.push(BASE + 2)),
-            ("retired system", |m| m.retired.push(BASE + 62)),
-            ("retired twice", |m| m.retired.extend([BASE + 9, BASE + 9])),
             ("share of nobody", |m| {
                 m.shared_workspaces.push(SharedWorkspace {
                     path: "ws/x".into(),

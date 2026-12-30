@@ -264,6 +264,45 @@ impl ProcessSandbox {
         Ok(())
     }
 
+    /// Frees the slots of deleted nodes once nothing of theirs is left (finding 070 H6). Runs
+    /// after the layout is in place and before the engine, which reads the freed list at boot.
+    #[cfg(target_os = "linux")]
+    fn recycle_retired(&self, id: &Uuid, uid: u32) -> Result<()> {
+        use crate::host::{layout, recycle};
+        let data = self.project_dir(id);
+        let ids = layout::Ids::for_block(uid);
+        let Some(retired) = recycle::read(&data, ids)? else {
+            return Ok(());
+        };
+        let scratch = self.scratch_dir(uid);
+        let places = recycle::Places {
+            data_dir: &data,
+            scratch: &scratch,
+            proc_root: &self.proc_root,
+            temp: recycle::SHARED_TEMP.map(PathBuf::from).to_vec(),
+            sysvipc: self.proc_root.join("sysvipc"),
+        };
+        let mut notes = Vec::new();
+        let freed = recycle::recycle(
+            &places,
+            &retired,
+            ids,
+            &mut crate::host::migrate::Kernel,
+            &mut notes,
+        );
+        for note in &notes {
+            tracing::warn!(project = %id, "slot recycle: {note}");
+        }
+        let freed = freed.context("refusing to start: recycling retired slots failed")?;
+        tracing::info!(project = %id, ?freed, "recycled retired slots");
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn recycle_retired(&self, _: &Uuid, _: u32) -> Result<()> {
+        Ok(())
+    }
+
     #[cfg(not(target_os = "linux"))]
     async fn migrate_if_needed(&self, _: &Uuid, _: &Secrets, _: u32) -> Result<()> {
         Ok(())
@@ -637,6 +676,7 @@ impl Sandbox for ProcessSandbox {
         self.reap_leftovers(id, uid).await?;
         self.migrate_if_needed(id, secrets, uid).await?;
         self.provision(id, secrets).await?;
+        self.recycle_retired(id, uid)?;
 
         let socket = self.socket_path(id);
         // A stale socket from an unclean shutdown would make bind fail.

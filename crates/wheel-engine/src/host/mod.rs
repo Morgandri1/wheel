@@ -24,6 +24,8 @@ pub mod layout;
 #[cfg(target_os = "linux")]
 pub mod migrate;
 pub mod proxy;
+#[cfg(target_os = "linux")]
+pub mod recycle;
 pub mod sandbox;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod seccomp;
