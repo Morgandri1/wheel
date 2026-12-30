@@ -388,3 +388,42 @@ async fn a_skipped_entry_names_the_vault_key_and_never_its_value() {
     assert!(!board.to_string().contains("the-value"), "{board}");
     state.supervisor.shutdown().await;
 }
+
+/// Script output is redacted but not otherwise masked (plan §7c), so no node may start a run.
+/// Whatever lets one do so has to settle masking first.
+#[tokio::test]
+async fn no_node_token_can_run_a_script() {
+    let script = NodeConfig::Script(ScriptConfig {
+        language: ScriptLanguage::Python,
+        source: "print(1)".into(),
+        timeout_secs: None,
+    });
+    let state = crate::api::test_state();
+    let target = mk(&state, "job", script.clone());
+    let run = format!("/v1/scripts/{target}/run");
+
+    let (status, body) = operator(&state, "POST", &run, json!({})).await;
+    assert!(
+        status != StatusCode::UNAUTHORIZED && status != StatusCode::NOT_FOUND,
+        "the operator reaches this route, so the refusals below are about the caller: {body}"
+    );
+
+    let holders = [
+        ("agent", NodeConfig::Agent(AgentConfig::default())),
+        ("other", script),
+    ];
+    for (name, holder) in holders {
+        let from = mk(&state, name, holder);
+        let node = token(&state, from);
+        let (status, body) = call(&state, "POST", &run, &node, json!({})).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{name}: {body}");
+
+        for uri in [
+            "/v1/cli/run".to_string(),
+            format!("/v1/cli/scripts/{target}/run"),
+        ] {
+            let (status, body) = call(&state, "POST", &uri, &node, json!({})).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{name} {uri}: {body}");
+        }
+    }
+}
