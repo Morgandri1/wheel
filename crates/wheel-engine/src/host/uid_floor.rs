@@ -115,8 +115,9 @@ pub(crate) fn sweep_scratch(scratch_root: &Path, uids: &Range<u32>, bases: &[u32
 }
 
 /// Remove whatever is at `path`, without following it if it is a link. Nothing there is fine.
-/// On Linux through the capped iterative walk (adversary M2): a tree a tenant made arbitrarily
-/// deep refuses by name instead of overflowing the host's stack.
+/// On Linux by `rm` in a child ([`crate::host::migrate::rm_at`], adversary M2): no tree, however
+/// deep, is walked by the host. Root runs it: what is here belongs to no project the host knows,
+/// so there is no one owner to run it as.
 #[cfg(target_os = "linux")]
 pub(crate) fn remove(path: &Path) -> std::io::Result<()> {
     use std::os::fd::AsFd;
@@ -133,7 +134,7 @@ pub(crate) fn remove(path: &Path) -> std::io::Result<()> {
     };
     let name = std::ffi::CString::new(name.as_encoded_bytes())
         .map_err(|_| std::io::Error::other("a nul in the name"))?;
-    crate::host::migrate::remove_tree(parent.as_fd(), &name)
+    crate::host::migrate::rm_at(parent.as_fd(), &name, None)
         .map_err(|e| std::io::Error::other(format!("{e:#}")))
 }
 

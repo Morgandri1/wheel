@@ -712,20 +712,20 @@ impl Sandbox for ProcessSandbox {
 
     async fn destroy(&self, id: &Uuid) -> Result<()> {
         self.stop(id).await?;
-        // Does not follow symlinks, so a tenant cannot aim this at anything else.
+        // rm in a child, never a walk by the host, and it follows no link (adversary M2): a
+        // tenant can neither aim this elsewhere nor take the host down with a deep tree.
         if let Some(uid) = self.store.get(id).await?.and_then(|r| r.uid_base) {
             let scratch = self.scratch_dir(uid);
-            match std::fs::remove_dir_all(&scratch) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    return Err(e).with_context(|| format!("removing {}", scratch.display()))
-                }
-                _ => {}
-            }
+            crate::host::uid_floor::remove(&scratch)
+                .with_context(|| format!("removing {}", scratch.display()))?;
         }
         // The uid allocation deliberately survives in the store: see `Store::allocate_uid`, a
         // recycled uid would inherit any file this project left behind.
-        let _ = std::fs::remove_dir_all(self.project_dir(id));
-        let _ = std::fs::remove_dir_all(self.run_dir(id));
+        for dir in [self.project_dir(id), self.run_dir(id)] {
+            if let Err(e) = crate::host::uid_floor::remove(&dir) {
+                tracing::error!(project = %id, path = %dir.display(), error = %e, "could not remove it");
+            }
+        }
         Ok(())
     }
 

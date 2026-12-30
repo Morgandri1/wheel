@@ -20,7 +20,7 @@ use serde::Deserialize;
 use super::layout::{Ids, ENGINE_TMP, NODE_PARENTS};
 use super::migrate::{
     block_process, check_header, cstr, fstat, kind, last_os, lstat_at, names, open_dir,
-    open_dir_at, read_engine_file, remove_tree, validate_nodes, walk, Chown, NodeEntry,
+    open_dir_at, read_engine_file, rm_at, validate_nodes, walk, Chown, NodeEntry,
 };
 
 /// Written by the engine at every retire and at boot.
@@ -144,19 +144,30 @@ fn recycle_one(
     let data = open_dir(places.data_dir)?;
     for path in &node.paths {
         let (parent, name) = path.split_once('/').expect("validated");
-        remove_if_owned(data.as_fd(), parent, name, node.uid, notes)?;
+        remove_if_owned(data.as_fd(), parent, name, (node.uid, ids.agent_gid), notes)?;
     }
     match open_dir(places.scratch) {
         Ok(scratch) => {
-            remove_named_if_owned(scratch.as_fd(), &node.scratch_key, node.uid, notes)?;
-            sweep_owned(scratch.as_fd(), places.scratch, node.uid, None, notes)?;
+            remove_named_if_owned(
+                scratch.as_fd(),
+                &node.scratch_key,
+                (node.uid, ids.agent_gid),
+                notes,
+            )?;
+            sweep_owned(
+                scratch.as_fd(),
+                places.scratch,
+                (node.uid, ids.agent_gid),
+                None,
+                notes,
+            )?;
         }
         Err(e) if missing(&e) => {}
         Err(e) => return Err(e.context("opening the project's scratch dir")),
     }
     hand_to_engine(data.as_fd(), node.uid, ids, owner, notes)?;
     for root in &places.temp {
-        sweep(root, node.uid, notes)?;
+        sweep(root, (node.uid, ids.agent_gid), notes)?;
     }
     remove_ipc(&places.sysvipc, node.uid, notes)
 }
@@ -170,23 +181,25 @@ fn remove_if_owned(
     data: BorrowedFd,
     parent: &str,
     name: &str,
-    uid: u32,
+    slot: (u32, u32),
     notes: &mut Vec<String>,
 ) -> Result<()> {
     match open_dir_at(data, &cstr(parent)?) {
-        Ok(p) => remove_named_if_owned(p.as_fd(), name, uid, notes),
+        Ok(p) => remove_named_if_owned(p.as_fd(), name, slot, notes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(anyhow::Error::new(e).context(format!("opening {parent}"))),
     }
 }
 
 /// Removes `name` from `dir` only if the retired uid owns it: a path a newer node owns is left alone.
+/// The delete is `rm` run as that uid (`slot` is its uid and the agent gid), never a walk by root.
 fn remove_named_if_owned(
     dir: BorrowedFd,
     name: &str,
-    uid: u32,
+    slot: (u32, u32),
     notes: &mut Vec<String>,
 ) -> Result<()> {
+    let uid = slot.0;
     let n = cstr(name)?;
     match lstat_at(dir, &n)? {
         None => Ok(()),
@@ -197,7 +210,7 @@ fn remove_named_if_owned(
             ));
             Ok(())
         }
-        Some(_) => remove_tree(dir, &n),
+        Some(_) => rm_at(dir, &n, Some(slot)),
     }
 }
 
@@ -295,22 +308,23 @@ fn open_file_nofollow(dir: BorrowedFd, name: &std::ffi::CStr) -> Result<Option<O
 }
 
 /// Removes the retired uid's entries anywhere in a shared temp dir (adversary M5).
-fn sweep(root: &Path, uid: u32, notes: &mut Vec<String>) -> Result<()> {
+fn sweep(root: &Path, slot: (u32, u32), notes: &mut Vec<String>) -> Result<()> {
     let dir = match open_dir(root) {
         Ok(d) => d,
         Err(e) if missing(&e) => return Ok(()),
         Err(e) => return Err(e.context(format!("opening {}", root.display()))),
     };
-    sweep_owned(dir.as_fd(), root, uid, Some(SWEEP_SKIP), notes)
+    sweep_owned(dir.as_fd(), root, slot, Some(SWEEP_SKIP), notes)
 }
 
 /// Every entry under `root` that `uid` owns is removed, at any depth, without following a link or
 /// entering another filesystem; top-level names starting with `skip` are not entered. Bounded by
-/// the [`remove_tree`] caps, past which it refuses (the slot then stays retired).
+/// the walk's caps, past which it refuses (the slot then stays retired). What the uid owns is
+/// deleted by `rm` running as that uid in the directory that holds it; root only walks.
 fn sweep_owned(
     root: BorrowedFd,
     shown: &Path,
-    uid: u32,
+    slot: (u32, u32),
     skip: Option<&str>,
     notes: &mut Vec<String>,
 ) -> Result<()> {
@@ -323,8 +337,8 @@ fn sweep_owned(
             if depth == 0 && skip.is_some_and(|s| entry.to_bytes().starts_with(s.as_bytes())) {
                 return Ok(false);
             }
-            if st.st_uid == uid {
-                remove_tree(dir, entry)?;
+            if st.st_uid == slot.0 {
+                rm_at(dir, entry, Some(slot))?;
                 notes.push(format!(
                     "removed {} under {}",
                     entry.to_string_lossy(),
@@ -659,6 +673,59 @@ mod tests {
         }
     }
 
+    /// A chain `depth` deep, made one level at a time through fds: no path is ever that long.
+    fn deep_chain(parent: &Path, name: &str, depth: usize) {
+        let mut dir = open_dir(parent).unwrap();
+        let mut next = cstr(name).unwrap();
+        for _ in 0..depth {
+            // SAFETY: valid fd and name.
+            assert_eq!(
+                unsafe { libc::mkdirat(dir.as_raw_fd(), next.as_ptr(), 0o700) },
+                0
+            );
+            dir = open_dir_at(dir.as_fd(), &next).unwrap();
+            next = cstr("d").unwrap();
+        }
+    }
+
+    /// Adversary's M2 gate for recycle: a retired node's dir, its `S/<scratch_key>` and its file in
+    /// a shared temp dir, each a 100,000-deep chain, are deleted by rm as the slot uid; the host
+    /// walks none of them and the slot goes free.
+    #[test]
+    fn hundred_thousand_deep_trees_of_a_retired_slot_are_removed_and_it_goes_free() {
+        let (data, scratch, proc_root, tmp) = (tempdir(), tempdir(), tempdir(), tempdir());
+        let ids = ids();
+        std::fs::create_dir(data.join(ENGINE_TMP)).unwrap();
+        std::fs::create_dir(data.join("creds")).unwrap();
+        deep_chain(&data.join("creds"), "deep", 100_000);
+        deep_chain(&scratch, "0123456789ab", 100_000);
+        deep_chain(&tmp, "planted", 100_000);
+        let retired: Retired = serde_json::from_str(&format!(
+            r#"{{"version":1,"base":{b},"nodes":[
+                {{"node":"{}","key":"deep","scratch_key":"0123456789ab","uid":{mine},"paths":["creds/deep"]}}]}}"#,
+            uuid::Uuid::new_v4(),
+            b = ids.engine_uid,
+            mine = me(),
+        ))
+        .unwrap();
+        let (mut rec, mut notes) = (Recorder::default(), Vec::new());
+        let freed = recycle(
+            &places(&data, &scratch, &proc_root, vec![tmp.clone()]),
+            &retired,
+            ids,
+            &mut rec,
+            &mut notes,
+        )
+        .unwrap();
+        assert_eq!(freed, [me()], "{notes:?}");
+        assert!(!data.join("creds/deep").exists());
+        assert!(!scratch.join("0123456789ab").exists());
+        assert!(!tmp.join("planted").exists());
+        for d in [data, scratch, proc_root, tmp] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
     fn places<'a>(
         data: &'a Path,
         scratch: &'a Path,
@@ -790,14 +857,14 @@ mod tests {
         let mut notes = Vec::new();
         // Everything is this test's uid, so a sweep of it would take the whole tree; sweep a uid
         // that owns only what the test hands it instead.
-        sweep(&tmp, me() + 1, &mut notes).unwrap();
+        sweep(&tmp, (me() + 1, 0), &mut notes).unwrap();
         assert!(tmp.join("a/b/c/mine").exists(), "another uid's files stay");
-        sweep(&tmp, me(), &mut notes).unwrap();
+        sweep(&tmp, (me(), 0), &mut notes).unwrap();
         assert!(!tmp.join("a").exists(), "found below the top level");
         assert!(tmp.join("wheel-scratch/p/mine").exists());
         assert!(tmp.join("wheel-scratch.quarantine-x/mine").exists());
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)).unwrap();
-        sweep(&tmp.join("absent"), me(), &mut notes).unwrap();
+        sweep(&tmp.join("absent"), (me(), 0), &mut notes).unwrap();
         std::fs::remove_dir_all(tmp).unwrap();
     }
 

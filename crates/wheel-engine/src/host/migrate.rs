@@ -440,21 +440,13 @@ impl<'a> Migration<'a> {
     /// Deletes `rel` under the data dir as the engine uid, which owns every pre-split tree, never as
     /// root (plan, adversary Q6): `rm` neither follows a link nor leaves the filesystem.
     fn remove_as_engine(&self, rel: &str) -> Result<()> {
-        use std::os::unix::process::CommandExt;
-        let status = std::process::Command::new("/bin/rm")
-            .args(["-rf", "--one-file-system", "--"])
-            .arg(self.data_dir.join(rel))
-            .env_clear()
-            .uid(self.ids.engine_uid)
-            .gid(self.ids.engine_gid)
-            .stdin(std::process::Stdio::null())
-            .status()
-            .with_context(|| format!("deleting {rel}"))?;
-        anyhow::ensure!(
-            status.success(),
-            "deleting {rel} as the engine uid: {status}"
-        );
-        Ok(())
+        let data = open_dir(self.data_dir)?;
+        rm_at(
+            data.as_fd(),
+            &cstr(rel)?,
+            Some((self.ids.engine_uid, self.ids.engine_gid)),
+        )
+        .context("as the engine uid")
     }
 
     /// Every step, in the plan's order. Callers have checked the block is quiet and read `m`.
@@ -864,8 +856,9 @@ pub(crate) fn open_nofollow(dir: BorrowedFd, name: &str) -> Result<Option<OwnedF
     Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }))
 }
 
-/// How deep [`remove_tree`] descends, and how many entries it removes, before it refuses. Each
-/// level holds one fd; the caps bound the fds and the time a planted tree can cost (adversary M2).
+/// How deep [`walk`] descends, and how many entries it visits, before it refuses. Each level holds
+/// one fd; the caps bound the fds and the time a planted tree can cost (adversary M2). Deleting is
+/// never a walk: [`rm_at`].
 pub(crate) const REMOVE_MAX_DEPTH: usize = 256;
 pub(crate) const REMOVE_MAX_ENTRIES: u64 = 4_000_000;
 
@@ -915,66 +908,47 @@ pub(crate) fn walk(
     Ok(())
 }
 
-/// Deletes a tree without following links or leaving the directory's filesystem. Iterative, with
-/// [`REMOVE_MAX_DEPTH`] and [`REMOVE_MAX_ENTRIES`] as caps: past either it stops with an error and
-/// leaves the rest, so a deep tree can neither overflow the stack nor exhaust fds.
-pub(crate) fn remove_tree(dir: BorrowedFd, name: &CStr) -> Result<()> {
-    let Some(st) = lstat_at(dir, name)? else {
-        return Ok(());
-    };
-    if kind(&st) != libc::S_IFDIR {
-        return unlink(dir, name, 0);
+/// Deletes `name` in `dir`, whatever it is, with `rm -rf --one-file-system` in a child process
+/// (adversary M2, sdk's ruling): root never walks a tree it is deleting. The child starts in `dir`
+/// through `fchdir` on the fd, so nothing above it is resolved again, and when the host is root it
+/// runs as `owner` (the tree's owner uid and a gid) before it touches anything. GNU rm walks with
+/// fts: no recursion depth, no link followed, no mount crossed. Whatever a tree does to rm, the
+/// host goes on; a failure is rm's exit and the last line it printed.
+pub(crate) fn rm_at(dir: BorrowedFd, name: &CStr, owner: Option<(u32, u32)>) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::CommandExt;
+    let shown = name.to_string_lossy();
+    let mut cmd = std::process::Command::new("/bin/rm");
+    cmd.args(["-rf", "--one-file-system", "--"])
+        .arg(std::ffi::OsStr::from_bytes(name.to_bytes()))
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    // SAFETY: no arguments, cannot fail.
+    if let (Some((uid, gid)), 0) = (owner, unsafe { libc::geteuid() }) {
+        cmd.uid(uid).gid(gid);
     }
-    let dev = st.st_dev;
-    let mut removed = 0u64;
-    let mut stack: Vec<(OwnedFd, CString)> = vec![(open_dir_at(dir, name)?, name.to_owned())];
-    while let Some((top, _)) = stack.last() {
-        let top = top.try_clone()?;
-        let mut descended = false;
-        for child in names(top.as_fd())? {
-            let Some(c) = lstat_at(top.as_fd(), &child)? else {
-                continue;
-            };
-            removed += 1;
-            anyhow::ensure!(
-                removed <= REMOVE_MAX_ENTRIES,
-                "{} holds more than {REMOVE_MAX_ENTRIES} entries; not removing it",
-                name.to_string_lossy()
-            );
-            if kind(&c) != libc::S_IFDIR {
-                unlink(top.as_fd(), &child, 0)?;
-                continue;
+    let raw = dir.as_raw_fd();
+    // SAFETY: runs in the child after fork, before exec, while `raw` (close-on-exec) is still
+    // open; fchdir is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fchdir(raw) == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
             }
-            anyhow::ensure!(
-                c.st_dev == dev,
-                "{} holds a mount; not removing across it",
-                name.to_string_lossy()
-            );
-            anyhow::ensure!(
-                stack.len() < REMOVE_MAX_DEPTH,
-                "{} is deeper than {REMOVE_MAX_DEPTH} levels; not removing it",
-                name.to_string_lossy()
-            );
-            stack.push((open_dir_at(top.as_fd(), &child)?, child));
-            descended = true;
-            break;
-        }
-        if !descended {
-            let (_, done) = stack.pop().expect("non-empty");
-            match stack.last() {
-                Some((parent, _)) => unlink(parent.as_fd(), &done, libc::AT_REMOVEDIR)?,
-                None => unlink(dir, &done, libc::AT_REMOVEDIR)?,
-            }
-        }
+        });
     }
-    Ok(())
-}
-
-fn unlink(dir: BorrowedFd, name: &CStr, flag: libc::c_int) -> Result<()> {
-    // SAFETY: valid fd and name; unlinkat never follows a link.
-    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flag) } != 0 {
-        return Err(last_os(format_args!("removing {}", name.to_string_lossy())));
-    }
+    let out = cmd.output().with_context(|| format!("deleting {shown}"))?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    anyhow::ensure!(
+        out.status.success(),
+        "deleting {shown}: rm exited with {}: {}",
+        out.status,
+        stderr.lines().last().unwrap_or("")
+    );
     Ok(())
 }
 
@@ -1127,28 +1101,17 @@ pub fn reset_project_scratches(
 /// Prefix of the holding dirs [`reset_project_scratches`] makes.
 pub const RESET_PREFIX: &str = ".reset-";
 
-/// Removes a holding dir made by [`reset_project_scratches`], or one an earlier boot left: first
-/// the capped walk; past its caps, `rm -rf --one-file-system`, which walks with fts (no stack
-/// depth, no link followed). Root runs it, since the scratches inside belong to many uids; the
-/// holding dir is root's 0700, so nothing a project runs can reach or race it.
+/// Removes a holding dir made by [`reset_project_scratches`], or one an earlier boot left, with
+/// [`rm_at`]. It runs as root: the scratches inside belong to many uids (each project's engine,
+/// and each node's 0700 dir under it), so no one owner could. The holding dir is root's 0700, so
+/// nothing a project runs can reach it by path.
 pub fn remove_reset(root: &Path, hold: &str) -> Result<()> {
     anyhow::ensure!(
         hold.starts_with(RESET_PREFIX) && component_ok(hold),
         "{hold} is not a reset dir"
     );
     let root_fd = open_dir(root)?;
-    if remove_tree(root_fd.as_fd(), &cstr(hold)?).is_ok() {
-        return Ok(());
-    }
-    let status = std::process::Command::new("/bin/rm")
-        .args(["-rf", "--one-file-system", "--"])
-        .arg(root.join(hold))
-        .env_clear()
-        .stdin(std::process::Stdio::null())
-        .status()
-        .with_context(|| format!("deleting {hold}"))?;
-    anyhow::ensure!(status.success(), "deleting {hold}: {status}");
-    Ok(())
+    rm_at(root_fd.as_fd(), &cstr(hold)?, None)
 }
 
 /// Holding dirs an earlier boot did not finish removing.
@@ -1937,31 +1900,59 @@ mod tests {
         assert!(visited < REMOVE_MAX_DEPTH + 2);
         let data = open_dir(&root).unwrap();
         assert!(tree_bytes(data.as_fd(), &cstr("t").unwrap()).is_err());
-        let e = remove_tree(data.as_fd(), &cstr("t").unwrap()).unwrap_err();
-        assert!(e.to_string().contains("deeper than"), "{e}");
-        std::fs::rename(root.join("t"), root.join(".reset-deep")).unwrap();
+        rm_at(data.as_fd(), &cstr("t").unwrap(), None).unwrap();
+        assert!(!root.join("t").exists(), "rm has no such cap");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A chain `depth` deep, made one level at a time through fds: no path is ever that long.
+    pub(crate) fn deep_chain(parent: &Path, name: &str, depth: usize) {
+        let mut dir = open_dir(parent).unwrap();
+        let mut next = cstr(name).unwrap();
+        for _ in 0..depth {
+            // SAFETY: valid fd and name.
+            assert_eq!(
+                unsafe { libc::mkdirat(dir.as_raw_fd(), next.as_ptr(), 0o700) },
+                0
+            );
+            dir = open_dir_at(dir.as_fd(), &next).unwrap();
+            next = cstr("d").unwrap();
+        }
+    }
+
+    /// Adversary's M2 gate, for what root deletes itself: a 100,000-deep chain in the old
+    /// `scripts/` and in a boot reset's holding dir goes, and the host process never walks it.
+    #[test]
+    fn a_hundred_thousand_deep_tree_is_deleted_by_rm_never_walked_by_the_host() {
+        let root = tempdir();
+        deep_chain(&root, "scripts", 100_000);
+        let fd = open_dir(&root).unwrap();
+        let e = walk(
+            open_dir_at(fd.as_fd(), &cstr("scripts").unwrap()).unwrap(),
+            "scripts",
+            |_, _, st, _| Ok(kind(st) == libc::S_IFDIR),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("deeper than"), "a walk refuses: {e}");
+        rm_at(fd.as_fd(), &cstr("scripts").unwrap(), None).unwrap();
+        assert!(!root.join("scripts").exists());
+
+        deep_chain(&root, ".reset-deep", 100_000);
         remove_reset(&root, ".reset-deep").unwrap();
-        assert!(
-            !root.join(".reset-deep").exists(),
-            "past the caps, rm finishes the job"
-        );
-        // The test's own cleanup has no cap.
-        std::process::Command::new("rm")
-            .arg("-rf")
-            .arg(&root)
-            .status()
-            .unwrap();
+        assert!(!root.join(".reset-deep").exists());
+        assert!(remove_reset(&root, "../etc").is_err(), "only a reset dir");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
-    fn remove_tree_never_follows_a_link_out() {
+    fn rm_never_follows_a_link_out() {
         let outside = tempdir();
         write(&outside.join("keep"), "x");
         let data = tempdir();
         write(&data.join("scripts/a/b"), "x");
         std::os::unix::fs::symlink(&outside, data.join("scripts/a/out")).unwrap();
         let fd = open_dir(&data).unwrap();
-        remove_tree(fd.as_fd(), &cstr("scripts").unwrap()).unwrap();
+        rm_at(fd.as_fd(), &cstr("scripts").unwrap(), None).unwrap();
         assert!(!data.join("scripts").exists());
         assert!(outside.join("keep").exists());
         let _ = std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700));
