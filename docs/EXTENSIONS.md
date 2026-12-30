@@ -176,8 +176,11 @@ Cells are fixed data. The engine checks the wire. **Your handler never decides w
 never sees a call that is not; the engine tells you who called and over which wire.
 
 Wires from your node to a vault, or that manage an agent, are made only by a user or the operator, with confirmation (board
-apply needs `allow_wire`). An agent can place your node only if you declare it placeable and it has no such cell. Proposed:
-one node cannot have both a vault wire and a wire from an agent.
+apply needs `allow_wire`). An agent can place your node only if you declare it placeable and it has no such cell. A node with a
+vault wire is closed to agents: nothing it sends or writes may reach one, directly or through other nodes, and no agent may
+wire into it or into what feeds it, unless a user consents on that wire, naming the vault. Design your node so it is
+useful that way. A node an agent created takes no vault wire, and the engine redacts your node's vault values from what it
+outputs.
 
 **Credentials in settings** are vault references, never values. Mark the field in your schema; the engine resolves it only
 over your node's own vault wire. Schemas that fetch or execute, such as a `$ref` to a URL, are refused. A message your node
