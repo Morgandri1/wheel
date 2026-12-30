@@ -818,7 +818,6 @@
             },
             "env_pending": {
               "description": "The vault environment changed after this process started, so it still holds the old one until it next spawns.",
-              "default": false,
               "type": "boolean"
             },
             "fallback_until": {

@@ -1450,9 +1450,12 @@ mod tests {
         let a = agent("stale");
         create(&conn, &a).unwrap();
         let pending = || agent_state(&conn, a.id).unwrap().env_pending;
+        let shown = || serde_json::to_value(agent_state(&conn, a.id).unwrap()).unwrap();
         assert!(!pending());
+        assert_eq!(shown().get("env_pending"), None);
         set_env_pending(&conn, a.id, true);
         assert!(pending());
+        assert_eq!(shown()["env_pending"], true);
         set_env_pending(&conn, a.id, false);
         assert!(!pending());
     }

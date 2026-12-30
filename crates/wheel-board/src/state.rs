@@ -126,7 +126,7 @@ pub struct AgentState {
     pub skipped_env: Vec<SkippedEnv>,
     /// The vault environment changed after this process started, so it still
     /// holds the old one until it next spawns.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub env_pending: bool,
 }
 
