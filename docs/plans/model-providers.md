@@ -699,19 +699,22 @@ extension:
 - **wheeld installs with sudo** into the root-owned store, like a system package: `sudo wheeld extension install
   <manifest url> --sha256 <hex>` and `sudo wheeld extension remove <id>@<sha256>`, and enables and disables with `sudo
   wheeld extension enable|disable`. The API and CLI fetch, enable and disable routes answer
-  with a named error that says so. Run it only from a root-owned `wheeld` binary.
+  with a named error that says so. Run them from the root-owned copy (X2).
 - **Those commands run as root on a host where an agent has the operator's uid (A1)**, so an agent must not be able
   to steer what they install or enable:
   - read no config file or plugin from a user-writable location (nothing under `~/.config/wheeld`, `$HOME`, which sudo
     may keep, or a path relative to the working directory); the only config is the root-owned one above;
   - take no behaviour from the inherited environment beyond a fixed allowlist; proxy variables are ignored;
   - `install` and `remove` write only under the root-owned store; `enable` and `disable` write only the root config.
-- **X2: the binary is checked, not just recommended.** With euid 0, every `wheeld extension` subcommand refuses, naming
-  the reason, unless `/proc/self/exe` and every ancestor pass the C1 test (root-owned, not writable by group or other,
-  weakest item decides). Test with a user-writable copy. **Open (sdk):** the self-updater (task 28) swaps binaries in a
-  directory the daemon's uid can write and cannot swap a root-owned one. Either the root commands are a separate binary
-  installed by root in its own root-owned path (recommended: the updater then never touches it), or a root-owned wheeld
-  is updated through sudo.
+- **X2: the root commands run from a root-owned copy the updater never touches (sdk ruling).**
+  - The installer, running as root, places wheeld at a root-owned path, for example
+    `/usr/local/libexec/wheel/wheeld`, every ancestor root-owned and not group or other writable, separate from the
+    self-updated `bin_dir`. `sudo <that path> extension …` is the documented command, and the named errors that point to
+    sudo name it. Refreshing the copy means running the installer again as root.
+  - **Backstop in code:** with euid 0, every `wheeld extension` subcommand refuses unless `/proc/self/exe` and every
+    ancestor pass the C1 test (weakest item decides), and the refusal names the path. Test with a user-writable copy.
+  - The store and config formats carry a version, so an admin copy older than the daemon refuses clearly instead of
+    misreading.
 - **Residual on a single-uid wheeld (X3):** the agent shares a uid with the daemon and engine, whose own binaries and
   data that uid can write. So it **can choose among installed, operator-approved versions, but cannot add or change
   extension code.**
@@ -745,20 +748,21 @@ separate uid, or a non-dumpable process plus private 0700 files.
 | WASM runner child (M2) | The script node's run token, in memory | The runner is non-dumpable from `execve` (root-owned, exec-only) and takes the token on an inherited descriptor (L1). Where it cannot be installed so, the project boundary only |
 
 **X1: marking itself after `execve` is not enough.** For the second and third rows a separate uid is the first choice.
-Without one (single-uid wheeld, the process backend), the process must be **non-dumpable from `execve` onward**. A
+An interpreter-based component gets a separate uid or no secret. Without one (single-uid wheeld, the process backend), the process must be **non-dumpable from `execve` onward**. A
 `PR_SET_DUMPABLE=0` made later leaves a window in which a same-uid sibling opens `/proc/<pid>/mem`, `environ` or a
 pipe, or attaches with ptrace, and those handles keep working after the mark (adversary, run-verified).
 
 - The kernel does this when the uid cannot read the executable: a **root-owned, exec-only (0711)** binary. This is an
   exception to §8.1's 0755 normalisation, for these files only. An interpreter-based component (node, python) cannot use
-  this route, and neither can any binary in a directory agents can write.
-- Before sending anything the engine checks structurally that `/proc/<pid>/environ` has `st_uid == 0` (a non-dumpable
-  process's `/proc` files are root-owned), and that `TracerPid` in `/proc/<pid>/status` is 0. A component running as root cannot be checked
-  this way.
+  this route, and neither can any binary in a directory agents can write. The WASM runner is our binary and is
+  installed this way; where that is not possible it stays in the project-boundary-only row.
+- After start and before sending anything, the engine checks that the executable is root-owned and not readable by the
+  runtime uid, and that `TracerPid` in `/proc/<pid>/status` is 0.
 - The secret then goes over an inherited pipe, never env or argv. This assumes the engine itself is non-dumpable
   (task 26 V1), since it holds the other end.
 - If none of this can be met, **the component gets no secret** and fails with a named reason.
-- Test: a sibling that opens `/proc/<pid>/mem` before the secret is sent reads nothing.
+- Test: a sibling that opens `/proc/<pid>/mem` before the secret is sent reads nothing. Otherwise the component gets no
+  secret, with a named reason.
 
 **Store location (C8).** Project uids must read the store, so it must not loosen the host data dir: it lives outside the
 directory holding `host.db` and host secrets. Where a platform gives one volume (Railway `/data`), it is a subdirectory,
@@ -829,7 +833,7 @@ write to the store or the root config; any load from a store that fails the prec
 | W3 | `wheel.call` request is method, path, body only; strict path check; method allowlist | M2 | §3.4 |
 | W4 | `wheel.call` pointers bounds-checked; request body cap | M2 | §3.4 |
 | X1 | A secret-holding process without a separate uid is non-dumpable from `execve`, untraced, else gets no secret | M2 (runner), M5 | §8.2 |
-| X2 | Root extension commands refuse a binary that fails the C1 test | M2 | §8.1 |
+| X2 | Root extension commands run from an installer-placed root-owned copy and refuse any binary that fails the C1 test; versioned store and config | M2, M3 (installer) | §8.1 |
 | L1 | Script callback token: per run, revoked at end, file only | M1a | §3.4 |
 | L2 | Script call depth and concurrent-run caps (robustness) | M1a | §3.4 |
 | L3 | Compile cache only root-owned, keyed by module sha256 | M2 | §3.4 |
@@ -862,7 +866,7 @@ M0 to M2 follow sdk-harness's delivery order (§6.4).
 | M1a | **Programs first:** task 30 M1 to M3 as task 30 defines them (language hook, engine-owned spawn, string config, web list, validate route), plus the script callback token with L1 and L2 (§3.4). Running a script needs `WHEEL_SCRIPT_EXEC=trusted`, not a task 26 sandbox (§3.4). | sdk-core, sdk-runtime, sdk-extensions, web, api |
 | M1b | Providers: capability enforcement (§6.2); session ownership by provider id; registry-derived name sets; schema string; `providers` in engine info; web reads the list. | sdk-core, sdk-harness, sdk-runtime, web, api |
 | M2 | The operator's declaration (file, then manifest), verifying loader, generic ACP provider, `WHEEL_EXTENSIONS`, behind the flag. **`languages` first** (both shapes, `wheel-wasm-run`, the two examples, `docs/EXTENSIONS.md`), then providers. Includes the digest list, the load precondition, the root config and `wheeld extension install`, `remove`, `enable` and `disable` (C1, W1, A1), per-provider reserved names (§4.5), C4's kernel withholding (sdk-core). Tested with `qa/harness/fake-acp`. Options to API and web. `EXT-SWAP-1`. | sdk-core, sdk-extensions, sdk-harness, sdk-runtime |
-| M3 | Host store and fetch, API routes, CLI, web; store location (C8); restart on enable and disable (hosted), `EXT-SWAP-2`; on wheeld the named error that points to sudo. | sdk-runtime, api, sdk-extensions, web |
+| M3 | Host store and fetch, API routes, CLI, web; store location (C8); restart on enable and disable (hosted), `EXT-SWAP-2`; on wheeld the named error that points to sudo. **api:** `install.sh`, run as root, places the root-owned `wheeld` copy (X2) and refreshes it on each run; it is never in the self-updater's `bin_dir`. | sdk-runtime, api, sdk-extensions, web |
 | M4 | Engine call sites resolve codecs by name; WASM codec host with the §3.3 limits. | sdk-core, sdk-runtime, sdk-extensions |
 | M5 | WASM-socket spike; call sites for dialers and listeners; component supervisor and frame protocol; per-node dialer choice. | sdk-runtime, sdk-extensions, sdk-core |
 
