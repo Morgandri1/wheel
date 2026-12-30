@@ -357,15 +357,18 @@ request: {"method": "POST", "path": "/v1/cli/msg",
           "body": {"to": "planner", "body": "hello"}}
 ```
 
-The path is normalised and then checked. A `.` or `..` segment, a
-percent-encoded dot or slash, a backslash, a double slash or a fragment is
-refused, and the path must then start with `/v1/cli/`. These rules cover the
-part before `?`; a query string may hold percent-encoded values.
+The request has only `method` (`GET` or `POST`), `path` and `body`; there are
+no headers, and the runner adds the token. Before `?`, the path must start with
+`/v1/cli/` and be ASCII with no `%`, no `.` or `..` segment, no `//`, no
+backslash and no fragment. A query string may hold percent-encoded values.
+
+A request body over 256 KiB is refused. A pointer or length outside your
+module's memory traps the module.
 
 | Result | Meaning |
 |---|---|
 | 100 and above | the HTTP status; the response body is in `resp_ptr` |
-| `-1` | refused before sending: bad path, or call depth |
+| `-1` | refused before sending: bad method or path, body too large, or call depth |
 | `-3` | runner error |
 
 `*resp_len_ptr` always receives the full length of the response. A body longer
