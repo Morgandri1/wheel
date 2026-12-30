@@ -11,11 +11,21 @@ import type { EngineApi } from "@/lib/api";
 import type { VaultNode } from "@/lib/schema";
 
 export const WHEEL_TOKEN_WARNING =
-  "This looks like a Wheel API token. Any agent able to read this vault gets your full authority on Wheel: whatever you can do, it can do.";
+  "This looks like a Wheel API token. Anything on this board that can read this vault (agents, scripts, tools) can use the Wheel API as you, with your projects and data, until you revoke the token. Prefer a token made for this purpose, and revoke it when done.";
 
-/** A Wheel API token, by its prefix. Values are write-only, so this is the only chance to check. */
+/**
+ * A whole token anywhere in the value: `.env` lines, "Bearer …", JSON, multi-line pastes. 43 = 32
+ * bytes, base64url unpadded. No left boundary, on purpose: a password input strips newlines, so a
+ * pasted "line1\nwht_…" arrives as "line1wht_…", and a boundary would miss exactly that paste.
+ */
+const WHEEL_TOKEN = /wht_[A-Za-z0-9_-]{43}/;
+
+/**
+ * A Wheel API token, wherever it sits in the value, or a value still being typed that starts like
+ * one. Values are write-only, so this is the only chance to check.
+ */
 export function looksLikeWheelToken(value: string): boolean {
-  return value.trimStart().startsWith("wht_");
+  return WHEEL_TOKEN.test(value) || value.trimStart().startsWith("wht_");
 }
 
 function WheelTokenWarning({ value, testId }: { value: string; testId: string }) {

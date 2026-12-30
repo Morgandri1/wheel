@@ -48,7 +48,8 @@ describe("removing a vault secret", () => {
 
 describe("a value that looks like a Wheel API token", () => {
   const WARNING =
-    "This looks like a Wheel API token. Any agent able to read this vault gets your full authority on Wheel: whatever you can do, it can do.";
+    "This looks like a Wheel API token. Anything on this board that can read this vault (agents, scripts, tools) can use the Wheel API as you, with your projects and data, until you revoke the token. Prefer a token made for this purpose, and revoke it when done.";
+  const TOKEN = `wht_${"Ab3_-".repeat(8)}Ab3`;
 
   function typing() {
     const putSecret = vi.fn().mockResolvedValue(undefined);
@@ -75,7 +76,24 @@ describe("a value that looks like a Wheel API token", () => {
     expect(screen.getByTestId("vault-wht-warning")).toBeTruthy();
   });
 
-  it.each(["ghp_abc", "sk-ant-oat01-x", "xwht_abc", "wht", ""])("stays quiet for %j", (value) => {
+  it.each([`WHEEL_TOKEN=${TOKEN}`, `Bearer ${TOKEN}`, `line1\n${TOKEN}`, `{"token":"${TOKEN}"}`])(
+    "warns on a whole token anywhere in %j",
+    (value) => {
+      typing();
+      fireEvent.change(screen.getByTestId("inspector-vault-value"), { target: { value } });
+      expect(screen.getByTestId("vault-wht-warning").textContent).toBe(WARNING);
+    },
+  );
+
+  it("warns on a multi-line paste, which the password field flattens", () => {
+    typing();
+    const field = screen.getByTestId("inspector-vault-value") as HTMLInputElement;
+    fireEvent.change(field, { target: { value: `line1\n${TOKEN}` } });
+    expect(field.value).toBe(`line1${TOKEN}`);
+    expect(screen.getByTestId("vault-wht-warning")).toBeTruthy();
+  });
+
+  it.each(["ghp_abc", "sk-ant-oat01-x", "xwht_abc", `x${TOKEN.toUpperCase()}`, "WHT_abc", "wht", ""])("stays quiet for %j", (value) => {
     typing();
     fireEvent.change(screen.getByTestId("inspector-vault-value"), { target: { value } });
     fireEvent.change(screen.getByTestId("vault-value-GITHUB_TOKEN"), { target: { value } });
