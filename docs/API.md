@@ -524,6 +524,11 @@ The WebSocket ceiling is per bridge: one bridge buffers at most one message each
 remaining multiplier is the number of live bridges, bounded per project by `WS_MAX_BRIDGES_PER_PROJECT`
 on each replica, not by a replica-wide total.
 
+The MCP share bounds one project, not a set of them: with the defaults (pool 8, share 2), four
+projects whose engines stall fill a replica's pool. Every other MCP call on that replica then waits
+at most `ENGINE_MCP_WAIT_MS` and gets `503 engine_reads_busy`, rather than queueing without end.
+Getting four such projects costs four project creations, which the project creation limits (`PROJECT_CREATES_PER_HOUR*`) make slow.
+
 Reads from the host itself (project status, lifecycle errors) are capped at 64 KiB as well. None of
 them relays an engine body; the cap is so that this never has to be re-proven.
 
