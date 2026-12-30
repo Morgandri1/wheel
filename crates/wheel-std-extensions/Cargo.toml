@@ -99,3 +99,9 @@ wheel-kernel = { path = "../wheel-kernel", features = ["test-support"] }
 name = "uid_split_program"
 harness = false
 required-features = ["adapters-process"]
+
+# As above: the Builder re-runs the test binary to act as its uid.
+[[test]]
+name = "uid_split_builder"
+harness = false
+required-features = ["builder"]
