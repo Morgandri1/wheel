@@ -322,7 +322,10 @@ export function engineApi(projectId: string) {
       stop: () => request<void>(engine("agents", nodeId, "stop"), { ...p, method: "POST" }),
       /** Cancel the in-flight turn, keeping the session. */
       interrupt: () =>
-        request<{ status: string; session_id?: string | null }>(engine("agents", nodeId, "interrupt"), { ...p, method: "POST" }),
+        request<{ status: string; session_id?: string | null; interrupted?: boolean }>(engine("agents", nodeId, "interrupt"), {
+          ...p,
+          method: "POST",
+        }),
       restart: () => request<void>(engine("agents", nodeId, "restart"), { ...p, method: "POST" }),
       clear: () => request<void>(engine("agents", nodeId, "clear"), { ...p, method: "POST" }),
       send: (body: string) =>

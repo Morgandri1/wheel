@@ -174,7 +174,11 @@ export const APPLIES_AFTER_TURN = "Applies after the current turn: the agent kee
 export const STOP_NOW_HINT = "Stop now ends the current turn and parks the agent; it resumes with the new environment.";
 export const ALREADY_PARKED = "Already parked; it will use the new environment.";
 export const STOPPED_PARKED = "Stopped; it resumes with the new environment.";
-export const PARKING_SHORTLY = "Parking shortly; it will use the new environment.";
+export const RESTARTED_NEW_ENV = "Stopped; restarted with the new environment for queued messages.";
+export const NOTHING_TO_STOP =
+  "Nothing was running to stop; it keeps the old environment until it parks. Stop ends it now, dropping its session.";
+export const MAYBE_OLD_ENV =
+  "Not parked yet. If a turn was stopped, it restarted with the new environment; if nothing was running, it keeps the old one until it parks. Stop ends it now, dropping its session.";
 export const NARROWS_UNKNOWN = "If a key was removed, this agent keeps the old value until it parks.";
 export const NARROWED_NOT_CONTAINMENT =
   "A key was removed or a wire narrowed, but this agent keeps the old values until its current turn ends, which can take hours. That is not containment: it may already have copied them.";

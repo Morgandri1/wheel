@@ -73,11 +73,36 @@ describe("Stop now", () => {
     expect(stopOutcomeMessage(outcome)).toBe("Stopped; it resumes with the new environment.");
   });
 
-  it.each(["idle", "running", "starting"])("reads a %s answer as a park still on its way", async (status) => {
-    const outcome = await stopCurrentTurn({ interrupt: vi.fn().mockResolvedValue({ status }) });
-    expect(outcome).toBe("parking");
-    expect(stopOutcomeMessage(outcome)).toBe("Parking shortly; it will use the new environment.");
+  it.each(["starting", "running"])("says a killed turn restarted with the new environment (%s, interrupted)", async (status) => {
+    const outcome = await stopCurrentTurn({ interrupt: vi.fn().mockResolvedValue({ status, interrupted: true }) });
+    expect(outcome).toBe("restarted");
+    expect(stopOutcomeMessage(outcome)).toBe("Stopped; restarted with the new environment for queued messages.");
   });
+
+  it("says plainly when nothing was running, so the old environment stays until it parks", async () => {
+    const outcome = await stopCurrentTurn({ interrupt: vi.fn().mockResolvedValue({ status: "idle", interrupted: false }) });
+    expect(outcome).toBe("nothing_to_stop");
+    expect(stopOutcomeMessage(outcome)).toBe(
+      "Nothing was running to stop; it keeps the old environment until it parks. Stop ends it now, dropping its session.",
+    );
+  });
+
+  it.each(["idle", "running", "starting"])(
+    "without the engine saying whether a turn was killed (%s), words it to be true either way",
+    async (status) => {
+      const outcome = await stopCurrentTurn({ interrupt: vi.fn().mockResolvedValue({ status }) });
+      expect(outcome).toBe("not_parked");
+      expect(stopOutcomeMessage(outcome)).toBe(
+        "Not parked yet. If a turn was stopped, it restarted with the new environment; if nothing was running, it keeps the old one until it parks. Stop ends it now, dropping its session.",
+      );
+    },
+  );
+
+  it("trusts a parked answer over anything else", async () => {
+    const outcome = await stopCurrentTurn({ interrupt: vi.fn().mockResolvedValue({ status: "parked", interrupted: false }) });
+    expect(outcome).toBe("parked");
+  });
+
 
   it("defensively reads a 409 as already parked (the engine answers 200 with nothing in flight)", async () => {
     const interrupt = vi.fn().mockRejectedValue(new ApiError(409, "no_turn", "no turn in flight"));

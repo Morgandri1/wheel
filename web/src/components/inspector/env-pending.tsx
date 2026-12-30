@@ -5,21 +5,39 @@
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
 import { Button } from "@/components/ui";
-import { ALREADY_PARKED, APPLIES_AFTER_TURN, NARROWS_UNKNOWN, PARKING_SHORTLY, STOPPED_PARKED, NARROWED_NOT_CONTAINMENT, STOP_NOW_HINT, envPending, envPendingNarrows } from "@/lib/vault-wire";
+import {
+  ALREADY_PARKED,
+  APPLIES_AFTER_TURN,
+  MAYBE_OLD_ENV,
+  NARROWS_UNKNOWN,
+  NOTHING_TO_STOP,
+  RESTARTED_NEW_ENV,
+  NARROWED_NOT_CONTAINMENT,
+  STOP_NOW_HINT,
+  STOPPED_PARKED,
+  envPending,
+  envPendingNarrows,
+} from "@/lib/vault-wire";
 import type { WheelNode } from "@/lib/schema";
 import { ApiError } from "@/lib/auth";
 
 /**
  * End the in-flight turn with one `POST /interrupt`: the engine parks the agent keeping its session,
- * and the next spawn recomputes the env. Never `/stop`, which would drop the session. The 200 body
- * says whether it parked now or will shortly (the slot was locked); a 409 is a defensive fallback.
+ * and the next spawn recomputes the env. Never `/stop`, which would drop the session. Anything but
+ * `parked` is either a killed turn already respawned for queued messages (new env) or no turn at
+ * all (old env until it parks); `interrupted`, when the engine sends it, says which. Without it the
+ * wording has to be true for both. A 409 is a defensive fallback.
  */
-export type StopOutcome = "parked" | "parking" | "already_parked";
+export type StopOutcome = "parked" | "restarted" | "nothing_to_stop" | "not_parked" | "already_parked";
 
-export async function stopCurrentTurn(agent: { interrupt: () => Promise<{ status: string }> }): Promise<StopOutcome> {
+export async function stopCurrentTurn(agent: {
+  interrupt: () => Promise<{ status: string; interrupted?: boolean }>;
+}): Promise<StopOutcome> {
   try {
-    const { status } = await agent.interrupt();
-    return status === "parked" ? "parked" : "parking";
+    const { status, interrupted } = await agent.interrupt();
+    if (status === "parked") return "parked";
+    if (interrupted === true) return "restarted";
+    return interrupted === false ? "nothing_to_stop" : "not_parked";
   } catch (e) {
     if (e instanceof ApiError && e.status === 409) return "already_parked";
     throw e;
@@ -31,8 +49,12 @@ export function stopOutcomeMessage(outcome: StopOutcome): string {
   switch (outcome) {
     case "parked":
       return STOPPED_PARKED;
-    case "parking":
-      return PARKING_SHORTLY;
+    case "restarted":
+      return RESTARTED_NEW_ENV;
+    case "nothing_to_stop":
+      return NOTHING_TO_STOP;
+    case "not_parked":
+      return MAYBE_OLD_ENV;
     case "already_parked":
       return ALREADY_PARKED;
   }

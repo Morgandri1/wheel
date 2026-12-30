@@ -249,8 +249,8 @@ async function engine(
       if (action === "start") startAgent(record, node);
       else if (action === "stop") stopAgent(record, node);
       else if (action === "interrupt") {
-        interruptTurn(record, node);
-        json(res, 200, { status: node.state?.status ?? "stopped", session_id: node.state?.session_id ?? null });
+        const interrupted = interruptTurn(record, node);
+        json(res, 200, { status: node.state?.status ?? "stopped", session_id: node.state?.session_id ?? null, interrupted });
         return true;
       }
       else if (action === "restart") {
@@ -567,10 +567,11 @@ function parkAfterTurn(record: ProjectRecord, node: WheelNode, narrows = false) 
  * pending window stands in for the turn, so an agent waiting on env_pending is "in a turn" here.
  * With nothing in flight it is a no-op that answers the current status, as on the engine.
  */
-function interruptTurn(record: ProjectRecord, node: AgentNode) {
-  if (node.state?.status !== "running" && !node.state?.env_pending) return;
+function interruptTurn(record: ProjectRecord, node: AgentNode): boolean {
+  if (node.state?.status !== "running" && !node.state?.env_pending) return false;
   setAgentState(record, node, { status: "parked", env_pending: false, env_pending_narrows: false } as Partial<NodeState>);
   boardChanged(record);
+  return true;
 }
 
 function parkReadersOf(record: ProjectRecord, vault: WheelNode, narrows = false) {
