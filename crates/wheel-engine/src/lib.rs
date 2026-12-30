@@ -122,6 +122,11 @@ pub async fn serve_until_with(
              sibling node's files, and so can any agent allowed to write scripts"
         ),
     }
+    if cfg.script_execution == config::ScriptExec::Trusted {
+        if let Some(why) = api::script_gate::trusted_refusal(&cfg, api::script_gate::agent_uid()) {
+            tracing::warn!("trusted script runs will be refused: {why}");
+        }
+    }
 
     let conn = db::open(&cfg.db_path())?;
     tracing::info!(db = %cfg.db_path().display(), "database ready");

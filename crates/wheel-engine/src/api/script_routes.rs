@@ -23,7 +23,7 @@ use uuid::Uuid;
 use crate::config::ScriptExec;
 use wheel_board::{NodeConfig, NodeType, ScriptConfig, ScriptLanguage};
 
-use super::{ApiError, ApiResult, AppState};
+use super::{script_gate, ApiError, ApiResult, AppState};
 use crate::db::board;
 
 /// Per-stream cap. There is no documented ceiling for a script's own output
@@ -62,10 +62,25 @@ pub async fn run(
     Path(id): Path<Uuid>,
     body: Option<Json<RunBody>>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let cfg = s.cfg.clone();
+    run_if(&s, id, body, || {
+        script_gate::trusted_refusal(&cfg, script_gate::agent_uid())
+    })
+    .await
+}
+
+/// [`run`], with the check a trusted run has to pass supplied by the caller.
+async fn run_if(
+    s: &AppState,
+    id: Uuid,
+    body: Option<Json<RunBody>>,
+    trusted_refusal: impl FnOnce() -> Option<String>,
+) -> ApiResult<Json<serde_json::Value>> {
     // Every child on a project shares one uid today, so a script can read every
     // sibling node's token file and reach whatever the host's network can, with
     // no SSRF policy of its own (docs/proposals/script-execution-scope.md). Off
-    // by default; `trusted` is the operator accepting exactly that.
+    // by default; `trusted` is the operator accepting exactly that, and still
+    // needs what the run reads to be out of the agents' reach (`script_gate`).
     //
     // `1` alone is discipline, not enforcement (ADVERSARY review of this
     // PR): nothing stops a future deploy, a copied `.env`, or someone who has
@@ -79,11 +94,16 @@ pub async fn run(
              (F007) and an adversary egress review -- see docs/proposals/script-execution-scope.md",
         ));
     }
-    let (node, cfg) = require_script(&s, id)?;
+    let trusted = s.cfg.script_execution == ScriptExec::Trusted;
+    if let Some(why) = trusted.then(trusted_refusal).flatten() {
+        return Err(ApiError::config(format!(
+            "trusted script execution refused: {why}"
+        )));
+    }
+    let (node, cfg) = require_script(s, id)?;
     debug_assert_eq!(node.node_type(), NodeType::Script);
     let args = body.map(|Json(b)| b.args).unwrap_or_default();
-    let isolate = s.cfg.script_execution != ScriptExec::Trusted;
-    execute(&s, id, &cfg, &args, isolate).await
+    execute(s, id, &cfg, &args, !trusted).await
 }
 
 /// The engine's own real uid does not survive `child_command`'s `env_clear`,
@@ -138,7 +158,7 @@ fn uids_prove_isolation(own: u32, child: Option<u32>) -> bool {
 }
 
 /// [`run`] passes `enforce_isolation: false` only under [`ScriptExec::Trusted`], which nothing but
-/// the operator's environment can set; the tests below also pass it, to exercise the
+/// the operator's environment can set and `script_gate` has to allow; the tests below also pass it, to exercise the
 /// spawn/capture/timeout mechanics on their own.
 async fn execute(
     s: &AppState,
@@ -400,11 +420,31 @@ mod tests {
             args: vec!["here".into()],
         }));
 
-        let Json(out) = run(State(s), Path(id), body).await.unwrap();
+        // No directory here is out of this uid's reach, so the check is stood in for.
+        let Json(out) = run_if(&s, id, body, || None).await.unwrap();
 
         assert_eq!(out["stdout"], "ran here\n", "{out}");
         assert_eq!(out["exit_code"], 3, "{out}");
         assert_eq!(out["timed_out"], false, "{out}");
+    }
+
+    #[tokio::test]
+    async fn trusted_refuses_while_an_agent_can_write_what_a_run_reads() {
+        let mut s = test_state();
+        s.cfg = std::sync::Arc::new(crate::config::Config {
+            script_execution: ScriptExec::Trusted,
+            ..(*s.cfg).clone()
+        });
+        let id = script_node(&s, ScriptLanguage::Python, "print('should not run')", 10);
+
+        let err = run(State(s), Path(id), None).await.unwrap_err();
+
+        assert_eq!((err.0, err.1), (StatusCode::SERVICE_UNAVAILABLE, "config"));
+        assert!(
+            err.2.contains("is writable by the agents' uid"),
+            "{}",
+            err.2
+        );
     }
 
     /// docs/proposals/script-execution-scope.md's gate, as code: a deployment

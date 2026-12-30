@@ -40,6 +40,7 @@ pub mod cli_routes;
 mod engine_routes;
 pub mod events_route;
 pub mod ingress;
+pub(crate) mod script_gate;
 pub mod script_routes;
 #[cfg(test)]
 mod script_write_guard_tests;

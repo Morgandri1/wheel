@@ -6,8 +6,8 @@
 //! execution that source runs with the project's secrets in reach.
 //!
 //! [`ROUTES`] lists every `/v1/cli` route. A new one fails here until it is
-//! added, and adding one that can reach a script's config means taking it
-//! through `require_may_write_scripts` first.
+//! added, and one that can reach a script's config changes its source below
+//! unless it goes through `script_gate::require_may_write_scripts`.
 
 use std::collections::BTreeSet;
 

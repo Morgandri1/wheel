@@ -60,15 +60,13 @@ fn trusted_is_announced_at_warn_level_on_boot() {
         let mut seen = String::new();
         let mut lines = BufReader::new(stdout.take(1 << 20)).lines();
         while let Some(Ok(line)) = lines.next() {
-            if line.contains(
-                "script execution is trusted: a script can read the project's secrets and every \
-                 sibling node's files, and so can any agent allowed to write scripts",
-            ) {
-                let _ = found.send(Ok(line));
-                return;
-            }
             seen += &line;
             seen.push('\n');
+            // The refusal follows the announcement: this engine's own uid owns its data.
+            if line.contains("trusted script runs will be refused") {
+                let _ = found.send(Ok(seen));
+                return;
+            }
         }
         let _ = found.send(Err(seen));
     });
@@ -77,6 +75,15 @@ fn trusted_is_announced_at_warn_level_on_boot() {
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);
 
-    let line = line.expect("no output in time").expect("the warn line");
-    assert!(line.contains("WARN"), "{line}");
+    let said = line.expect("no output in time").expect("both warn lines");
+    let announced = said
+        .lines()
+        .find(|l| {
+            l.contains(
+                "script execution is trusted: a script can read the project's secrets and every \
+                 sibling node's files, and so can any agent allowed to write scripts",
+            )
+        })
+        .expect("the announcement");
+    assert!(announced.contains("WARN"), "{announced}");
 }
