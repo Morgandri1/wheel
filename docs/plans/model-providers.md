@@ -230,28 +230,37 @@ on both events, because authentication can fail at start or during a turn. Class
   | What closed it | Stored session |
   |---|---|
   | the engine itself (stop, shutdown, park, interrupt), whatever the driver reports | kept |
-  | `failure: None` | **kept** |
+  | `failure: None` that the engine did not ask for | kept the first time, **cleared on the second consecutive one** |
   | `NotLoggedIn` | kept: a login fixes it |
   | `RateLimited`, or `Other` whose text the engine's quota fallback recognises | kept: waiting fixes it |
   | `Misconfigured` | kept: a config change fixes it |
   | `ResumeRejected` | cleared at once: the driver knows it is gone |
   | `Other`, unrecognised | kept the first time, **cleared on the second consecutive one** for the same session id |
 
-  The first unrecognised failure leaves the session for one more start, which covers a passing network or disk error; the
-  second stops a corrupt session from looping. The count is stored with the session id, so it survives an engine restart.
-  It returns to zero on `Started` and goes when the session does. The kept rows neither add to it nor reset it. This rule
-  adds no retry timer: the retry is the next start.
+  A harness that died without saying why is as unexplained as an unrecognised failure, so the two share one count. The
+  first leaves the session for one more start, which covers a passing network or disk error; the second stops a corrupt
+  session from looping. The count is stored with the session id, so it survives an engine restart. It returns to zero on
+  `Started` and goes when the session does. The kept rows neither add to it nor reset it. A close during engine shutdown
+  counts as the engine's own, since the signal can reach a child before the engine asks it to close.
 
   This changes today's behaviour, where any exit before init with a stored session clears it.
 
   Tests (QA assigns IDs):
-  - `failure: None` before `Started`, and a stop and a shutdown during startup, keep the session;
+  - a stop and a shutdown during startup keep the session, however often; two unasked `failure: None` closes clear it;
   - `NotLoggedIn` and a rate limit, twice each, keep it;
   - one unrecognised failure keeps it, and a `Started` between two of them resets the count;
   - a corrupt session is cleared after exactly two failed starts, across an engine restart, and the third start is fresh.
-- Before `Started`, `Closed { failure: None }` is a plain stop, not an error. `NotLoggedIn` asks for auth; `RateLimited`
-  waits for the window as today; `Misconfigured` and `Other` are errors with their text; `ResumeRejected` is a plain stop.
-  After `Started`, `Closed`'s failure does not affect status.
+- **Start backoff.** After any failure before `Started` (with or without `ctx.resume`, whether the session was kept,
+  counted or cleared, and including an `open()` that errs), the node's next automatic start waits: 5 s, doubling to 10
+  min, reset on `Started`. `RateLimited` keeps its own window when it has one. Queued messages stay queued and start the
+  node when the wait expires; a new message does not shorten it. An operator's start is not automatic and does not wait.
+  A close the engine asked for is not a failure. This is the only retry timer.
+  **Owner:** the supervisor's start path (sdk-runtime, at implementation time).
+  - Test: 10 messages queued after a failure before `Started` cause at most one spawn before the first wait expires.
+- Before `Started`, the agent shows why it is waiting: `NotLoggedIn` needs auth; `RateLimited` is rate limited;
+  `Misconfigured`, `Other` and `ResumeRejected` are errors with their text; an unasked `failure: None` is an error saying
+  the harness exited without giving a reason. A close the engine asked for is a plain stop. After `Started`, `Closed`'s
+  failure does not affect status.
 - `Complete { failure: Some(NotLoggedIn) }` replaces the supervisor's `classify_startup_failure` call on turn text. The
   engine **keeps** its quota text fallback, because `RateLimited` is optional.
 - **Login:** v1 crate providers are key-only (vault). There is no login trait.
