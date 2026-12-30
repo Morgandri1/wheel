@@ -603,10 +603,9 @@ async fn snapshot(db: &Db, target: &str) -> ApiResult<Option<Snapshot>> {
     Ok(Some(snap))
 }
 
-/// Record that the host acknowledged `generation`. Never moves backwards, so a late
-/// acknowledgement of an older push cannot mark a newer change as delivered. An acknowledgement at
-/// or past the mark also settles a pending resend: the host holds the layer again.
-async fn record_pushed(db: &Db, target: &str, generation: i64) -> ApiResult<()> {
+/// Record that the host holds `generation`. Never moves backwards, so a late acknowledgement of an
+/// older push cannot mark a newer change as delivered.
+async fn record_held(db: &Db, target: &str, generation: i64) -> ApiResult<()> {
     crate::db_execute!(
         db,
         "UPDATE flag_layers SET pushed_generation = $2 \
@@ -614,6 +613,14 @@ async fn record_pushed(db: &Db, target: &str, generation: i64) -> ApiResult<()> 
         target,
         generation
     )?;
+    Ok(())
+}
+
+/// Record that the host acknowledged a push of `generation`. An acknowledgement at or past the mark
+/// also settles a pending resend: the host holds the layer again. Only a push's own answer may do
+/// that. A view may have been read before the host lost the layer, so it never settles one.
+async fn record_pushed(db: &Db, target: &str, generation: i64) -> ApiResult<()> {
+    record_held(db, target, generation).await?;
     crate::db_execute!(
         db,
         "UPDATE flag_layers SET resend = $3 \
@@ -763,8 +770,11 @@ async fn step(state: &AppState, target: &str, view: Option<&HostFlags>) -> anyho
                 diverge(state, target, snap.generation, &snap.settings, h).await?;
                 return Ok(Step::Waiting);
             }
-            record_pushed(db, target, h.generation).await?;
-            return Ok(Step::Done);
+            record_held(db, target, h.generation).await?;
+            // A pending resend waits for a push's own answer: this view may predate the loss.
+            if !snap.resend {
+                return Ok(Step::Done);
+            }
         }
         // The host is behind: it lost data (a rebuilt volume, a re-provisioned record), or this
         // view is older than a push that has since landed. Either way send the layer; the host
