@@ -172,8 +172,13 @@ that uid, 0700):
   visible in the child's argv, but only the system uid can open it.
 - Borrowing an agent's credential (`from_agent`: `read_token`, `oauth_token_from_store`) reads
   `creds/<X>` with as_node `read(run_as = X, max_bytes)`. The result is untrusted (AN2): it is used for
-  that one Builder turn on X's behalf and never stored.
-- as_node therefore takes `run_as: NodeUid`, where `NodeUid::system()` is the one non-slot value.
+  that one Builder turn on X's behalf and never stored. Before it enters the Builder's env it must pass a
+  length cap (4 KiB) and the token charset (printable ASCII without whitespace, `=` or control bytes);
+  anything else fails the turn with a named error rather than passing arbitrary content (adversary B3).
+- as_node takes `run_as`: a node slot, or one of the three system uids (fetch, vault credentials,
+  Builder).
+- The spawn path builds every `setgroups` list itself, since seccomp cannot inspect the list: `[]` for
+  each system uid, and `[base + 1]` plus the node's own `g_ws` gids for each node (adversary B2).
 - Migration: `creds/builder` moves to `builder/token` only if it is engine-owned, a regular file, not a
   link and `nlink == 1`. Anything else goes to quarantine. `run/builder` is wiped. Both old paths are on the U1 allowlist with
   these mappings.
@@ -450,7 +455,9 @@ script run dir.
   cannot `setuid` to a sibling slot.
 - System children: a Builder, vault-credential or fetch child reports its own uid and gid (`base + 61`
   to `base + 63`), an empty `Groups:` line and `CapEff == 0`, and gets EACCES creating anything in
-  `creds/`, `run/`, `tmp/`, `oauth-staging/` or a shared workspace.
+  `creds/`, `run/`, `tmp/`, `oauth-staging/` or a shared workspace. An agent child's `setgid(base + 63)`
+  (and to any system gid) fails. A borrowed token over the cap or outside the charset fails the Builder
+  turn.
 - V1: agent A cannot create, modify or read anything in agent B's private workspace, `repos/<B>`,
   `S/<B>` or `tmp/<B>`. A third node not configured on a shared workspace cannot enter it.
 - Script runs: a planted `usercustomize.py` or `.pth`, `~/.node_modules/x` or ancestor
