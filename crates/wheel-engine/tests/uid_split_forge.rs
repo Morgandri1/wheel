@@ -2,7 +2,7 @@
 // Licensed under the PolyForm Noncommercial License 1.0.0.
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
-//! Finding 070: a node cannot write itself a capability.
+//! Uid split: a node cannot write itself a capability.
 //!
 //! Needs root, to own the database as one uid and drop a child to another:
 //! `cargo test -p wheel-engine --test uid_split_forge -- --ignored`. Alone in

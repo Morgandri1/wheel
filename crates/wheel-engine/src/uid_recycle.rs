@@ -2,7 +2,7 @@
 // Licensed under the PolyForm Noncommercial License 1.0.0.
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
-//! The engine's half of freeing a deleted node's uid (finding 070, H6). The engine lists its
+//! The engine's half of freeing a deleted node's uid (plan H6). The engine lists its
 //! retired slots; at the next start the host's root step removes what each uid left behind and
 //! says which are clean; only then are they given out again.
 

@@ -2,8 +2,8 @@
 // Licensed under the PolyForm Noncommercial License 1.0.0.
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
-//! How a node reaches the engine under a split (finding 070,
-//! docs/plans/engine-uid-split.md, mechanism 6).
+//! How a node reaches the engine under a split
+//! (docs/plans/engine-uid-split.md, mechanism 6).
 //!
 //! The control socket admits only the engine and root, so nodes get a second
 //! one that serves `/v1/cli/*` alone. A token presented here must belong to the

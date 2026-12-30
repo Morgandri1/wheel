@@ -2,7 +2,7 @@
 // Licensed under the PolyForm Noncommercial License 1.0.0.
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
-//! Finding 070: stopping a session ends everything under its uid, `setsid`
+//! Uid split: stopping a session ends everything under its uid, `setsid`
 //! children included, and never the session that replaces it.
 //!
 //! Needs root: `cargo test -p wheel-engine --test uid_split_stop -- --ignored`.

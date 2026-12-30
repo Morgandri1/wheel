@@ -2113,7 +2113,7 @@ mod update_tests {
             .any(|t| t["name"] == "update")
     }
 
-    /// Finding 070: a workspace's `git.url` and `vault_ref` choose where a vault's token is
+    /// Uid split: a workspace's `git.url` and `vault_ref` choose where a vault's token is
     /// sent, so no node may change them, however it is wired.
     #[tokio::test]
     async fn no_node_token_can_change_an_agents_workspaces() {

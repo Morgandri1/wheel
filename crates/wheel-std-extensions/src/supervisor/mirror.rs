@@ -1,4 +1,4 @@
-//! The git mirror's fetch, run as the fetch uid (finding 070, D1 and D4). Nodes borrow its
+//! The git mirror's fetch, run as the fetch uid (plan D1 and D4). Nodes borrow its
 //! objects read-only, so nothing a node can write may decide what it runs or where it fetches from.
 
 use std::collections::HashMap;
