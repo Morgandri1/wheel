@@ -3,7 +3,7 @@
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Inspector } from "@/components/inspector";
 import { PanelBoundary } from "@/components/inspector/panel-boundary";
@@ -61,14 +61,17 @@ function node(type: NodeType): WheelNode {
 
 // Every method a panel might reach for. A missing one throws inside render, which the boundary
 // would then catch — turning "the panel works" into "the boundary works" without saying so.
+const agentActions = {
+  authStatus: vi.fn().mockResolvedValue({ authenticated: false, mode: null }),
+  authBegin: vi.fn(),
+  authComplete: vi.fn(),
+  start: vi.fn(), stop: vi.fn(), restart: vi.fn(), clear: vi.fn(),
+  interrupt: vi.fn().mockResolvedValue(undefined),
+  log: vi.fn().mockResolvedValue({ lines: [] }),
+};
+
 const api = {
-  agent: () => ({
-    authStatus: vi.fn().mockResolvedValue({ authenticated: false, mode: null }),
-    authBegin: vi.fn(),
-    authComplete: vi.fn(),
-    start: vi.fn(), stop: vi.fn(), restart: vi.fn(), clear: vi.fn(),
-    log: vi.fn().mockResolvedValue({ lines: [] }),
-  }),
+  agent: () => agentActions,
   table: () => ({
     rows: vi.fn().mockResolvedValue({ rows: [], total: 0 }),
     query: vi.fn().mockResolvedValue({ columns: [], rows: [] }),
@@ -204,5 +207,17 @@ describe("PanelBoundary", () => {
     expect(screen.getByTestId("inspector-panel-error")).toBeDefined();
     expect(screen.getByText(/field went missing/)).toBeDefined();
     spy.mockRestore();
+  });
+});
+
+describe("the agent panel's pending env (task 31)", () => {
+  it("stops the current turn with one interrupt, never /stop, which would drop the session", async () => {
+    agentActions.interrupt.mockClear();
+    agentActions.stop.mockClear();
+    const pending = { ...node("agent"), state: { kind: "agent", status: "running", env_pending: true } } as unknown as WheelNode;
+    renderInspector(pending);
+    fireEvent.click(screen.getByTestId("btn-env-pending-stop"));
+    expect(agentActions.interrupt).toHaveBeenCalledOnce();
+    expect(agentActions.stop).not.toHaveBeenCalled();
   });
 });

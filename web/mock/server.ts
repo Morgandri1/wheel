@@ -248,10 +248,7 @@ async function engine(
     if (method === "POST") {
       if (action === "start") startAgent(record, node);
       else if (action === "stop") stopAgent(record, node);
-      else if (action === "interrupt") {
-        if (node.state?.status !== "running") throw new EngineRefusal(409, "no turn in flight", "no_turn");
-        setAgentState(record, node, { status: "idle" });
-      }
+      else if (action === "interrupt") interruptTurn(record, node);
       else if (action === "restart") {
         stopAgent(record, node);
         setTimeout(() => startAgent(record, node), 250);
@@ -559,6 +556,17 @@ function parkAfterTurn(record: ProjectRecord, node: WheelNode, narrows = false) 
     setAgentState(record, node as AgentNode, { status: "parked", env_pending: false, env_pending_narrows: false } as Partial<NodeState>);
     boardChanged(record);
   }, PARK_AFTER_TURN_MS);
+}
+
+/**
+ * The engine's interrupt: cancel the turn, kill the child, keep the session, park. The mock's
+ * pending window stands in for the turn, so an agent waiting on env_pending is "in a turn" here.
+ * With nothing in flight it is a no-op, as on the engine.
+ */
+function interruptTurn(record: ProjectRecord, node: AgentNode) {
+  if (node.state?.status !== "running" && !node.state?.env_pending) return;
+  setAgentState(record, node, { status: "parked", env_pending: false, env_pending_narrows: false } as Partial<NodeState>);
+  boardChanged(record);
 }
 
 function parkReadersOf(record: ProjectRecord, vault: WheelNode, narrows = false) {

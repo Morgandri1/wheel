@@ -4,7 +4,7 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { EnvPending, stopNow } from "./env-pending";
+import { EnvPending } from "./env-pending";
 import type { WheelNode } from "@/lib/schema";
 
 afterEach(cleanup);
@@ -12,15 +12,15 @@ afterEach(cleanup);
 const agent = (state: object) => ({ id: "a", name: "worker", type: "agent", state: { kind: "agent", ...state } }) as unknown as WheelNode;
 
 describe("an agent whose vault env changed while it runs", () => {
-  it("says it applies after the current turn and offers Stop now as the immediate option", () => {
+  it("says it applies after the current turn and offers stopping the turn as the immediate option", () => {
     const onStop = vi.fn();
     render(<EnvPending node={agent({ status: "running", env_pending: true })} onStop={onStop} />);
     expect(screen.getByTestId("agent-env-pending").textContent).toContain(
       "Applies after the current turn: the agent keeps its old environment until the engine parks it.",
     );
-    expect(screen.getByTestId("btn-env-pending-stop").textContent).toBe("Stop now");
+    expect(screen.getByTestId("btn-env-pending-stop").textContent).toBe("Stop the current turn");
     expect(screen.getByTestId("agent-env-pending").textContent).toContain(
-      "Stop now interrupts the current turn and stops the agent; it gets the new environment when it next starts.",
+      "Stopping the turn parks the agent; its next message resumes the same session with the new environment.",
     );
     expect(screen.queryByTestId("agent-env-pending-narrows")).toBeNull();
     fireEvent.click(screen.getByTestId("btn-env-pending-stop"));
@@ -40,24 +40,3 @@ describe("an agent whose vault env changed while it runs", () => {
   });
 });
 
-describe("Stop now", () => {
-  it("interrupts the turn, then stops", async () => {
-    const calls: string[] = [];
-    await stopNow({
-      interrupt: async () => void calls.push("interrupt"),
-      stop: async () => void calls.push("stop"),
-    });
-    expect(calls).toEqual(["interrupt", "stop"]);
-  });
-
-  it("still stops when there is no turn to interrupt", async () => {
-    const stop = vi.fn().mockResolvedValue(undefined);
-    await stopNow({ interrupt: vi.fn().mockRejectedValue(new Error("no turn in flight")), stop });
-    expect(stop).toHaveBeenCalledOnce();
-  });
-
-  it("reports a failed stop to the caller", async () => {
-    const failure = new Error("engine unreachable");
-    await expect(stopNow({ interrupt: vi.fn().mockResolvedValue(undefined), stop: vi.fn().mockRejectedValue(failure) })).rejects.toBe(failure);
-  });
-});

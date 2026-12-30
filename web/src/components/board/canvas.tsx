@@ -44,7 +44,6 @@ import { dropOverride, settleOverrides, storedPosition } from "@/lib/drag-overri
 import { newNodeInput } from "@/lib/node-defaults";
 import { useBoardStore } from "@/store/board";
 import { toast, toastError } from "@/components/ui/toast";
-import { stopNow } from "@/components/inspector/env-pending";
 import type { EngineApi } from "@/lib/api";
 import type { InjectKey, NodeType, Position, WheelNode, WireType } from "@/lib/schema";
 
@@ -558,9 +557,10 @@ function CanvasInner({ nodes, api, onChanged, projectId, boardProjectId, nodeKin
               tier={tier}
               onSetInject={setInject}
               onStopAgent={() => {
-                stopNow(api.agent(inspected.from.id)).then(onChanged, (e: unknown) =>
-                  toastError(e, "Couldn't stop that agent."),
-                );
+                api
+                  .agent(inspected.from.id)
+                  .interrupt()
+                  .then(onChanged, (e: unknown) => toastError(e, "Couldn't stop the current turn."));
               }}
               onWireGone={() => {
                 setPickedWires([]);
