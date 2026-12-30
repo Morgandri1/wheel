@@ -294,17 +294,24 @@ preopen, fuel or epoch and memory caps) until Morgan answers Q16.
 **`wheel.call`, v1 ABI (sdk ruling; sdk-runtime implements it in M2).**
 `(import "wheel" "call" (req_ptr, req_len, resp_ptr, resp_cap, resp_len_ptr) -> i32)`.
 - The request is JSON `{method, path, body}`, gated by the run token's wires, on the surface of the `wheel` CLI.
-- **Path rule (sdk ruling): normalise first, then check.** Refuse any `.` or `..` segment, a percent-encoded dot or
-  slash, a backslash, a double slash and a fragment, then require the exact `/v1/cli/` prefix. These apply to the path
-  before `?`. A query string is read separately and never takes part in routing (the CLI's reads pass percent-encoded
-  values there, for example `/v1/cli/read?addr=notes%2Frow`).
+- **Request shape (W3).** The request carries only `{method, path, body}`: no headers, scheme or host. The runner adds
+  the run token and builds the URL from the engine base plus that exact path. `method` is from an allowlist: `GET` and
+  `POST`, which is what the CLI uses.
+- **Path rule (sdk ruling, tightened by W3): check strictly, on what is sent.** The part before `?` is ASCII, has no `%`
+  at all, no `.` or `..` segment, no empty segment (`//`), no backslash and no fragment, and starts with the exact
+  `/v1/cli/`. Anything else is `-1`. A query string is read separately and never takes part in routing (the CLI's reads
+  pass percent-encoded values there, for example `/v1/cli/read?addr=notes%2Frow`). The engine's non-CLI routes also
+  want the engine secret, not a node token.
+- **Memory and size (W4).** The runner bounds-checks `req_ptr`/`req_len`, `resp_ptr`/`resp_cap` and `resp_len_ptr`
+  against guest memory and traps the guest on a violation; it never reads host memory. A request body over the message
+  limit (256 KiB) is refused with `-1`.
 - The result is the HTTP status, or a negative code: `-1` refused before sending (bad path or depth), `-3` runner
   error. There is no `-2`.
 - The full response length is always written to `*resp_len_ptr`. A body longer than `resp_cap` is cut to `resp_cap`,
   which the caller sees as `*resp_len_ptr > resp_cap`. **A call is never re-sent by the runner; a truncated response
   does not mean the call failed.**
-- Tests: `/v1/cli/../x` and its `%2e%2e` forms are refused; a truncated response carries the real status and the call
-  happened once.
+- Tests: `/v1/cli/../agents/x/start`, `/v1/cli/%2e%2e/…` and `/v1//cli/` give `-1`; a bad pointer traps the guest; an
+  oversize body gives `-1`; a truncated response carries the real status and the call happened once.
 
  Never load a precompiled (`.cwasm`)
 module from anywhere a project can write: wasmtime treats it as trusted native code. **There is no compile cache in v1**: it compiles from the `.wasm`
@@ -804,6 +811,9 @@ write to the store or the root config; any load from a store that fails the prec
 | C8 | Store location does not loosen the host data dir | M3 | §8.2 |
 | W1 | wheeld reads the store path only from a root-owned config file; otherwise no installed extensions | M2 | §8.1 |
 | A1 | Root install, remove, enable and disable: no user-writable config, env allowlist, writes only the store or the root config | M2 | §8.1 |
+| W2 | A `wheel.call` retry never re-sends (no `-2`; truncation shows in the length) | M2 | §3.4 |
+| W3 | `wheel.call` request is method, path, body only; strict path check; method allowlist | M2 | §3.4 |
+| W4 | `wheel.call` pointers bounds-checked; request body cap | M2 | §3.4 |
 | L1 | Script callback token: per run, revoked at end, file only | M1a | §3.4 |
 | L2 | Script call depth and concurrent-run caps | M1a | §3.4 |
 | L3 | Compile cache only root-owned, keyed by module sha256 | M2 | §3.4 |
