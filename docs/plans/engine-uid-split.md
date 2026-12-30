@@ -245,9 +245,23 @@ script run dir.
        the pointer, so the CONTENT of the list (`[]` for system uids; `[base + 1]` plus the node's own
        `g_ws` for nodes, all in `[base + 1, base + 61)`) is enforced by the single spawn path, and
        verified after the drop by reading `/proc/self/status` `Groups:` in the child before exec (api's Q1).
-       A compromised engine could choose other supplementary gids, but it still cannot `setuid` outside
-       the block, so the reach stays inside the project;
+       This is NOT a kernel control: a compromised engine could `setgroups` to ANY gid, including another
+       project's agent group or `g_ws`, or a system group, and reach those group-shared dirs. Its uid
+       stays inside the block; its groups do not. G1 below closes this;
      - anything else returns EPERM.
+   - **G1, groups outside the block (adversary).** In order of preference, decided by S0's result:
+     1. The host starts each engine inside a per-project user namespace whose `uid_map` and `gid_map`
+        contain only that project's block. The kernel then refuses any id outside it, groups included.
+        The engine stays unable to create a user namespace (U2a). S0 probes whether the platform allows
+        a root-created user namespace.
+     2. Otherwise, a root dropper per project: a minimal root-owned helper that the host starts, which
+        performs every setuid/setgid/setgroups for that project's children and validates the request
+        against the block. The engine then holds NO `CAP_SETUID`/`CAP_SETGID`. This needs Morgan's
+        sign-off (a long-lived root process per project).
+     3. Otherwise, a named residual accepted by PM: "a compromised engine can join other projects'
+        groups", with group-shared dirs across projects kept to none (every cross-project dir is
+        root-owned and not group-accessible).
+     Gate test for 1 or 2: from the engine, `setgroups([<another project's base + 1>])` fails.
      - **U2a, user namespaces:** with `CAP_SETUID` in the parent namespace, a `uid_map` write can map any
        uid, and seccomp cannot filter that write. So `clone`, `unshare` and `setns` carrying
        `CLONE_NEWUSER` are denied, and `clone3` returns ENOSYS (its flags sit in memory and can't be
