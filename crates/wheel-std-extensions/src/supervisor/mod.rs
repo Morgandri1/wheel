@@ -1088,7 +1088,10 @@ impl Supervisor {
                 board::set_skipped_env(&conn, agent, &skipped_env(&conn, agent, &env.skipped)?);
                 env.vars
             }
-            None => Vec::new(),
+            None => {
+                board::set_skipped_env(&self.db.lock().unwrap(), agent, &[]);
+                Vec::new()
+            }
         };
         let secrets: Vec<String> = vault_env.iter().map(|(_, v)| v.clone()).collect();
         for (k, v) in &vault_env {
