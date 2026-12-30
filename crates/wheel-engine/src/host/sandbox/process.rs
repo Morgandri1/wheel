@@ -229,6 +229,11 @@ impl ProcessSandbox {
             return Ok(());
         }
         let ids = layout::Ids::for_block(uid);
+        let needed = migrate::space_needed(&data)?;
+        let free = crate::host::disk::space(&data)?.free_bytes;
+        if free < needed {
+            bail!("refusing to start: migration_disk_low: the uid split migration needs {needed} bytes free on the data volume and {free} are");
+        }
         self.ensure_quiet(uid)?;
         let has_db = std::fs::symlink_metadata(data.join("wheel.db")).is_ok();
         if has_db {

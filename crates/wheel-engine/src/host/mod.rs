@@ -456,6 +456,8 @@ async fn clear_leftovers(state: &HostState) {
             if let Err(e) = sandbox::process::kill_strays(&state.cfg, &state.store).await {
                 tracing::error!(error = ?e, "could not clear processes left under project uids");
             }
+            #[cfg(target_os = "linux")]
+            reset_scratch_root(std::path::Path::new(&state.cfg.scratch_dir));
         }
         match state.store.uid_bases().await {
             Ok(bases) => uid_floor::sweep_scratch(
@@ -467,6 +469,24 @@ async fn clear_leftovers(state: &HostState) {
             // Not knowing who holds what, nothing is removed.
             Err(e) => tracing::error!(error = ?e, "could not read uids; scratch not swept"),
         }
+    }
+}
+
+/// The scratch root is the host's own (finding 070 Q2). One left by a tenant before the split is
+/// moved aside and deleted in the background; it held only reproducible build output.
+#[cfg(target_os = "linux")]
+fn reset_scratch_root(root: &std::path::Path) {
+    match migrate::reset_scratch_root(root, &mut migrate::Kernel, 0) {
+        Ok(None) => {}
+        Ok(Some(old)) => {
+            tracing::warn!(old = %old.display(), "replaced a scratch root the host did not make");
+            tokio::task::spawn_blocking(move || {
+                if let Err(e) = migrate::remove_path(&old) {
+                    tracing::error!(error = ?e, old = %old.display(), "could not delete the old scratch root");
+                }
+            });
+        }
+        Err(e) => tracing::error!(error = ?e, "could not make the scratch root the host's own"),
     }
 }
 

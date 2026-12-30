@@ -33,6 +33,22 @@ const DB: &str = "wheel.db";
 /// Top-level entries the engine owns and the host does not create.
 const ENGINE_DIRS: [&str; 3] = ["chest", "scripts", "builder"];
 const DB_SIDECARS: [&str; 2] = ["wheel.db-wal", "wheel.db-shm"];
+/// Shared caches agents built under the old `HOME=<data>`. Deleted, not quarantined: they are
+/// rebuilt per node off `/data`, and keeping them would spend the disk the migration frees.
+const OLD_CACHES: [&str; 8] = [
+    ".cargo",
+    ".rustup",
+    ".npm",
+    ".pnpm",
+    ".pip",
+    ".uv",
+    ".playwright",
+    ".puppeteer",
+];
+/// The Builder's old token and turn dirs. Not carried over: any agent could have replaced the
+/// token with its own account's (adversary).
+const OLD_BUILDER: &str = "builder";
+const MB: u64 = 1 << 20;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -123,7 +139,7 @@ pub fn validate(m: &Manifest, base: u32) -> Result<(), String> {
         if !uids.insert(n.uid) || !nodes.insert(n.node) || !keys.insert(n.key.as_str()) {
             return Err(format!("node {} repeats a uid, node or key", n.node));
         }
-        if !component_ok(&n.key) {
+        if !component_ok(&n.key) || n.key == OLD_BUILDER {
             return Err(format!("node {} has a bad key", n.node));
         }
         for p in &n.paths {
@@ -430,7 +446,12 @@ impl<'a> Migration<'a> {
                 continue;
             }
             let data = self.data.try_clone()?;
-            self.quarantine(data.as_fd(), &name, "not in the split layout")?;
+            if OLD_CACHES.contains(&s.as_ref()) {
+                remove_tree(data.as_fd(), &name)?;
+                self.notes.push(format!("deleted {s}: an old shared cache"));
+            } else {
+                self.quarantine(data.as_fd(), &name, "not in the split layout")?;
+            }
         }
         Ok(())
     }
@@ -482,8 +503,21 @@ impl<'a> Migration<'a> {
             fchmod(fd.as_fd(), 0o1730)?;
             for child in names(fd.as_fd())? {
                 let key = (parent.to_string(), child.to_string_lossy().into_owned());
-                if !claims.contains_key(&key) {
-                    self.quarantine(fd.as_fd(), &child, "claimed by no node")?;
+                if claims.contains_key(&key) {
+                    continue;
+                }
+                match (parent, key.1.as_str()) {
+                    // The shared object store; the mirror replaces it.
+                    ("repos", _) | ("run", OLD_BUILDER) => {
+                        remove_tree(fd.as_fd(), &child)?;
+                        self.notes.push(format!("deleted {parent}/{}", key.1));
+                    }
+                    ("creds", OLD_BUILDER) => self.quarantine(
+                        fd.as_fd(),
+                        &child,
+                        "the old Builder credential; re-store the Builder credential",
+                    )?,
+                    _ => self.quarantine(fd.as_fd(), &child, "claimed by no node")?,
                 }
             }
         }
@@ -664,6 +698,129 @@ fn remove_tree(dir: BorrowedFd, name: &CStr) -> Result<()> {
         return Err(last_os(format_args!("removing {}", name.to_string_lossy())));
     }
     Ok(())
+}
+
+/// Bytes under `path`, without following a link or leaving its filesystem; 0 if it is missing.
+fn tree_bytes(dir: BorrowedFd, name: &CStr) -> Result<u64> {
+    let Some(st) = lstat_at(dir, name)? else {
+        return Ok(0);
+    };
+    if kind(&st) != libc::S_IFDIR {
+        return Ok(st.st_size.max(0) as u64);
+    }
+    let mut total = 0;
+    let mut stack = vec![open_dir_at(dir, name)?];
+    while let Some(d) = stack.pop() {
+        for child in names(d.as_fd())? {
+            let Some(c) = lstat_at(d.as_fd(), &child)? else {
+                continue;
+            };
+            match kind(&c) {
+                libc::S_IFDIR if c.st_dev == st.st_dev => {
+                    stack.push(open_dir_at(d.as_fd(), &child)?)
+                }
+                libc::S_IFDIR => {}
+                _ => total += c.st_size.max(0) as u64,
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// What the migration needs free on `/data` (plan): the mirror, about the size of today's shared
+/// `repos/`, plus 8 MiB for each node's own gitdir, plus a 256 MiB margin. Nodes are counted by
+/// their `creds/` dirs, since the manifest does not exist yet. What the migration deletes is not
+/// counted.
+pub fn space_needed(data_dir: &Path) -> Result<u64> {
+    let data = open_dir(data_dir)?;
+    let repos = tree_bytes(data.as_fd(), &cstr("repos")?)?;
+    let nodes = match open_dir_at(data.as_fd(), &cstr("creds")?) {
+        Ok(creds) => names(creds.as_fd())?.len() as u64,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(anyhow::Error::new(e).context("counting creds/")),
+    };
+    Ok(repos + nodes * 8 * MB + 256 * MB)
+}
+
+/// Makes the scratch root `root:root 0711`, once, at host boot (plan Q2). A root in any other
+/// state may have been made by a tenant before the split, so it is renamed aside (never chowned
+/// by path, never adopted) and a fresh one made with `mkdir`. Returns the renamed old root, which
+/// the caller deletes. A name taken again between the rename and the `mkdir` refuses.
+pub fn reset_scratch_root(
+    root: &Path,
+    owner: &mut dyn Chown,
+    root_uid: u32,
+) -> Result<Option<std::path::PathBuf>> {
+    use std::os::unix::fs::MetadataExt;
+    let parent = root.parent().context("the scratch root has no parent")?;
+    let parent_fd = open_dir(parent)?;
+    let name = cstr(
+        root.file_name()
+            .context("the scratch root has no name")?
+            .to_str()
+            .context("the scratch root is not utf-8")?,
+    )?;
+    let ok = |m: &std::fs::Metadata| {
+        m.file_type().is_dir()
+            && m.uid() == root_uid
+            && m.gid() == root_uid
+            && m.mode() & 0o7777 == 0o711
+    };
+    let mut moved = None;
+    match std::fs::symlink_metadata(root) {
+        Ok(m) if ok(&m) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("inspecting {}", root.display())),
+        Ok(_) => {
+            let aside = format!(
+                "{}.quarantine-{}",
+                name.to_string_lossy(),
+                Uuid::new_v4().simple()
+            );
+            let to = cstr(&aside)?;
+            // SAFETY: valid fds and names; RENAME_NOREPLACE never replaces what is there.
+            let rc = unsafe {
+                libc::renameat2(
+                    parent_fd.as_raw_fd(),
+                    name.as_ptr(),
+                    parent_fd.as_raw_fd(),
+                    to.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                )
+            };
+            if rc != 0 {
+                return Err(last_os(format_args!("moving {} aside", root.display())));
+            }
+            if let Ok(fd) = open_dir_at(parent_fd.as_fd(), &to) {
+                owner.chown(fd.as_fd(), None, root_uid, root_uid)?;
+                fchmod(fd.as_fd(), 0o700)?;
+            }
+            moved = Some(parent.join(aside));
+        }
+    }
+    // SAFETY: valid fd and name.
+    if unsafe { libc::mkdirat(parent_fd.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+        return Err(last_os(format_args!(
+            "refusing to start projects: {} was taken again while being replaced",
+            root.display()
+        )));
+    }
+    let fd = open_dir_at(parent_fd.as_fd(), &name)?;
+    owner.chown(fd.as_fd(), None, root_uid, root_uid)?;
+    fchmod(fd.as_fd(), 0o711)?;
+    Ok(moved)
+}
+
+/// Deletes `path` without following a link or crossing a mount.
+pub fn remove_path(path: &Path) -> Result<()> {
+    let parent = open_dir(path.parent().context("no parent")?)?;
+    let name = cstr(
+        path.file_name()
+            .context("no name")?
+            .to_str()
+            .context("not utf-8")?,
+    )?;
+    remove_tree(parent.as_fd(), &name)
 }
 
 #[derive(Debug)]
@@ -1095,6 +1252,97 @@ mod tests {
         assert!(is_marked(&data));
         assert!(!data.join("creds/someone").exists());
         std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn old_caches_and_the_shared_object_store_are_deleted_and_the_builder_token_set_aside() {
+        let data = pre_split();
+        write(&data.join(".rustup/toolchains/x"), "x");
+        write(&data.join(".local-share/thing"), "x");
+        write(&data.join("repos/wheel.git/objects/ab"), "x");
+        write(&data.join("creds/builder/wheel-token"), "someone's token");
+        write(&data.join("run/builder/turn/system.md"), "x");
+        let (out, _, notes) = migrated(&data);
+        out.unwrap();
+        for gone in [
+            ".cargo",
+            ".rustup",
+            "repos/wheel.git",
+            "run/builder",
+            "creds/builder",
+        ] {
+            assert!(
+                std::fs::symlink_metadata(data.join(gone)).is_err(),
+                "{gone} is still in place"
+            );
+        }
+        let quarantined = |what: &str| {
+            notes
+                .iter()
+                .any(|n| n.starts_with("quarantined") && n.contains(what))
+        };
+        assert!(quarantined(".local-share"), "{notes:?}");
+        assert!(quarantined("re-store the Builder credential"), "{notes:?}");
+        assert!(
+            !quarantined(".rustup"),
+            "a cache is deleted, not kept: {notes:?}"
+        );
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn a_node_cannot_claim_the_old_builder_name() {
+        let m = manifest(vec![node("builder", BASE + 2, &["creds/builder"])]);
+        assert!(validate(&m, BASE).is_err());
+    }
+
+    #[test]
+    fn the_space_needed_counts_the_object_store_each_node_and_a_margin() {
+        let data = tempdir();
+        assert_eq!(space_needed(&data).unwrap(), 256 * MB);
+        write(&data.join("repos/x.git/pack"), &"x".repeat(1000));
+        write(&data.join("creds/a/t"), "x");
+        write(&data.join("creds/b/t"), "x");
+        std::os::unix::fs::symlink("/usr", data.join("repos/x.git/out")).unwrap();
+        let link = std::fs::symlink_metadata(data.join("repos/x.git/out"))
+            .unwrap()
+            .len();
+        assert_eq!(
+            space_needed(&data).unwrap(),
+            1000 + link + 16 * MB + 256 * MB
+        );
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn a_scratch_root_not_made_by_the_host_is_moved_aside_and_made_fresh() {
+        let parent = tempdir();
+        let root = parent.join("wheel-scratch");
+        write(&root.join("20000/planted"), "x");
+        let mut rec = Recorder::default();
+        let moved = reset_scratch_root(&root, &mut rec, me()).unwrap().unwrap();
+        assert!(moved.join("20000/planted").exists());
+        assert!(!root.join("20000").exists());
+        let mode = std::fs::symlink_metadata(&root).unwrap().mode() & 0o7777;
+        assert_eq!(mode, 0o711);
+        assert!(rec.0.contains(&(root.clone(), me(), me())));
+        assert_eq!(
+            reset_scratch_root(&root, &mut rec, me()).unwrap(),
+            None,
+            "a root the host made is kept"
+        );
+        remove_path(&moved).unwrap();
+        assert!(!moved.exists());
+
+        std::fs::remove_dir(&root).unwrap();
+        std::os::unix::fs::symlink(&parent, &root).unwrap();
+        let moved = reset_scratch_root(&root, &mut rec, me()).unwrap().unwrap();
+        assert!(std::fs::symlink_metadata(&moved)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(std::fs::symlink_metadata(&root).unwrap().is_dir());
+        std::fs::remove_dir_all(&parent).unwrap();
     }
 
     #[test]
