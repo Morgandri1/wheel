@@ -1034,6 +1034,62 @@ pub fn reset_scratch_root(
     Ok(moved)
 }
 
+/// At every host boot, after [`reset_scratch_root`] and before any project starts: every
+/// per-project `S` under the scratch root is moved, whatever its owner or mode, into one fresh
+/// root-only `.reset-<random>` dir under the root, so no scratch survives into a block the host may
+/// hand out again after losing `host.db` (finding 069). Each project's start makes its `S` anew.
+/// Returns the holding dir's name, `None` when there was nothing to move; the caller removes it.
+pub fn reset_project_scratches(
+    root: &Path,
+    owner: &mut dyn Chown,
+    root_uid: u32,
+) -> Result<Option<String>> {
+    let root_fd = open_dir(root)?;
+    let entries: Vec<CString> = names(root_fd.as_fd())?
+        .into_iter()
+        .filter(|n| !n.to_bytes().starts_with(b"."))
+        .collect();
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let hold = format!(".reset-{}", Uuid::new_v4().simple());
+    let hold_c = cstr(&hold)?;
+    // SAFETY: valid fd and name.
+    if unsafe { libc::mkdirat(root_fd.as_raw_fd(), hold_c.as_ptr(), 0o700) } != 0 {
+        return Err(last_os("making the scratch reset dir"));
+    }
+    let hold_fd = open_dir_at(root_fd.as_fd(), &hold_c)?;
+    owner.chown(hold_fd.as_fd(), None, root_uid, root_uid)?;
+    fchmod(hold_fd.as_fd(), 0o700)?;
+    for name in entries {
+        // SAFETY: valid fds and names; the rename moves a link as itself, and never replaces.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                root_fd.as_raw_fd(),
+                name.as_ptr(),
+                hold_fd.as_raw_fd(),
+                name.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc != 0 {
+            return Err(last_os(format_args!(
+                "moving scratch {} aside",
+                name.to_string_lossy()
+            )));
+        }
+    }
+    Ok(Some(hold))
+}
+
+/// Removes a holding dir made by [`reset_project_scratches`]: no link followed, no mount crossed,
+/// within [`remove_tree`]'s caps. Nothing outside root can reach it while it is removed.
+pub fn remove_reset(root: &Path, hold: &str) -> Result<()> {
+    let root_fd = open_dir(root)?;
+    remove_tree(root_fd.as_fd(), &cstr(hold)?)
+}
+
 /// Renames `name` in `parent` to `<name>.quarantine-<random>`, never replacing anything, then
 /// makes the renamed entry `owner_uid`'s and 0700 through a no-follow fd. Nothing under it is
 /// walked: it may hold planted links (plan Q2). A link at `name` is moved as the link itself and
@@ -1747,6 +1803,45 @@ mod tests {
         std::fs::create_dir(data.join(DB_JOURNAL)).unwrap();
         assert!(check_engine_files(&data, me()).is_err(), "a dir");
         std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn every_project_scratch_is_set_aside_at_boot_whatever_it_looks_like() {
+        let root = tempdir();
+        assert_eq!(
+            reset_project_scratches(&root, &mut Recorder::default(), me()).unwrap(),
+            None
+        );
+        let outside = tempdir();
+        write(&outside.join("keep"), "x");
+        write(&root.join("20000/0123456789ab/target/x"), "x");
+        std::fs::create_dir(root.join("20064")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("20128")).unwrap();
+        write(&root.join(".quarantine-old/x"), "x");
+
+        let hold = reset_project_scratches(&root, &mut Recorder::default(), me())
+            .unwrap()
+            .unwrap();
+        for s in ["20000", "20064", "20128"] {
+            assert!(std::fs::symlink_metadata(root.join(s)).is_err(), "{s} kept");
+        }
+        assert!(
+            root.join(".quarantine-old/x").exists(),
+            "dot entries are not scratches"
+        );
+        assert_eq!(
+            std::fs::metadata(root.join(&hold)).unwrap().mode() & 0o7777,
+            0o700
+        );
+        remove_reset(&root, &hold).unwrap();
+        assert!(!root.join(&hold).exists());
+        assert!(
+            outside.join("keep").exists(),
+            "a link is removed, never followed"
+        );
+        for d in [root, outside] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
     }
 
     #[test]
