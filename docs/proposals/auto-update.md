@@ -209,9 +209,14 @@ restoring it. A build that does not answer `inject-wires` is below the floor, an
 project under the data directory has an `inject` wire, or a database that cannot be read. The refusal names
 the target and, per project, the wires (names only). The refused build keeps running.
 
-`wheeld update --override-rollback-floor`, then a restart, allows one rollback. It lists the affected wires,
-records the uid in `update/rollback-overrides.log`, and is cleared by the next update. Nothing else, no
+`wheeld update --override-rollback-floor`, then a restart, allows one rollback. It lists the affected wires
+and records the uid in `update/rollback-overrides.log`. It is good for one hour and only while that list is
+unchanged, and the next update clears it; with nothing to list, none is written. Nothing else, no
 environment variable or setting, implies it.
+
+**Runbook: one project can block every rollback.** A project's database that is unreadable, garbage or a
+symlink counts against the floor, so a single tenant can force a refusal for the whole host and leave a
+failing build in place. The refusal names the project. Repair or remove that database, or use the override.
 
 The floors are a list (`update/floor.rs`, `FLOORS`): a feature name, a read-only probe of one project's
 database, and what a build without the feature would do. `inject-wires` is the only entry. The override,
