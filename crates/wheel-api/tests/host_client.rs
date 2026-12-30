@@ -404,3 +404,29 @@ async fn an_ordinary_host_error_carries_no_refusal_type() {
         .downcast_ref::<wheel_api::orchestrator::HostRefusal>()
         .is_none());
 }
+
+/// Host reads are capped like engine reads: a status body past the small-reply ceiling is an error
+/// naming the ceiling, never parsed from a truncated body or buffered whole.
+#[tokio::test]
+async fn a_host_status_body_over_the_ceiling_is_an_error_naming_it() {
+    let app = Router::new().route(
+        "/host/v1/projects/{id}",
+        get(|| async {
+            let flood = "x".repeat(wheel_api::http::bounded::SMALL_REPLY);
+            Json(json!({"status": "running", "flood": flood}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let client = HostClient::new(reqwest::Client::new(), base, Secret::new("host-secret"));
+    let err = client.status(&Uuid::new_v4()).await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains(&format!(
+            "larger than {} bytes",
+            wheel_api::http::bounded::SMALL_REPLY
+        )),
+        "{err:#}"
+    );
+}
