@@ -314,9 +314,7 @@ mod tests {
     /// Root only: the real owners, including the agent group the engine is not in.
     #[test]
     fn as_root_the_entries_get_the_blocks_ids() {
-        // SAFETY: no arguments, cannot fail.
-        if unsafe { libc::geteuid() } != 0 {
-            eprintln!("skipped: needs root");
+        if crate::host::skip_unless_root() {
             return;
         }
         let root = tempdir();

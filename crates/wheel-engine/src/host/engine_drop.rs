@@ -181,9 +181,7 @@ mod tests {
     /// engine holds is what counts, so this reads a child's own `/proc/self/status`.
     #[test]
     fn an_execd_engine_holds_its_block_uid_and_exactly_setuid_setgid() {
-        // SAFETY: no arguments, cannot fail.
-        if unsafe { libc::geteuid() } != 0 {
-            eprintln!("skipped: needs root");
+        if crate::host::skip_unless_root() {
             return;
         }
         let base = 61_000;
@@ -216,9 +214,7 @@ mod tests {
     /// Root only. The engine may move a child into a node slot and nowhere else.
     #[test]
     fn the_engine_reaches_node_slots_and_nothing_outside_its_block() {
-        // SAFETY: no arguments, cannot fail.
-        if unsafe { libc::geteuid() } != 0 {
-            eprintln!("skipped: needs root");
+        if crate::host::skip_unless_root() {
             return;
         }
         let base = 61_064;
@@ -262,9 +258,7 @@ mod tests {
     /// silently outlive the follow-up.
     #[test]
     fn g1_residual_the_engine_can_still_join_another_projects_group() {
-        // SAFETY: no arguments, cannot fail.
-        if unsafe { libc::geteuid() } != 0 {
-            eprintln!("skipped: needs root");
+        if crate::host::skip_unless_root() {
             return;
         }
         let base = 61_128;

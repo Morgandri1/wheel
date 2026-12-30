@@ -126,6 +126,7 @@ fn prepare(block: &Block<'_>, filter: &[libc::sock_filter]) -> Result<()> {
             "wheel-host engine-entry: quarantined an old scratch root at {}",
             old.display()
         );
+        clear_scratch_quarantine(&old, block.base);
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -137,6 +138,36 @@ fn prepare(block: &Block<'_>, filter: &[libc::sock_filter]) -> Result<()> {
     }))?;
     block.ensure_layout()?;
     block.recycle_retired()
+}
+
+/// Deletes, each as its owner, what this container's block owns in the quarantined scratch root;
+/// names what stays (plan M2).
+fn clear_scratch_quarantine(old: &Path, base: u32) {
+    let (Some(parent), Some(aside)) = (old.parent(), old.file_name().and_then(|n| n.to_str()))
+    else {
+        return;
+    };
+    let owner_of =
+        |uid: u32| crate::host::block_owner(uid, &[base], crate::host::config::UID_BLOCK);
+    match crate::host::migrate::clear_quarantine(
+        parent,
+        aside,
+        &owner_of,
+        &mut crate::host::migrate::Kernel,
+    ) {
+        Ok(kept) => {
+            for (entry, uid) in kept {
+                eprintln!(
+                    "wheel-host engine-entry: kept {entry} (uid {uid}) in {}: no block owns it",
+                    old.display()
+                );
+            }
+        }
+        Err(e) => eprintln!(
+            "wheel-host engine-entry: could not clear {}, kept whole: {e:#}",
+            old.display()
+        ),
+    }
 }
 
 /// `wheel-engine --migrate-uids`, as the block's engine under the block filter, with this

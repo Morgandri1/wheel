@@ -301,10 +301,41 @@ fn refuse_if_listable(dir: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// For a test that needs root: `true` (skip) when not root, unless `WHEEL_CI_HAS_ROOT=1` says
+/// this run must be root, in which case it panics, so a root CI job can never pass by skipping.
+#[cfg(all(test, unix))]
+pub(crate) fn skip_unless_root() -> bool {
+    // SAFETY: no arguments, cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return false;
+    }
+    assert_ne!(
+        std::env::var("WHEEL_CI_HAS_ROOT").as_deref(),
+        Ok("1"),
+        "WHEEL_CI_HAS_ROOT=1 but this test is not running as root"
+    );
+    eprintln!("skipped: needs root");
+    true
+}
+
 #[cfg(all(test, unix))]
 mod shared_dir_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_file_is_deleted_as_its_block_uid_and_never_for_a_uid_outside_every_block() {
+        let bases = [20000, 20064];
+        assert_eq!(block_owner(20000, &bases, 64), Some((20000, 20000)));
+        assert_eq!(block_owner(20002, &bases, 64), Some((20002, 20001)));
+        assert_eq!(block_owner(20061, &bases, 64), Some((20061, 20061)));
+        assert_eq!(block_owner(20127, &bases, 64), Some((20127, 20127)));
+        assert_eq!(block_owner(20066, &bases, 64), Some((20066, 20065)));
+        for outside in [0, 19999, 20128, 65534, u32::MAX] {
+            assert_eq!(block_owner(outside, &bases, 64), None, "{outside}");
+        }
+        assert_eq!(block_owner(20002, &[], 64), None);
+    }
 
     fn mode_of(path: &std::path::Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
@@ -465,7 +496,15 @@ async fn clear_leftovers(state: &HostState) {
                 tracing::error!(error = ?e, "could not clear processes left under project uids");
             }
             #[cfg(target_os = "linux")]
-            reset_scratch_root(std::path::Path::new(&state.cfg.scratch_dir));
+            {
+                // Not knowing who holds what, a quarantine is kept whole.
+                let bases = state.store.uid_bases().await.unwrap_or_default();
+                reset_scratch_root(
+                    std::path::Path::new(&state.cfg.scratch_dir),
+                    bases,
+                    state.cfg.uid_stride,
+                );
+            }
         }
         match state.store.uid_bases().await {
             Ok(bases) => uid_floor::sweep_scratch(
@@ -481,15 +520,19 @@ async fn clear_leftovers(state: &HostState) {
 }
 
 /// The scratch root is the host's own (finding 070 Q2). One left by a tenant before the split is
-/// quarantined, not deleted: it may hold planted links, and the operator removes it.
+/// quarantined, never walked by root: what a host block owns in it is deleted as that owner, the
+/// rest stays and is named in the log for the operator.
 #[cfg(target_os = "linux")]
-fn reset_scratch_root(root: &std::path::Path) {
+fn reset_scratch_root(root: &std::path::Path, bases: Vec<u32>, stride: u32) {
     match migrate::reset_scratch_root(root, &mut migrate::Kernel, 0) {
         Ok(None) => {}
-        Ok(Some(old)) => tracing::warn!(
-            quarantine = %old.display(),
-            "quarantined a scratch root the host did not make; it is root's 0700, delete it when convenient"
-        ),
+        Ok(Some(old)) => {
+            tracing::warn!(
+                quarantine = %old.display(),
+                "quarantined a scratch root the host did not make"
+            );
+            std::thread::spawn(move || clear_quarantine(&old, &bases, stride));
+        }
         Err(e) => tracing::error!(error = ?e, "could not make the scratch root the host's own"),
     }
     let unfinished = migrate::leftover_resets(root).unwrap_or_default();
@@ -504,6 +547,47 @@ fn reset_scratch_root(root: &std::path::Path) {
         Ok(None) => remove_in_background(root, unfinished),
         Err(e) => tracing::error!(error = ?e, "could not set project scratch aside"),
     }
+}
+
+/// Deletes, each as its owner, what a host block owns in a quarantined scratch root, and names
+/// what stays (plan M2: root never walks a tree a tenant built).
+#[cfg(target_os = "linux")]
+pub(crate) fn clear_quarantine(old: &std::path::Path, bases: &[u32], stride: u32) {
+    let (Some(parent), Some(aside)) = (old.parent(), old.file_name().and_then(|n| n.to_str()))
+    else {
+        return;
+    };
+    let owner_of = |uid: u32| block_owner(uid, bases, stride);
+    match migrate::clear_quarantine(parent, aside, &owner_of, &mut migrate::Kernel) {
+        Ok(kept) => {
+            for (entry, uid) in kept {
+                tracing::warn!(
+                    quarantine = %old.display(), entry = %entry, uid,
+                    "kept in the scratch quarantine: no host block owns it; root's 0700, delete it by hand"
+                );
+            }
+        }
+        Err(e) => {
+            tracing::error!(error = ?e, quarantine = %old.display(), "could not clear the scratch quarantine; kept whole")
+        }
+    }
+}
+
+/// The uid and gid a delete runs as for a file `uid` owns: the block's engine for its base, the
+/// agent group for any other uid of the block; `None` outside every block.
+#[cfg(unix)]
+pub(crate) fn block_owner(uid: u32, bases: &[u32], stride: u32) -> Option<(u32, u32)> {
+    let base = *bases
+        .iter()
+        .find(|&&b| uid >= b && u64::from(uid) < u64::from(b) + u64::from(stride))?;
+    let ids = layout::Ids::for_block(base);
+    Some(if uid == base {
+        (ids.engine_uid, ids.engine_gid)
+    } else if [ids.fetch, ids.vault_credentials, ids.builder].contains(&uid) {
+        (uid, uid)
+    } else {
+        (uid, ids.agent_gid)
+    })
 }
 
 #[cfg(target_os = "linux")]
