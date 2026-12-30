@@ -209,6 +209,11 @@ pub struct AgentConfig {
     /// config time if the wire is missing, and re-checked at every spawn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_vault: Option<Uuid>,
+    /// Whether this agent may create and edit `script` nodes. Warning: a script
+    /// can read the project's secrets, and so can any agent allowed to write
+    /// scripts
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub may_write_scripts: bool,
 }
 
 /// One working copy for an agent, materialised by the engine.

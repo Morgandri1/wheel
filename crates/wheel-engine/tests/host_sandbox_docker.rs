@@ -45,6 +45,7 @@ fn cfg() -> Config {
         engine_base_url: "http://127.0.0.1:7000".into(),
         oauth_allowed_projects: Vec::new(),
         engine_disk_env: Vec::new(),
+        script_exec: Default::default(),
         scratch_dir: std::env::temp_dir()
             .join(format!("wheel-scratch-test-{}", uuid::Uuid::new_v4()))
             .display()

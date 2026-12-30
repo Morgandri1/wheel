@@ -92,7 +92,7 @@ impl Project {
             tool_allow_hosts: Vec::new(),
             startup_deadline_secs: DEFAULT_STARTUP_DEADLINE_SECS,
             harness_auth: HarnessAuthPolicy::default(),
-            script_execution_enabled: false,
+            script_execution: Default::default(),
             ingress_diagnostic_logging: false,
         };
         let program = self.root.join("fake-claude");

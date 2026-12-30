@@ -53,6 +53,7 @@ pub async fn engine_info(State(s): State<AppState>) -> Json<EngineInfo> {
             .map(|h| h.as_str().into())
             .collect(),
         profiles: vec!["sandboxed".into()],
+        script_execution: s.cfg.script_execution.as_str().into(),
         features: features(s.cfg.harness_auth).map(String::from).collect(),
         isolation: crate::split::measured_isolation().as_str().into(),
     })
@@ -209,6 +210,7 @@ mod tests {
                 "isolation",
                 "node_kinds",
                 "profiles",
+                "script_execution",
                 "version"
             ]
         );
@@ -330,6 +332,25 @@ mod tests {
 
     /// On an api-key-only deployment an OAuth credential is refused wherever
     /// it comes from, so neither the login that produces one nor the renewal
+    #[tokio::test]
+    async fn the_script_execution_mode_is_reported() {
+        use crate::config::ScriptExec;
+        for (mode, said) in [
+            (ScriptExec::Off, "off"),
+            (ScriptExec::Isolated, "isolated"),
+            (ScriptExec::Trusted, "trusted"),
+        ] {
+            let mut state = crate::api::test_state();
+            state.cfg = std::sync::Arc::new(crate::config::Config {
+                script_execution: mode,
+                ..(*state.cfg).clone()
+            });
+            let axum::Json(info) =
+                crate::api::engine_routes::engine_info(axum::extract::State(state)).await;
+            assert_eq!(info.script_execution, said);
+        }
+    }
+
     /// that keeps one alive is offered.
     #[tokio::test]
     async fn the_oauth_features_are_not_advertised_where_the_credential_is_refused() {

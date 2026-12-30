@@ -30,7 +30,7 @@ async fn a_half_sent_request_cannot_hold_the_engine_open() {
         tool_allow_hosts: Vec::new(),
         startup_deadline_secs: wheel_engine::config::DEFAULT_STARTUP_DEADLINE_SECS,
         harness_auth: Default::default(),
-        script_execution_enabled: false,
+        script_execution: Default::default(),
         ingress_diagnostic_logging: false,
     };
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();

@@ -71,6 +71,8 @@ pub struct Config {
     /// sets them: `WHEEL_SCRATCH_NODE_CAP_BYTES`, `WHEEL_SCRATCH_PROJECT_CAP_BYTES`,
     /// `WHEEL_DATA_MIN_FREE_BYTES`. Unset ones keep the engine's defaults.
     pub engine_disk_env: Vec<(&'static str, String)>,
+    /// The operator's `WHEEL_SCRIPT_EXEC`, handed on to every engine.
+    pub script_exec: crate::config::ScriptExec,
 }
 
 /// How long `wheel-engine --migrate-uids` (and its `--check`) may run, apart from the healthz
@@ -310,6 +312,7 @@ impl Config {
             oauth_allowed_projects: parse_oauth_allowlist()?,
             scratch_dir,
             engine_disk_env: engine_disk_env()?,
+            script_exec: crate::config::ScriptExec::from_env()?,
         })
     }
 
@@ -345,6 +348,7 @@ impl Config {
             oauth_allowed_projects: Vec::new(),
             scratch_dir: format!("{data_dir}/scratch"),
             engine_disk_env: Vec::new(),
+            script_exec: Default::default(),
         }
     }
 

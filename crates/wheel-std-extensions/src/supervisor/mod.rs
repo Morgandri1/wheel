@@ -3791,7 +3791,7 @@ mod tests {
             tool_allow_hosts: Vec::new(),
             startup_deadline_secs: deadline_secs,
             harness_auth,
-            script_execution_enabled: false,
+            script_execution: Default::default(),
             ingress_diagnostic_logging: false,
         });
         let sup = Arc::new(
@@ -4553,7 +4553,7 @@ done
             tool_allow_hosts: Vec::new(),
             startup_deadline_secs: wheel_kernel::config::DEFAULT_STARTUP_DEADLINE_SECS,
             harness_auth: wheel_kernel::config::HarnessAuthPolicy::default(),
-            script_execution_enabled: false,
+            script_execution: Default::default(),
             ingress_diagnostic_logging: false,
         });
         let sup = Arc::new(

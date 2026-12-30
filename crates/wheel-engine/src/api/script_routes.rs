@@ -23,12 +23,14 @@ use axum::{
 };
 use serde::Deserialize;
 use uuid::Uuid;
+
+use crate::config::ScriptExec;
 use wheel_board::{NodeConfig, NodeType, ScriptConfig, ScriptLanguage};
 use wheel_kernel::as_node::KillGuard;
 use wheel_kernel::db::slots::Slot;
 use wheel_kernel::spawn::{NodeUid, UidBlock};
 
-use super::{ApiError, ApiResult, AppState};
+use super::{script_gate, ApiError, ApiResult, AppState};
 use crate::db::board;
 
 /// Per-stream cap. There is no documented ceiling for a script's own output
@@ -67,29 +69,48 @@ pub async fn run(
     Path(id): Path<Uuid>,
     body: Option<Json<RunBody>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    // docs/proposals/script-execution-scope.md: PM's ruling is that per-node uid
-    // isolation (F007) is a precondition of RUNNING a script, not later
-    // hardening -- every child on a project shares one uid today, so a script
-    // can read every sibling node's token file and reach whatever the host's
-    // network can, with no SSRF policy of its own. Off by default; a
-    // deployment opts in with `WHEEL_SCRIPT_EXEC=1` once that gate closes.
+    let cfg = s.cfg.clone();
+    run_if(&s, id, body, || {
+        script_gate::trusted_refusal(&cfg, script_gate::agent_uid())
+    })
+    .await
+}
+
+/// [`run`], with the check a trusted run has to pass supplied by the caller.
+async fn run_if(
+    s: &AppState,
+    id: Uuid,
+    body: Option<Json<RunBody>>,
+    trusted_refusal: impl FnOnce() -> Option<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    // Every child on a project shares one uid today, so a script can read every
+    // sibling node's token file and reach whatever the host's network can, with
+    // no SSRF policy of its own (docs/proposals/script-execution-scope.md). Off
+    // by default; `trusted` is the operator accepting exactly that, and still
+    // needs what the run reads to be out of the agents' reach (`script_gate`).
     //
-    // This flag alone is discipline, not enforcement (ADVERSARY review of this
+    // `1` alone is discipline, not enforcement (ADVERSARY review of this
     // PR): nothing stops a future deploy, a copied `.env`, or someone who has
     // forgotten why it is off from flipping it on a still-single-uid box, and
     // nothing here would catch that. `execute` below checks the fact that
     // actually matters -- whether the spawned child is PROVABLY isolated --
     // against reality, not against this flag's say-so.
-    if !s.cfg.script_execution_enabled {
+    if s.cfg.script_execution == ScriptExec::Off {
         return Err(ApiError::config(
             "script execution is disabled on this deployment pending per-node isolation \
              (F007) and an adversary egress review -- see docs/proposals/script-execution-scope.md",
         ));
     }
-    let (node, cfg) = require_script(&s, id)?;
+    let trusted = s.cfg.script_execution == ScriptExec::Trusted;
+    if let Some(why) = trusted.then(trusted_refusal).flatten() {
+        return Err(ApiError::config(format!(
+            "trusted script execution refused: {why}"
+        )));
+    }
+    let (node, cfg) = require_script(s, id)?;
     debug_assert_eq!(node.node_type(), NodeType::Script);
     let args = body.map(|Json(b)| b.args).unwrap_or_default();
-    execute(&s, id, &cfg, &args, true).await
+    execute(s, id, &cfg, &args, !trusted).await
 }
 
 /// The engine's own real uid does not survive `child_command`'s `env_clear`,
@@ -152,7 +173,7 @@ fn uids_prove_isolation(
 fn isolation_unproven() -> ApiError {
     ApiError::config(
         "script execution refused: this engine cannot prove the spawned child would run under a \
-         different uid than its own (per-node isolation, F007, is not yet in effect) -- see \
+         uid of the script's own (per-node isolation, F007, is not in effect) -- see \
          docs/proposals/script-execution-scope.md",
     )
 }
@@ -171,11 +192,9 @@ fn require_own_uid(s: &AppState, node: Uuid, uid: Option<u32>) -> ApiResult<()> 
     }
 }
 
-/// `enforce_isolation` exists ONLY so the tests below can exercise the spawn/capture/timeout
-/// mechanics on their own -- every real caller is [`run`], which always passes `true`, hardcoded
-/// at its one call site above. There is no HTTP-reachable, wire-reachable, or CLI-reachable path
-/// that can pass `false`; the parameter is private to this module and this file is the only place
-/// that ever calls this function.
+/// [`run`] passes `enforce_isolation: false` only under [`ScriptExec::Trusted`], which nothing but
+/// the operator's environment can set and `script_gate` has to allow; the tests below also pass it, to exercise the
+/// spawn/capture/timeout mechanics on their own.
 async fn execute(
     s: &AppState,
     id: Uuid,
@@ -206,7 +225,7 @@ async fn execute(
     if enforce_isolation {
         require_own_uid(s, id, run_as.uid())?;
     }
-    let RunDirs { dir, home, tmp } = run_dirs(s, id, run_as).await?;
+    let RunDirs { dir, tmp } = run_dirs(s, id, run_as).await?;
     live.remove_at_end(tmp.clone());
     let file = dir.join(cfg.language.main_file());
     if let Err(e) = write_source(&file, &cfg.source, run_as) {
@@ -235,7 +254,9 @@ async fn execute(
 
     let mut cmd = crate::supervisor::child_command(program, run_as, &dir);
     cmd.args(&argv)
-        .env("HOME", &home)
+        // Without one, python and node take the engine user's home and load
+        // `usercustomize.py` and `~/.node_modules` from it.
+        .env("HOME", script_gate::RUN_HOME)
         .env("TMPDIR", &tmp)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -331,8 +352,6 @@ const PIPE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 struct RunDirs {
     /// The source and the cwd: the engine's, and only readable by the run.
     dir: PathBuf,
-    /// Empty and read-only, so nothing can be planted for an interpreter to load.
-    home: PathBuf,
     /// The node's own, for whatever the script has to write.
     tmp: PathBuf,
 }
@@ -359,21 +378,20 @@ async fn run_dirs(s: &AppState, id: Uuid, run_as: NodeUid) -> ApiResult<RunDirs>
 
     let node_dir = s.cfg.scripts_dir().join(id.to_string());
     let dir = node_dir.join(&run);
-    let home = dir.join("home");
-    std::fs::create_dir_all(&home).map_err(made)?;
+    std::fs::create_dir_all(&dir).map_err(made)?;
     let (dir_mode, _) = modes(run_as);
     let set =
         |path: &std::path::Path, mode| std::fs::set_permissions(path, Permissions::from_mode(mode));
     // Traversable but not listable under a split, so one script cannot find another's runs.
     let node_mode = run_as.uid().map_or(dir_mode, |_| 0o711);
-    set(&node_dir, node_mode)
+    set(&s.cfg.scripts_dir(), node_mode)
+        .and_then(|()| set(&node_dir, node_mode))
         .and_then(|()| set(&dir, dir_mode))
-        .and_then(|()| set(&home, 0o555))
         .map_err(|e| {
             let _ = std::fs::remove_dir_all(&dir);
             made(e)
         })?;
-    Ok(RunDirs { dir, home, tmp })
+    Ok(RunDirs { dir, tmp })
 }
 
 fn write_source(file: &std::path::Path, source: &str, run_as: NodeUid) -> std::io::Result<()> {
@@ -438,7 +456,7 @@ mod tests {
     fn script_node(s: &AppState, language: ScriptLanguage, source: &str, timeout: u32) -> Uuid {
         let node = wheel_board::Node::new(
             Uuid::new_v4(),
-            "s".parse().unwrap(),
+            format!("s-{}", Uuid::new_v4().simple()).parse().unwrap(),
             wheel_board::Position::default(),
             NodeConfig::Script(ScriptConfig {
                 language,
@@ -515,7 +533,7 @@ mod tests {
     async fn run_refuses_a_real_script_even_with_the_flag_enabled_because_isolation_is_unproven() {
         let s = test_state();
         assert!(
-            s.cfg.script_execution_enabled,
+            s.cfg.script_execution == ScriptExec::Isolated,
             "test_state() enables the flag; the isolation check must be what refuses this"
         );
         let id = script_node(&s, ScriptLanguage::Python, "print('should not run')", 10);
@@ -524,6 +542,43 @@ mod tests {
             err,
             ApiError(StatusCode::SERVICE_UNAVAILABLE, "config", _)
         ));
+        assert!(err.2.contains("F007"), "{}", err.2);
+    }
+
+    #[tokio::test]
+    async fn trusted_runs_a_python_script_and_returns_its_output_and_exit_code() {
+        let mut s = test_state();
+        s.cfg = std::sync::Arc::new(crate::config::Config {
+            script_execution: ScriptExec::Trusted,
+            ..(*s.cfg).clone()
+        });
+        let source = "import sys\nprint('ran', sys.argv[1])\nsys.exit(3)";
+        let id = script_node(&s, ScriptLanguage::Python, source, 10);
+        let body = Some(Json(RunBody {
+            args: vec!["here".into()],
+        }));
+
+        // No directory here is out of this uid's reach, so the check is stood in for.
+        let Json(out) = run_if(&s, id, body, || None).await.unwrap();
+
+        assert_eq!(out["stdout"], "ran here\n", "{out}");
+        assert_eq!(out["exit_code"], 3, "{out}");
+        assert_eq!(out["timed_out"], false, "{out}");
+    }
+
+    #[tokio::test]
+    async fn trusted_refuses_while_an_agent_can_write_what_a_run_reads() {
+        let mut s = test_state();
+        s.cfg = std::sync::Arc::new(crate::config::Config {
+            script_execution: ScriptExec::Trusted,
+            ..(*s.cfg).clone()
+        });
+        let id = script_node(&s, ScriptLanguage::Python, "print('should not run')", 10);
+
+        let err = run(State(s), Path(id), None).await.unwrap_err();
+
+        assert_eq!((err.0, err.1), (StatusCode::SERVICE_UNAVAILABLE, "config"));
+        assert!(err.2.contains("is writable by the agents' uid"), "{}", err.2);
     }
 
     /// docs/proposals/script-execution-scope.md's gate, as code: a deployment
@@ -532,7 +587,7 @@ mod tests {
     async fn script_execution_is_refused_when_the_deployment_has_not_opted_in() {
         let mut s = test_state();
         s.cfg = std::sync::Arc::new(crate::config::Config {
-            script_execution_enabled: false,
+            script_execution: ScriptExec::Off,
             ..(*s.cfg).clone()
         });
         let id = script_node(&s, ScriptLanguage::Python, "print('should not run')", 10);
@@ -561,14 +616,55 @@ mod tests {
             "import sys\nprint('out')\nprint('err', file=sys.stderr)\nsys.exit(3)\n",
             10,
         );
-        let out = execute(&s, Uuid::new_v4(), &cfg, &[], false)
-            .await
-            .unwrap()
-            .0;
+        let out = execute(
+            &s,
+            script_node(&s, cfg.language, &cfg.source, 10),
+            &cfg,
+            &[],
+            false,
+        )
+        .await
+        .unwrap()
+        .0;
         assert_eq!(out["stdout"], "out\n");
         assert_eq!(out["stderr"], "err\n");
         assert_eq!(out["exit_code"], 3);
         assert_eq!(out["timed_out"], false);
+    }
+
+    #[tokio::test]
+    async fn a_run_has_no_home_and_loads_nothing_from_the_users() {
+        let s = test_state();
+        for (language, source) in [
+            (
+                ScriptLanguage::Python,
+                "import os, site, sys\nhome = os.path.expanduser('~')\n\
+                 assert sys.flags.isolated and os.getcwd() not in sys.path and '' not in sys.path\n\
+                 print(home == '/nonexistent', site.ENABLE_USER_SITE, 'NODE_PATH' in os.environ)\n",
+            ),
+            (
+                ScriptLanguage::Js,
+                "const home = require('os').homedir();\n\
+                 const lookup = require('module').globalPaths;\n\
+                 console.log(home === '/nonexistent' ? 'True' : 'False',\n\
+                   lookup.filter((p) => p.includes('/.node_')).every((p) => p.startsWith(home))\n\
+                     ? 'False' : 'True',\n\
+                   'NODE_PATH' in process.env ? 'True' : 'False');\n",
+            ),
+        ] {
+            let cfg = script_cfg(language, source, 10);
+            let out = execute(
+                &s,
+                script_node(&s, cfg.language, &cfg.source, 10),
+                &cfg,
+                &[],
+                false,
+            )
+            .await
+            .unwrap()
+            .0;
+            assert_eq!(out["stdout"], "True False False\n", "{out}");
+        }
     }
 
     #[tokio::test]
@@ -581,7 +677,7 @@ mod tests {
         );
         let out = execute(
             &s,
-            Uuid::new_v4(),
+            script_node(&s, cfg.language, &cfg.source, 10),
             &cfg,
             &["a".to_string(), "b".to_string()],
             false,
@@ -596,10 +692,16 @@ mod tests {
     async fn a_script_past_its_timeout_is_killed_and_reported() {
         let s = test_state();
         let cfg = script_cfg(ScriptLanguage::Python, "import time\ntime.sleep(30)\n", 1);
-        let out = execute(&s, Uuid::new_v4(), &cfg, &[], false)
-            .await
-            .unwrap()
-            .0;
+        let out = execute(
+            &s,
+            script_node(&s, cfg.language, &cfg.source, 10),
+            &cfg,
+            &[],
+            false,
+        )
+        .await
+        .unwrap()
+        .0;
         assert_eq!(out["timed_out"], true);
         assert!(out["exit_code"].is_null());
     }

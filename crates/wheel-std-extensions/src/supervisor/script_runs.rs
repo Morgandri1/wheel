@@ -107,7 +107,7 @@ mod tests {
             tool_allow_hosts: Vec::new(),
             startup_deadline_secs: wheel_kernel::config::DEFAULT_STARTUP_DEADLINE_SECS,
             harness_auth: wheel_kernel::config::HarnessAuthPolicy::default(),
-            script_execution_enabled: true,
+            script_execution: wheel_kernel::config::ScriptExec::Isolated,
             ingress_diagnostic_logging: false,
         });
         let supervisor = Arc::new(Supervisor::new(

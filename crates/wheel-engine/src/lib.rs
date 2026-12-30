@@ -126,20 +126,24 @@ pub async fn serve_until_with(
         );
     }
 
-    // ADVERSARY review of #75/F007: said loudly, every boot, at warn level -- so an operator who
-    // DID mean to set this sees it confirmed, and anyone auditing logs later can tell it was
-    // deliberate rather than a copy-pasted .env nobody re-read. The route itself still refuses
-    // every call (`api/script_routes.rs`'s uid self-check) until a spawned script's child is
-    // PROVEN to run under a different uid than this engine's own, which nothing does yet -- this
-    // flag alone cannot turn script execution on; it can only widen who is refused politely with a
-    // clear reason instead of not reaching the route's config check at all.
-    if cfg.script_execution_enabled {
-        tracing::warn!(
-            "{} is set: this deployment has opted into running script nodes. The route itself \
-             stays refused until per-node uid isolation (F007) is provably in effect for the \
-             spawned child -- see docs/proposals/script-execution-scope.md.",
-            crate::config::ENV_SCRIPT_EXEC
-        );
+    // Said at warn level on every boot, so an operator sees it took effect and a
+    // later reader of the logs can tell it was deliberate.
+    match cfg.script_execution {
+        config::ScriptExec::Off => {}
+        config::ScriptExec::Isolated => tracing::warn!(
+            "{}=1: script nodes are refused until per-node uid isolation is in effect",
+            config::ENV_SCRIPT_EXEC
+        ),
+        config::ScriptExec::Trusted => tracing::warn!(
+            "script execution is trusted: a script can read the project's secrets and every \
+             sibling node's files, and so can any agent allowed to write scripts"
+        ),
+    }
+    if cfg.script_execution == config::ScriptExec::Trusted {
+        if let Some(why) = api::script_gate::trusted_refusal(&cfg, api::script_gate::agent_uid())
+        {
+            tracing::warn!("trusted script runs will be refused: {why}");
+        }
     }
 
     // Before anything is opened or spawned: the database is only as private as
