@@ -139,6 +139,45 @@ jobs:
   # where the daemon and the image genuinely exist. Setting it in `check` — which builds
   # no image — would fail for a missing dependency nobody promised, which is the same
   # mistake as keying on CI itself.
+  # SUPPLY-deny-sources / SUPPLY-deny-advisories / SUPPLY-new-crates. Every crate must come from
+  # crates.io (no git or other registries) and none may carry an unignored RustSec advisory; a PR
+  # also gets the list of crates it adds to Cargo.lock, so each new one is seen in review.
+  # Not a required check until PM says so. cargo-deny is the release binary, checked against a
+  # pinned sha256, so no third-party action runs here.
+  supply-chain:
+    name: supply chain (cargo-deny)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      CARGO_DENY_VERSION: "0.22.3"
+      CARGO_DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: crates this change adds to Cargo.lock
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ -n "$BASE_REF" ]; then base="origin/$BASE_REF"; else base="$BEFORE"; fi
+          case "$base" in ""|0000000000000000000000000000000000000000) base="HEAD~1";; esac
+          python3 qa/tools/lock_new_crates.py "$base"
+      - name: install cargo-deny (pinned release, checksum verified)
+        run: |
+          tarball="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          curl -sSfL -o "$RUNNER_TEMP/$tarball" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/$tarball"
+          echo "${CARGO_DENY_SHA256}  $RUNNER_TEMP/$tarball" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
+      - name: crates.io only, no unignored advisories
+        run: cargo deny --locked check sources advisories
+
   # QA-wheeld-headless-smoke. infra/tests/wheeld-headless-smoke.sh walks the README quickstart
   # against a real release wheeld (operator token 0600, apply, vault, start, send, reply, revoke,
   # SIGTERM). Nothing ran it. It exits 77 when it cannot run; in CI that is a failure, because

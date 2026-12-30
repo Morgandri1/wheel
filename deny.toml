@@ -1,0 +1,15 @@
+# Supply-chain gate (qa). Only `sources` and `advisories` are checked: every crate must come from
+# crates.io, and no crate in the lockfile may carry an unignored RustSec advisory.
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

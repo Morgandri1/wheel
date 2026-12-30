@@ -231,6 +231,7 @@ step "qa:ci-lint"      "$PY" qa/contract/ci_workflow_lint.py
 # No workflow may hand the secrets context to a script (zz-probe8832 did, on every PR). A PR runs
 # its OWN workflow files, so this has to run on the PR's tree, which `make check` does.
 step "qa:secrets-guard-selftest" "$PY" qa/contract/workflow_secrets_guard.py --selftest
+step "qa:lock-new-crates-selftest" "$PY" qa/tools/lock_new_crates.py --selftest
 step "qa:secrets-guard" "$PY" qa/contract/workflow_secrets_guard.py
 # One workspace version, inherited by every crate, matching Cargo.lock and every vX.Y.Z tag
 # (docs/plans/releases-and-flags.md §1.1). The CHANGELOG lint needs a PR's base and labels, so
