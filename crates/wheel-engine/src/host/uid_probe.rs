@@ -973,8 +973,7 @@ mod tests {
 
     #[test]
     fn as_root_a_probe_run_leaves_nothing_of_its_block() {
-        if own_uid() != 0 {
-            eprintln!("skipped: needs root");
+        if crate::host::skip_unless_root() {
             return;
         }
         let base = 61_248;

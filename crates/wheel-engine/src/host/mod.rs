@@ -301,6 +301,23 @@ fn refuse_if_listable(dir: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// For a test that needs root: `true` (skip) when not root, unless `WHEEL_CI_HAS_ROOT=1` says
+/// this run must be root, in which case it panics, so a root CI job can never pass by skipping.
+#[cfg(all(test, unix))]
+pub(crate) fn skip_unless_root() -> bool {
+    // SAFETY: no arguments, cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return false;
+    }
+    assert_ne!(
+        std::env::var("WHEEL_CI_HAS_ROOT").as_deref(),
+        Ok("1"),
+        "WHEEL_CI_HAS_ROOT=1 but this test is not running as root"
+    );
+    eprintln!("skipped: needs root");
+    true
+}
+
 #[cfg(all(test, unix))]
 mod shared_dir_tests {
     use super::*;
