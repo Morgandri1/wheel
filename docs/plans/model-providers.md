@@ -274,8 +274,8 @@ extension. So wasmtime arrives in M2, not M4.
 | Startup | Process start plus module compile per run; measure in M2 | Cheapest | Long-lived, so no per-run cost |
 | Fit with one-run-per-call | Same path as (a) | A second execution path | Adds a protocol and state between runs; nothing (a) lacks |
 
-How a run maps, the same for both shapes. The WASM runner's restrictions (no env, memory and fuel or epoch caps) are
-kept; its remaining sandbox rows are unchanged, pending Q16.
+How a run maps, the same for both shapes. The WASM runner child keeps its limits (no env, no sockets, a read-only
+preopen, fuel or epoch and memory caps) until Morgan answers Q16.
 
 | | (a) CLI | (b) WASM |
 |---|---|---|
@@ -396,7 +396,7 @@ module's sha256, never in the run or project dir.
 - At manifest load, refuse: a credential name that fails valid_env_name or is reserved; an engine_env name equal to any
   provider's credential name (otherwise one extension could reserve ANTHROPIC_API_KEY and break claude). The Claude
   session conversion stays built-in and claude-only.
-- **Pending Morgan (C4, task 15 policy; in force until answered).** Also refused as a credential name: CLAUDE_OAUTH_SESSION and
+- **C4, task 15 policy (kept; approved by Morgan).** Also refused as a credential name: CLAUDE_OAUTH_SESSION and
   CLAUDE_CODE_OAUTH_TOKEN.
 - A provider's engine_env and config_dir_env names are reserved **for that provider's agents only**, never
   project-wide. This is correctness, not containment: one manifest must not stop another agent's vault key from
@@ -455,7 +455,7 @@ sdk-harness's section was written for two forms: compiled-in providers, and an o
 (`/etc/wheel/adapters.toml`) read at boot, with no runtime loading. The confirmed scope adds host fetch and
 enable/disable, and seams beyond providers (§3.3). The two fit like this:
 - **A fetched provider is its "file-declared provider", as data:** no Rust hooks, vault-only auth, no `fallback_vault`,
-  no Claude subscription keys (pending Morgan, §8.3), refused under `ApiKeyOnly`. Plus hash-pinned artifacts that only the host operator fetches.
+  no Claude subscription keys (§8.3), refused under `ApiKeyOnly`. Plus hash-pinned artifacts that only the host operator fetches.
 - The operator file is the local form of the same declaration, for programs the operator installed; fetch and enable
   generalise it. Nothing is ever loaded from board, vault or tenant data.
 - "Extension", in §6.1 to §6.4 as in task 30, means code compiled into the engine. Elsewhere this plan says
@@ -556,7 +556,7 @@ in 5, exist today; the reserved env names (5) are a requirement the plan must ad
 > task 26 V3. The item above is corrected, and nothing in §6.1 to §6.4 may be read as relying on per-node uids.
 
 6. Wire checks on every CLI/MCP call: the capability is the node token, never anything the provider states.
-7. Credential rules: values arrive only over the node's own wires, under task 31's read/inject modes. **Pending Morgan (C4, task 15 policy; in force until answered).**
+7. Credential rules: values arrive only over the node's own wires, under task 31's read/inject modes. **C4, task 15 policy (kept; approved by Morgan).**
    Claude subscription credentials (CLAUDE_OAUTH_SESSION, CLAUDE_CODE_OAUTH_TOKEN) are never exported to or readable by
    a non-built-in provider; a file provider cannot claim those key names; ApiKeyOnly refuses non-built-ins before any
    token-shape check.
@@ -591,7 +591,7 @@ operator file; options to API and web.
 | Point | Ruling |
 |---|---|
 | Id pattern, for providers, extensions and per-provider agents | `^[a-z][a-z0-9-]{0,62}$` |
-| Claude subscription keys | Never to installed providers, `read` mode included (§8.3). **Pending Morgan** after the trust ruling |
+| Claude subscription keys | Never to installed providers, `read` mode included (§8.3). Kept; approved by Morgan |
 | Auth probe | Out of v1; `probe` is a forward key (§4.3) |
 | Per-node uid | Does not exist today; the boundary is the project until task 26 V3 |
 | Agent adapters per provider | `agents`, `default_agent`, `config_dir_env`, `runtime` (§4.3) |
@@ -715,21 +715,19 @@ The provider is trusted, but the agent running on it is not, so it is started li
 - with vault values only over wires from **that node**, under task 31's read and inject modes;
 - with no engine secret, vault key, host socket or other project.
 
-**Extension processes holding secrets that are not the running agent's own (S1).** This covers a dialer or listener
-given vault keys (M5, Q11), and anything else not acting as the agent itself. It runs under a uid agents cannot read,
-or is non-dumpable (as task 26 V1 does for the engine). Where its secrets live:
+**Where each secret-holding extension process keeps its secrets, and what keeps other agents out (S1).** The aim is a
+separate uid, or a non-dumpable process plus private 0700 files.
 
-- at rest, in the engine's encrypted vault;
-- in transit, on the inherited descriptor the engine already speaks to it on;
-- while running, in that process's memory only. Never argv, env or a file.
+| Process | Its secrets live in | What keeps **other** agents from reading them |
+|---|---|---|
+| Provider child (M2) | Its env, and its node's 0700 config and credential directory, as for built-in harnesses | **Only the project boundary, until task 26 V3.** Every agent in a project shares a uid, so 0700 does not separate them, and another agent can read both the directory and `/proc/<pid>/environ` |
+| Dialer or listener with injected vault keys (M5, Q11), or anything else not acting as the agent | At rest in the engine's encrypted vault; in transit on the descriptor the engine already speaks to it on; then in that process's memory. Never argv, env or a file | A separate uid, or the process is non-dumpable (as task 26 V1 does for the engine) |
+| WASM runner child (M2) | The script node's run token | The token is a same-uid readable file while the run lasts (L1): **only the project boundary** (see the gap below) |
 
-`execve` makes a process dumpable again, so the engine cannot set this for a child from outside. Where there is no
-separate uid (single-uid wheeld, the process backend), the component must mark itself non-dumpable, and the engine
-sends no secret until it has checked that it can no longer open the process's `/proc/<pid>/environ`. If it can, the
-component gets no secret and fails with a named reason. Test both.
-
-A provider child **is** the agent: it holds that agent's own credentials, the same as today's built-in harnesses, with
-the project boundary until task 26 V3.
+For the second row, `execve` makes a process dumpable again, so the engine cannot set this for a child from outside.
+Where there is no separate uid (single-uid wheeld, the process backend), the component must mark itself non-dumpable,
+and the engine sends no secret until it has checked that it can no longer open the process's `/proc/<pid>/environ`. If
+it can, the component gets no secret and fails with a named reason. Test both.
 
 **Store location (C8).** Project uids must read the store, so it must not loosen the host data dir: it lives outside the
 directory holding `host.db` and host secrets. Where a platform gives one volume (Railway `/data`), it is a subdirectory,
@@ -745,8 +743,8 @@ The rules are §4.5. A provider's names join the credential set, so auth detecti
 declare the same name. Declaring grants nothing: values arrive only over the node's own wires. No `fallback_vault`. Disabling a provider removes
 its keys from the set; nothing is deleted. The builder stays on Claude.
 
-**Pending Morgan (C4, task 15 policy; in force until answered).** It is Morgan's earlier approval of a narrowing of task 31's `read` mode,
-and they are being asked whether it survives the trust ruling. No installed provider may declare
+**C4, task 15 policy (kept; approved by Morgan).** Claude subscription logins never go to a non-built-in provider.
+No installed provider may declare
 `CLAUDE_OAUTH_SESSION` or `CLAUDE_CODE_OAUTH_TOKEN`, and the engine **never exports or serves** a Claude
 subscription credential to an agent whose provider is not built-in, over `read` wires too: not by env, `secret
 get`, fallback or a tool fill on its call. **This deliberately narrows task 31's `read` mode** for those agents.
@@ -773,7 +771,7 @@ Reserved names and claimed provider ids refused; node token gets 404 on every ex
 admin cannot enable a non-installed hash; a manifest with `probe` is refused; the extension child's env equals the
 built-in child's env shape (no engine variables); no install script runs. Languages: task 30's R1 to R7 tests run
 against an installed language of each shape; `wheel.call` is refused where the node has no wire. Pending Q16: a WASM
-module cannot open a file outside its run dir, reach the network or read the token. Pending Morgan (C4): no Claude
+module cannot open a file outside its run dir, reach the network or read the token. C4: no Claude
 subscription credential reaches a non-built-in agent by env, `secret get`, fallback or tool fill, over a `read` wire
 too, including renamed by `inject` and an OAuth token stored under another key.
 
@@ -788,7 +786,7 @@ write to the store; any load from a store that fails the precondition.
 |---|---|---|---|
 | C1 | Digest-list hash in `WHEEL_EXTENSIONS`; store unwritable by daemon, engine and agents, weakest item decides, else refuse (docker: `ST_RDONLY` and no `CAP_SYS_ADMIN`, checked) | M2, M3 | §8.1 |
 | C3 | `engine_env` and `config_dir_env` reserved for that provider's agents only (correctness) | M2 | §4.5 |
-| C4 | Claude subscription credentials withheld by vault key and token shape. **Pending Morgan** | M2 | §8.3 |
+| C4 | Claude subscription credentials withheld by vault key and token shape | M2 | §8.3 |
 | S1 | A process holding secrets that are not the agent's own: separate uid or non-dumpable; secrets by descriptor | M5 | §8.2 |
 | Q14 | WASM gate exception and its five conditions. **Pending Q16** | M2 | §3.4 |
 | C6 | Rollback floor enforced, shared with task 31 D1 (data compatibility) | M0 release | §9 |
@@ -825,7 +823,7 @@ M0 to M2 follow sdk-harness's delivery order (§6.4).
 | M0 | Needs task 30 M0 merged. Snapshot tests taken first; then the provider registry and `ProviderId` (unknown ids load and refuse to run) with Claude and Codex as built-ins; `DriverRegistry` keyed by it, the ACP override explicit. Auth still matched by built-in id (§4.6 e). No argv, env or stored-value change. **Release boundary: the rollback floor, enforced as in task 31 D1 (C6).** | sdk-core, sdk-harness, sdk-runtime |
 | M1a | **Programs first:** task 30 M1 to M3 as task 30 defines them (language hook, engine-owned spawn, string config, web list, validate route), plus the script callback token with L1 and L2 (§3.4). Whether running a script still needs task 26's gate is Q16. | sdk-core, sdk-runtime, sdk-extensions, web, api |
 | M1b | Providers: capability enforcement (§6.2); session ownership by provider id; registry-derived name sets; schema string; `providers` in engine info; web reads the list. | sdk-core, sdk-harness, sdk-runtime, web, api |
-| M2 | The operator's declaration (file, then manifest), verifying loader, generic ACP provider, `WHEEL_EXTENSIONS`, behind the flag. **`languages` first** (both shapes, `wheel-wasm-run`, the two examples, `docs/EXTENSIONS.md`), then providers. Includes the digest list, the load precondition, the root config and `wheeld extension install` and `remove` (C1, W1, A1), per-provider reserved names (§4.5), C4's kernel withholding (sdk-core, pending Morgan) and Q14's runner conditions (pending Q16). Tested with `qa/harness/fake-acp`. Options to API and web. `EXT-SWAP-1`. | sdk-core, sdk-extensions, sdk-harness, sdk-runtime |
+| M2 | The operator's declaration (file, then manifest), verifying loader, generic ACP provider, `WHEEL_EXTENSIONS`, behind the flag. **`languages` first** (both shapes, `wheel-wasm-run`, the two examples, `docs/EXTENSIONS.md`), then providers. Includes the digest list, the load precondition, the root config and `wheeld extension install` and `remove` (C1, W1, A1), per-provider reserved names (§4.5), C4's kernel withholding (sdk-core) and Q14's runner conditions (in force until Q16 is answered). Tested with `qa/harness/fake-acp`. Options to API and web. `EXT-SWAP-1`. | sdk-core, sdk-extensions, sdk-harness, sdk-runtime |
 | M3 | Host store and fetch, API routes, CLI, web; store location (C8); restart on enable and disable, `EXT-SWAP-2`. | sdk-runtime, api, sdk-extensions, web |
 | M4 | Engine call sites resolve codecs by name; WASM codec host with the §3.3 limits. | sdk-core, sdk-runtime, sdk-extensions |
 | M5 | WASM-socket spike; call sites for dialers and listeners; component supervisor and frame protocol; per-node dialer choice. | sdk-runtime, sdk-extensions, sdk-core |
