@@ -59,7 +59,9 @@ forgotten. Needed:
   resume test in §9 passes on the pinned CLI.
 - **All removal, caches included,** runs under the node's supervisor slot lock. `list` and `usage` run
   outside it (the walk spawns a helper per directory and would stall delivery); then take the lock,
-  re-read the current id, and remove. Park already holds the lock around `tidy_parked`; a disk-low
+  re-read the current id, and remove. **What the unlocked pass returned is only a list of candidates:**
+  under the lock every path is walked again by `as_node`'s descriptor-relative `O_NOFOLLOW` walk (§4),
+  and nothing is removed without passing it. Park already holds the lock around `tidy_parked`; a disk-low
   sweep takes it, and removes caches only from a node with no live process.
 - Only the engine writes this table. An id comes only from a top-level harness event (F008) and must
   match the pattern in §4.
@@ -186,6 +188,7 @@ the agent's own account. The numbers are `u64` and are never summed into a proje
 - A hostile id (`..`, `/`, `memory`, empty) composes no path.
 - A symlink planted at any candidate is not followed; another node's files are unreachable.
 - A node lying about its size changes nothing in another node.
+- A path swapped for a symlink between the list and the removal is not followed.
 - A symlinked `projects/<cwd>` directory is not followed, and hostile component names compose no path.
 - An engine without the uid split removes nothing.
 - `.tmp/` under a node and under `oauth-refresh/<uuid>` is emptied, and left alone while a login or
