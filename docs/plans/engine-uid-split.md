@@ -45,7 +45,7 @@ trusted-script gate (7afce48c `script_gate`) expects `scripts/` 0711 engine-owne
 | `creds/<node>`, `run/<node>`, `oauth-staging/<node>`, `tmp/<node>` | node uid : agent group | 0700 |
 | `ws/`, `repos/` | engine : agent group | 1730 (sticky) |
 | `ws/<workspace>` used by ONE node (the default), `repos/<node>` (that node's own git object store and common git dir: config, hooks)| node uid : agent group | 0700 (V1: private) |
-| `sock/` | engine : agent group | 0750 (`cli.sock` 0660 inside) |
+| `sock/` | engine : agent group | 0750, not setgid (`cli.sock` 0666 inside; access is bounded by this dir and the peer-uid check) |
 | `mirror/` (the git mirror, borrowed read-only through git alternates; `hooks/` empty) | fetch uid `base + 61` : its own gid `base + 61` | 0755 dirs, 0644 files (read-only to nodes); the dir itself created by the host's root step |
 | `/tmp/wheel-scratch` (the root of every project's scratch) | root : root | 0711, created by the host as root at boot |
 | scratch root `S = /tmp/wheel-scratch/<P>` (off `/data`, on the container's large ephemeral disk) | engine : agent group | 1730 (sticky), created by the host as root at each project start |
@@ -400,8 +400,11 @@ script run dir.
    `[base + 2, base + 61)`: node slots only. The system uids `base + 61` to `base + 63` hold no node token and are refused
    by the socket.
    - **Placement (S1).** `sock/` is engine : agent group 0750, which is NOT group-writable, so no node
-     can bind an impostor there while the engine is down. `cli.sock` inside it is 0660. The engine
-     unlinks, binds, then `lstat`-verifies the socket's owner and mode.
+     can bind an impostor there while the engine is down. `cli.sock` inside it is 0666: the engine
+     is not in the agent group and `sock/` is not setgid, so a 0660 socket would carry group `base` and no
+     node could connect. Who can reach it is decided by `sock/` (0750, agent group only, verified at boot by
+     the layout check, which refuses boot on any other owner or mode) and by the `SO_PEERCRED` admission
+     below. The engine unlinks, binds, then `lstat`-verifies the socket's owner and mode.
    - **The client verifies the server.** `wheel` and mcp-serve check the server's `SO_PEERCRED` uid
      equals `WHEEL_UID_BASE` and otherwise refuse with a named error. Gate: an impostor socket is
      refused.
