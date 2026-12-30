@@ -616,6 +616,11 @@ fn block_namespace(base: u32) -> Line {
     }
     // SAFETY: the child makes raw syscalls only and leaves with `_exit`.
     let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        let e = std::io::Error::last_os_error();
+        close_fds(&[ready[0], ready[1], mapped[0], mapped[1]]);
+        return info(NAME, format!("not tested: fork failed ({e})"));
+    }
     if pid == 0 {
         let code = unsafe {
             if libc::unshare(libc::CLONE_NEWUSER) != 0 {
@@ -646,6 +651,8 @@ fn block_namespace(base: u32) -> Line {
         };
         unsafe { libc::_exit(code) };
     }
+    // The child's ends: closed here, so a child that dies early is seen as EOF, not a hang.
+    close_fds(&[ready[1], mapped[0]]);
     let mut b = [0u8; 1];
     // SAFETY: reads one byte from the pipe this process owns.
     let got = unsafe { libc::read(ready[0], b.as_mut_ptr().cast(), 1) };
@@ -663,8 +670,14 @@ fn block_namespace(base: u32) -> Line {
         libc::close(mapped[1]);
     }
     let mut status = 0;
-    // SAFETY: waits for the child forked above.
-    unsafe { libc::waitpid(pid, &mut status, 0) };
+    // SAFETY: waits for the child forked above, by its own pid.
+    while unsafe { libc::waitpid(pid, &mut status, 0) } < 0 {
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            close_fds(&[ready[0]]);
+            return info(NAME, "not tested: lost the probe child");
+        }
+    }
+    close_fds(&[ready[0]]);
     let code = if libc::WIFEXITED(status) {
         libc::WEXITSTATUS(status)
     } else {
@@ -680,6 +693,13 @@ fn block_namespace(base: u32) -> Line {
         ),
     };
     info(NAME, detail)
+}
+
+fn close_fds(fds: &[libc::c_int]) {
+    for &fd in fds {
+        // SAFETY: each is a pipe end this process opened and closes exactly once.
+        unsafe { libc::close(fd) };
+    }
 }
 
 /// Plan S2: can root give a project a mount namespace of its own, so its scratch need not live in
