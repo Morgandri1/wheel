@@ -1169,7 +1169,8 @@ async fn an_inject_wire_stops_a_rollback_to_a_build_that_would_widen_it() {
     let why = floor::refusal(&f.dir, "old").unwrap();
     assert!(why.contains("2 inject wire(s)"), "{why}");
     assert!(why.contains("worker -> creds (SERVICE_TOKEN)"), "{why}");
-    assert!(why.starts_with("rollback floor:"), "{why}");
+    assert!(why.contains("the target old is below the floor"), "{why}");
+    assert!(why.contains(": 2 inject wire(s)\n"), "{why}");
 }
 
 #[tokio::test]
@@ -1241,6 +1242,8 @@ async fn an_unreadable_project_counts_as_having_an_inject_wire() {
         f.updater.roll_back(&failed_build()).unwrap(),
         RollBack::Refused
     );
+    let why = floor::refusal(&f.dir, "old").unwrap();
+    assert!(why.contains("project broken: unreadable"), "{why}");
 }
 
 #[tokio::test]

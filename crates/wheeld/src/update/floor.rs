@@ -83,14 +83,13 @@ fn listing(blockers: &[Blocker]) -> String {
     for blocker in blockers {
         match &blocker.wires {
             Ok(wires) => {
+                out += &format!(
+                    "\n  project {}: {} inject wire(s)",
+                    blocker.project,
+                    wires.len()
+                );
                 for w in wires {
-                    out += &format!(
-                        "\n  project {}: {} -> {} ({})",
-                        blocker.project,
-                        w.from,
-                        w.vault,
-                        w.names.join(", ")
-                    );
+                    out += &format!("\n    {} -> {} ({})", w.from, w.vault, w.names.join(", "));
                 }
             }
             Err(why) => out += &format!("\n  project {}: unreadable: {why}", blocker.project),
@@ -112,8 +111,8 @@ pub fn refusal(data_dir: &Path, target: &str) -> Option<String> {
         .sum();
     let unreadable = blockers.iter().filter(|b| b.wires.is_err()).count();
     let mut out = format!(
-        "rollback floor: {target} predates {INJECT_WIRES} and would read {count} inject wire(s) \
-         as read"
+        "rollback floor: the target {target} is below the floor, the first build with \
+         {INJECT_WIRES}, and would read {count} inject wire(s) as read"
     );
     if unreadable > 0 {
         out += &format!(" ({unreadable} project database(s) could not be read and count too)");

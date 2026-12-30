@@ -201,6 +201,22 @@ pointer, so §3e's grammar stays available (R3).
 - **Circuit breaker**: three failed attempts (any SHA) in 24 h suspend `auto` and agent requests until the
   operator runs `wheeld update`.
 
+### Rollback floor (task 31)
+
+A build from before `inject` reads every vault wire as `read`: the whole vault in the environment, plus
+`secret get`. So the newer binary, which is the one rolling back, asks `wheeld.prev --features` before
+restoring it. A build that does not answer `inject-wires` is below the floor, and is not restored while any
+project under the data directory has an `inject` wire, or a database that cannot be read. The refusal names
+the target and, per project, the wires (names only). The refused build keeps running.
+
+`wheeld update --override-rollback-floor`, then a restart, allows one rollback. It lists the affected wires,
+records the uid in `update/rollback-overrides.log`, and is cleared by the next update. Nothing else, no
+environment variable or setting, implies it.
+
+**Not covered:** a rollback done without the driver, such as copying a binary by hand, deploying an old
+image or reinstalling an older commit. That is operator procedure only. Nor is this a boundary against a
+process running as wheeld's own user, which can write the override or the databases directly.
+
 ### Drivers
 
 ```rust
