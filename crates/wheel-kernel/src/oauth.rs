@@ -187,7 +187,7 @@ impl LoginSessions {
         let url = match wait_for_url(&output, &mut child, &mut pumps, self.url_timeout).await {
             Ok(url) => url,
             Err(e) => {
-                let _ = child.kill().await;
+                let _ = crate::spawn::kill(&mut child).await;
                 return Err(e);
             }
         };
@@ -221,14 +221,14 @@ impl LoginSessions {
         };
 
         if pending.started.elapsed() > self.ttl {
-            let _ = pending.child.kill().await;
+            let _ = crate::spawn::kill(&mut pending.child).await;
             return Err(LoginError::Expired);
         }
         // A stale tab finishing an old login would otherwise complete a session
         // the user has already restarted.
         if let Some(s) = session {
             if s != pending.session {
-                let _ = pending.child.kill().await;
+                let _ = crate::spawn::kill(&mut pending.child).await;
                 return Err(LoginError::Expired);
             }
         }
@@ -242,7 +242,7 @@ impl LoginSessions {
             // The child is already gone, which means it has already said why.
             // Reporting "the login process had already exited" would replace
             // the CLI's own reason with a description of our plumbing.
-            let _ = pending.child.kill().await;
+            let _ = crate::spawn::kill(&mut pending.child).await;
             drain(pending.pumps).await;
             return Err(LoginError::Rejected(tail(&pending.output)));
         }
@@ -277,7 +277,7 @@ impl LoginSessions {
     /// Kill any login in flight for a node. Safe to call when there is none.
     pub async fn cancel(&self, node: Uuid) {
         if let Some(mut p) = self.inner.lock().await.remove(&node) {
-            let _ = p.child.kill().await;
+            let _ = crate::spawn::kill(&mut p.child).await;
         }
     }
 
@@ -294,7 +294,7 @@ impl LoginSessions {
             .collect();
         for id in stale {
             if let Some(mut p) = guard.remove(&id) {
-                let _ = p.child.kill().await;
+                let _ = crate::spawn::kill(&mut p.child).await;
             }
         }
     }
@@ -478,12 +478,12 @@ async fn verdict(pending: &mut Pending, before: usize) -> Result<(), LoginError>
         if let Some(reason) = rejection_since(&pending.output, before) {
             // It is still running and waiting for another code. We are not
             // going to give it one, so it must not outlive this answer.
-            let _ = pending.child.kill().await;
+            let _ = crate::spawn::kill(&mut pending.child).await;
             return Err(LoginError::Rejected(reason));
         }
 
         if Instant::now() >= deadline {
-            let _ = pending.child.kill().await;
+            let _ = crate::spawn::kill(&mut pending.child).await;
             return Err(LoginError::NoResponse);
         }
         tokio::time::sleep(VERDICT_POLL).await;
