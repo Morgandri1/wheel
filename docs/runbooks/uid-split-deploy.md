@@ -83,7 +83,7 @@ wheeld (`WHEEL_ISOLATION=shared_uid`) does not migrate.
    - `migration_disk_low`: grow the volume, then start the project.
    - `pid … still runs in the project's uid block`: a process survived the reap. Find it and stop
      it, then start the project.
-   - `scratch_reset_failed`: this boot could not move the project's scratch
+   - `scratch_not_reset`: this boot could not move the project's scratch
      (`/tmp/wheel-scratch/<base uid>`) aside, so it would carry over. Find why in the host log
      ("could not move a project scratch aside"), fix it, and restart the host. The next boot
      retries; the project stays refused until then. If the message says every start is refused,
