@@ -1821,6 +1821,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_single_uid_wheeld_creates_builder_run_itself() {
+        let dir = scratch("own-runs");
+        let cfg = cfg_in(&dir, HarnessAuthPolicy::default());
+        let runs = dir.join(RUN_DIR);
+        assert!(!runs.exists());
+
+        let turn = Scratch::create(&cfg, NodeUid::system(SystemUid::Builder))
+            .await
+            .unwrap();
+        assert!(runs.is_dir() && turn.path.starts_with(&runs));
+        turn.remove().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
     async fn a_turn_runs_in_its_own_directory_and_leaves_nothing_behind() {
         let dir = scratch("turn");
         let cfg = cfg_in(&dir, HarnessAuthPolicy::default());
