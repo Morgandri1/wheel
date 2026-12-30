@@ -210,11 +210,30 @@ made by the loader at engine start. A duplicate id (built-in or another extensio
 **Two dependencies that decide when a language can run at all:**
 - **No Script node runs on main today.** The gate in `script_routes.rs` refuses a child that shares the engine's uid,
   even with `WHEEL_SCRIPT_EXEC=1`. Task 26 replaces that predicate with a Landlock check. This plan does not open or
-  widen the gate, so an extension language runs exactly when python does (but see Q14).
+  widen the gate, so an extension language runs exactly when python does, with one proposed exception:
+- **WASM before task 26's Landlock (Q14: adversary conditionally yes; task 26's owner must agree).** The gate exists
+  because a same-uid native child can read engine state. Here the native process is the engine's own runner and the
+  untrusted code is inside wasmtime. **All** of these are required:
+  1. task 26 V1 has landed (engine non-dumpable, so the same uid cannot read its `environ` or memory);
+  2. the runner sets `no_new_privs` and a seccomp filter denying `ptrace`, `process_vm_readv`/`writev` and new execs;
+  3. fuel or epoch limit, memory cap, no WASI sockets, no env, and only the read-only run-dir preopen;
+  4. `WHEEL_SCRIPT_EXEC` is still required;
+  5. the gate predicate is "the runtime is the engine's WASM runner with (2) applied", never "the language says wasm".
+
+  Residual: a wasmtime or runner escape is a same-uid process that can read the project's files, node credential dirs
+  included. That is the project boundary, as for agents.
 - **A script cannot call `wheel` back today.** The runner passes no token and no engine URL, and stdin is closed,
   although the contract says a script runs with a token scoped to its own wires. An orchestration language needs this
   (our reading of "wheel interpreter"; Morgan to correct). M1a implements it for **every** language: a per-run token
   file for the script node, and the engine URL. It is not in task 30's plan, so it is added here and reviewed there.
+
+**Rules for the callback (M1a; a new capability, with its own adversary review there).**
+- **The token (adversary L1)** is per run and scoped to the script node's wires. It is revoked when the run ends, on
+  timeout and when the process group is killed, and is not reusable by another run. It reaches the run as a 0600 file,
+  never on argv or in env; for WASM the file is never inside the preopened dir.
+- **Recursion and fan-out (adversary L2).** With a callback a script can `wheel run` itself, or A → B → A, and an
+  endpoint → script wire makes that reachable from public ingress. The run token carries a call depth (limit 4), and a
+  project has a cap on concurrent script runs. Both refuse with a named reason. Test both.
 
 **Manifest.** `languages` leaves the forward keys and becomes real in M2 (this amends the §4.3 text; sdk-core owns the
 type). `runtime` gains `"wasm"`, with `platform: "any"`.
@@ -270,7 +289,9 @@ How a run maps, the same for both shapes:
 | calling `wheel` back | the `wheel` CLI or HTTP, with the script node's token | a host import, `wheel.call`, served by the runner with that token; the module never sees the token |
 
 `wheel.call` exposes only the `/v1/cli/*` surface, so wire checks are the node's. Never load a precompiled (`.cwasm`)
-module from anywhere a project can write: wasmtime treats it as trusted native code. v1 compiles from the `.wasm`.
+module from anywhere a project can write: wasmtime treats it as trusted native code. v1 compiles from the `.wasm`
+on every run. **Any later compile cache (adversary L3)** lives in a root-owned, project-unwritable dir keyed by the
+module's sha256, never in the run or project dir.
 
 **Deliverables.**
 - `docs/EXTENSIONS.md` (task 30's authoring note, extended, not a second document): the manifest, both shapes, the run
@@ -665,8 +686,10 @@ wheel extension revoke <id>@<sha256>           emergency: disable everywhere and
 - **Detect-only, the explicit fallback for a user-owned store.** The host operator sets
   `WHEEL_EXTENSIONS_UNSEPARATED=detect` in the daemon's environment. It is not settable by UI, API, project or flag (no
   flag weakens a security control). The engine verifies the entrypoint and **every file on every spawn**. The startup
-  log, `/v1/engine`, `extension ls` and the consent text all say: "tampering is detected, not prevented: an agent on
-  this host can modify installed extensions". Test: a modified file stops the next spawn.
+  log, `/v1/engine`, `extension ls` and the consent text all say: **"tampering is not prevented and may not be
+  detected"** (adversary L4): an agent on this host has the daemon's uid, so it can rewrite the files and also whatever
+  the daemon uses to remember the expected hashes. The check catches accidental or naive tampering, not a deliberate
+  attacker. Test: a modified file alone stops the next spawn; the warning carries these words.
 - No signatures in v1 (Q8): the operator choosing the hash is the trust decision.
 
 ### 8.2 What an installed extension can reach
@@ -682,7 +705,8 @@ Honest limits, to state in the UI and docs:
 - **The sandbox boundary today is the project.** There is no per-node uid: until task 26 V3, a child can read what the project uid
   can read, including sibling nodes' credential dirs. An installed provider is as exposed, and as dangerous, as a
   prompt-injected agent. On wheeld without uid separation it can reach the operator's files. It can modify installed
-  extensions only if their store is user-owned (detect-only mode, §8.1), where the change is detected, not prevented.
+  extensions only if their store is user-owned (detect-only mode, §8.1), where tampering is not prevented and may not
+  be detected.
 - It receives the credentials and conversation of every agent that uses it, and can read sibling agents' credential
   dirs. Enabling **"trusts this provider with every credential and file of the project"** until task 26 V3, and the UI says exactly that (C5).
 - The engine believes its ACP events, so it can **misreport cost and turn completion**. `budget.max_usd` cannot be
@@ -751,6 +775,10 @@ Either of these would turn "no objection" into an objection:
 | C8 | Store location does not loosen the host data dir | M3 | §7.2 |
 | C9 | Auth and limits on the raw request before any codec; codec never sees `Authorization` | M4 | §3.3 |
 | C10 | Extension dialer gets resolved fills: stated, admin-chosen per tool node, built-in by default | M5 | §3.3 |
+| L1 | Script callback token: per run, revoked at end, file only | M1a | §3.4 |
+| L2 | Script call depth and concurrent-run caps | M1a | §3.4 |
+| L3 | Compile cache only root-owned, keyed by module sha256 | M2 | §3.4 |
+| L4 | Detect-only wording: "not prevented and may not be detected" | M2 | §8.1 |
 
 ## 9. Rollback and flags (task 28)
 
@@ -773,7 +801,7 @@ M0 to M2 follow sdk-harness's delivery order (§6.4).
 | | Content | Owners |
 |---|---|---|
 | M0 | Needs task 30 M0 merged. Snapshot tests taken first; then the provider registry and `ProviderId` (unknown ids load and refuse to run) with Claude and Codex as built-ins; `DriverRegistry` keyed by it, the ACP override explicit. Auth still matched by built-in id (§4.6 e). No argv, env or stored-value change. **Release boundary: the rollback floor, enforced as in task 31 D1 (C6).** | sdk-core, sdk-harness, sdk-runtime |
-| M1a | **Programs first:** task 30 M1 to M3 as task 30 defines them (language hook, engine-owned spawn, string config, web list, validate route), plus the script callback token (§3.4). Running a script still needs task 26's gate. | sdk-core, sdk-runtime, sdk-extensions, web, api |
+| M1a | **Programs first:** task 30 M1 to M3 as task 30 defines them (language hook, engine-owned spawn, string config, web list, validate route), plus the script callback token with L1 and L2 (§3.4). Running a script still needs task 26's gate. | sdk-core, sdk-runtime, sdk-extensions, web, api |
 | M1b | Providers: capability enforcement (§6.2); session ownership by provider id; registry-derived name sets; schema string; `providers` in engine info; web reads the list. | sdk-core, sdk-harness, sdk-runtime, web, api |
 | M2 | The operator's declaration (file, then manifest), verifying loader, generic ACP provider, `WHEEL_EXTENSIONS`, behind the flag. **`languages` first** (both shapes, `wheel-wasm-run`, the two examples, `docs/EXTENSIONS.md`), then providers. Includes the digest list, load precondition and the three load modes and `wheeld extension install` (C1, Q15), per-provider reserved names (C3). Kernel withholding of Claude subscription credentials, by key and by shape (§8.3, C4, sdk-core). Tested with `qa/harness/fake-acp`. Options to API and web. `EXT-SWAP-1`. | sdk-core, sdk-extensions, sdk-harness, sdk-runtime |
 | M3 | Host store and fetch, API routes, CLI, web; unprivileged unpack (C2), consent text (C5), revocation (C7), store location (C8); restart on enable and disable, `EXT-SWAP-2`. | sdk-runtime, api, sdk-extensions, web |
@@ -799,7 +827,7 @@ Every milestone: adversary and QA review, coverage at least 90 % per touched cra
 | Q11 | May an extension node read a vault (`inject` only)? | **Answered (Morgan): yes,** with its own adversary review; PM writes the contract row when it is proposed. |
 | Q12 | Accept wasmtime as an engine dependency? | **Answered (Morgan): yes,** behind a Cargo feature, pinned (with a CVE watch). |
 | Q13 | Which seam gets call sites first? | **Answered (Morgan): programs** (§3.4). "I'd like to (personally) build an extension that implements the wheel interpreter, which can either run within the extension code or be built as a CLI tool like python3 and node." |
-| Q14 | A WASM language has no files or network of its own. May it pass task 26's script gate without Landlock, so it can run before task 26 lands? | Not assumed here. Ask task 26's owner and adversary; it would let Morgan's interpreter run sooner. |
+| Q14 | May a WASM language pass task 26's script gate without Landlock? | **Adversary: conditionally yes** (five conditions, §3.4). Waits on task 26's owner. |
 | Q15 | Single-uid wheeld: detect-only opt-in? | **Answered (Morgan): yes.** "That's fine". PM adds the root-owned store as the recommended setup; detect-only is the fallback (§8.1). |
 
 The narrowing of task 31's `read` mode for Claude subscription credentials (§8.3, keyed per C4) is **approved by Morgan**.
