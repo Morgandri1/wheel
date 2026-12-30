@@ -650,9 +650,16 @@ impl Supervisor {
                 let stale_and_free = {
                     let slot = me.slot(agent).await;
                     let guard = slot.lock().await;
-                    guard.as_ref().is_some_and(|r| {
-                        r.in_flight.is_none() && me.credential_stale(r.credential_gen.as_ref())
-                    })
+                    let stale = guard
+                        .as_ref()
+                        .filter(|r| me.credential_stale(r.credential_gen.as_ref()));
+                    // A busy one still holds the old token: say so until it moves.
+                    if stale.is_some_and(|r| r.in_flight.is_some()) {
+                        let conn = me.db.lock().unwrap();
+                        board::set_env_pending(&conn, agent, true);
+                        super::publish_state(&me.events, &conn, agent);
+                    }
+                    stale.is_some_and(|r| r.in_flight.is_none())
                 };
                 if stale_and_free {
                     me.recycle(agent).await;
@@ -1248,7 +1255,13 @@ mod tests {
             rig.session().access_token() != rig.first.access_token()
         })
         .await;
+        let pending = || {
+            let conn = rig.sup.db.lock().unwrap();
+            board::agent_state(&conn, agent).unwrap().env_pending
+        };
+        until("the busy child to be marked", pending).await;
         until("the long turn to finish", || rig.answered(long)).await;
+        until("the mark to clear with the old child", || !pending()).await;
         until("the original token to have expired", || {
             now_ms() > original_expiry + 200
         })
