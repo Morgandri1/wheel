@@ -122,6 +122,12 @@ with `migration_disk_low`, naming the disk and the bytes needed and free, and ch
 quarantine is deleted after 7 days or on operator command. Gate test: on a data dir with less free space than needed, migration refuses with that
 reason and leaves the tree untouched.
 
+**`S` is ephemeral (PM).** `S` is the container overlay, so every engine or host redeploy wipes every
+node's targets and the shared crate store. The first build after a deploy is cold: about 20–40 minutes
+for a wheel workspace. Warm-up order after a deploy: the engine refills `S/crates/` once from each
+materialised workspace's lockfile at boot (one fetch, before any node builds). Each node then builds on
+demand, with no pre-build. Targets are never persisted back onto `/data`.
+
 `/data` guard. Before a spawn, a clone or a workspace materialisation, the engine checks the free space
 on `/data`. Below 256 MiB (env) it refuses with `data_disk_low`, naming the free bytes, instead of
 failing with ENOSPC partway through a write. Nothing on `/data` is auto-deleted: `creds/` transcript
