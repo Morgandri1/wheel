@@ -71,7 +71,7 @@ what each seam needs.
 - A git repository whose root is one Cargo package with a library target, addressed by `https` URL and a full 40-hex commit.
   No tags, branches or short hashes. It **commits its `Cargo.lock`**; a crate without one is refused (`no_lockfile`).
 - **Id** = the package name, `^[a-z][a-z0-9-]{0,62}$`. Refused: `wheel-core`, `wheel-engine`, `wheeld`, `resolve`,
-  `claude`, `codex`. Two sources with one id cannot both be installed.
+  `claude`, `codex` and every built-in node type name. Two sources with one id cannot both be installed.
 - It depends on `wheel-core` by semver: `wheel-core = { git = "https://github.com/Morgandri1/wheel", version = "0.1" }`. At
   build time Wheel patches that source with its own `wheel-core`. Install and build require the resolved graph to hold
   **exactly one** `wheel-core`, the patched one; otherwise they fail with `wheel_core_mismatch`, naming the required and the
@@ -560,6 +560,7 @@ by any path; an API token cannot install or remove on hosted.
 
 | Id | Condition | Milestone |
 |---|---|---|
+| N1 to N8 | Node types: namespacing, static cells, no laundering, config and vault refs, disabled means deny, engine-checked verbs, engine-made envelope, events (§12) | M1c |
 | K1 | https and SSRF, no credentials; commit pin; committed lock; no version outside or missing from the merged locks | M2 |
 | K2 | Isolated build uid, own `CARGO_HOME` and target, caps, network for fetch only | M2 |
 | K3 | Root-owned store, digest before every exec, rollback floor on per-project binaries, rebuild digests recorded | M2 |
@@ -654,7 +655,8 @@ ext.register_node_type(NodeTypeDecl {
 
 - The part before the last `.` is the registrant's id, checked: a crate cannot declare another's type. The kind is
   `^[a-z0-9][a-z0-9-]{0,31}$`. A package name cannot contain `.`, so a crate cannot take `wheel.std`, and a built-in node
-  type cannot be collided with. A duplicate fails the build.
+  type cannot be collided with. The built-in type names are reserved. A clash with a built-in or another extension refuses
+  the load by name: the build's self-check fails (N1).
 - **Stored as today:** `type: "extension"`, `config: {extension: "acme", kind: "queue", version, settings}`. The name
   `acme.queue` is how people and the schema refer to it (O7: the ruling says a type string).
 - `NodeTypeDecl` and `NodeTypeHandler` live in `wheel-core`, so a crate still depends on that alone. They therefore use no
@@ -664,7 +666,8 @@ ext.register_node_type(NodeTypeDecl {
 ### 12.2 Wire cells
 
 `wire_allowed` stays the `const`, deny-by-default table of built-in cells. Declared cells are data in a second table that
-the **engine** consults only when an end is an extension node. A handler never decides whether a wire permits anything.
+the **engine** consults only when an end is an extension node. The cells are static data, validated and frozen at load (N2).
+No extension callback ever decides whether a wire is allowed or whether a caller may do something.
 
 Checked at registration; a violation fails the build:
 
@@ -674,30 +677,37 @@ Checked at registration; a violation fails the build:
 4. The built-in denials hold: nothing writes a vault, nothing wires to an endpoint, and `vault`, `table`, `chest` and `mcp`
    are never a wire's source.
 
-**No capability laundering.** A handler acts with its node's wires on behalf of whoever calls it, so two wires can give an
-agent what neither shows. Proposed, engine-enforced:
+**No capability laundering (N3).** A handler acts with its node's wires on behalf of whoever calls it, so two wires can give
+an agent what neither shows. Engine-enforced:
 
-- An extension node with a **vault** wire cannot be wired to by an agent, directly or through other extension nodes, and the
-  reverse. Refused at wire creation and on apply.
-- A wire from an extension node to a vault, or with `write` to an agent (manage), needs an explicit confirmation from a user
-  or the operator that names what it grants. Apply, import, templates and the builder cannot give it.
-- `wheel place`, `grant` and `revoke` refuse extension types: no node token creates such a node or wires one in v1.
+- A wire **from** an extension type **to** a vault (read or inject) or to an agent (`write`, manage) is created only by a
+  user or the operator, through the UI or API, at the wire-create consent tier, which names what it grants. Never by `place`
+  auto-wiring or `grant`, and by board apply only with `allow_wire`.
+- An agent may place an extension node only if the type declares itself `placeable` **and** has no such outgoing cell.
+  `may_place` alone is not enough.
+- C4 applies to these vault wires: no Claude subscription credential passes through one.
+- **Proposed, beyond N3:** an extension node with a vault wire cannot also be wired to by an agent, directly or through other
+  extension nodes, and the reverse. Refused at wire creation and on apply.
 
-The vault rule guards (a) against honest handlers with a gap. It is no boundary against the crate itself (K4). An agent
-wired to a node can still get whatever its handler returns from that node's other wires, so the board shows both.
+These guard (a) against honest handlers with a gap. They are no boundary against the crate itself (K4). An agent wired to a
+node can still get whatever its handler returns from that node's other wires, so the board shows both.
 
 ### 12.3 Engine handling
 
-**Config.** Create and PATCH validate `settings` against the schema (400 with a JSON pointer), then the handler's
-`validate`. `extension`, `kind` and `version` are fixed at creation. Settings are at most 64 KiB, hold no secrets or vault
-references, have no remote `$ref`, and show as `{}` to guests.
+**Config (N4).** Create and PATCH validate `settings` against the schema with the built-in size limits (400 with a JSON
+pointer), then the handler's `validate`. `extension`, `kind` and `version` are fixed at creation; settings are at most
+64 KiB and show as `{}` to guests. Schema keywords that fetch or execute (a `$ref` to a URL and the like) are refused at
+registration. **A credential-bearing field is a vault reference, never an inline value.** The schema marks it, the engine
+resolves it at call time only over the node's own vault wire, and `/v1/board` never resolves it. The engine can only guard
+fields the schema marks. This changes main's rule that settings hold no vault references (`extension.rs`).
 
 **Storage.** The node is a row like any other. Handler data goes only through the engine's per-node store: a key and JSON
 value space (the proposal's `extension_state`) and a blob area, both engine-owned. No paths and no database handle.
 Proposed limits: 1 MiB per value, 50 MiB per blob, a per-node total. It is deleted with the node and, like table rows, is
 not part of an export.
 
-**Verbs.** The engine authenticates the node token and checks the wire **before** the handler is called.
+**Verbs (N6).** The engine authenticates the node token and checks the wire **before** the handler is called. The handler
+sees only requests that passed, and gets the caller's identity and wire type from the engine, never from the request.
 
 | Caller's verb (CLI and MCP) | Wire needed | Handler method |
 |---|---|---|
@@ -714,19 +724,24 @@ not part of an export.
 - §3c size limits apply to inputs and replies. Calls have a timeout, a panic is caught and returns an error, and no handler
   runs under the database lock across an await. **Open:** synchronous or async methods.
 
-**Events.** `board.changed` is the engine's. A handler publishes `node.state` through an engine call, bounded in size; it
-must carry no secrets. Every verb call and wire change on an extension node is logged with the caller, the type and the
+**Events (N8).** State and events go through the engine's event path with the same redaction. `board.changed` is the
+engine's. A handler publishes `node.state` for its own node only, bounded in size; it cannot emit `node.state` or message
+events for a node of another type. Every verb call and wire change on an extension node is logged with the caller, the type and the
 outcome.
 
-Handler code is trusted and runs in the engine. Children it spawns go through `child_command(run_as)` (§8.2).
+Handler code is trusted and runs in the engine. Children it spawns go through `child_command(run_as)` (§8.2). N2, N6 and N8
+are rules of the engine's API, not boundaries against in-process code (K4).
 
 ### 12.4 Disabled, missing or changed
 
 | Case | State | Behaviour |
 |---|---|---|
-| Type not in this engine | `extension_unavailable`, with the extension id | Verbs and messages to it: `409 node_type_unavailable` |
+| Extension disabled or missing from this engine | `extension_disabled`, with the extension id | Every cell of the type is **deny**: wires persist and grant nothing. Verbs and messages: `409 node_type_unavailable` |
 | Stored config fails the registered schema, or its `version` is newer | `config_invalid` | the same |
-| A new version drops a cell an existing wire uses | the wire is kept and flagged | that wire permits nothing |
+| Another version no longer declares a cell an existing wire uses | the wire is kept and flagged | that wire permits nothing |
+
+Enabling a different version re-validates every existing wire against the new cells. None is silently allowed or deleted
+(N5). Older engines, like engines without the extension, treat unknown types and their wires as deny.
 
 The node, its wires, its settings verbatim and its stored data persist. New wires and config patches are refused; rename,
 move, export and an explicit user delete work. Queued messages **from** it are cancelled, visibly, as in the proposal.
@@ -734,7 +749,7 @@ Re-enabling restores it after revalidation. Nothing is deleted silently.
 
 **Older binaries.** Engines with the `extension` type (main 257b727a) already load an unknown kind. Older ones cannot parse
 it and would hide the node, and even a newer one that predates this section knows nothing of declared cells. So the rollback
-floor gains the feature `extension-node-types`, and nodes of extension types count as blockers.
+floor gains the feature `extension-node-types`, and nodes of extension types count as blockers (N5).
 
 ### 12.5 Board and web
 
@@ -749,15 +764,20 @@ templates refuse extension nodes until the engine has a validate-only route.
 - **Wire matrix:** default deny. The built-in rows are fixed. An extension may add cells with at least one end on its own
   types, using `read`, `write` or `send`; it can never change a built-in cell, join two built-ins or touch another
   extension's type.
-- **Runtime state:** adds `extension_unavailable` and `config_invalid`.
+- **Runtime state:** adds `extension_disabled` and `config_invalid`.
 - **Errors:** adds `409 node_type_unavailable` and `405 verb_not_supported`.
-- **Message sender `type`:** adds `extension`.
+- **Envelope (N7):** `type` gains `extension`, with the node's type in a separate attribute:
+  `<AgentPrompt id="…" from="jobs" type="extension" node_type="acme.queue">`. The engine generates every attribute; an
+  extension node's message is never `user`, `system` or `agent`. Escaping stays in the engine.
+- **Wire consent:** extension-to-vault and extension-to-agent `write` wires need a user or operator (`allow_wire` on apply).
 
 ### 12.7 Tests (QA assigns IDs)
 
-Every forbidden cell fails registration; a verb without its wire is denied before the handler runs; an undeclared method is
-405; the vault and agent wires are refused together, including through a second extension node; no node token places or
-grants an extension type; disable, restart and re-enable returns the same node, wires, settings and data; a schema change
+Every forbidden cell fails registration; a traversal and denial matrix over the extension routes; a verb without its wire is
+denied before the handler runs; an undeclared method is
+405; the vault and agent wires are refused together, including through a second extension node; no node token places a type that is not
+placeable or has a vault or manage cell, or creates such a wire; apply without `allow_wire` creates none; a disabled
+type's wires grant nothing; disable, restart and re-enable returns the same node, wires, settings and data; a schema change
 gives `config_invalid`; rollback below the floor is refused while such a node exists.
 
 Milestone **M1c**, after M1a: sdk-core (types, matrix, floor), sdk-runtime (verbs, store, events), sdk-extensions (decl,
