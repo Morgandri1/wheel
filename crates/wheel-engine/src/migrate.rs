@@ -51,6 +51,8 @@ struct Manifest {
     version: u32,
     base: u32,
     nodes: Vec<NodeEntry>,
+    /// Shares are deferred: always empty, and written so.
+    shared_workspaces: [(); 0],
 }
 
 /// A real directory, not a link to one.
@@ -233,6 +235,7 @@ fn migrate_uids_seeing(
         version: 1,
         base: block.base(),
         nodes: entries,
+        shared_workspaces: [],
     };
     write_private(
         &data_dir.join(layout::ENGINE_TMP.name).join(MANIFEST),
