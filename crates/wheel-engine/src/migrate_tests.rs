@@ -113,6 +113,36 @@ fn a_second_name_for_the_database_is_left_behind() {
 }
 
 #[test]
+fn a_linked_database_keeps_the_rows_still_in_its_log() {
+    let data = data();
+    agent(&data, "one");
+    let (db_path, planted) = (data.0.join("wheel.db"), data.0.join("planted"));
+    // Held open, as a crashed engine leaves it: nothing has checkpointed the log.
+    let held = db::open(&db_path).unwrap();
+    held.execute_batch("PRAGMA wal_autocheckpoint=0").unwrap();
+    let late = Node::new(
+        Uuid::new_v4(),
+        "late".parse().unwrap(),
+        Position::default(),
+        NodeConfig::Agent(AgentConfig::default()),
+    );
+    board::create(&held, &late).unwrap();
+    let log = std::fs::metadata(data.0.join("wheel.db-wal")).unwrap();
+    assert!(log.len() > 0);
+    std::fs::hard_link(&db_path, &planted).unwrap();
+    let old = std::fs::metadata(&db_path).unwrap();
+    assert_eq!(other_names(&data.0, &old), [planted]);
+
+    migrate_uids(&data.0, block()).unwrap();
+
+    assert_eq!(std::fs::metadata(&db_path).unwrap().nlink(), 1);
+    let left = std::fs::metadata(data.0.join("wheel.db-wal"));
+    assert!(left.map_or(true, |now| now.ino() != log.ino()));
+    let conn = db::open(&db_path).unwrap();
+    assert!(board::get(&conn, late.id).unwrap().is_some());
+}
+
+#[test]
 fn a_linked_database_file_refuses_the_migration() {
     for name in ["wheel.db-wal", "wheel.db-journal"] {
         let data = data();

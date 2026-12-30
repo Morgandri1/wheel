@@ -269,15 +269,47 @@ fn unlink_database_copies(data_dir: &Path) -> Result<()> {
     .query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     anyhow::ensure!(sound == "ok", "the copy of wheel.db is damaged: {sound}");
     file.sync_all()?;
+    let others = other_names(data_dir, &old);
     std::fs::rename(&fresh, &db).context("putting the fresh wheel.db in place")?;
     std::fs::File::open(data_dir)?.sync_all()?;
     tracing::warn!(
         event = "database_replaced",
         old_inode = old.ino(),
         links = names,
+        other_paths = ?others,
         "wheel.db had another name; the board now lives in a fresh file"
     );
     Ok(())
+}
+
+/// Far more than a data dir holds; a tree planted to be endless stops the search, not the run.
+const SEARCH_MAX: usize = 1_000_000;
+
+/// Where else below `data_dir` the old database is linked, for the event that says it was
+/// replaced. Links are not followed, and what cannot be listed is passed over.
+fn other_names(data_dir: &Path, old: &std::fs::Metadata) -> Vec<std::path::PathBuf> {
+    let db = data_dir.join("wheel.db");
+    let mut found = Vec::new();
+    let mut dirs = vec![data_dir.to_path_buf()];
+    let mut seen = 0;
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            seen += 1;
+            if seen > SEARCH_MAX {
+                return found;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                dirs.push(entry.path());
+            } else if (meta.dev(), meta.ino()) == (old.dev(), old.ino()) && entry.path() != db {
+                found.push(entry.path());
+            }
+        }
+    }
+    found.sort();
+    found
 }
 
 /// A new file of the engine's own, renamed into place: whatever was at `path`
