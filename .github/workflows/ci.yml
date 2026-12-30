@@ -333,9 +333,10 @@ jobs:
               host::layout::tests::as_root_a_node_cannot_list_the_mirrors_but_can_open_one_by_key \
               host::sandbox::process::tests::provision_refuses_a_split_project_whose_database_has_a_second_link \
               host::as_uid::tests::as_root_every_process_of_the_block_ends_before_it_returns \
+              host::prepare::tests::as_root_a_process_left_by_a_refused_migration_is_ended \
             | tee "$RUNNER_TEMP/uid-split-lib-root.log"
-          grep -Eq "test result: ok\. 5 passed; 0 failed" "$RUNNER_TEMP/uid-split-lib-root.log" \
-            || { echo "::error::uid-split engine lib: expected 5 root tests to pass, 0 failed"; exit 1; }
+          grep -Eq "test result: ok\. 6 passed; 0 failed" "$RUNNER_TEMP/uid-split-lib-root.log" \
+            || { echo "::error::uid-split engine lib: expected 6 root tests to pass, 0 failed"; exit 1; }
 
   integration:
     name: integration (docker + fake harness)
