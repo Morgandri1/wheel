@@ -711,6 +711,8 @@ provider ids refused; node token gets 404 on every extension route and exit 3 fr
 hash; no Claude subscription credential reaches a non-built-in agent by env, `secret get`, fallback or tool fill, over a
 `read` wire too, including renamed by `inject` (`CLAUDE_CODE_OAUTH_TOKEN` as `ACME_API_KEY`) and an OAuth token stored
 as `MY_TOKEN` (C4); an extension's `engine_env` does not remove a built-in agent's vault key (C3); a manifest with `probe` is refused; the extension child's env equals the built-in child's env shape (no engine variables); no install script runs.
+Languages: task 30's R1 to R7 tests run against an installed language of each shape; a WASM module cannot open a file
+outside its run dir, reach the network or read the token; `wheel.call` is refused where the node has no wire.
 
 ### 8.6 What adversary's verdict depends on
 Either of these would turn "no objection" into an objection:
@@ -721,7 +723,7 @@ Either of these would turn "no objection" into an objection:
 
 | Id | Condition | Milestone | Section |
 |---|---|---|---|
-| C1 | Digest-list hash in `WHEEL_EXTENSIONS`; root-owned, unwritable store or refuse; no installed extensions without uid separation | M2, M3 | §5, §7.2, §8.1 |
+| C1 | Digest-list hash in `WHEEL_EXTENSIONS`; root-owned, unwritable store or refuse; no installed extensions without uid separation (unless Q15's branch A is chosen) | M2, M3 | §5, §7.2, §8.1 |
 | C2 | Unpack in an unprivileged, secret-free child | M3 | §8.1 |
 | C3 | `engine_env` and `config_dir_env` reserved for that provider's agents only | M2 | §4.3, §4.5 |
 | C4 | Claude subscription credentials withheld by vault key and by token shape | M2 | §8.3, §8.5 |
@@ -755,7 +757,7 @@ M0 to M2 follow sdk-harness's delivery order (§6.4).
 | M0 | Needs task 30 M0 merged. Snapshot tests taken first; then the provider registry and `ProviderId` (unknown ids load and refuse to run) with Claude and Codex as built-ins; `DriverRegistry` keyed by it, the ACP override explicit. Auth still matched by built-in id (§4.6 e). No argv, env or stored-value change. **Release boundary: the rollback floor, enforced as in task 31 D1 (C6).** | sdk-core, sdk-harness, sdk-runtime |
 | M1a | **Programs first:** task 30 M1 to M3 as task 30 defines them (language hook, engine-owned spawn, string config, web list, validate route), plus the script callback token (§3.4). Running a script still needs task 26's gate. | sdk-core, sdk-runtime, sdk-extensions, web, api |
 | M1b | Providers: capability enforcement (§6.2); session ownership by provider id; registry-derived name sets; schema string; `providers` in engine info; web reads the list. | sdk-core, sdk-harness, sdk-runtime, web, api |
-| M2 | The operator's declaration (file, then manifest), verifying loader, generic ACP provider, `WHEEL_EXTENSIONS`, behind the flag. **`languages` first** (both shapes, `wheel-wasm-run`, the two examples, `docs/EXTENSIONS.md`), then providers. Includes the digest list, load precondition and single-uid refusal (C1), per-provider reserved names (C3). Kernel withholding of Claude subscription credentials, by key and by shape (§8.3, C4, sdk-core). Tested with `qa/harness/fake-acp`. Options to API and web. `EXT-SWAP-1`. | sdk-core, sdk-extensions, sdk-harness, sdk-runtime |
+| M2 | The operator's declaration (file, then manifest), verifying loader, generic ACP provider, `WHEEL_EXTENSIONS`, behind the flag. **`languages` first** (both shapes, `wheel-wasm-run`, the two examples, `docs/EXTENSIONS.md`), then providers. Includes the digest list, load precondition and single-uid handling (C1, Q15), per-provider reserved names (C3). Kernel withholding of Claude subscription credentials, by key and by shape (§8.3, C4, sdk-core). Tested with `qa/harness/fake-acp`. Options to API and web. `EXT-SWAP-1`. | sdk-core, sdk-extensions, sdk-harness, sdk-runtime |
 | M3 | Host store and fetch, API routes, CLI, web; unprivileged unpack (C2), consent text (C5), revocation (C7), store location (C8); restart on enable and disable, `EXT-SWAP-2`. | sdk-runtime, api, sdk-extensions, web |
 | M4 | Engine call sites resolve codecs by name; WASM codec host with the §3.3 limits and ordering (C9). | sdk-core, sdk-runtime, sdk-extensions |
 | M5 | WASM-socket spike; call sites for dialers and listeners; component supervisor and frame protocol; per-node dialer choice (C10). | sdk-runtime, sdk-extensions, sdk-core |
