@@ -36,8 +36,8 @@ migration (U1e), and a test enumerates a real data dir against it.
 | `sock/` | engine : agent group | 0750 (`cli.sock` 0660 inside) |
 | `mirror/` (optional engine-fetched git mirrors, borrowed read-only through git alternates) | engine : agent group | 0750 dirs, 0640 files |
 | scratch root `S = /tmp/wheel-scratch/<P>` (off `/data`, on the container's large ephemeral disk) | engine : agent group | 1730 (sticky) |
-| `S/<node>/` holding `cargo/` (`CARGO_HOME`: registry and git caches only), `target/` (`CARGO_TARGET_DIR`) and `tmp/` (`TMPDIR`) | node uid : agent group | 0700 (V1: private) |
-| `S/vendor/` (optional engine-fetched crate sources, read-only to nodes) | engine : agent group | 0750 dirs, 0640 files |
+| `S/<node>/` holding `cargo/` (`CARGO_HOME`: small mutable state only, under 1 MiB: `config.toml`, cargo's lock files), `target/` (`CARGO_TARGET_DIR`) and `tmp/` (`TMPDIR`) | node uid : agent group | 0700 (V1: private) |
+| `S/crates/` (the shared crate store: one copy of every crate source the project's lockfiles name) | fetch uid `base + 61` : agent group | 0755 dirs, 0644 files (read-only to nodes) |
 | `ws/<workspace>` the operator configured on SEVERAL nodes | first user's uid : that workspace's gid `g_ws` | 2770 (setgid; only the sharing nodes hold `g_ws`) |
 
 Toolchains: `RUSTUP_HOME` and the cargo/rustc proxies stay in the image's root-owned, read-only
@@ -45,9 +45,28 @@ locations (`/opt/rust`), never under a node-writable `CARGO_HOME/bin`. Git: each
 own config, hooks and refs, and the objects it creates itself. It borrows every other object read-only from
 the engine-owned `mirror/` through `objects/info/alternates`, which is mandatory: objects are never
 copied per node. Only the engine fetches into the mirror (as `base`; a fetch
-runs no repository hooks), and no group-writable git config or hooks exist anywhere. Crates: the engine may run
-`cargo fetch --locked` as `base` into `S/vendor/` from a committed lockfile, and each node's own
-`S/<node>/cargo/config.toml` may point `[source]` at it, so a project downloads its registry once.
+runs no repository hooks), and no group-writable git config or hooks exist anywhere. Crates (PM disk ruling, mandatory): one shared, read-only crate store `S/crates/`, written only by
+the dedicated fetch uid `base + 61`. Each node's `S/<node>/cargo/config.toml` replaces crates.io with that
+store (`[source.crates-io] replace-with`, a `directory` source), so its `CARGO_HOME` holds no registry or
+git cache. The store is filled by the engine, never by a node:
+- Trigger: at workspace materialisation from that workspace's `Cargo.lock`, and on request through the
+  new verb `wheel crates fetch` (rate-limited, one fetch per project at a time). The engine reads the
+  requesting node's `Cargo.lock` with as_node `read(run_as = X, max_bytes = 1 MiB)`.
+- The lockfile is untrusted input (AN2). It gets a strict TOML parse with at most 2,000 packages, names and
+  versions matched against cargo's own grammar, and only the source
+  `registry+https://github.com/rust-lang/crates.io-index` with a `checksum`. Any other source (git, path,
+  another registry) is refused with a named error. Wheel's own lockfile has none today.
+- The fetch runs `<engine binary> __fetch-crates` through `child_command(run_as = fetch uid)`. It holds no
+  secrets and has no project access. It downloads each missing `.crate` only from the fixed host
+  `static.crates.io` over https, and checks sha256 against the lock's checksum before unpacking.
+- It unpacks into a staging dir: regular files and dirs only, no absolute paths, no `..`, no links, at
+  most 50 MiB per crate. It writes cargo's `.cargo-checksum.json`, then renames the dir into place as
+  `<name>-<version>`. The store is append-only; at its cap (2 GiB, env) the engine rebuilds it from the
+  union of the lockfiles last fetched.
+- A crate missing from the store makes cargo fail offline, naming the crate; the agent runs
+  `wheel crates fetch` and retries.
+- Owners: the kernel uid and `__fetch-crates` are sdk-core's; trigger and rate limit are sdk-runtime's;
+  the verb is sdk-extensions'.
 Today's per-PROJECT shared `S/cargo-target` goes away: a target dir that one node writes and another
 executes (build scripts, test binaries) is a cross-node poisoning channel. Each node gets its own
 `S/<node>/target/`. The old shared
@@ -68,7 +87,7 @@ checkout is 12–14 MiB; `creds/` (harness transcripts) is 2.2 GiB. No workspace
 | Per node | Where | Cost | Policy |
 |---|---|---|---|
 | git: own gitdir (index, refs, config, hooks, own new objects) plus checkout; objects through `mirror/` alternates | `/data` | 2–5 MiB more than today's worktree (12–14 MiB checkout, unchanged) | kept |
-| `CARGO_HOME` registry | `S/<node>/cargo` | 0 on `/data`; about 0.6 GiB on `S`, or about 0 with `S/vendor/` | kept |
+| `CARGO_HOME` | `S/<node>/cargo` | under 1 MiB, not on `/data`; the registry is the shared `S/crates/` (about 0.6 GiB once per project, also off `/data`) | kept |
 | `CARGO_TARGET_DIR` | `S/<node>/target` | 2–6 GiB for a wheel workspace build | capped |
 | `TMPDIR` | `S/<node>/tmp` | small | emptied at each park |
 
@@ -117,11 +136,11 @@ token, or swap a turn directory between creation and use. The Builder's state th
 - Migration: `creds/builder` moves to `builder/token` only if it is engine-owned, a regular file, not a
   link and `nlink == 1`. Anything else goes to quarantine. `run/builder` is wiped. Both old paths are on the U1 allowlist with
   these mappings.
-- The system uids `base + 62` (vault OAuth refresh, below) and `base + 63` (Builder) are excluded from
+- The system uids `base + 61` (crate fetch), `base + 62` (vault OAuth refresh, below) and `base + 63` (Builder) are excluded from
   slot allocation, from slot recycling and from the migration manifest, and cli.sock refuses them by
-  name. They stay inside the seccomp `set*uid` range only so the engine can drop to them. Node cap: 60
-  (slots 0..59). Gate test: cli.sock refuses peers with uid `base + 62` and `base + 63`, and allocating
-  all 60 slots never yields either.
+  name. They stay inside the seccomp `set*uid` range only so the engine can drop to them. Node cap: 59
+  (slots 0..58). Gate test: cli.sock refuses peers with uid `base + 61`, `base + 62` and `base + 63`, and
+  allocating all 59 slots never yields any of them.
 - **Vault OAuth refresh (sdk-core's S1 review).** `refresh.rs` runs the harness CLI with a vault's refresh
   token in its env. That child must not share a uid with any node (which could read `/proc/<pid>/environ`)
   or with the Builder (an LLM turn). It runs as the dedicated refresh uid `base + 62`, in
@@ -219,7 +238,7 @@ script run dir.
    control socket, which admits only the engine's own uid and root (`peercred.rs`). After the split
    that would shut every node out. So the engine listens on a second, CLI-only socket
    `sock/cli.sock`. It serves only `/v1/cli/*`, and its `SO_PEERCRED` admission accepts uids in
-   `[base + 2, base + 62)`: node slots only. The system uids `base + 62` and `base + 63` hold no node token and are refused
+   `[base + 2, base + 61)`: node slots only. The system uids `base + 61` to `base + 63` hold no node token and are refused
    by the socket.
    - **Placement (S1).** `sock/` is engine : agent group 0750, which is NOT group-writable, so no node
      can bind an impostor there while the engine is down. `cli.sock` inside it is 0660. The engine
@@ -310,7 +329,7 @@ script run dir.
        - it is read only while no process of ANY uid in the block is alive (`/proc`);
        - it is opened `O_NOFOLLOW` and must be a regular file with `nlink == 1`, under a size cap, and
          parsed with a strict schema;
-       - every target uid is in `[base + 2, base + 62)`, the node → uid mapping is injective (node slots only; the system uids are never manifest targets), and every
+       - every target uid is in `[base + 2, base + 61)`, the node → uid mapping is injective (node slots only; the system uids are never manifest targets), and every
          per-node path (`creds/<X>`, `run/<X>`, `tmp/<X>`, `repos/<X>`, `S/<X>`, private `ws/`) maps to
          node X's own uid;
        - a manifest that breaks any rule refuses the migration, changes nothing, and is reported.
@@ -409,9 +428,10 @@ choice that merges the sharers' trust domains.
 |---|---|
 | `base` (uid and gid) | the engine |
 | gid `base + 1` | the project's agent group; no process runs with uid `base + 1` |
+| uid `base + 61` (system: crate fetch) | `__fetch-crates`: writes `S/crates/` only; network, no secrets; never assigned to a node |
 | uid `base + 62` (system: refresh) | the vault OAuth refresh CLI; never assigned to a node |
 | uid `base + 63` (system: Builder) | Builder turns; never assigned to a node |
-| uid `base + 2 + slot`, gid `base + 1`, slot 0..59 | each node that spawns children: agents, and script nodes for their runs. MCP and tool children run as their agent's uid |
+| uid `base + 2 + slot`, gid `base + 1`, slot 0..58 | each node that spawns children: agents, and script nodes for their runs. MCP and tool children run as their agent's uid |
 
 - **Slot allocation.** The engine keeps an engine-owned `node_slots (node_id, slot)` table and allocates
   the lowest free slot on a node's first spawn. When slots run out, the spawn is refused with
