@@ -12,6 +12,8 @@
 //! tenant's sandbox, so the bearer check is the first thing in the stack and applies to every
 //! route including the proxies.
 
+#[cfg(target_os = "linux")]
+pub mod as_uid;
 pub mod auth_limit;
 pub mod config;
 pub mod disk;

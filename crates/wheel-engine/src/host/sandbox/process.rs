@@ -142,6 +142,21 @@ impl ProcessSandbox {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    async fn end_block(&self, base: u32) -> Result<()> {
+        let (proc_root, stride) = (self.proc_root.clone(), self.cfg.uid_stride);
+        let grace = Duration::from_secs(self.cfg.reap_grace_secs);
+        tokio::task::spawn_blocking(move || {
+            crate::host::as_uid::end_block(&proc_root, base, stride, grace)
+        })
+        .await?
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn end_block(&self, base: u32) -> Result<()> {
+        self.reap_leftovers(&Uuid::nil(), base).await
+    }
+
     /// The complete environment of an engine child. `env_clear` plus this list is the whole of it:
     /// the engine inherits nothing from the host process, so a secret the host holds for some other
     /// project can never reach it.
@@ -795,8 +810,14 @@ impl Sandbox for ProcessSandbox {
         // `stop` ends only the engine. A node process that outlived it (setsid, or an engine
         // killed before it signalled its children) would still be writing the tree root deletes
         // (adversary D-1): the whole block is ended first, and if anything survives nothing goes.
+        // By uid, never by pid: a pid from /proc may be another tenant's by the time it is
+        // signalled (sdk's D-1 ruling on adversary 46942fff).
         if let Some(uid) = base {
-            self.reap_leftovers(id, uid).await.with_context(|| {
+            let ended = self.end_block(uid).await;
+            if let Err(e) = &ended {
+                tracing::error!(project = %id, uid_base = uid, error = %e, "uid block still alive; its dirs are kept");
+            }
+            ended.with_context(|| {
                 format!(
                     "not deleting the project's dirs while its uid block {uid} is alive; \
                      remove them by hand once it is not"
