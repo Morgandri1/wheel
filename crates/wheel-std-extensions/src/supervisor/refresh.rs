@@ -656,8 +656,7 @@ impl Supervisor {
                     // A busy one still holds the old token: say so until it moves.
                     if stale.is_some_and(|r| r.in_flight.is_some()) {
                         let conn = me.db.lock().unwrap();
-                        board::set_env_pending(&conn, agent, true);
-                        board::set_env_pending_narrows(&conn, agent);
+                        super::mark_env_pending(&conn, agent, Some(true), true);
                         super::publish_state(&me.events, &conn, agent);
                     }
                     stale.is_some_and(|r| r.in_flight.is_none())

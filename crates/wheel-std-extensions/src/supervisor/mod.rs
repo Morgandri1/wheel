@@ -1550,15 +1550,9 @@ impl Supervisor {
         let narrows = next.as_ref().map_or(true, |env| {
             r.vault_env.iter().any(|held| !env.vars.contains(held))
         });
-        let mut news = changed != r.env_changed;
-        if news {
-            r.env_changed = changed;
-            board::set_env_pending(&conn, agent, changed);
-        }
-        if changed && narrows {
-            news |= board::set_env_pending_narrows(&conn, agent);
-        }
-        if news {
+        let flag = (changed != r.env_changed).then_some(changed);
+        r.env_changed = changed;
+        if mark_env_pending(&conn, agent, flag, changed && narrows) {
             publish_state(&self.events, &conn, agent);
         }
         changed && r.in_flight.is_none()
@@ -3185,6 +3179,28 @@ fn session_matches(known: Option<&str>, event: Option<&str>) -> bool {
         None => true,
         Some(known) => event == Some(known),
     }
+}
+
+/// Sets the pending flag (`None` leaves it) and whether what is pending narrows, in one
+/// transaction: no reader sees pending with narrows still undecided. True if anything is news.
+fn mark_env_pending(
+    conn: &rusqlite::Connection,
+    agent: Uuid,
+    pending: Option<bool>,
+    narrows: bool,
+) -> bool {
+    let marked = conn.unchecked_transaction().and_then(|tx| {
+        if let Some(pending) = pending {
+            board::set_env_pending(&tx, agent, pending);
+        }
+        let narrowed = narrows && board::set_env_pending_narrows(&tx, agent);
+        tx.commit()?;
+        Ok(pending.is_some() || narrowed)
+    });
+    marked.unwrap_or_else(|e| {
+        tracing::error!(%agent, error = %e, "could not record a pending environment change");
+        false
+    })
 }
 
 /// Read the agent's state back out and broadcast it, so subscribers always see
@@ -5912,6 +5928,31 @@ done
         sup.vault_env_changed().await;
         assert_eq!(state_of(&sup, id).env_pending_narrows, Some(true));
         sup.stop(id, StopReason::User).await.unwrap();
+    }
+
+    /// A write that undoes the transaction on deciding `narrows` must take the flag with it.
+    #[tokio::test]
+    async fn the_pending_flag_and_whether_it_narrows_are_one_write() {
+        let (sup, id, dir) = fake_supervisor("one-write", serde_json::Value::Null, |_| {});
+        {
+            let conn = sup.db.lock().unwrap();
+            conn.execute_batch(
+                "INSERT OR IGNORE INTO agent_state (node_id, status) SELECT id, 'idle' FROM nodes;
+                 CREATE TEMP TRIGGER undo BEFORE UPDATE ON agent_state
+                 WHEN NEW.env_pending_narrows = 1
+                 BEGIN SELECT RAISE(ROLLBACK, 'undone'); END;",
+            )
+            .unwrap();
+            assert!(!mark_env_pending(&conn, id, Some(true), true));
+        }
+        assert!(!state_of(&sup, id).env_pending);
+        {
+            let conn = sup.db.lock().unwrap();
+            conn.execute_batch("DROP TRIGGER undo").unwrap();
+            assert!(mark_env_pending(&conn, id, Some(true), true));
+        }
+        assert_eq!(state_of(&sup, id).env_pending_narrows, Some(true));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
