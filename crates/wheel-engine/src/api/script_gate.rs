@@ -457,6 +457,8 @@ mod tests {
         let (target, link) = (dir.join("open"), dir.join("link"));
         std::fs::create_dir(&target).unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
+        // A path is only resolved when it exists.
+        std::fs::write(target.join("python3"), "").unwrap();
 
         let found = first_writable_by(&link.join("python3"), 1, a_block(), |step| {
             Ok((0, if step == target { 0o777 } else { 0o755 }))

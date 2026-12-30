@@ -317,6 +317,8 @@ fn a_log_that_does_not_fit_the_database_is_set_aside_unopened() {
         std::fs::write(&wal, &planted).unwrap();
         std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o666)).unwrap();
         std::fs::write(&shm, "a stale index").unwrap();
+        // The last round's migration left its own.
+        let _ = std::fs::remove_file(written(&data));
         check_uids(&data.0, block()).unwrap();
         let notes = migration_notes(&data.0).unwrap();
         assert!(
