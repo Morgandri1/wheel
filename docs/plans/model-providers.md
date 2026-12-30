@@ -204,10 +204,13 @@ engine reports, and `/v1/board/validate` checks it. A manifest language is one m
 made by the loader at engine start. A duplicate id (built-in or another extension) refuses that extension and reports it.
 
 **Two dependencies that decide when a language can run at all:**
-- **No Script node runs on main today.** The gate in `script_routes.rs` refuses a child that shares the engine's uid,
-  even with `WHEEL_SCRIPT_EXEC=1`. Task 26 replaces that predicate with a Landlock check. This plan does not open or
-  widen the gate, so an extension language of either shape runs exactly when python does.
-- **Script runs are trusted (Q16, Morgan).** This plan puts no containment on a run.
+- **The script gate.** On main no Script node runs where the child shares the engine's uid, even with
+  `WHEEL_SCRIPT_EXEC=1`. **Ruled (Q16; PM):** there is no task 26 sandbox gate. A script run needs the operator's
+  `WHEEL_SCRIPT_EXEC=trusted`, and only agents with `may_write_scripts` (per agent, default false, set by the operator
+  only) may create or edit script source. sdk-runtime ships both in one change; this plan does not. An extension language
+  of either shape runs exactly when python does.
+- **Script runs are trusted (Q16, Morgan).** This plan puts no containment on a run. **A script can read the project's
+  secrets, and so can any agent allowed to write scripts.**
 - **A script cannot call `wheel` back today.** The runner passes no token and no engine URL, and stdin is closed,
   although the contract says a script runs with a token scoped to its own wires. An orchestration language needs this
   (our reading of "wheel interpreter"; Morgan to correct). M1a implements it for **every** language: a per-run token
@@ -740,8 +743,8 @@ and a test proves traversal grants nothing else: `host.db` is 0600 and no secret
 
 **Known gap, not changed by this task.** There is no per-node uid: until task 26 V3 an agent can read what the project
 uid can read, including sibling nodes' credential dirs, with built-in providers as with installed ones. This also
-reaches a script run: its token file (L1) is readable by the same uid while the run lasts. Scripts are trusted (Q16), so whoever can write a script's source gets what a run can reach: the script node's
-wires, and what the project uid can read. Morgan's assumption is that at most one or two agents can write to a script.
+reaches a script run: its token file (L1) is readable by the same uid while the run lasts. Scripts are trusted (Q16): **a script can read the project's secrets, and so can any agent allowed to write scripts**
+(`may_write_scripts`, operator-set, default false). Morgan's assumption is that at most one or two agents have it.
 
 ### 8.3 Credential keys and vault rules
 
@@ -829,7 +832,7 @@ M0 to M2 follow sdk-harness's delivery order (§6.4).
 | | Content | Owners |
 |---|---|---|
 | M0 | Needs task 30 M0 merged. Snapshot tests taken first; then the provider registry and `ProviderId` (unknown ids load and refuse to run) with Claude and Codex as built-ins; `DriverRegistry` keyed by it, the ACP override explicit. Auth still matched by built-in id (§4.6 e). No argv, env or stored-value change. **Release boundary: the rollback floor, enforced as in task 31 D1 (C6).** | sdk-core, sdk-harness, sdk-runtime |
-| M1a | **Programs first:** task 30 M1 to M3 as task 30 defines them (language hook, engine-owned spawn, string config, web list, validate route), plus the script callback token with L1 and L2 (§3.4). This plan does not change task 26's gate. | sdk-core, sdk-runtime, sdk-extensions, web, api |
+| M1a | **Programs first:** task 30 M1 to M3 as task 30 defines them (language hook, engine-owned spawn, string config, web list, validate route), plus the script callback token with L1 and L2 (§3.4). Running a script needs `WHEEL_SCRIPT_EXEC=trusted`, not a task 26 sandbox (§3.4). | sdk-core, sdk-runtime, sdk-extensions, web, api |
 | M1b | Providers: capability enforcement (§6.2); session ownership by provider id; registry-derived name sets; schema string; `providers` in engine info; web reads the list. | sdk-core, sdk-harness, sdk-runtime, web, api |
 | M2 | The operator's declaration (file, then manifest), verifying loader, generic ACP provider, `WHEEL_EXTENSIONS`, behind the flag. **`languages` first** (both shapes, `wheel-wasm-run`, the two examples, `docs/EXTENSIONS.md`), then providers. Includes the digest list, the load precondition, the root config and `wheeld extension install`, `remove`, `enable` and `disable` (C1, W1, A1), per-provider reserved names (§4.5), C4's kernel withholding (sdk-core). Tested with `qa/harness/fake-acp`. Options to API and web. `EXT-SWAP-1`. | sdk-core, sdk-extensions, sdk-harness, sdk-runtime |
 | M3 | Host store and fetch, API routes, CLI, web; store location (C8); restart on enable and disable (hosted), `EXT-SWAP-2`; on wheeld the named error that points to sudo. | sdk-runtime, api, sdk-extensions, web |
@@ -855,6 +858,6 @@ Every milestone: adversary and QA review, coverage at least 90 % per touched cra
 | Q11 | May an extension node read a vault (`inject` only)? | **Answered (Morgan): yes,** with its own adversary review; PM writes the contract row when it is proposed. |
 | Q12 | Accept wasmtime as an engine dependency? | **Answered (Morgan): yes,** behind a Cargo feature, pinned (with a CVE watch). |
 | Q13 | Which seam gets call sites first? | **Answered (Morgan): programs** (§3.4). "I'd like to (personally) build an extension that implements the wheel interpreter, which can either run within the extension code or be built as a CLI tool like python3 and node." |
-| Q14 | May a WASM language pass task 26's script gate without Landlock? | **Withdrawn** (Q16). |
+| Q14 | May a WASM language pass task 26's script gate without Landlock? | **Withdrawn** (Q16): there is no sandbox gate to pass. |
 | Q15 | Single-uid wheeld: detect-only opt-in? | **Superseded by Morgan's ruling:** not shipped. Root-owned store; a user-owned store gives no protection and is refused (§8.1). |
-| Q16 | Are script runs confined to the script node's own wires? | **Answered (Morgan): scripts are trusted.** "Scripts are the black box, and you're right to be skeptical. I'm going to treat scripts as trusted, going under the assumption that max 1-2 agents will have write permissions to it." The callback token is still scoped to the script node's wires, the normal wire model. |
+| Q16 | Are script runs confined to the script node's own wires? | **Answered (Morgan): scripts are trusted.** "Scripts are the black box, and you're right to be skeptical. I'm going to treat scripts as trusted, going under the assumption that max 1-2 agents will have write permissions to it." Not confined; no task 26 sandbox gate. Runs need `WHEEL_SCRIPT_EXEC=trusted`, and writing source needs `may_write_scripts`. The callback token is still scoped to the script node's wires, the normal wire model. |
