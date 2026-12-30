@@ -561,8 +561,10 @@ script run dir.
 - **wheeld (single uid, no root).** It cannot split, so it stays `isolation: shared_uid`, documented.
   Trusted script mode (PM, accepting 7afce48c as it is; supersedes a67230ac/71bef8cf and the W1–W5
   exception) refuses on every engine, hosted or wheeld, while any agent uid can write the database, the
-  scripts dir or an interpreter path. It therefore refuses on `shared_uid` and starts working by itself
-  once the split makes those paths agent-unwritable.
+  scripts dir or an interpreter path. It therefore refuses on `shared_uid`. It does NOT flip on by itself:
+  it starts working once the split lands together with the S3 gate changes, T1 (the gate tests every
+  non-engine uid of the block, not `geteuid()`, which is the engine after the split), T2, T3 and `script_gate`
+  expecting `scripts/` 0711 instead of 0700 (adversary).
 
 ## Gate tests (adversary 070 conditions 1–4 are acceptance)
 
