@@ -138,6 +138,19 @@ node or python libraries that do not build to WASM components, and async sockets
 mature part of that stack (to be checked by a spike before M5, not assumed). If the spike shows otherwise, the same
 manifest entry gains `"runtime": "wasm"` for them; the frame protocol below does not change.
 
+**Until its milestone, each seam is built-in only** (plus compiled extensions). That is a stage, not the end state:
+
+| Seam | Fetched supply from | Revisit, and what would change the choice |
+|---|---|---|
+| Codec | M4, WASM | At the M4 start: if the measured wasmtime cost is unacceptable (Q12), use an out-of-process component on the M5 protocol instead, and move codecs to M5. If a codec needs network, files or a native library, it is not a pure transform and becomes a component. |
+| Dialer | M5, component | At the M5 spike: if WASM components can do TLS clients with per-destination grants and the wanted connectors build to them, use WASM, which would bring connects under engine SSRF policy. |
+| Listener | M5, component | The same spike for long-lived connections. If it passes for dialers only, listeners stay components. If a use case needs the component to own a public port, that is a change to the ingress contract and a new plan. |
+| Program | After M2, manifest `languages` | When a language is wanted without an image build. Needs its interpreter delivered as an artifact and task 30's R1 satisfied by the root-owned store. |
+| Native (any seam) | Never at runtime | Only if a measured need cannot be met by (a) or (b) **and** cannot wait for an image build. It would need its own plan and adversary review. |
+
+M4 and M5 start when M3 has shipped **and** a use case names the seam (Q13). If PM wants them without a use case, the
+order above stands.
+
 **Codec rules (M4).** Exports `encode` and `decode` over bytes. Each call has a fuel or epoch deadline, a memory cap
 and an output size cap (the §3c message and value limits). A trap or overrun fails that packet visibly; it never
 falls back to another codec or passes bytes through. `decode` cannot set `from`: the engine assigns it, as the trait
@@ -160,6 +173,8 @@ already requires. Output is untrusted and goes through the normal envelope escap
   matrix change that needs its own security review (Q11).
 
 ## 4. Provider identity, registry, manifest, schema, credential names (sdk-core)
+
+**Status: draft, owner review pending.**
 
 ### 4.1 ProviderId replaces Harness
 - `ProviderId` in wheel-board: a string newtype, `^[a-z][a-z0-9-]{0,62}$`. Field stays `AgentConfig.harness`, default
@@ -227,6 +242,8 @@ e. Moving claude/codex token classification (kernel auth.rs matches on Harness) 
 
 ## 5. Loading path (task 30 generalised)
 
+**Status: editor's draft; sdk-runtime's section pending.**
+
 One path, extending `wheel_engine::EngineBuilder`:
 
 1. `EngineBuilder::default()` installs the standard extensions, which now include providers `claude` and `codex`.
@@ -246,6 +263,8 @@ One path, extending `wheel_engine::EngineBuilder`:
 - `GET /v1/primitives` gains `providers` (id, display name, agents, models, credential key names, source and hash).
 
 ## 6. Harness: built-in and fetched providers (sdk-harness)
+
+**Status: draft, owner review pending.**
 
 ### 6.0 What a fetched provider is (editor's reconciliation)
 
@@ -390,6 +409,8 @@ operator file; options to API and web.
 
 ## 7. Host fetch and enable (API and CLI)
 
+**Status: editor's draft; api's and sdk-runtime's sections pending.**
+
 ### 7.1 Who can do what
 
 | Action | Who | Notes |
@@ -527,7 +548,7 @@ Every milestone: adversary and QA review, coverage at least 90 % per touched cra
 
 | | Question | Recommendation |
 |---|---|---|
-| Q1 | May runtime-installed extensions exist at all, against task 30's "reviewed build only"? | Yes: child processes and capability-free WASM, never native. (Morgan) |
+| Q1 | **For Morgan:** may task 30 M0's "no runtime loading, reviewed build only" be amended so the host operator can fetch extensions at runtime? | **Yes, narrowly:** data, child processes and capability-free WASM; never native code in the engine. Without it, goal 3 (fetch, enable, disable) can only toggle what an image already contains. What it costs: code nobody at Wheel reviewed runs with agents' credentials, bounded by operator-only fetch, hash pins, the flag and §8. |
 | Q2 | Script languages from manifests? | Later; reserve the key. |
 | Q3 | wheel-core holds provider data only (§4.2). Where do drivers live, and how does a compiled extension supply one? | A driver table in the harness crates, built once from the same frozen registry. (sdk-harness, sdk-runtime) |
 | Q4 | Providers that need a custom base URL? | Built into the extension's own files or args, visible in `show`. No routing variables from vaults or manifests (§4.6 d). |
