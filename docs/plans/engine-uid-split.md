@@ -26,7 +26,9 @@ migration (U1e), and a test enumerates a real data dir against it.
 | `builder/token` | engine : engine | 0600 |
 | `builder-run/` (replaces `run/builder`) | engine : engine | 0711 (only so the system uid can reach its own turn dirs) |
 | `builder-run/<uuid>` (one Builder turn: HOME, CLAUDE_CONFIG_DIR, `system.md`) | system uid `base + 63` : agent group | 0700 |
-| `chest/`, `oauth-refresh/`, `scripts/` (and run dirs) | engine : engine | 0700, except `scripts/`: run dirs 0755, files 0644, set explicitly |
+| `oauth-refresh/` | engine : engine | 0711 |
+| `oauth-refresh/<uuid>` (one vault OAuth renewal: the CLI's config dir) | refresh uid `base + 62` : agent group | 0700 |
+| `chest/`, `scripts/` (and run dirs) | engine : engine | 0700, except `scripts/`: run dirs 0755, files 0644, set explicitly |
 | `creds/`, `run/`, `oauth-staging/`, `tmp/` (per-node scratch) | engine : agent group | 1730 (sticky, group may create, nobody lists) |
 | `creds/<node>`, `run/<node>`, `oauth-staging/<node>`, `tmp/<node>` | node uid : agent group | 0700 |
 | `ws/`, `repos/` | engine : agent group | 1730 (sticky) |
@@ -102,12 +104,25 @@ token, or swap a turn directory between creation and use. The Builder's state th
 - Migration: `creds/builder` moves to `builder/token` only if it is engine-owned, a regular file, not a
   link and `nlink == 1`. Anything else goes to quarantine. `run/builder` is wiped. Both old paths are on the U1 allowlist with
   these mappings.
-- `base + 63` is excluded from slot allocation, from slot recycling and from the migration manifest, and
-  cli.sock refuses it by name. It stays inside the seccomp `set*uid` range only so the engine can drop to
-  it. Node cap: 61. Gate test: cli.sock refuses a peer with uid `base + 63`, and allocating all 61 slots
-  never yields `base + 63`.
+- The system uids `base + 62` (vault OAuth refresh, below) and `base + 63` (Builder) are excluded from
+  slot allocation, from slot recycling and from the migration manifest, and cli.sock refuses them by
+  name. They stay inside the seccomp `set*uid` range only so the engine can drop to them. Node cap: 60
+  (slots 0..59). Gate test: cli.sock refuses peers with uid `base + 62` and `base + 63`, and allocating
+  all 60 slots never yields either.
+- **Vault OAuth refresh (sdk-core's S1 review).** `refresh.rs` runs the harness CLI with a vault's refresh
+  token in its env. That child must not share a uid with any node (which could read `/proc/<pid>/environ`)
+  or with the Builder (an LLM turn). It runs as the dedicated refresh uid `base + 62`, in
+  `oauth-refresh/<uuid>`, which the engine creates with as_node `mkdir` as that uid and removes with
+  `remove_tree`. The engine does not create it first. What the CLI writes back is read with as_node `read`
+  as `base + 62`, validated, then stored in the vault by the engine. It is untrusted until validated (AN2).
 - Gate test: with `creds/builder` and `run/builder` pre-created by an agent, the Builder neither reads
   nor writes them, and migration quarantines them. A Builder child reports uid `base + 63` and cannot open `wheel.db`.
+
+**Boot order (sdk-core's S1 review).** The engine canonicalises `WHEEL_DATA_DIR` at boot (as_node
+refuses any symlinked component), then creates every parent in the layout table (`creds/`, `run/`,
+`oauth-staging/`, `tmp/`, `ws/`, `repos/`, `sock/`, `builder/`, `builder-run/`, `oauth-refresh/`, and
+the scratch root `S`) with the modes above, BEFORE spawning any child. A parent that exists with the wrong
+owner or mode refuses boot. Without this order, the first child to need a parent would own it.
 
 **General rule (adversary B1).** No path the engine consumes may sit under a 1730 parent unless the
 path's owner created it at node creation and the engine checks that owner before every read (AN6 and
@@ -191,7 +206,7 @@ script run dir.
    control socket, which admits only the engine's own uid and root (`peercred.rs`). After the split
    that would shut every node out. So the engine listens on a second, CLI-only socket
    `sock/cli.sock`. It serves only `/v1/cli/*`, and its `SO_PEERCRED` admission accepts uids in
-   `[base + 2, base + 63)`: node slots only. The system uid `base + 63` holds no node token and is refused
+   `[base + 2, base + 62)`: node slots only. The system uids `base + 62` and `base + 63` hold no node token and are refused
    by the socket.
    - **Placement (S1).** `sock/` is engine : agent group 0750, which is NOT group-writable, so no node
      can bind an impostor there while the engine is down. `cli.sock` inside it is 0660. The engine
@@ -282,7 +297,7 @@ script run dir.
        - it is read only while no process of ANY uid in the block is alive (`/proc`);
        - it is opened `O_NOFOLLOW` and must be a regular file with `nlink == 1`, under a size cap, and
          parsed with a strict schema;
-       - every target uid is in `[base + 2, base + 63)`, the node → uid mapping is injective (node slots only; `base + 63` is never a manifest target), and every
+       - every target uid is in `[base + 2, base + 62)`, the node → uid mapping is injective (node slots only; the system uids are never manifest targets), and every
          per-node path (`creds/<X>`, `run/<X>`, `tmp/<X>`, `repos/<X>`, `S/<X>`, private `ws/`) maps to
          node X's own uid;
        - a manifest that breaks any rule refuses the migration, changes nothing, and is reported.
@@ -381,8 +396,9 @@ choice that merges the sharers' trust domains.
 |---|---|
 | `base` (uid and gid) | the engine |
 | gid `base + 1` | the project's agent group; no process runs with uid `base + 1` |
-| uid `base + 63` (system) | engine children that act for no node, e.g. the Builder; never assigned to a node |
-| uid `base + 2 + slot`, gid `base + 1`, slot 0..60 | each node that spawns children: agents, and script nodes for their runs. MCP and tool children run as their agent's uid |
+| uid `base + 62` (system: refresh) | the vault OAuth refresh CLI; never assigned to a node |
+| uid `base + 63` (system: Builder) | Builder turns; never assigned to a node |
+| uid `base + 2 + slot`, gid `base + 1`, slot 0..59 | each node that spawns children: agents, and script nodes for their runs. MCP and tool children run as their agent's uid |
 
 - **Slot allocation.** The engine keeps an engine-owned `node_slots (node_id, slot)` table and allocates
   the lowest free slot on a node's first spawn. When slots run out, the spawn is refused with
