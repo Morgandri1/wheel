@@ -107,6 +107,9 @@ rows: the sweep empties the directory's contents and keeps the directory. Withou
 up under rule 3. `oauth-refresh/<uuid>` belongs to the system uid, not to a node, so it is emptied
 through `as_node` as that uid, and only while no login or renewal is running in it.
 
+That check and the emptying happen **under the same lock that starts a login or renewal**, for both rows.
+Checking first and sweeping afterwards would let a run start in between and lose its live `TMPDIR`.
+
 ## 5. What is removed, and when
 
 1. **Caches**, at park, after the supervisor's `signal_all` has reaped every process of the node uid, so
@@ -164,6 +167,7 @@ the agent's own account. The numbers are `u64` and are never summed into a proje
 - An engine without the uid split removes nothing.
 - `.tmp/` under a node and under `oauth-refresh/<uuid>` is emptied, and left alone while a login or
   renewal runs.
+- A sweep racing a login start (with fakes) never empties that login's `.tmp` while it runs.
 - Spend is the same before and after a sweep.
 - The history stays within 256 rows under repeated clears.
 - Cache removal does not start while a process of the node uid is alive.
