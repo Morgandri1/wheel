@@ -55,9 +55,25 @@ fn refuse(what: &'static str) -> io::Error {
 
 /// Turns the calling process (root, in a `pre_exec` closure) into the engine for the block at
 /// `base`. Async-signal-safe: raw syscalls only, no allocation.
+/// `CLOSE_RANGE_CLOEXEC` (linux/close_range.h): mark rather than close, so the fd std uses to
+/// report an exec failure still works.
+const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+
 pub fn become_engine(base: u32) -> io::Result<()> {
     // SAFETY: raw syscalls on plain values and stack structs.
     unsafe {
+        // Nothing the host holds open reaches the engine, whatever flags it was opened with; and
+        // no core dump of the engine, which holds the project's secrets (adversary notes).
+        if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, CLOSE_RANGE_CLOEXEC) != 0
+            && *libc::__errno_location() != libc::ENOSYS
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let no_core = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        check(libc::setrlimit(libc::RLIMIT_CORE as _, &no_core))?;
         for cap in 0..CAP_SCAN_LIMIT {
             if cap == CAP_SETUID || cap == CAP_SETGID {
                 continue;
@@ -119,6 +135,38 @@ pub fn become_engine(base: u32) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::process::CommandExt;
+
+    /// With CAP_SETUID the engine can send SCM credentials naming any uid, so nothing in the
+    /// workspace may authenticate a peer that way (adversary U2). SO_PEERCRED, taken by the
+    /// kernel at connect, is the only peer identity used.
+    #[test]
+    fn nothing_trusts_credentials_a_peer_sends() {
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let banned = ["SCM_", "CREDENTIALS", "SO_", "PASSCRED"]
+            .chunks(2)
+            .map(|p| p.concat());
+        let banned: Vec<String> = banned.collect();
+        let mut stack = vec![crates];
+        let mut hits = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let path = entry.path();
+                let name = entry.file_name();
+                if path.is_dir() && name != "target" && !name.to_string_lossy().starts_with('.') {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap_or_default();
+                    hits.extend(
+                        banned
+                            .iter()
+                            .filter(|b| text.contains(b.as_str()))
+                            .map(|b| format!("{}: {b}", path.display())),
+                    );
+                }
+            }
+        }
+        assert!(hits.is_empty(), "{hits:?}");
+    }
 
     fn status_field(status: &str, name: &str) -> String {
         status
