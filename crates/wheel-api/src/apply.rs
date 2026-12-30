@@ -449,7 +449,27 @@ impl Plan {
             "delete_wires": self.delete_wires,
             "delete_nodes": self.delete_nodes,
         });
-        format!("{:x}", Sha256::digest(shape.to_string().as_bytes()))
+        format!(
+            "{:x}",
+            Sha256::digest(canonical(&shape).to_string().as_bytes())
+        )
+    }
+}
+
+/// `value` with every object's keys in sorted order, so the digest does not depend on whether
+/// serde_json's `preserve_order` feature is unified into this build.
+fn canonical(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<_> = map.keys().collect();
+            keys.sort();
+            keys.into_iter()
+                .map(|k| (k.clone(), canonical(&map[k])))
+                .collect::<serde_json::Map<_, _>>()
+                .into()
+        }
+        serde_json::Value::Array(items) => items.iter().map(canonical).collect(),
+        other => other.clone(),
     }
 }
 
@@ -2723,5 +2743,32 @@ mod tests {
             "a new node's config is part of the plan"
         );
         assert_eq!(shown, plan("summarise", 400.0), "position is not");
+    }
+
+    #[test]
+    fn the_digest_does_not_depend_on_the_order_of_a_configs_keys() {
+        let existing = board_with_two();
+        let policy = ApplyPolicy {
+            allow_delete: true,
+            allow_unwire: true,
+            ..Default::default()
+        };
+        let plan = |raw: &str| {
+            let input: serde_json::Value = serde_json::from_str(raw).unwrap();
+            validate(&board(input), &existing, policy).unwrap().digest()
+        };
+        let sorted = plan(
+            r#"{"nodes": [{"name": "helper", "type": "agent",
+                "config": {"budget": {"max_turns": 3, "max_usd": 1.0},
+                           "harness": "claude", "system_prompt": "s"}}],
+                "remove": {"nodes": ["results"]}}"#,
+        );
+        let reordered = plan(
+            r#"{"remove": {"nodes": ["results"]},
+                "nodes": [{"config": {"system_prompt": "s", "harness": "claude",
+                                      "budget": {"max_usd": 1.0, "max_turns": 3}},
+                           "type": "agent", "name": "helper"}]}"#,
+        );
+        assert_eq!(sorted, reordered);
     }
 }
