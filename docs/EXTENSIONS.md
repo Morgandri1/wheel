@@ -289,7 +289,8 @@ In containers, the store must be a read-only mount, and the engine must not hold
 > operator turn script runs on with `WHEEL_SCRIPT_EXEC=trusted`, and lets only
 > agents the operator has given `may_write_scripts` (off by default) create or
 > edit script source. The engine will refuse that mode unless agents cannot
-> write its database or script directories.
+> write its database or script directories. No engine can yet meet that,
+> so the mode is refused for now.
 
 The command is:
 
