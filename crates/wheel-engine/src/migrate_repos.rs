@@ -334,7 +334,7 @@ fn worktrees(data_dir: &Path, agents: &[Agent]) -> Result<(Vec<Worktree>, Vec<St
     let repos = data_dir.join("repos");
     let mut found = Vec::new();
     let mut failed = Vec::new();
-    for store in dirs_in(&repos)? {
+    for store in dirs_in(data_dir, &repos)? {
         let Some(store_name) = store.file_name().and_then(OsStr::to_str) else {
             continue;
         };
@@ -342,7 +342,7 @@ fn worktrees(data_dir: &Path, agents: &[Agent]) -> Result<(Vec<Worktree>, Vec<St
         if Uuid::parse_str(store_name).is_ok() {
             continue;
         }
-        for entry in dirs_in(&store.join("worktrees"))? {
+        for entry in dirs_in(data_dir, &store.join("worktrees"))? {
             let Some(recorded) = read_small(data_dir, &entry.join("gitdir"))? else {
                 continue;
             };
@@ -416,16 +416,17 @@ fn inside(path: &Path, root: &Path) -> bool {
         })
 }
 
-/// The real directories directly in `dir`; none if it is not a real directory.
-fn dirs_in(dir: &Path) -> Result<Vec<PathBuf>> {
-    if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
-        return Ok(Vec::new());
-    }
+/// The real directories directly in `dir`, below `data_dir`; none if it is not one.
+fn dirs_in(data_dir: &Path, dir: &Path) -> Result<Vec<PathBuf>> {
+    let open = match open_beneath(data_dir, dir.strip_prefix(data_dir)?) {
+        Ok(Some(open)) if open.metadata()?.is_dir() => open,
+        _ => return Ok(Vec::new()),
+    };
     let mut out = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
+    for entry in std::fs::read_dir(at(&open, ""))? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
-            out.push(entry.path());
+            out.push(dir.join(entry.file_name()));
         }
     }
     out.sort();
