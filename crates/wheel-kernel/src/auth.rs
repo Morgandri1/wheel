@@ -9,14 +9,25 @@
 //! here; OAuth (paste-code for claude, device-code for codex) writes into the
 //! same per-node directory via the harness's own login, so the two modes do not
 //! need separate isolation stories.
+//!
+//! A node's directory belongs to the node, so everything here goes through
+//! [`as_node`]. A file that cannot be read is an error, never "no
+//! credential": a gate that answered "none" would let through what it exists
+//! to refuse.
 
 use std::{
+    io,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 
 use anyhow::{bail, Context, Result};
 use wheel_board::{CredentialKind, Harness};
+
+use crate::{
+    as_node::{self, Stat},
+    spawn::NodeUid,
+};
 
 /// Filename inside the node's credential dir. Not `.credentials.json`, which is
 /// the harness's own file — ours must not collide with it.
@@ -79,9 +90,14 @@ pub fn token_env(kind: CredentialKind, harness: Harness) -> &'static str {
 /// Store a credential for a node, readable only by the uid that will run it,
 /// and report which kind it turned out to be.
 ///
-/// Created 0600 at open time rather than chmod-ed afterwards: a key that is
+/// Written 0600 from the start rather than chmod-ed afterwards: a key that is
 /// briefly world-readable is a key that leaked.
-pub fn store_token(config_dir: &Path, key: &str, harness: Harness) -> Result<CredentialKind> {
+pub async fn store_token(
+    run_as: NodeUid,
+    config_dir: &Path,
+    key: &str,
+    harness: Harness,
+) -> Result<CredentialKind> {
     let key = key.trim();
     if key.is_empty() {
         bail!("an empty api key is not a credential");
@@ -93,35 +109,33 @@ pub fn store_token(config_dir: &Path, key: &str, harness: Harness) -> Result<Cre
     if harness == Harness::Codex && key.starts_with(ANTHROPIC_PREFIX) {
         bail!("that is an Anthropic credential ({ANTHROPIC_PREFIX}…) but this is a codex node");
     }
-    std::fs::create_dir_all(config_dir)
-        .with_context(|| format!("creating {}", config_dir.display()))?;
     // The directory matters as much as the file: a 0755 parent lets a sibling
-    // uid list and read what is inside once per-node uids land.
-    set_mode(config_dir, 0o700)?;
-
-    let path = config_dir.join(TOKEN_FILE);
-    write_secret(&path, key).with_context(|| format!("writing {}", path.display()))?;
+    // uid list and read what is inside.
+    make_private(run_as, config_dir).await?;
+    write_secret(run_as, &config_dir.join(TOKEN_FILE), key.as_bytes()).await?;
     Ok(classify_token(key, harness))
 }
 
-pub fn read_token(config_dir: &Path) -> Option<String> {
-    std::fs::read_to_string(config_dir.join(TOKEN_FILE))
-        .ok()
+/// `Ok(None)` only when there is no token.
+pub async fn read_token(run_as: NodeUid, config_dir: &Path) -> Result<Option<String>> {
+    let token = read_capped(run_as, &config_dir.join(TOKEN_FILE), MAX_STORE_BYTES).await?;
+    Ok(token
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty()))
 }
 
 /// The kind of credential stored for this node, if any.
-pub fn stored_token_kind(config_dir: &Path, harness: Harness) -> Option<CredentialKind> {
-    read_token(config_dir).map(|t| classify_token(&t, harness))
+pub async fn stored_token_kind(
+    run_as: NodeUid,
+    config_dir: &Path,
+    harness: Harness,
+) -> Result<Option<CredentialKind>> {
+    let token = read_token(run_as, config_dir).await?;
+    Ok(token.map(|t| classify_token(&t, harness)))
 }
 
-pub fn clear_token(config_dir: &Path) -> Result<()> {
-    let path = config_dir.join(TOKEN_FILE);
-    if path.exists() {
-        std::fs::remove_file(&path)?;
-    }
-    Ok(())
+pub async fn clear_token(run_as: NodeUid, config_dir: &Path) -> Result<()> {
+    remove_if_there(run_as, &config_dir.join(TOKEN_FILE)).await
 }
 
 /// Env additions that authenticate a child, if it has stored credentials.
@@ -129,8 +143,12 @@ pub fn clear_token(config_dir: &Path) -> Result<()> {
 /// Exactly one variable is ever set: exporting both would leave which one wins
 /// up to the harness's own precedence, which is not something the engine
 /// should be guessing at.
-pub fn credential_env(config_dir: &Path, harness: Harness) -> Vec<(String, String)> {
-    match read_token(config_dir) {
+pub async fn credential_env(
+    run_as: NodeUid,
+    config_dir: &Path,
+    harness: Harness,
+) -> Result<Vec<(String, String)>> {
+    Ok(match read_token(run_as, config_dir).await? {
         Some(key) => {
             let kind = classify_token(&key, harness);
             vec![(token_env(kind, harness).to_string(), key)]
@@ -138,7 +156,7 @@ pub fn credential_env(config_dir: &Path, harness: Harness) -> Vec<(String, Strin
         // No key is not an error: the harness may have OAuth credentials in its
         // own config dir, and the authoritative answer comes from probing it.
         None => Vec::new(),
-    }
+    })
 }
 
 /// Does this node have credentials of any kind we can see?
@@ -147,8 +165,13 @@ pub fn credential_env(config_dir: &Path, harness: Harness) -> Vec<(String, Strin
 /// a key on disk is not proof it works. Only the harness's own probe
 /// (`claude auth status --json`, `codex login status`) can say that, and the
 /// engine treats an unprobed node as unknown rather than authenticated.
-pub fn has_stored_credentials(config_dir: &Path, harness: Harness) -> bool {
-    read_token(config_dir).is_some() || has_native_login_store(config_dir, harness)
+pub async fn has_stored_credentials(
+    run_as: NodeUid,
+    config_dir: &Path,
+    harness: Harness,
+) -> Result<bool> {
+    Ok(read_token(run_as, config_dir).await?.is_some()
+        || has_native_login_store(run_as, config_dir, harness).await?)
 }
 
 /// Has the harness's OWN login (`claude auth login` paste-code, `codex
@@ -157,7 +180,11 @@ pub fn has_stored_credentials(config_dir: &Path, harness: Harness) -> bool {
 /// into [`TOKEN_FILE`]? The two are different surfaces (module doc); this
 /// checks only the harness's own store, which is what [`is_oauth_shaped`]
 /// needs to tell apart from a stored API key.
-fn has_native_login_store(config_dir: &Path, harness: Harness) -> bool {
+async fn has_native_login_store(
+    run_as: NodeUid,
+    config_dir: &Path,
+    harness: Harness,
+) -> Result<bool> {
     // Both locations, because we set both `CLAUDE_CONFIG_DIR`/`CODEX_HOME`
     // AND `HOME` to this directory: the CLI writes to the config dir it was
     // told about, but if it ever falls back to `$HOME`, the file lands one
@@ -170,7 +197,10 @@ fn has_native_login_store(config_dir: &Path, harness: Harness) -> bool {
         Harness::Claude => (".claude", ".credentials.json"),
         Harness::Codex => (".codex", "auth.json"),
     };
-    config_dir.join(file).exists() || config_dir.join(dir_name).join(file).exists()
+    Ok(present(run_as, &config_dir.join(file)).await?.is_some()
+        || present(run_as, &config_dir.join(dir_name).join(file))
+            .await?
+            .is_some())
 }
 
 /// Whether this node's currently-visible credential is OAuth-shaped rather
@@ -192,17 +222,25 @@ fn has_native_login_store(config_dir: &Path, harness: Harness) -> bool {
 /// OAuth is a *session* written to `auth.json`, not a string this engine can
 /// classify -- so for codex, a native login session existing at all, with no
 /// stored API key to prefer instead, IS the signal.
-pub fn is_oauth_shaped(config_dir: &Path, harness: Harness) -> bool {
-    match harness {
+///
+/// An error means the answer is unknown, and a gate must refuse on it.
+pub async fn is_oauth_shaped(run_as: NodeUid, config_dir: &Path, harness: Harness) -> Result<bool> {
+    Ok(match harness {
         Harness::Claude => {
-            let via_token_file = stored_token_kind(config_dir, harness)
-                .is_some_and(|k| k == CredentialKind::OauthToken);
-            via_token_file || oauth_token_from_store(config_dir, None).is_ok()
+            stored_token_kind(run_as, config_dir, harness).await?
+                == Some(CredentialKind::OauthToken)
+                || claude_store(run_as, config_dir, None)
+                    .await?
+                    .is_some_and(|(_, raw)| {
+                        serde_json::from_str(&raw)
+                            .is_ok_and(|doc| find_access_token(&doc).is_some())
+                    })
         }
         Harness::Codex => {
-            read_token(config_dir).is_none() && has_native_login_store(config_dir, harness)
+            read_token(run_as, config_dir).await?.is_none()
+                && has_native_login_store(run_as, config_dir, harness).await?
         }
-    }
+    })
 }
 
 /// A credential recovered from the harness's own store, so it can be handed to
@@ -240,11 +278,28 @@ impl StoredOauth {
 /// A directory removed when this is dropped, on every path out — an early
 /// `?` and a cancelled future included — so a captured or renewed login is
 /// never left on disk anywhere but the (encrypted) vault.
-pub struct ScratchDir(pub PathBuf);
+pub struct ScratchDir(pub PathBuf, pub NodeUid);
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let Err(e) = std::fs::remove_dir_all(&self.0) else {
+            return;
+        };
+        if e.kind() != io::ErrorKind::PermissionDenied {
+            return;
+        }
+        // The node's own, so only the node can empty it.
+        let (dir, run_as) = (self.0.clone(), self.1);
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    if let Err(e) = as_node::remove_tree(run_as, &dir).await {
+                        tracing::error!(dir = %dir.display(), error = %e, "scratch directory left behind");
+                    }
+                });
+            }
+            Err(_) => tracing::error!(dir = %dir.display(), "scratch directory left behind"),
+        }
     }
 }
 
@@ -470,36 +525,42 @@ fn identity_in(doc: &serde_json::Value) -> Identity {
     }
 }
 
-/// Read a file only if it is a regular file, opened without following a
-/// symlink, and no bigger than `cap`. `None` when it is not there.
-///
-/// O_NOFOLLOW at open rather than a metadata check first: checking and then
-/// opening leaves a window in which the path can become a link to another
-/// node's store.
-fn read_regular(path: &Path, cap: u64) -> Result<Option<String>> {
-    use std::{io::Read, os::unix::fs::OpenOptionsExt};
-    let file = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-    {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
-    };
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        bail!("{} is not a regular file", path.display());
+/// What is at `path`, or `None` only when nothing is.
+async fn present(run_as: NodeUid, path: &Path) -> Result<Option<Stat>> {
+    match as_node::stat(run_as, path).await {
+        Ok(stat) => Ok(Some(stat)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("checking {}", path.display())),
     }
-    if meta.len() > cap {
-        bail!(
+}
+
+/// A regular file's text, read without following a symlink and no bigger than
+/// `cap`. `None` when it is not there.
+async fn read_capped(run_as: NodeUid, path: &Path, cap: u64) -> Result<Option<String>> {
+    let too_big = || {
+        anyhow::anyhow!(
             "{} is larger than a credential store can be",
             path.display()
-        );
+        )
+    };
+    let Some(stat) = present(run_as, path).await? else {
+        return Ok(None);
+    };
+    if stat.len > cap {
+        return Err(too_big());
     }
-    let mut out = String::new();
-    file.take(cap).read_to_string(&mut out)?;
-    Ok(Some(out))
+    let bytes = match as_node::read(run_as, path).await {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    // It can have grown since the stat.
+    if bytes.len() as u64 > cap {
+        return Err(too_big());
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .with_context(|| format!("{} is not text", path.display()))
 }
 
 /// The login the CLI wrote into `dir`, read strictly: its own store file and
@@ -507,8 +568,9 @@ fn read_regular(path: &Path, cap: u64) -> Result<Option<String>> {
 ///
 /// Only ever pointed at a directory the ENGINE created for one login or one
 /// refresh — never at an agent's HOME, which untrusted code can write.
-pub fn read_session(dir: &Path) -> Result<OauthSession> {
-    let raw = read_regular(&dir.join(CLI_STORE_FILE), MAX_STORE_BYTES)?
+pub async fn read_session(run_as: NodeUid, dir: &Path) -> Result<OauthSession> {
+    let raw = read_capped(run_as, &dir.join(CLI_STORE_FILE), MAX_STORE_BYTES)
+        .await?
         .ok_or_else(|| anyhow::anyhow!("the CLI wrote no credential store"))?;
     let doc: serde_json::Value =
         serde_json::from_str(&raw).context("the CLI's credential store is not JSON")?;
@@ -517,7 +579,8 @@ pub fn read_session(dir: &Path) -> Result<OauthSession> {
         .and_then(|v| v.as_object())
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("the CLI's credential store holds no claude.ai login"))?;
-    let account = read_regular(&dir.join(CLI_CONFIG_FILE), MAX_CONFIG_BYTES)?
+    let account = read_capped(run_as, &dir.join(CLI_CONFIG_FILE), MAX_CONFIG_BYTES)
+        .await?
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
         .map(|doc| identity_in(&doc))
         .unwrap_or_default();
@@ -620,40 +683,22 @@ pub fn check_refresh(
 /// Put a login the engine captured into a node's own config dir, as the
 /// CLI's own store, so that node signs in with it and refreshes it itself.
 ///
-/// Written beside the target and renamed over it: renaming replaces a symlink
-/// an agent planted at that path instead of writing through it into whatever
-/// it points at.
-pub fn install_store(from: &Path, node_dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(node_dir)?;
-    set_mode(node_dir, 0o700)?;
-    let store = read_regular(&from.join(CLI_STORE_FILE), MAX_STORE_BYTES)?
+/// The write replaces a symlink an agent planted at the target rather than
+/// writing through it into whatever it points at.
+pub async fn install_store(run_as: NodeUid, from: &Path, node_dir: &Path) -> Result<()> {
+    make_private(run_as, node_dir).await?;
+    let store = read_capped(run_as, &from.join(CLI_STORE_FILE), MAX_STORE_BYTES)
+        .await?
         .ok_or_else(|| anyhow::anyhow!("the login left no credential store to install"))?;
-    replace_secret(&node_dir.join(CLI_STORE_FILE), &store)?;
+    write_secret(run_as, &node_dir.join(CLI_STORE_FILE), store.as_bytes()).await?;
     let config_target = node_dir.join(CLI_CONFIG_FILE);
-    if std::fs::symlink_metadata(&config_target).is_err() {
-        if let Some(config) = read_regular(&from.join(CLI_CONFIG_FILE), MAX_CONFIG_BYTES)? {
-            replace_secret(&config_target, &config)?;
+    if present(run_as, &config_target).await?.is_none() {
+        if let Some(config) =
+            read_capped(run_as, &from.join(CLI_CONFIG_FILE), MAX_CONFIG_BYTES).await?
+        {
+            write_secret(run_as, &config_target, config.as_bytes()).await?;
         }
     }
-    Ok(())
-}
-
-fn replace_secret(target: &Path, contents: &str) -> Result<()> {
-    let tmp = target.with_extension("wheel-tmp");
-    let _ = std::fs::remove_file(&tmp);
-    {
-        use std::{io::Write, os::unix::fs::OpenOptionsExt};
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp)
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        f.write_all(contents.as_bytes())?;
-        f.flush()?;
-    }
-    std::fs::rename(&tmp, target).with_context(|| format!("installing {}", target.display()))?;
     Ok(())
 }
 
@@ -665,14 +710,14 @@ fn replace_secret(target: &Path, contents: &str) -> Result<()> {
 /// rather than hard-coding a path into a file this engine does not own. If the
 /// CLI reorganises its store, this degrades to "could not find it" -- which the
 /// caller reports -- instead of silently vaulting the wrong string.
-pub fn oauth_token_from_store(
+pub async fn oauth_token_from_store(
+    run_as: NodeUid,
     config_dir: &Path,
     not_before: Option<SystemTime>,
 ) -> Result<StoredOauth> {
-    let path = claude_credentials_path(config_dir, not_before)
+    let (path, raw) = claude_store(run_as, config_dir, not_before)
+        .await?
         .ok_or_else(|| anyhow::anyhow!("this node has no stored claude credentials"))?;
-    let raw =
-        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let doc: serde_json::Value =
         serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
 
@@ -685,12 +730,13 @@ pub fn oauth_token_from_store(
     })
 }
 
-/// Where `claude auth login` leaves its credentials, checking both layouts the
-/// spawn env can produce.
-fn claude_credentials_path(
+/// Where `claude auth login` left its credentials and what it wrote, checking
+/// both layouts the spawn env can produce.
+async fn claude_store(
+    run_as: NodeUid,
     config_dir: &Path,
     not_before: Option<SystemTime>,
-) -> Option<std::path::PathBuf> {
+) -> Result<Option<(PathBuf, String)>> {
     // The child's HOME *is* this directory, and an agent is untrusted code
     // (§2). So it can write `.credentials.json` here itself. Two consequences,
     // both handled:
@@ -702,15 +748,12 @@ fn claude_credentials_path(
     //    A credential the agent planted before the operator ever started
     //    signing in is not the credential that login produced -- and vaulting
     //    it would hand an agent-chosen token to every peer on the board.
-    let mut best: Option<(std::path::PathBuf, SystemTime)> = None;
+    let mut best: Option<(PathBuf, SystemTime)> = None;
     for candidate in [
-        config_dir.join(".credentials.json"),
-        config_dir.join(".claude").join(".credentials.json"),
+        config_dir.join(CLI_STORE_FILE),
+        config_dir.join(".claude").join(CLI_STORE_FILE),
     ] {
-        let Ok(meta) = std::fs::metadata(&candidate) else {
-            continue;
-        };
-        let Ok(modified) = meta.modified() else {
+        let Some(Stat { modified, .. }) = present(run_as, &candidate).await? else {
             continue;
         };
         if let Some(floor) = not_before {
@@ -723,7 +766,11 @@ fn claude_credentials_path(
             best = Some((candidate, modified));
         }
     }
-    best.map(|(p, _)| p)
+    let Some((path, _)) = best else {
+        return Ok(None);
+    };
+    let raw = read_capped(run_as, &path, MAX_CONFIG_BYTES).await?;
+    Ok(raw.map(|raw| (path, raw)))
 }
 
 fn find_access_token(v: &serde_json::Value) -> Option<StoredOauth> {
@@ -771,19 +818,22 @@ fn expiry_in(map: &serde_json::Map<String, serde_json::Value>) -> Option<i64> {
 /// two-agents-two-accounts property that the per-node dir exists to provide.
 pub const CODEX_FILE_STORE_CONFIG: &str = "cli_auth_credentials_store = \"file\"\n";
 
-pub fn ensure_codex_file_store(config_dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(config_dir)?;
-    set_mode(config_dir, 0o700)?;
+pub async fn ensure_codex_file_store(run_as: NodeUid, config_dir: &Path) -> Result<()> {
+    make_private(run_as, config_dir).await?;
     let path = config_dir.join("config.toml");
-    if !path.exists() {
-        std::fs::write(&path, CODEX_FILE_STORE_CONFIG)?;
+    if present(run_as, &path).await?.is_none() {
+        write_secret(run_as, &path, CODEX_FILE_STORE_CONFIG.as_bytes()).await?;
     }
     Ok(())
 }
 
 /// Import a Codex ChatGPT login into this node's private, persistent store.
 /// Only credential fields are accepted; provider routing/configuration is never imported.
-pub fn store_codex_oauth(config_dir: &Path, value: &serde_json::Value) -> Result<()> {
+pub async fn store_codex_oauth(
+    run_as: NodeUid,
+    config_dir: &Path,
+    value: &serde_json::Value,
+) -> Result<()> {
     let tokens = value
         .get("tokens")
         .and_then(serde_json::Value::as_object)
@@ -807,46 +857,43 @@ pub fn store_codex_oauth(config_dir: &Path, value: &serde_json::Value) -> Result
     {
         stored["last_refresh"] = refresh.into();
     }
-    ensure_codex_file_store(config_dir)?;
-    let path = config_dir.join("auth.json");
-    let temp = config_dir.join(format!(".auth-{}", uuid::Uuid::new_v4()));
-    let result = (|| -> Result<()> {
-        write_secret(&temp, &serde_json::to_string(&stored)?)?;
-        std::fs::rename(&temp, &path)?;
-        // A pasted API key must not override the newly imported OAuth login.
-        match std::fs::remove_file(config_dir.join(TOKEN_FILE)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+    ensure_codex_file_store(run_as, config_dir).await?;
+    let text = serde_json::to_string(&stored)?;
+    write_secret(run_as, &config_dir.join("auth.json"), text.as_bytes()).await?;
+    // A pasted API key must not override the newly imported OAuth login.
+    clear_token(run_as, config_dir).await
+}
+
+async fn make_private(run_as: NodeUid, dir: &Path) -> Result<()> {
+    as_node::mkdir(run_as, dir, 0o700)
+        .await
+        .with_context(|| format!("creating {}", dir.display()))
+}
+
+/// Whole or not at all, and 0600 from the start: a key that is briefly
+/// world-readable is a key that leaked.
+async fn write_secret(run_as: NodeUid, path: &Path, contents: &[u8]) -> Result<()> {
+    as_node::write(run_as, path, 0o600, contents)
+        .await
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+async fn remove_if_there(run_as: NodeUid, path: &Path) -> Result<()> {
+    match as_node::remove_tree(run_as, path).await {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("removing {}", path.display()))
         }
-        Ok(())
-    })();
-    let _ = std::fs::remove_file(temp);
-    result
-}
-
-fn set_mode(path: &Path, mode: u32) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, PermissionsExt::from_mode(mode))?;
-    Ok(())
-}
-
-fn write_secret(path: &PathBuf, contents: &str) -> Result<()> {
-    use std::{io::Write, os::unix::fs::OpenOptionsExt};
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    f.write_all(contents.as_bytes())?;
-    f.flush()?;
-    Ok(())
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn node() -> NodeUid {
+        NodeUid::for_slot(0).unwrap()
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!("wheel-auth-test-{name}-{}", std::process::id()));
@@ -859,20 +906,27 @@ mod tests {
         std::fs::metadata(p).unwrap().permissions().mode() & 0o777
     }
 
-    #[test]
-    fn a_stored_key_round_trips() {
+    #[tokio::test]
+    async fn a_stored_key_round_trips() {
         let d = tmp("roundtrip");
-        store_token(&d, "sk-ant-secret", Harness::Claude).unwrap();
-        assert_eq!(read_token(&d).as_deref(), Some("sk-ant-secret"));
+        store_token(node(), &d, "sk-ant-secret", Harness::Claude)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_token(node(), &d).await.unwrap().as_deref(),
+            Some("sk-ant-secret")
+        );
         std::fs::remove_dir_all(&d).ok();
     }
 
     /// The key and its directory must be unreadable to any other uid from the
     /// moment they exist — not after a later chmod.
-    #[test]
-    fn the_key_and_its_directory_are_locked_down() {
+    #[tokio::test]
+    async fn the_key_and_its_directory_are_locked_down() {
         let d = tmp("modes");
-        store_token(&d, "sk-x", Harness::Claude).unwrap();
+        store_token(node(), &d, "sk-x", Harness::Claude)
+            .await
+            .unwrap();
         assert_eq!(mode_of(&d), 0o700, "credential dir must be 0700");
         assert_eq!(
             mode_of(&d.join(TOKEN_FILE)),
@@ -882,17 +936,24 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
-    #[test]
-    fn whitespace_is_trimmed_and_an_empty_key_is_refused() {
+    #[tokio::test]
+    async fn whitespace_is_trimmed_and_an_empty_key_is_refused() {
         let d = tmp("trim");
         // A key pasted from a browser routinely carries a trailing newline;
         // storing it verbatim would send a header the provider rejects.
-        store_token(&d, "  sk-padded\n", Harness::Claude).unwrap();
-        assert_eq!(read_token(&d).as_deref(), Some("sk-padded"));
+        store_token(node(), &d, "  sk-padded\n", Harness::Claude)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_token(node(), &d).await.unwrap().as_deref(),
+            Some("sk-padded")
+        );
 
         for empty in ["", "   ", "\n"] {
             assert!(
-                store_token(&d, empty, Harness::Claude).is_err(),
+                store_token(node(), &d, empty, Harness::Claude)
+                    .await
+                    .is_err(),
                 "{empty:?} must not be accepted as a credential"
             );
         }
@@ -917,8 +978,8 @@ mod tests {
     /// from `claude setup-token` is the ONLY credential they can supply. Sent
     /// as ANTHROPIC_API_KEY it is rejected, and the failure looks like bad
     /// credentials rather than a mis-addressed envelope.
-    #[test]
-    fn a_setup_token_goes_to_claude_code_oauth_token_not_anthropic_api_key() {
+    #[tokio::test]
+    async fn a_setup_token_goes_to_claude_code_oauth_token_not_anthropic_api_key() {
         assert_eq!(
             classify_token("sk-ant-oat01-abc123", Harness::Claude),
             CredentialKind::OauthToken
@@ -930,13 +991,15 @@ mod tests {
 
         let d = tmp("oat");
         assert_eq!(
-            store_token(&d, "sk-ant-oat01-abc123", Harness::Claude).unwrap(),
+            store_token(node(), &d, "sk-ant-oat01-abc123", Harness::Claude)
+                .await
+                .unwrap(),
             CredentialKind::OauthToken
         );
         // Exactly one variable, and it is the right one: setting both would
         // leave the winner up to the harness's precedence.
         assert_eq!(
-            credential_env(&d, Harness::Claude),
+            credential_env(node(), &d, Harness::Claude).await.unwrap(),
             vec![(
                 "CLAUDE_CODE_OAUTH_TOKEN".to_string(),
                 "sk-ant-oat01-abc123".to_string()
@@ -945,15 +1008,17 @@ mod tests {
         std::fs::remove_dir_all(&d).ok();
     }
 
-    #[test]
-    fn an_api_key_is_still_an_api_key() {
+    #[tokio::test]
+    async fn an_api_key_is_still_an_api_key() {
         let d = tmp("apikey");
         assert_eq!(
-            store_token(&d, "sk-ant-api03-xyz", Harness::Claude).unwrap(),
+            store_token(node(), &d, "sk-ant-api03-xyz", Harness::Claude)
+                .await
+                .unwrap(),
             CredentialKind::ApiKey
         );
         assert_eq!(
-            credential_env(&d, Harness::Claude),
+            credential_env(node(), &d, Harness::Claude).await.unwrap(),
             vec![(
                 "ANTHROPIC_API_KEY".to_string(),
                 "sk-ant-api03-xyz".to_string()
@@ -970,128 +1035,171 @@ mod tests {
 
     /// The kind is derived from the token itself, never from a second file
     /// recording it — two files can drift, and the drift is silent.
-    #[test]
-    fn the_stored_kind_is_read_back_from_the_token() {
+    #[tokio::test]
+    async fn the_stored_kind_is_read_back_from_the_token() {
         let d = tmp("kindback");
-        store_token(&d, "sk-ant-oat01-q", Harness::Claude).unwrap();
+        store_token(node(), &d, "sk-ant-oat01-q", Harness::Claude)
+            .await
+            .unwrap();
         assert_eq!(
-            stored_token_kind(&d, Harness::Claude),
+            stored_token_kind(node(), &d, Harness::Claude)
+                .await
+                .unwrap(),
             Some(CredentialKind::OauthToken)
         );
         // Overwriting with the other kind re-routes it, with nothing to sync.
-        store_token(&d, "sk-ant-api03-q", Harness::Claude).unwrap();
+        store_token(node(), &d, "sk-ant-api03-q", Harness::Claude)
+            .await
+            .unwrap();
         assert_eq!(
-            stored_token_kind(&d, Harness::Claude),
+            stored_token_kind(node(), &d, Harness::Claude)
+                .await
+                .unwrap(),
             Some(CredentialKind::ApiKey)
         );
-        clear_token(&d).unwrap();
-        assert_eq!(stored_token_kind(&d, Harness::Claude), None);
+        clear_token(node(), &d).await.unwrap();
+        assert_eq!(
+            stored_token_kind(node(), &d, Harness::Claude)
+                .await
+                .unwrap(),
+            None
+        );
         std::fs::remove_dir_all(&d).ok();
     }
 
     /// A Claude credential pasted into a codex node authenticates nothing.
     /// Refused at the door, because the alternative is a node that starts,
     /// looks fine, and fails on its first turn.
-    #[test]
-    fn an_anthropic_credential_is_refused_on_a_codex_node() {
+    #[tokio::test]
+    async fn an_anthropic_credential_is_refused_on_a_codex_node() {
         let d = tmp("wrongnode");
         for token in ["sk-ant-oat01-a", "sk-ant-api03-a"] {
-            let err = store_token(&d, token, Harness::Codex)
+            let err = store_token(node(), &d, token, Harness::Codex)
+                .await
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("codex node"), "unhelpful message: {err}");
         }
         // ...and nothing was written on the way to refusing.
-        assert!(read_token(&d).is_none());
+        assert!(read_token(node(), &d).await.unwrap().is_none());
         std::fs::remove_dir_all(&d).ok();
     }
 
-    #[test]
-    fn credential_env_is_empty_without_a_key_rather_than_setting_a_blank_one() {
+    #[tokio::test]
+    async fn credential_env_is_empty_without_a_key_rather_than_setting_a_blank_one() {
         let d = tmp("noenv");
         std::fs::create_dir_all(&d).unwrap();
         // Exporting an empty ANTHROPIC_API_KEY would look authenticated and
         // fail at request time, which is the worst of both.
-        assert!(credential_env(&d, Harness::Claude).is_empty());
+        assert!(credential_env(node(), &d, Harness::Claude)
+            .await
+            .unwrap()
+            .is_empty());
 
-        store_token(&d, "sk-y", Harness::Claude).unwrap();
+        store_token(node(), &d, "sk-y", Harness::Claude)
+            .await
+            .unwrap();
         assert_eq!(
-            credential_env(&d, Harness::Claude),
+            credential_env(node(), &d, Harness::Claude).await.unwrap(),
             vec![("ANTHROPIC_API_KEY".to_string(), "sk-y".to_string())]
         );
         std::fs::remove_dir_all(&d).ok();
     }
 
-    #[test]
-    fn oauth_credentials_also_count_as_stored() {
+    #[tokio::test]
+    async fn oauth_credentials_also_count_as_stored() {
         let d = tmp("oauth");
         std::fs::create_dir_all(&d).unwrap();
-        assert!(!has_stored_credentials(&d, Harness::Claude));
+        assert!(!has_stored_credentials(node(), &d, Harness::Claude)
+            .await
+            .unwrap());
 
         std::fs::write(d.join(".credentials.json"), "{}").unwrap();
-        assert!(has_stored_credentials(&d, Harness::Claude));
+        assert!(has_stored_credentials(node(), &d, Harness::Claude)
+            .await
+            .unwrap());
         // ...and the two harnesses look in different places.
-        assert!(!has_stored_credentials(&d, Harness::Codex));
+        assert!(!has_stored_credentials(node(), &d, Harness::Codex)
+            .await
+            .unwrap());
         std::fs::write(d.join("auth.json"), "{}").unwrap();
-        assert!(has_stored_credentials(&d, Harness::Codex));
+        assert!(has_stored_credentials(node(), &d, Harness::Codex)
+            .await
+            .unwrap());
         std::fs::remove_dir_all(&d).ok();
     }
 
     /// We set HOME to the same directory, so a CLI that ignored
     /// CLAUDE_CONFIG_DIR would still write somewhere the child can read.
     /// Calling that "not signed in" would fail a login that worked.
-    #[test]
-    fn credentials_under_the_home_layout_count_too() {
+    #[tokio::test]
+    async fn credentials_under_the_home_layout_count_too() {
         let d = tmp("home-layout");
-        assert!(!has_stored_credentials(&d, Harness::Claude));
+        assert!(!has_stored_credentials(node(), &d, Harness::Claude)
+            .await
+            .unwrap());
 
         std::fs::create_dir_all(d.join(".claude")).unwrap();
         std::fs::write(d.join(".claude/.credentials.json"), "{}").unwrap();
-        assert!(has_stored_credentials(&d, Harness::Claude));
-        assert!(!has_stored_credentials(&d, Harness::Codex));
+        assert!(has_stored_credentials(node(), &d, Harness::Claude)
+            .await
+            .unwrap());
+        assert!(!has_stored_credentials(node(), &d, Harness::Codex)
+            .await
+            .unwrap());
 
         std::fs::create_dir_all(d.join(".codex")).unwrap();
         std::fs::write(d.join(".codex/auth.json"), "{}").unwrap();
-        assert!(has_stored_credentials(&d, Harness::Codex));
+        assert!(has_stored_credentials(node(), &d, Harness::Codex)
+            .await
+            .unwrap());
         std::fs::remove_dir_all(&d).ok();
     }
 
-    #[test]
-    fn clearing_removes_the_key_and_is_idempotent() {
+    #[tokio::test]
+    async fn clearing_removes_the_key_and_is_idempotent() {
         let d = tmp("clear");
-        store_token(&d, "sk-z", Harness::Claude).unwrap();
-        clear_token(&d).unwrap();
-        assert!(read_token(&d).is_none());
+        store_token(node(), &d, "sk-z", Harness::Claude)
+            .await
+            .unwrap();
+        clear_token(node(), &d).await.unwrap();
+        assert!(read_token(node(), &d).await.unwrap().is_none());
         // Clearing again must not error: stop/restart paths call it blindly.
-        clear_token(&d).unwrap();
+        clear_token(node(), &d).await.unwrap();
         std::fs::remove_dir_all(&d).ok();
     }
 
     /// A stored API key is not OAuth-shaped, on either harness -- the whole
     /// point of `is_oauth_shaped` is telling this apart from the next test.
-    #[test]
-    fn a_stored_api_key_is_not_oauth_shaped() {
+    #[tokio::test]
+    async fn a_stored_api_key_is_not_oauth_shaped() {
         let d = tmp("shape-apikey");
-        assert!(!is_oauth_shaped(&d, Harness::Claude));
-        store_token(&d, "sk-ant-api03-xyz", Harness::Claude).unwrap();
-        assert!(!is_oauth_shaped(&d, Harness::Claude));
+        assert!(!is_oauth_shaped(node(), &d, Harness::Claude).await.unwrap());
+        store_token(node(), &d, "sk-ant-api03-xyz", Harness::Claude)
+            .await
+            .unwrap();
+        assert!(!is_oauth_shaped(node(), &d, Harness::Claude).await.unwrap());
         std::fs::remove_dir_all(&d).ok();
 
         let d = tmp("shape-apikey-codex");
-        assert!(!is_oauth_shaped(&d, Harness::Codex));
-        store_token(&d, "sk-proj-xyz", Harness::Codex).unwrap();
-        assert!(!is_oauth_shaped(&d, Harness::Codex));
+        assert!(!is_oauth_shaped(node(), &d, Harness::Codex).await.unwrap());
+        store_token(node(), &d, "sk-proj-xyz", Harness::Codex)
+            .await
+            .unwrap();
+        assert!(!is_oauth_shaped(node(), &d, Harness::Codex).await.unwrap());
         std::fs::remove_dir_all(&d).ok();
     }
 
     /// A `setup_token`/OAuth value in the per-node [`TOKEN_FILE`] is the
     /// first surface `is_oauth_shaped` has to catch -- classified from the
     /// value itself, same as `credential_env`.
-    #[test]
-    fn a_stored_oauth_token_is_oauth_shaped() {
+    #[tokio::test]
+    async fn a_stored_oauth_token_is_oauth_shaped() {
         let d = tmp("shape-oat");
-        store_token(&d, "sk-ant-oat01-abc", Harness::Claude).unwrap();
-        assert!(is_oauth_shaped(&d, Harness::Claude));
+        store_token(node(), &d, "sk-ant-oat01-abc", Harness::Claude)
+            .await
+            .unwrap();
+        assert!(is_oauth_shaped(node(), &d, Harness::Claude).await.unwrap());
         std::fs::remove_dir_all(&d).ok();
     }
 
@@ -1099,41 +1207,43 @@ mod tests {
     /// itself, mid-turn, with no API route involved -- the gap
     /// wheel-harness-auth.md's spawn gate and periodic re-check both exist
     /// to close.
-    #[test]
-    fn a_native_login_store_is_oauth_shaped_even_with_no_wheel_token_file() {
+    #[tokio::test]
+    async fn a_native_login_store_is_oauth_shaped_even_with_no_wheel_token_file() {
         let d = tmp("shape-native");
         std::fs::create_dir_all(&d).unwrap();
-        assert!(!is_oauth_shaped(&d, Harness::Claude));
+        assert!(!is_oauth_shaped(node(), &d, Harness::Claude).await.unwrap());
         std::fs::write(
             d.join(".credentials.json"),
             r#"{"accessToken":"sk-ant-oat01-selfprovisioned"}"#,
         )
         .unwrap();
-        assert!(is_oauth_shaped(&d, Harness::Claude));
+        assert!(is_oauth_shaped(node(), &d, Harness::Claude).await.unwrap());
         std::fs::remove_dir_all(&d).ok();
     }
 
     /// Codex has no bearer token to classify -- a login SESSION existing at
     /// all, with no `CODEX_API_KEY` stored to prefer instead, is itself the
     /// OAuth signal (auth.rs module doc, and `token_env`'s own reasoning).
-    #[test]
-    fn a_codex_login_session_is_oauth_shaped_only_without_a_stored_api_key() {
+    #[tokio::test]
+    async fn a_codex_login_session_is_oauth_shaped_only_without_a_stored_api_key() {
         let d = tmp("shape-codex-session");
         std::fs::create_dir_all(&d).unwrap();
-        assert!(!is_oauth_shaped(&d, Harness::Codex));
+        assert!(!is_oauth_shaped(node(), &d, Harness::Codex).await.unwrap());
 
         std::fs::write(d.join("auth.json"), r#"{"tokens":{}}"#).unwrap();
         assert!(
-            is_oauth_shaped(&d, Harness::Codex),
+            is_oauth_shaped(node(), &d, Harness::Codex).await.unwrap(),
             "a login session with no stored API key is OAuth-shaped"
         );
 
         // An operator who then stores an API key on this node fixes it going
         // forward without deleting the stale session file -- the presence of
         // a real API key must win, not the leftover session.
-        store_token(&d, "sk-proj-real", Harness::Codex).unwrap();
+        store_token(node(), &d, "sk-proj-real", Harness::Codex)
+            .await
+            .unwrap();
         assert!(
-            !is_oauth_shaped(&d, Harness::Codex),
+            !is_oauth_shaped(node(), &d, Harness::Codex).await.unwrap(),
             "a stored API key must outrank a leftover session file"
         );
         std::fs::remove_dir_all(&d).ok();
@@ -1141,17 +1251,17 @@ mod tests {
 
     /// CODEX_HOME does not isolate the OS keyring, so each node must force
     /// file storage or two nodes can collide in one shared store.
-    #[test]
-    fn codex_config_forces_file_credential_storage() {
+    #[tokio::test]
+    async fn codex_config_forces_file_credential_storage() {
         let d = tmp("codexcfg");
-        ensure_codex_file_store(&d).unwrap();
+        ensure_codex_file_store(node(), &d).await.unwrap();
         let cfg = std::fs::read_to_string(d.join("config.toml")).unwrap();
         assert!(cfg.contains("cli_auth_credentials_store = \"file\""));
         assert_eq!(mode_of(&d), 0o700);
 
         // Must not clobber a config the user or a login already wrote.
         std::fs::write(d.join("config.toml"), "custom = true\n").unwrap();
-        ensure_codex_file_store(&d).unwrap();
+        ensure_codex_file_store(node(), &d).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(d.join("config.toml")).unwrap(),
             "custom = true\n"
@@ -1162,6 +1272,10 @@ mod tests {
 
 #[cfg(test)]
 mod vault_handoff_tests {
+    fn node() -> crate::spawn::NodeUid {
+        crate::spawn::NodeUid::for_slot(0).unwrap()
+    }
+
     use super::*;
 
     fn dir(name: &str) -> PathBuf {
@@ -1255,15 +1369,15 @@ mod vault_handoff_tests {
     }
 
     /// The shape `claude auth login` is expected to leave behind.
-    #[test]
-    fn the_token_is_found_in_the_stores_normal_shape() {
+    #[tokio::test]
+    async fn the_token_is_found_in_the_stores_normal_shape() {
         let d = dir("normal");
         std::fs::write(
             d.join(".credentials.json"),
             r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-abc","refreshToken":"sk-ant-ort01-xyz","expiresAt":1799999999000,"subscriptionType":"max"}}"#,
         )
         .unwrap();
-        let got = oauth_token_from_store(&d, None).unwrap();
+        let got = oauth_token_from_store(node(), &d, None).await.unwrap();
         assert_eq!(got.token, "sk-ant-oat01-abc");
         assert_eq!(got.expires_at, Some(1799999999000));
         // It carries an expiry, so it is NOT the durable credential however
@@ -1275,8 +1389,8 @@ mod vault_handoff_tests {
     }
 
     /// We set HOME to the same directory, so the CLI may write one level down.
-    #[test]
-    fn the_token_is_found_under_the_home_layout_too() {
+    #[tokio::test]
+    async fn the_token_is_found_under_the_home_layout_too() {
         let d = dir("home");
         std::fs::create_dir_all(d.join(".claude")).unwrap();
         std::fs::write(
@@ -1285,7 +1399,10 @@ mod vault_handoff_tests {
         )
         .unwrap();
         assert_eq!(
-            oauth_token_from_store(&d, None).unwrap().token,
+            oauth_token_from_store(node(), &d, None)
+                .await
+                .unwrap()
+                .token,
             "sk-ant-oat01-home"
         );
         std::fs::remove_dir_all(&d).ok();
@@ -1295,15 +1412,15 @@ mod vault_handoff_tests {
     /// and no `expiresAt` used to be promoted to "durable" and vaulted for
     /// every peer with no warning. A field the engine failed to read is not a
     /// promise; only a route that received a `setup_token` can say durable.
-    #[test]
-    fn a_store_entry_never_certifies_its_own_durability() {
+    #[tokio::test]
+    async fn a_store_entry_never_certifies_its_own_durability() {
         let d = dir("durable");
         std::fs::write(
             d.join(".credentials.json"),
             r#"{"accessToken":"sk-ant-oat01-durable"}"#,
         )
         .unwrap();
-        let found = oauth_token_from_store(&d, None).unwrap();
+        let found = oauth_token_from_store(node(), &d, None).await.unwrap();
         assert_eq!(found.expires_at, None);
         assert!(
             !found.is_long_lived(),
@@ -1315,11 +1432,14 @@ mod vault_handoff_tests {
     /// If the CLI reorganises its store, the honest answer is "I could not
     /// find it" -- vaulting the wrong string would authenticate nothing and
     /// look like success.
-    #[test]
-    fn an_unrecognisable_store_is_reported_not_guessed() {
+    #[tokio::test]
+    async fn an_unrecognisable_store_is_reported_not_guessed() {
         let d = dir("weird");
         std::fs::write(d.join(".credentials.json"), r#"{"something":{"else":1}}"#).unwrap();
-        let err = oauth_token_from_store(&d, None).unwrap_err().to_string();
+        let err = oauth_token_from_store(node(), &d, None)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("no OAuth token"), "{err}");
         assert!(
             err.contains("setup-token"),
@@ -1328,7 +1448,8 @@ mod vault_handoff_tests {
 
         // ...and a node that never logged in at all says that instead.
         let empty = dir("empty");
-        let err = oauth_token_from_store(&empty, None)
+        let err = oauth_token_from_store(node(), &empty, None)
+            .await
             .unwrap_err()
             .to_string();
         assert!(err.contains("no stored claude credentials"), "{err}");
@@ -1341,8 +1462,8 @@ mod vault_handoff_tests {
     /// Preferring the top-level path let a planted file beat the one the CLI
     /// actually wrote a level down — and `save_to_vault` would then push an
     /// agent-chosen token to every peer agent on the board.
-    #[test]
-    fn a_planted_credential_does_not_beat_the_one_the_login_wrote() {
+    #[tokio::test]
+    async fn a_planted_credential_does_not_beat_the_one_the_login_wrote() {
         let d = dir("planted");
         std::fs::create_dir_all(d.join(".claude")).unwrap();
 
@@ -1364,13 +1485,17 @@ mod vault_handoff_tests {
 
         // Newest wins, regardless of which path it is on.
         assert_eq!(
-            oauth_token_from_store(&d, None).unwrap().token,
+            oauth_token_from_store(node(), &d, None)
+                .await
+                .unwrap()
+                .token,
             "sk-ant-oat01-REAL"
         );
         // ...and with a freshness floor, the stale planted one is not even a
         // candidate.
         assert_eq!(
-            oauth_token_from_store(&d, Some(login_started))
+            oauth_token_from_store(node(), &d, Some(login_started))
+                .await
                 .unwrap()
                 .token,
             "sk-ant-oat01-REAL"
@@ -1381,8 +1506,8 @@ mod vault_handoff_tests {
     /// If the ONLY credential present predates the login, there is nothing
     /// this login produced — and saying so beats vaulting whatever was lying
     /// around.
-    #[test]
-    fn a_credential_older_than_the_login_is_not_evidence_of_a_login() {
+    #[tokio::test]
+    async fn a_credential_older_than_the_login_is_not_evidence_of_a_login() {
         let d = dir("stale-only");
         std::fs::write(
             d.join(".credentials.json"),
@@ -1392,28 +1517,33 @@ mod vault_handoff_tests {
         std::thread::sleep(std::time::Duration::from_millis(1100));
         let login_started = SystemTime::now();
 
-        let err = oauth_token_from_store(&d, Some(login_started))
+        let err = oauth_token_from_store(node(), &d, Some(login_started))
+            .await
             .unwrap_err()
             .to_string();
         assert!(err.contains("no stored claude credentials"), "{err}");
 
         // Without a floor it is still readable — that path only reports an
         // expiry for display and is not a decision about anyone else.
-        assert!(oauth_token_from_store(&d, None).is_ok());
+        assert!(oauth_token_from_store(node(), &d, None).await.is_ok());
         std::fs::remove_dir_all(&d).ok();
     }
 
-    #[test]
-    fn a_malformed_store_is_an_error_rather_than_a_panic() {
+    #[tokio::test]
+    async fn a_malformed_store_is_an_error_rather_than_a_panic() {
         let d = dir("malformed");
         std::fs::write(d.join(".credentials.json"), "not json at all").unwrap();
-        assert!(oauth_token_from_store(&d, None).is_err());
+        assert!(oauth_token_from_store(node(), &d, None).await.is_err());
         std::fs::remove_dir_all(&d).ok();
     }
 }
 
 #[cfg(test)]
 mod session_tests {
+    fn node() -> crate::spawn::NodeUid {
+        crate::spawn::NodeUid::for_slot(0).unwrap()
+    }
+
     use super::*;
 
     const NOW: i64 = 1_800_000_000_000;
@@ -1657,11 +1787,11 @@ mod session_tests {
         .unwrap();
     }
 
-    #[test]
-    fn the_cli_store_is_read_with_the_identity_the_cli_recorded() {
+    #[tokio::test]
+    async fn the_cli_store_is_read_with_the_identity_the_cli_recorded() {
         let d = dir("read");
         write_store(&d, "sk-ant-oat01-mine", "acct-A");
-        let s = read_session(&d).unwrap();
+        let s = read_session(node(), &d).await.unwrap();
         assert_eq!(s.access_token(), Some("sk-ant-oat01-mine"));
         assert_eq!(s.account().account_uuid.as_deref(), Some("acct-A"));
         assert_eq!(
@@ -1674,27 +1804,27 @@ mod session_tests {
     /// Only the CLI's own store path counts. The HOME layout is where a
     /// fallback write COULD land, which is exactly why a strict read must not
     /// look there: it is a second place for something else to be.
-    #[test]
-    fn the_strict_read_looks_at_the_clis_own_store_and_nowhere_else() {
+    #[tokio::test]
+    async fn the_strict_read_looks_at_the_clis_own_store_and_nowhere_else() {
         let d = dir("home-layout");
         std::fs::create_dir_all(d.join(".claude")).unwrap();
         write_store(&d.join(".claude"), "sk-ant-oat01-elsewhere", "acct-A");
-        assert!(read_session(&d).is_err());
+        assert!(read_session(node(), &d).await.is_err());
 
         std::fs::write(
             d.join(".credentials.json"),
             r#"{"accessToken":"sk-ant-oat01-flat"}"#,
         )
         .unwrap();
-        let err = read_session(&d).unwrap_err().to_string();
+        let err = read_session(node(), &d).await.unwrap_err().to_string();
         assert!(err.contains("no claude.ai login"), "{err}");
         std::fs::remove_dir_all(&d).ok();
     }
 
     /// A store that is a symlink is somebody else's store. Following it would
     /// let whoever made the link choose the login that gets read.
-    #[test]
-    fn a_symlinked_store_is_refused_not_followed() {
+    #[tokio::test]
+    async fn a_symlinked_store_is_refused_not_followed() {
         let d = dir("symlink");
         let elsewhere = dir("symlink-target");
         write_store(&elsewhere, "sk-ant-oat01-someone-elses", "acct-EVIL");
@@ -1703,7 +1833,7 @@ mod session_tests {
             d.join(".credentials.json"),
         )
         .unwrap();
-        assert!(read_session(&d).is_err());
+        assert!(read_session(node(), &d).await.is_err());
         std::fs::remove_dir_all(&d).ok();
         std::fs::remove_dir_all(&elsewhere).ok();
     }
@@ -1711,41 +1841,46 @@ mod session_tests {
     /// An agent plants a symlink where its store will go, pointing at another
     /// node's store. Installing must replace the link, not write through it
     /// into the other node's credentials.
-    #[test]
-    fn installing_a_login_replaces_a_planted_symlink_rather_than_writing_through_it() {
+    #[tokio::test]
+    async fn installing_a_login_replaces_a_planted_symlink_rather_than_writing_through_it() {
         let from = dir("install-from");
-        let node = dir("install-node");
+        let node_dir = dir("install-node");
         let victim = dir("install-victim");
         write_store(&from, "sk-ant-oat01-installed", "acct-A");
         std::fs::write(victim.join(".credentials.json"), "victim's own").unwrap();
         std::os::unix::fs::symlink(
             victim.join(".credentials.json"),
-            node.join(".credentials.json"),
+            node_dir.join(".credentials.json"),
         )
         .unwrap();
 
-        install_store(&from, &node).unwrap();
+        install_store(node(), &from, &node_dir).await.unwrap();
 
         assert_eq!(
             std::fs::read_to_string(victim.join(".credentials.json")).unwrap(),
             "victim's own"
         );
-        assert!(!std::fs::symlink_metadata(node.join(".credentials.json"))
-            .unwrap()
-            .file_type()
-            .is_symlink());
+        assert!(
+            !std::fs::symlink_metadata(node_dir.join(".credentials.json"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert_eq!(
-            read_session(&node).unwrap().access_token(),
+            read_session(node(), &node_dir)
+                .await
+                .unwrap()
+                .access_token(),
             Some("sk-ant-oat01-installed")
         );
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(node.join(".credentials.json"))
+        let mode = std::fs::metadata(node_dir.join(".credentials.json"))
             .unwrap()
             .permissions()
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
-        for d in [&from, &node, &victim] {
+        for d in [&from, &node_dir, &victim] {
             std::fs::remove_dir_all(d).ok();
         }
     }
@@ -1753,6 +1888,10 @@ mod session_tests {
 
 #[cfg(test)]
 mod setup_token_tests {
+    fn node() -> crate::spawn::NodeUid {
+        crate::spawn::NodeUid::for_slot(0).unwrap()
+    }
+
     use super::*;
 
     /// The whole promise of `setup_token` is that it will not expire under
@@ -1782,8 +1921,8 @@ mod setup_token_tests {
     /// as CLAUDE_CODE_OAUTH_TOKEN -- an API key in that variable authenticates
     /// nothing, and the failure looks like a bad credential rather than a
     /// misrouted one.
-    #[test]
-    fn a_setup_token_reaches_the_child_in_the_right_variable() {
+    #[tokio::test]
+    async fn a_setup_token_reaches_the_child_in_the_right_variable() {
         assert_eq!(
             token_env(CredentialKind::OauthToken, Harness::Claude),
             "CLAUDE_CODE_OAUTH_TOKEN"
@@ -1795,9 +1934,11 @@ mod setup_token_tests {
 
         let d = std::env::temp_dir().join(format!("wheel-setuptok-{}", std::process::id()));
         std::fs::remove_dir_all(&d).ok();
-        let kind = store_token(&d, "sk-ant-oat01-durable", Harness::Claude).unwrap();
+        let kind = store_token(node(), &d, "sk-ant-oat01-durable", Harness::Claude)
+            .await
+            .unwrap();
         assert_eq!(kind, CredentialKind::OauthToken);
-        let env = credential_env(&d, Harness::Claude);
+        let env = credential_env(node(), &d, Harness::Claude).await.unwrap();
         assert_eq!(
             env,
             vec![(
@@ -1832,26 +1973,77 @@ mod setup_token_tests {
 }
 
 #[cfg(test)]
-mod codex_import_tests {
+mod fail_closed_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    #[test]
-    fn codex_import_is_private_persistent_and_replaces_api_key_without_importing_routing() {
+    fn node() -> NodeUid {
+        NodeUid::for_slot(0).unwrap()
+    }
+
+    /// Every one of these answered "no credential" before, which is the answer
+    /// that lets an OAuth login past an api-key-only gate.
+    #[tokio::test]
+    async fn an_unreadable_credential_is_an_error_never_absence() {
+        // SAFETY: cannot fail. Root reads through any mode.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        for (harness, file) in [
+            (Harness::Claude, TOKEN_FILE),
+            (Harness::Claude, CLI_STORE_FILE),
+            (Harness::Codex, TOKEN_FILE),
+        ] {
+            let dir = std::env::temp_dir().join(format!("wheel-closed-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(file);
+            std::fs::write(&path, "sk-ant-oat01-hidden").unwrap();
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(0o000)).unwrap();
+            assert!(
+                is_oauth_shaped(node(), &dir, harness).await.is_err(),
+                "{harness:?} {file}"
+            );
+            if file == TOKEN_FILE {
+                assert!(read_token(node(), &dir).await.is_err());
+                assert!(credential_env(node(), &dir, harness).await.is_err());
+                assert!(has_stored_credentials(node(), &dir, harness).await.is_err());
+            } else {
+                assert!(oauth_token_from_store(node(), &dir, None).await.is_err());
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+}
+
+#[cfg(test)]
+mod codex_import_tests {
+    fn node() -> crate::spawn::NodeUid {
+        crate::spawn::NodeUid::for_slot(0).unwrap()
+    }
+
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn codex_import_is_private_persistent_and_replaces_api_key_without_importing_routing() {
         let dir = std::env::temp_dir().join(format!("wheel-codex-import-{}", uuid::Uuid::new_v4()));
-        store_token(&dir, "old-api-key", Harness::Codex).unwrap();
+        store_token(node(), &dir, "old-api-key", Harness::Codex)
+            .await
+            .unwrap();
         let login = serde_json::json!({"auth_mode":"chatgpt", "tokens":{
             "access_token":"test-access", "refresh_token":"test-refresh", "id_token":"test-id", "account_id":"test-account"
         }, "model_provider":"unwanted-router", "OPENAI_API_KEY":"unwanted-key"});
-        store_codex_oauth(&dir, &login).unwrap();
+        store_codex_oauth(node(), &dir, &login).await.unwrap();
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("auth.json")).unwrap()).unwrap();
         assert_eq!(saved["tokens"], login["tokens"]);
         assert!(saved.get("model_provider").is_none());
         assert!(saved.get("OPENAI_API_KEY").is_none());
-        assert!(read_token(&dir).is_none());
-        assert!(has_stored_credentials(&dir, Harness::Codex));
-        assert!(is_oauth_shaped(&dir, Harness::Codex));
+        assert!(read_token(node(), &dir).await.unwrap().is_none());
+        assert!(has_stored_credentials(node(), &dir, Harness::Codex)
+            .await
+            .unwrap());
+        assert!(is_oauth_shaped(node(), &dir, Harness::Codex).await.unwrap());
         assert_eq!(
             std::fs::metadata(dir.join("auth.json"))
                 .unwrap()
@@ -1864,7 +2056,11 @@ mod codex_import_tests {
             std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
             0o700
         );
-        assert!(store_codex_oauth(&dir, &serde_json::json!({"tokens":{}})).is_err());
+        assert!(
+            store_codex_oauth(node(), &dir, &serde_json::json!({"tokens":{}}))
+                .await
+                .is_err()
+        );
         let after: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.join("auth.json")).unwrap()).unwrap();
         assert_eq!(

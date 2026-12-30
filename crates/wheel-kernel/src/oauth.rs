@@ -19,7 +19,7 @@
 //! is the only real complexity here: `auth/begin` must keep a process alive
 //! until `auth/complete` feeds it, and must not leak one if that never comes.
 
-use crate::spawn::NodeUid;
+use crate::{as_node::KillGuard, spawn::NodeUid};
 use std::{collections::HashMap, path::Path, process::Stdio, time::Duration};
 
 use anyhow::Result;
@@ -89,6 +89,13 @@ struct Pending {
     pumps: Vec<tokio::task::JoinHandle<()>>,
 }
 
+impl Drop for Pending {
+    fn drop(&mut self) {
+        // Nothing to signal once the child has been reaped: it has no id then.
+        drop(KillGuard::new(&self.child, self.run_as));
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum LoginError {
     #[error("no login is in progress for this agent; call auth/begin first")]
@@ -153,7 +160,10 @@ impl LoginSessions {
     ) -> Result<(Uuid, String), LoginError> {
         self.cancel(node).await;
 
-        std::fs::create_dir_all(config_dir).ok();
+        let unmade = |e| LoginError::Spawn(format!("could not make the login directory: {e}"));
+        crate::as_node::mkdir(run_as, config_dir, 0o700)
+            .await
+            .map_err(unmade)?;
         let mut cmd = crate::spawn::child_command(program, run_as, config_dir);
         cmd.args(["auth", "login", "--claudeai"])
             // The node's own config dir, so this login belongs to this agent
@@ -163,12 +173,13 @@ impl LoginSessions {
             .env("IS_SANDBOX", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(Stdio::piped());
 
         let mut child = cmd
             .spawn()
             .map_err(|e| LoginError::Spawn(format!("could not start {program}: {e}")))?;
+        // Covers this future being dropped before `Pending` takes over.
+        let mut guard = KillGuard::new(&child, run_as);
         let stdin = child.stdin.take().expect("stdin piped");
         let stdout = child.stdout.take().expect("stdout piped");
         let stderr = child.stderr.take().expect("stderr piped");
@@ -192,10 +203,12 @@ impl LoginSessions {
             Ok(url) => url,
             Err(e) => {
                 let _ = crate::as_node::kill(&mut child, run_as).await;
+                guard.disarm();
                 return Err(e);
             }
         };
 
+        guard.disarm();
         let session = Uuid::new_v4();
         self.inner.lock().await.insert(
             node,
@@ -248,7 +261,7 @@ impl LoginSessions {
             // Reporting "the login process had already exited" would replace
             // the CLI's own reason with a description of our plumbing.
             let _ = crate::as_node::kill(&mut pending.child, pending.run_as).await;
-            drain(pending.pumps).await;
+            drain(std::mem::take(&mut pending.pumps)).await;
             return Err(LoginError::Rejected(tail(&pending.output)));
         }
         let _ = pending.stdin.flush().await;
@@ -273,7 +286,7 @@ impl LoginSessions {
             // Only if it is still THIS login: a retry replaces the entry, and
             // the new child must outlive the old one's timer.
             if guard.get(&node).is_some_and(|p| p.session == session) {
-                // Dropping the Pending kills the child: `kill_on_drop`.
+                // Dropping the Pending kills the child.
                 guard.remove(&node);
             }
         });
@@ -412,6 +425,9 @@ pub async fn refresh_via_cli(
         permanent: false,
         ambiguous: true,
     };
+    crate::as_node::mkdir(run_as, dir, 0o700)
+        .await
+        .map_err(|e| transient(format!("could not make a directory to renew in: {e}")))?;
     let mut cmd = crate::spawn::child_command(program, run_as, dir);
     cmd.args(["auth", "login"])
         .env("CLAUDE_CONFIG_DIR", dir)
@@ -420,11 +436,11 @@ pub async fn refresh_via_cli(
         .env("CLAUDE_CODE_OAUTH_SCOPES", scopes.join(" "))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
     let child = cmd
         .spawn()
         .map_err(|e| transient(format!("could not start {program}: {e}")))?;
+    let mut guard = KillGuard::new(&child, run_as);
     let out = match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Err(_) => {
             return Err(transient(format!(
@@ -435,6 +451,8 @@ pub async fn refresh_via_cli(
         Ok(Err(e)) => return Err(transient(format!("waiting for the CLI failed: {e}"))),
         Ok(Ok(out)) => out,
     };
+    // Reaped: its pid may already be someone else's.
+    guard.disarm();
     if out.status.success() {
         return Ok(());
     }
