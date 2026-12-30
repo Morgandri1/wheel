@@ -158,9 +158,9 @@ would run the child as the engine uid with the engine's environment (`wheel.db`,
 Trusted code can bypass the handle; nothing but this requirement stops it.
 
 **Programs (ruled).** `ProgramInput` gains `source: Option<String>` only. The board handle, which enforces the script node's
-wires, and the engine handle are a **separate context argument** to `Program::run`: `ProgramInput` derives `Serialize`,
+wires, and the `NodeHost` above are a **separate context argument** to `Program::run`: `ProgramInput` derives `Serialize`,
 `Deserialize` and `PartialEq`, so it cannot carry them. Task 30's data-only `LanguageCommand` registration stays the simple
-path for "run this CLI".
+path for "run this CLI". So agents, in-process programs and the node-type methods that may spawn (§12.3) have **one spawn path**.
 
 **Vault values and in-process programs (S1, adversary; applies the inject-only ruling of §12.2).** A `Program` registered by a
 crate runs in the engine, so it is extension code. **This is decided at each run, on the runner the language resolves to
@@ -995,7 +995,7 @@ events for a node of another type. Every verb call and wire change on an extensi
 outcome.
 
 Handler code is trusted and runs in the engine. A method that needs a child starts it through the `NodeHost` of §3.4;
-only `msg`, `tool_call` and `action` are given one. N2, N6 and N8
+among handler methods, only `msg`, `tool_call` and `action` are given one. N2, N6 and N8
 are rules of the engine's API, not boundaries against in-process code (K4).
 
 ### 12.4 Disabled, missing or changed
