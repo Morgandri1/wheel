@@ -94,16 +94,50 @@ fn read_by_a_run(cfg: &Config, path_var: &std::ffi::OsStr) -> Vec<PathBuf> {
     paths
 }
 
-/// The mode the board database and the scripts directory must have: the engine's
-/// alone, to read as much as to write.
-fn private(cfg: &Config) -> [(PathBuf, u32); 4] {
-    let [db, wal, shm] = board_files(cfg);
-    [
-        (cfg.scripts_dir(), 0o700),
-        (db, 0o600),
-        (wal, 0o600),
-        (shm, 0o600),
-    ]
+/// The mode the board database must have: the engine's alone, to read as much
+/// as to write.
+fn private(cfg: &Config) -> [(PathBuf, u32); 3] {
+    board_files(cfg).map(|file| (file, 0o600))
+}
+
+/// Why the written-out scripts cannot be trusted: `scripts/`, its run
+/// directories and their files must be `engine`'s and writable by nobody else,
+/// and `scripts/` itself at most traversable by others.
+fn scripts_untrusted(scripts: &Path, engine: u32) -> Option<String> {
+    let mut left = vec![scripts.to_path_buf()];
+    while let Some(path) = left.pop() {
+        let unchecked = |e| format!("{} cannot be checked: {e}", path.display());
+        let found = match std::fs::symlink_metadata(&path) {
+            Ok(found) => found,
+            // A run that has just ended took it away.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Some(unchecked(e)),
+        };
+        let mode = found.mode() & 0o777;
+        let others_may = if path == scripts { 0o066 } else { 0o022 };
+        if found.file_type().is_symlink() || found.uid() != engine || mode & others_may != 0 {
+            return Some(format!(
+                "{} must be the engine's own and no one else's to change, not uid {} mode {mode:04o}",
+                path.display(),
+                found.uid()
+            ));
+        }
+        if found.is_dir() {
+            match std::fs::read_dir(&path) {
+                Ok(entries) => {
+                    for entry in entries {
+                        match entry {
+                            Ok(entry) => left.push(entry.path()),
+                            Err(e) => return Some(unchecked(e)),
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Some(unchecked(e)),
+            }
+        }
+    }
+    None
 }
 
 /// What does not exist yet passes: the engine creates it, and is checked again
@@ -122,15 +156,18 @@ fn wrong_mode(path: &Path, want: u32) -> Option<String> {
 }
 
 /// Why a trusted script may not run here: something it would read its code from
-/// is writable by `uid`, or the board or the scripts are open to more than the
-/// engine.
+/// is writable by `uid`, the board is open to more than the engine, or the
+/// scripts are not the engine's to change alone.
 pub(crate) fn trusted_refusal(cfg: &Config, uid: u32) -> Option<String> {
     let path_var = std::env::var_os("PATH").unwrap_or_default();
-    refusal_over(&read_by_a_run(cfg, &path_var), uid).or_else(|| {
-        private(cfg)
-            .iter()
-            .find_map(|(path, mode)| wrong_mode(path, *mode))
-    })
+    refusal_over(&read_by_a_run(cfg, &path_var), uid)
+        .or_else(|| {
+            private(cfg)
+                .iter()
+                .find_map(|(path, mode)| wrong_mode(path, *mode))
+        })
+        // SAFETY: takes no arguments and cannot fail.
+        .or_else(|| scripts_untrusted(&cfg.scripts_dir(), unsafe { libc::geteuid() }))
 }
 
 fn refusal_over(paths: &[PathBuf], uid: u32) -> Option<String> {
@@ -222,14 +259,13 @@ mod tests {
     }
 
     #[test]
-    fn the_board_and_the_scripts_must_be_the_engines_alone() {
+    fn the_board_must_be_the_engines_alone() {
         let state = crate::api::test_state();
         let wanted = private(&state.cfg);
         let db = state.cfg.db_path().display().to_string();
         assert_eq!(
             wanted,
             [
-                (state.cfg.scripts_dir(), 0o700),
                 (PathBuf::from(&db), 0o600),
                 (PathBuf::from(format!("{db}-wal")), 0o600),
                 (PathBuf::from(format!("{db}-shm")), 0o600),
@@ -245,6 +281,44 @@ mod tests {
             assert_eq!(why.is_some(), refused, "{mode:o}: {why:?}");
         }
         std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn the_scripts_may_be_traversed_and_read_but_changed_by_the_engine_alone() {
+        let scripts = std::env::temp_dir().join(format!("wheel-gate-{}", uuid::Uuid::new_v4()));
+        let engine = agent_uid();
+        assert_eq!(scripts_untrusted(&scripts, engine), None, "not created yet");
+        let run = scripts.join("node/run");
+        std::fs::create_dir_all(&run).unwrap();
+        let file = run.join("main.py");
+        std::fs::write(&file, "x").unwrap();
+        let set = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        for (path, mode) in [
+            (&scripts, 0o711),
+            (&scripts.join("node"), 0o755),
+            (&run, 0o755),
+            (&file, 0o644),
+        ] {
+            set(path, mode);
+        }
+        assert_eq!(scripts_untrusted(&scripts, engine), None);
+        assert!(scripts_untrusted(&scripts, engine + 1).is_some(), "owner");
+
+        for (path, open, shut) in [
+            (&scripts, 0o755, 0o700),
+            (&run, 0o775, 0o755),
+            (&file, 0o646, 0o644),
+        ] {
+            set(path, open);
+            let why = scripts_untrusted(&scripts, engine);
+            assert!(why.is_some(), "{open:o}");
+            set(path, shut);
+        }
+        std::os::unix::fs::symlink("/etc/hosts", run.join("planted")).unwrap();
+        assert!(scripts_untrusted(&scripts, engine).is_some(), "a link");
+        std::fs::remove_dir_all(&scripts).unwrap();
     }
 
     #[test]
