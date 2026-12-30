@@ -608,11 +608,30 @@ fn inside_engine(base: u32) -> Vec<Line> {
 /// project's block? If so, the kernel refuses any id outside it, supplementary groups included.
 /// Informational: it chooses between G1's options, it does not decide the split.
 fn block_namespace(base: u32) -> Line {
-    // SAFETY: fork takes no arguments; the caller handles every return.
-    block_namespace_with(base, |_| unsafe { libc::fork() })
+    let map = format!("{base} {base} {}\n", seccomp::BLOCK);
+    block_namespace_with(
+        base,
+        // SAFETY: fork takes no arguments; the caller handles every return.
+        |_| unsafe { libc::fork() },
+        // SAFETY: the forked child's own syscall; it touches no memory.
+        || unsafe { libc::unshare(libc::CLONE_NEWUSER) },
+        |pid| {
+            ["uid_map", "gid_map"]
+                .iter()
+                .all(|f| std::fs::write(format!("/proc/{pid}/{f}"), &map).is_ok())
+        },
+    )
 }
 
-fn block_namespace_with(base: u32, fork: impl FnOnce(&[libc::c_int; 4]) -> libc::pid_t) -> Line {
+/// The steps that need privilege or reach outside the process are arguments, so tests can fail
+/// each one without root: `fork` sees the four pipe fds, `unshare` runs in the child, and
+/// `write_maps` writes the child's uid/gid maps.
+fn block_namespace_with(
+    base: u32,
+    fork: impl FnOnce(&[libc::c_int; 4]) -> libc::pid_t,
+    unshare: fn() -> libc::c_int,
+    write_maps: impl FnOnce(libc::pid_t) -> bool,
+) -> Line {
     const NAME: &str = "userns block map (G1 option 1)";
     let (mut ready, mut mapped) = ([0; 2], [0; 2]);
     // SAFETY: two pipes for the handshake with the child below.
@@ -628,7 +647,11 @@ fn block_namespace_with(base: u32, fork: impl FnOnce(&[libc::c_int; 4]) -> libc:
     }
     if pid == 0 {
         let code = unsafe {
-            if libc::unshare(libc::CLONE_NEWUSER) != 0 {
+            // The parent's ends: held here, mapped[1] would keep the read below from ever
+            // seeing EOF when the parent gives up without writing "M".
+            libc::close(ready[0]);
+            libc::close(mapped[1]);
+            if unshare() != 0 {
                 libc::write(ready[1], b"E".as_ptr().cast(), 1);
                 libc::_exit(10)
             }
@@ -661,12 +684,7 @@ fn block_namespace_with(base: u32, fork: impl FnOnce(&[libc::c_int; 4]) -> libc:
     let mut b = [0u8; 1];
     // SAFETY: reads one byte from the pipe this process owns.
     let got = unsafe { libc::read(ready[0], b.as_mut_ptr().cast(), 1) };
-    let map = format!("{base} {base} {}\n", seccomp::BLOCK);
-    let written = got == 1
-        && b[0] == b'R'
-        && ["uid_map", "gid_map"]
-            .iter()
-            .all(|f| std::fs::write(format!("/proc/{pid}/{f}"), &map).is_ok());
+    let written = got == 1 && b[0] == b'R' && write_maps(pid);
     // SAFETY: tells the child to go on (or, without the byte, to stop).
     unsafe {
         if written {
@@ -812,7 +830,7 @@ mod tests {
             unsafe { *libc::__errno_location() = libc::EAGAIN };
             -1
         };
-        let line = block_namespace_with(61_504, failed);
+        let line = block_namespace_with(61_504, failed, no_unshare, |_| true);
         assert_eq!(pipes.len(), 4);
         assert_all_closed(&pipes);
         assert_eq!(line.verdict, Verdict::Info);
@@ -839,12 +857,33 @@ mod tests {
             pid
         };
         let started = std::time::Instant::now();
-        let line = block_namespace_with(61_504, dies);
+        let line = block_namespace_with(61_504, dies, no_unshare, |_| true);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert_eq!(line.verdict, Verdict::Info);
         assert!(line.detail.starts_with("unavailable"), "{}", line.detail);
         assert_eq!(pipes.len(), 4);
         assert_all_closed(&pipes);
+    }
+
+    fn no_unshare() -> libc::c_int {
+        0
+    }
+
+    /// The parent gives up on the maps (it could not write them) and so never sends "M": the
+    /// child must see EOF and leave with 11, not wait forever on a write end it holds itself.
+    #[test]
+    fn a_child_whose_maps_are_never_written_ends_and_is_reported_promptly() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // SAFETY: fork takes no arguments; the probe handles every return.
+            let fork = |_: &[libc::c_int; 4]| unsafe { libc::fork() };
+            let _ = tx.send(block_namespace_with(61_504, fork, no_unshare, |_| false));
+        });
+        let line = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the probe hung on a child that never saw EOF");
+        assert_eq!(line.verdict, Verdict::Info);
+        assert!(line.detail.contains("could not write"), "{}", line.detail);
     }
 
     fn identity(fd: libc::c_int) -> Option<(u64, u64)> {
