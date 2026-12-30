@@ -671,3 +671,32 @@ fn hidden_characters_in_a_workspace_are_refused_by_field_and_code_point() {
         );
     }
 }
+
+#[test]
+fn a_hidden_character_in_a_git_ref_is_refused() {
+    let agent = |git_ref: &str| -> NodeConfig {
+        serde_json::from_value(serde_json::json!({
+            "type": "agent",
+            "harness": "claude",
+            "system_prompt": "",
+            "run_on_startup": false,
+            "ephemeral_context": false,
+            "workspaces": [{
+                "path": "repo",
+                "git": {"url": "https://example.com/org/repo.git", "ref": git_ref},
+            }],
+        }))
+        .unwrap()
+    };
+    assert_eq!(validate_config(&agent("release/v1.2")), Ok(()));
+    for c in ['\u{0007}', '\u{0085}', '\u{202E}', '\u{200B}'] {
+        assert_eq!(
+            validate_config(&agent(&format!("main{c}"))),
+            Err(ConfigError::HiddenWorkspaceCharacter {
+                field: "ref",
+                code_point: c.into(),
+            }),
+            "{c:?}"
+        );
+    }
+}

@@ -425,6 +425,9 @@ pub fn validate_workspace(ws: &crate::node::Workspace) -> Result<String, ConfigE
     refuse_hidden_characters("path", &ws.path)?;
     if let Some(git) = &ws.git {
         refuse_hidden_characters("url", &git.url)?;
+        if let Some(git_ref) = &git.git_ref {
+            refuse_hidden_characters("ref", git_ref)?;
+        }
         if let Some(vault_ref) = &git.vault_ref {
             refuse_hidden_characters("vault_ref", vault_ref)?;
         }
