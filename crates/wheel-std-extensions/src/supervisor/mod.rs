@@ -236,13 +236,7 @@ impl Running {
     /// killing only the process we spawned orphaned every one of them.
     async fn kill(&mut self) -> std::io::Result<()> {
         self.signal_group(libc::SIGKILL);
-        // A `setsid` child leaves the group but not the uid. Never on a shared
-        // uid, where this would reach the engine.
-        if self.run_as.uid().is_some() {
-            if let Err(e) = wheel_kernel::as_node::signal_all(self.run_as, libc::SIGKILL).await {
-                tracing::error!(error = %e, "could not kill what an agent left behind");
-            }
-        }
+        kill_left_behind(self.run_as).await;
         self.interrupt();
         self.wait_exit().await;
         Ok(())
@@ -300,6 +294,21 @@ impl Running {
             }
             _ => {}
         }
+    }
+}
+
+/// SIGKILL everything running as a node. A `setsid` child leaves its process
+/// group but not its uid. Does nothing on a shared uid, where it would reach the
+/// engine: what left the group there is not reached.
+async fn kill_left_behind(run_as: NodeUid) {
+    if run_as.uid().is_none() {
+        return;
+    }
+    match wheel_kernel::as_node::signal_all(run_as, libc::SIGKILL).await {
+        Err(e) if e.raw_os_error() != Some(libc::ESRCH) => {
+            tracing::error!(uid = ?run_as.uid(), error = %e, "could not kill what a node left behind");
+        }
+        _ => {}
     }
 }
 
@@ -928,12 +937,7 @@ impl Supervisor {
     /// Kill every process a deleted node left, backgrounded ones included: a
     /// survivor would be the next node given its uid.
     pub async fn kill_all_of(&self, run_as: NodeUid) {
-        match wheel_kernel::as_node::signal_all(run_as, libc::SIGKILL).await {
-            Err(e) if e.raw_os_error() != Some(libc::ESRCH) => {
-                tracing::error!(uid = ?run_as.uid(), error = %e, "could not kill a deleted node's processes");
-            }
-            _ => {}
-        }
+        kill_left_behind(run_as).await;
     }
 
     /// Remove a deleted node's credentials, runtime files and scratch, as the
@@ -2520,6 +2524,12 @@ impl Supervisor {
         let Some(running) = guard.take() else {
             return;
         };
+        // A child that exited by itself may have left processes. Ended while the
+        // slot is held, so that none of a replacement's are.
+        if running.run_as.uid().is_some() {
+            running.signal_group(libc::SIGKILL);
+            kill_left_behind(running.run_as).await;
+        }
         let in_flight = running.in_flight;
         drop(guard);
 
