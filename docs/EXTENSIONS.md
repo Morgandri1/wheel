@@ -42,6 +42,9 @@ When Wheel builds your crate, it substitutes its own `wheel-core`. If your versi
 build fails with `wheel_core_mismatch` and names both versions. While `wheel-core` is 0.x, a change to its traits raises
 the minor version.
 
+- **Commit your `Cargo.lock`.** A crate without one, or with a stale one, is refused. Install fetches exactly what it lists.
+  One binary holds one copy of each compatible dependency, so where Wheel or another extension locks a different version,
+  yours is built against that one; the operator is shown which.
 - **Proposed:** every other dependency comes from crates.io.
 
 ## 3. The entry point (M0)
@@ -154,7 +157,7 @@ fn main() -> std::process::ExitCode {
 }
 ```
 
-**The examples have never been compiled.**
+**The examples have never been compiled**, so they carry no `Cargo.lock` yet; your crate needs one.
 
 ## 7. Publishing and pinning
 
@@ -191,7 +194,7 @@ wheel extension rm <id>@<commit>                     # operator; refused while e
 
 Agents, scripts and node tokens can do none of this, and importing a board never does.
 
-**What happens then.** Install fetches the commit, locks and vendors every dependency; it runs no code. Enable builds the
+**What happens then.** Install fetches the commit and vendors what your `Cargo.lock` lists; it runs no code. Enable builds the
 engine for the project's set, without network access, as a user with no secrets. The project shows `building`, finishes the
 running turn and restarts once. Projects with the same set share one binary. When Wheel updates, each set is rebuilt.
 
@@ -202,6 +205,7 @@ Only the codes in `code` are fixed by the plan.
 | What you see | Cause | What to do |
 |---|---|---|
 | `rev_not_found`, `not_a_crate` | Wrong commit, or no package at the root | Check the URL and commit |
+| `no_lockfile` | No committed `Cargo.lock`, or it is out of date | Run `cargo generate-lockfile`, commit it, install the new commit |
 | `wheel_core_mismatch` | Your `wheel-core` requirement does not accept the host's | Update the requirement and code, push, install the new commit |
 | `lock_conflict` | Your dependencies cannot resolve with those already installed | Loosen version requirements |
 | `source_refused` | The URL or a dependency comes from a source that is not allowed | Use `https` and crates.io |
