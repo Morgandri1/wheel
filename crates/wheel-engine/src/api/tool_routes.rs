@@ -459,6 +459,8 @@ fn resolve_vault_fills(
                 ),
             ));
         }
+        wheel_kernel::vault::check_key_selected(&conn, node.id, vault.id, key)
+            .map_err(|why| ApiError::new(StatusCode::FORBIDDEN, "wire_denied", why))?;
         let value = crate::vault::get(&conn, vk, vault.id, key)
             .map_err(|e| ApiError::internal(e.to_string()))?
             .ok_or_else(|| ApiError::not_found(format!("{vault_name} has no key {key:?}")))?;
@@ -859,6 +861,31 @@ mod tests {
         )
         .expect("the wire still grants everything else");
         assert_eq!(ok["anthropic/UPSTREAM_KEY"], "ordinary-secret");
+
+        // Narrowed after the fill was written: refused at call time, by name.
+        board::set_wire_inject(
+            &state.db.lock().unwrap(),
+            tool.id,
+            _vault_id,
+            wheel_board::WireType::Read,
+            Some(Some(vec![])),
+        )
+        .unwrap();
+        let narrowed = resolve_vault_fills(
+            &state,
+            &tool,
+            &op(
+                "send",
+                "/x",
+                vec![param("authorization", vault("anthropic/UPSTREAM_KEY"))],
+            ),
+        )
+        .expect_err("an unselected key must not be sent");
+        assert_eq!(
+            (narrowed.0, narrowed.1),
+            (StatusCode::FORBIDDEN, "wire_denied")
+        );
+        assert!(narrowed.2.contains("UPSTREAM_KEY"), "{}", narrowed.2);
     }
 
     /// ADVERSARY review of #88: a malicious (or compromised) upstream tool

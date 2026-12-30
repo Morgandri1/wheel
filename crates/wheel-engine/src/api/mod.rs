@@ -23,7 +23,7 @@ use axum::{
     http::{header, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post},
     Json, Router,
 };
 use rusqlite::Connection;
@@ -40,6 +40,8 @@ pub mod cli_routes;
 mod engine_routes;
 pub mod events_route;
 pub mod ingress;
+#[cfg(test)]
+mod inject_tests;
 pub mod script_routes;
 mod table_routes;
 pub mod tool_routes;
@@ -233,6 +235,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/wires", post(board_routes::add_wire))
         .route("/wires", delete(board_routes::remove_wire))
+        .route("/wires", patch(board_routes::change_wire))
         .route("/agents/{id}/start", post(agent_routes::start))
         .route("/agents/{id}/stop", post(agent_routes::stop))
         .route("/agents/{id}/restart", post(agent_routes::restart))

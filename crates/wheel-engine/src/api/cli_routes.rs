@@ -10,8 +10,9 @@
 //! node that skips the wire check.
 
 use axum::{
-    extract::State,
+    extract::{FromRequest, Request, State},
     http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 use serde::{Deserialize, Serialize};
@@ -55,6 +56,49 @@ fn deny(s: &AppState, caller: Option<&Caller>, d: Denial) -> ApiError {
         Denial::NoWire { .. } => StatusCode::FORBIDDEN,
     };
     ApiError::new(status, d.code(), d.to_string())
+}
+
+/// A `/v1/cli/*` request body. A node token can never set a wire's mode, so a
+/// body that tries to is a logged denial, not a field quietly ignored.
+pub struct CliJson<T>(pub T);
+
+impl<T: serde::de::DeserializeOwned> FromRequest<AppState> for CliJson<T> {
+    type Rejection = Response;
+
+    async fn from_request(req: Request, s: &AppState) -> Result<Self, Self::Rejection> {
+        let headers = req.headers().clone();
+        let Json(value) = Json::<serde_json::Value>::from_request(req, s)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        if value.get("inject").is_some() {
+            return Err(refuse_inject(s, &headers, &value).into_response());
+        }
+        serde_json::from_value(value)
+            .map(Self)
+            .map_err(|e| ApiError::invalid(e.to_string()).into_response())
+    }
+}
+
+fn refuse_inject(s: &AppState, headers: &HeaderMap, body: &serde_json::Value) -> ApiError {
+    let me = match caller(s, headers) {
+        Ok(me) => me,
+        Err(e) => return e,
+    };
+    let reason = "inject is set only by the operator, on the control plane";
+    let target = ["addr", "node", "table", "to"]
+        .iter()
+        .find_map(|k| body.get(k)?.as_str())
+        .unwrap_or_default();
+    s.events.publish(Event::WireDenied {
+        denial: WireDenial {
+            from: me.node.id,
+            target: target.to_string(),
+            required: WireType::Write,
+            reason: reason.to_string(),
+            at: Timestamp::now(),
+        },
+    });
+    ApiError::invalid(reason)
 }
 
 /// Pull the node token from the Authorization header.
@@ -348,6 +392,9 @@ pub async fn secret_get(
     if !matches!(node.config, wheel_board::NodeConfig::Vault(_)) {
         return Err(ApiError::invalid(format!("{} is not a vault", node.name)));
     }
+    // Before the lookup, so the refusal does not say whether the key exists.
+    wheel_kernel::vault::check_secret_get(&conn, me.node.id, node.id)
+        .map_err(|why| ApiError::new(StatusCode::FORBIDDEN, "wire_denied", why))?;
 
     let value = crate::vault::get(&conn, vk, node.id, key)
         .map_err(|e| ApiError::internal(e.to_string()))?
@@ -373,12 +420,13 @@ pub async fn secret_keys(
     if !matches!(node.config, wheel_board::NodeConfig::Vault(_)) {
         return Err(ApiError::invalid(format!("{} is not a vault", node.name)));
     }
-    let keys =
-        crate::vault::list_keys(&conn, node.id).map_err(|e| ApiError::internal(e.to_string()))?;
+    let keys = wheel_kernel::vault::listable_keys(&conn, me.node.id, node.id)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(Json(serde_json::json!({ "node": node.name, "keys": keys })))
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WriteBody {
     pub addr: String,
     pub value: String,
@@ -388,7 +436,7 @@ pub struct WriteBody {
 pub async fn write(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<WriteBody>,
+    CliJson(body): CliJson<WriteBody>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let me = caller(&s, &headers)?;
     let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
@@ -473,7 +521,7 @@ fn storage_err(e: anyhow::Error) -> ApiError {
 pub async fn rm(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<AddrBody>,
+    CliJson(body): CliJson<AddrBody>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let me = caller(&s, &headers)?;
     let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
@@ -498,11 +546,13 @@ pub async fn rm(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AddrBody {
     pub addr: String,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QueryBody {
     pub table: String,
     pub sql: String,
@@ -515,7 +565,7 @@ pub struct QueryBody {
 pub async fn query(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<QueryBody>,
+    CliJson(body): CliJson<QueryBody>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let me = caller(&s, &headers)?;
     let table = {
@@ -560,6 +610,7 @@ pub async fn query(
 // --- msg / inbox -----------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MsgBody {
     pub to: String,
     pub body: String,
@@ -640,7 +691,7 @@ pub(crate) fn with_outcome(
 pub async fn msg(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<MsgBody>,
+    CliJson(body): CliJson<MsgBody>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     let me = caller(&s, &headers)?;
 
@@ -888,6 +939,7 @@ pub const CLI_LOG_STREAMS: [LogStream; 4] = [
 // --- tool nodes (§3d) -------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ToolCallBody {
     pub node: String,
     pub op: String,
@@ -934,7 +986,7 @@ pub async fn tool_ls(
 pub async fn tool_call(
     State(s): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<ToolCallBody>,
+    CliJson(body): CliJson<ToolCallBody>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let me = caller(&s, &headers)?;
     let (node, cfg) = {
@@ -1401,8 +1453,8 @@ pub(crate) mod await_tests {
         board::set_status(&conn, id, AgentStatus::Parked, None);
     }
 
-    fn ask(to: &str, body: &str, await_secs: Option<u64>, notify: bool) -> Json<MsgBody> {
-        Json(MsgBody {
+    fn ask(to: &str, body: &str, await_secs: Option<u64>, notify: bool) -> CliJson<MsgBody> {
+        CliJson(MsgBody {
             to: to.into(),
             body: body.into(),
             reply_to: None,
@@ -1811,7 +1863,7 @@ mod usage_tests {
         let (_status, Json(receipt)) = msg(
             State(state.clone()),
             headers,
-            Json(MsgBody {
+            CliJson(MsgBody {
                 to: "peer".into(),
                 body: "hello".into(),
                 reply_to: None,

@@ -1,0 +1,253 @@
+// Copyright Morgan Metz
+// Licensed under the PolyForm Noncommercial License 1.0.0.
+// See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
+
+//! Task 31 at the routes: who can set a vault wire's mode, and what each mode
+//! lets a node's token read.
+
+use axum::http::StatusCode;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+use uuid::Uuid;
+use wheel_board::{
+    AgentConfig, Event, Node, NodeConfig, Position, ScriptConfig, ScriptLanguage, VaultConfig,
+    WireType,
+};
+
+use super::AppState;
+use crate::db::board;
+
+fn mk(state: &AppState, name: &str, config: NodeConfig) -> Uuid {
+    let node = Node::new(
+        Uuid::new_v4(),
+        name.parse().unwrap(),
+        Position::default(),
+        config,
+    );
+    board::create(&state.db.lock().unwrap(), &node).unwrap();
+    node.id
+}
+
+fn agent(state: &AppState) -> Uuid {
+    mk(state, "worker", NodeConfig::Agent(AgentConfig::default()))
+}
+
+fn vault(state: &AppState, name: &str, keys: &[&str]) -> Uuid {
+    let id = mk(state, name, NodeConfig::Vault(VaultConfig { keys: vec![] }));
+    let conn = state.db.lock().unwrap();
+    let vk = state.supervisor.vault_key().unwrap();
+    for key in keys {
+        crate::vault::put(&conn, vk, id, key, "the-value").unwrap();
+    }
+    id
+}
+
+async fn call(
+    state: &AppState,
+    method: &str,
+    uri: &str,
+    bearer: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let request = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {bearer}"))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let response = crate::api::router(state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+async fn operator(state: &AppState, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
+    let secret = state.cfg.engine_secret.clone();
+    call(state, method, uri, &secret, body).await
+}
+
+fn token(state: &AppState, node: Uuid) -> String {
+    crate::db::tokens::mint(&state.db.lock().unwrap(), node)
+        .unwrap()
+        .plaintext
+}
+
+/// The wire's selection: `None` is `read`.
+fn mode(state: &AppState, from: Uuid, to: Uuid) -> Option<Vec<String>> {
+    board::wires_from(&state.db.lock().unwrap(), from)
+        .unwrap()
+        .into_iter()
+        .find(|w| w.to == to)
+        .expect("the wire")
+        .inject
+        .map(|keys| keys.into_iter().map(|k| k.key).collect())
+}
+
+#[tokio::test]
+async fn a_mode_is_set_at_create_and_changed_only_by_an_explicit_patch() {
+    let state = crate::api::test_state();
+    let (from, to) = (agent(&state), vault(&state, "creds", &["A", "B"]));
+    let plain = json!({ "from": from, "to": to, "type": "read" });
+    let with = |inject: Value| {
+        let mut body = plain.clone();
+        body["inject"] = inject;
+        body
+    };
+    let only_a = Some(vec!["A".to_string()]);
+
+    let (status, body) = operator(&state, "PATCH", "/v1/wires", with(Value::Null)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "wire_not_found", "{body}");
+
+    let (status, body) = operator(&state, "POST", "/v1/wires", with(json!([{ "key": "A" }]))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(mode(&state, from, to), only_a);
+
+    for inject in [json!([{ "key": "B" }]), Value::Null] {
+        let (status, _) = operator(&state, "POST", "/v1/wires", with(inject.clone())).await;
+        let refused = if inject.is_null() {
+            StatusCode::OK
+        } else {
+            StatusCode::CONFLICT
+        };
+        assert_eq!(status, refused, "{inject}");
+        assert_eq!(
+            mode(&state, from, to),
+            only_a,
+            "a create never changes a mode"
+        );
+    }
+    operator(&state, "POST", "/v1/wires", plain.clone()).await;
+    operator(&state, "PATCH", "/v1/wires", plain.clone()).await;
+    assert_eq!(mode(&state, from, to), only_a, "omission never widens");
+
+    let (status, body) = operator(&state, "PATCH", "/v1/wires", with(Value::Null)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(mode(&state, from, to), None);
+}
+
+#[tokio::test]
+async fn a_node_token_can_neither_change_a_mode_nor_name_one() {
+    let state = crate::api::test_state();
+    let (from, to) = (agent(&state), vault(&state, "creds", &["A"]));
+    let wire = json!({ "from": from, "to": to, "type": "read", "inject": [{ "key": "A" }] });
+    operator(&state, "POST", "/v1/wires", wire).await;
+    let node = token(&state, from);
+
+    let widen = json!({ "from": from, "to": to, "type": "read", "inject": null });
+    let (status, _) = call(&state, "PATCH", "/v1/wires", &node, widen).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let mut events = state.events.subscribe();
+    let smuggled = json!({ "addr": "creds", "value": "x", "inject": null });
+    let (status, body) = call(&state, "POST", "/v1/cli/write", &node, smuggled).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let denial = loop {
+        if let Event::WireDenied { denial } = events.try_recv().expect("a logged denial") {
+            break denial;
+        }
+    };
+    assert_eq!((denial.from, denial.target.as_str()), (from, "creds"));
+
+    let (status, _) = call(
+        &state,
+        "POST",
+        "/v1/cli/write",
+        "not-a-token",
+        json!({ "inject": [] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let unknown = json!({ "addr": "creds", "value": "x", "mode": "read" });
+    let (status, body) = call(&state, "POST", "/v1/cli/write", &node, unknown).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(mode(&state, from, to), Some(vec!["A".to_string()]));
+}
+
+#[tokio::test]
+async fn an_inject_wire_gives_no_value_and_lists_only_its_keys() {
+    let script = NodeConfig::Script(ScriptConfig {
+        language: ScriptLanguage::Python,
+        source: "print(1)".into(),
+        timeout_secs: None,
+    });
+    for holder in [NodeConfig::Agent(AgentConfig::default()), script] {
+        let state = crate::api::test_state();
+        let from = mk(&state, "holder", holder);
+        let to = vault(&state, "store", &["PICKED", "OTHER"]);
+        let wire =
+            json!({ "from": from, "to": to, "type": "read", "inject": [{ "key": "PICKED" }] });
+        operator(&state, "POST", "/v1/wires", wire.clone()).await;
+        let node = token(&state, from);
+
+        for key in ["PICKED", "OTHER", "ABSENT"] {
+            let uri = format!("/v1/cli/secret?addr=store%2F{key}");
+            let (status, body) = call(&state, "GET", &uri, &node, Value::Null).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{key}: {body}");
+            assert_eq!(body["error"]["code"], "wire_denied", "{key}: {body}");
+        }
+        let list = "/v1/cli/secret/keys?node=store";
+        let (_, body) = call(&state, "GET", list, &node, Value::Null).await;
+        assert_eq!(body["keys"], json!(["PICKED"]));
+
+        let mut read = wire;
+        read["inject"] = Value::Null;
+        operator(&state, "PATCH", "/v1/wires", read).await;
+        let uri = "/v1/cli/secret?addr=store%2FOTHER";
+        let (status, body) = call(&state, "GET", uri, &node, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["value"], "the-value");
+    }
+}
+
+#[tokio::test]
+async fn a_put_that_a_reader_could_not_receive_is_refused_by_name() {
+    let state = crate::api::test_state();
+    let from = agent(&state);
+    let renamed = vault(&state, "renamed", &["X"]);
+    let read = vault(&state, "read", &[]);
+    board::add_wire(&state.db.lock().unwrap(), from, read, WireType::Read, None).unwrap();
+    let wire = json!({
+        "from": from, "to": renamed, "type": "read",
+        "inject": [{ "key": "X", "env": "SERVICE_TOKEN" }],
+    });
+    let (status, body) = operator(&state, "POST", "/v1/wires", wire).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let value = json!({ "value": "v" });
+    for (key, status_code, code) in [
+        ("LD_PRELOAD", StatusCode::BAD_REQUEST, "reserved_name"),
+        (
+            "SERVICE_TOKEN",
+            StatusCode::CONFLICT,
+            "ambiguous_credential",
+        ),
+    ] {
+        let uri = format!("/v1/vault/{read}/{key}");
+        let (status, body) = operator(&state, "PUT", &uri, value.clone()).await;
+        assert_eq!(status, status_code, "{key}: {body}");
+        assert_eq!(body["error"]["code"], code, "{key}: {body}");
+    }
+
+    // A key the inject wire does not select collides with nothing.
+    let uri = format!("/v1/vault/{renamed}/DATABASE_URL");
+    operator(
+        &state,
+        "PUT",
+        &format!("/v1/vault/{read}/DATABASE_URL"),
+        value.clone(),
+    )
+    .await;
+    let (status, body) = operator(&state, "PUT", &uri, value).await;
+    assert!(status.is_success(), "{status}: {body}");
+}

@@ -10,6 +10,7 @@ use axum::{
     Json,
 };
 use uuid::Uuid;
+use wheel_kernel::vault::PutRefusal;
 
 use super::{ApiError, ApiResult, AppState};
 use crate::db::board;
@@ -162,6 +163,11 @@ pub(crate) fn store_in_vault_until(
         for agent in crate::vault::agents_reading(conn, vault)
             .map_err(|e| ApiError::internal(e.to_string()))?
         {
+            // An `inject` wire delivers selected keys under chosen names, so a
+            // shared key name says nothing; `check_put` below judges it.
+            if wheel_kernel::vault::check_secret_get(conn, agent, vault).is_err() {
+                continue;
+            }
             let what = if wheel_board::is_credential_key(key) {
                 "credential"
             } else {
@@ -200,6 +206,18 @@ pub(crate) fn store_in_vault_until(
             }
         }
     }
+
+    // A name the engine reserves, or one that would collide in a reader's
+    // environment: a refusal the operator can act on, not a failed write.
+    wheel_kernel::vault::check_put(conn, vault, key)
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .map_err(|refusal| {
+            let (status, code) = match refusal {
+                PutRefusal::Reserved { .. } => (StatusCode::BAD_REQUEST, "reserved_name"),
+                PutRefusal::Collision(_) => (StatusCode::CONFLICT, "ambiguous_credential"),
+            };
+            ApiError::new(status, code, refusal.to_string())
+        })?;
 
     crate::vault::put_with_expiry(conn, vk, vault, key, value, expires_at)
         .map_err(|e| ApiError::internal(e.to_string()))?;

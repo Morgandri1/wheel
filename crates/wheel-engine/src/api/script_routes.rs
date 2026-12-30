@@ -202,6 +202,23 @@ async fn execute(
         .kill_on_drop(true)
         // Its own process group, so a timeout reaches whatever the script itself started.
         .process_group(0);
+    // The same selection an agent's spawn gets, per each vault wire's mode.
+    let env = match s.supervisor.vault_key() {
+        Some(vk) => {
+            let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
+            let env = wheel_kernel::vault::spawn_env(&conn, vk, id, None, false).map_err(|e| {
+                let _ = std::fs::remove_dir_all(&dir);
+                ApiError::new(StatusCode::CONFLICT, "ambiguous_credential", e.to_string())
+            })?;
+            for skipped in &env.skipped {
+                tracing::warn!("{}", crate::supervisor::skipped_line(&conn, skipped));
+            }
+            env.vars
+        }
+        None => Vec::new(),
+    };
+    let secrets: Vec<String> = env.iter().map(|(_, v)| v.clone()).collect();
+    cmd.envs(env);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -267,9 +284,13 @@ async fn execute(
 
     let _ = std::fs::remove_dir_all(&dir);
 
+    // Vault values are write-only through this API, so a script that echoes one
+    // does not hand it back. Exact matches only.
+    let shown =
+        |bytes: &[u8]| wheel_kernel::vault::redact(&String::from_utf8_lossy(bytes), &secrets);
     Ok(Json(serde_json::json!({
-        "stdout": String::from_utf8_lossy(&stdout_bytes),
-        "stderr": String::from_utf8_lossy(&stderr_bytes),
+        "stdout": shown(&stdout_bytes),
+        "stderr": shown(&stderr_bytes),
         "exit_code": exit_code,
         "timed_out": timed_out,
         "stdout_truncated": stdout_truncated,
@@ -518,5 +539,54 @@ mod tests {
             err,
             ApiError(StatusCode::NOT_FOUND, "not_found", _)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_script_gets_its_wires_selection_and_cannot_hand_a_value_back() {
+        let s = test_state();
+        let id = script_node(&s, ScriptLanguage::Python, "pass", 10);
+        {
+            let conn = s.db.lock().unwrap();
+            let vault = wheel_board::Node::new(
+                Uuid::new_v4(),
+                "store".parse().unwrap(),
+                wheel_board::Position::default(),
+                NodeConfig::Vault(wheel_board::VaultConfig { keys: vec![] }),
+            );
+            board::create(&conn, &vault).unwrap();
+            let vk = s.supervisor.vault_key().unwrap();
+            crate::vault::put(&conn, vk, vault.id, "PICKED", "abcdefgh-picked").unwrap();
+            crate::vault::put(&conn, vk, vault.id, "OTHER", "abcdefgh-other").unwrap();
+            board::create_wire(
+                &conn,
+                id,
+                vault.id,
+                wheel_board::WireType::Read,
+                Some(vec![wheel_board::InjectKey {
+                    key: "PICKED".into(),
+                    env: Some("SERVICE_TOKEN".into()),
+                }]),
+            )
+            .unwrap();
+        }
+        let source = "import os\n\
+             t = os.environ.get('SERVICE_TOKEN', '')\n\
+             print(t)\n\
+             print(t[::-1])\n\
+             print('PICKED' in os.environ, 'OTHER' in os.environ)\n";
+        let out = execute(
+            &s,
+            id,
+            &script_cfg(ScriptLanguage::Python, source, 10),
+            &[],
+            false,
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(
+            out["stdout"], "«redacted»\ndekcip-hgfedcba\nFalse False\n",
+            "{out}"
+        );
     }
 }

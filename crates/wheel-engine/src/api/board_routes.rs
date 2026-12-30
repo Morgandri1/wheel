@@ -404,15 +404,31 @@ pub async fn add_wire(
 ) -> ApiResult<Json<serde_json::Value>> {
     let warning = {
         let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
-        board::add_wire(&conn, w.from, w.to, w.wire_type, None)?
+        board::create_wire(&conn, w.from, w.to, w.wire_type, w.inject.flatten())?
     };
+    Ok(wire_written(&s, warning))
+}
+
+/// `PATCH /v1/wires`
+pub async fn change_wire(
+    State(s): State<AppState>,
+    Json(w): Json<WireSpec>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let warning = {
+        let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
+        board::set_wire_inject(&conn, w.from, w.to, w.wire_type, w.inject)?
+    };
+    Ok(wire_written(&s, warning))
+}
+
+fn wire_written(s: &AppState, warning: Option<String>) -> Json<serde_json::Value> {
     s.events.publish(Event::BoardChanged {
         at: Timestamp::now(),
     });
-    Ok(Json(match warning {
+    Json(match warning {
         Some(w) => serde_json::json!({ "warning": w }),
         None => serde_json::json!({}),
-    }))
+    })
 }
 
 /// `DELETE /v1/wires`

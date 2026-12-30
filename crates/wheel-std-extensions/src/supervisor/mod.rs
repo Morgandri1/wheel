@@ -1038,6 +1038,56 @@ impl Supervisor {
             .kill_on_drop(true)
             // Its own process group, so stopping the agent can reach everything it started.
             .process_group(0);
+        // Stored credentials, if any. Absent is not an error: the harness may
+        // hold OAuth credentials in its own config dir, and the authoritative
+        // answer is its probe rather than our guess.
+        //
+        // Not on a fallback spawn: that runs as the fallback vault's account
+        // and nothing else, so a token the agent planted in its own config dir
+        // cannot ride along into it (credential-distribution rule).
+        if !use_fallback {
+            for (k, v) in wheel_kernel::auth::credential_env(&spec.config_dir, agent_cfg.harness) {
+                cmd.env(k, v);
+            }
+        }
+
+        // Wired vaults, over a pasted credential: the vault is the thing the
+        // operator can see and change on the board, and it is how a project
+        // runs several accounts. Everything the engine sets comes AFTER, so no
+        // vault key can redirect the isolation below.
+        //
+        // The third and final ambiguity check. The wire and the write are both
+        // refused earlier, but only this one is guaranteed to run before a
+        // child exists — a board restored from an export, or wires written
+        // before this rule existed, reach here without passing either.
+        let vault_env = match &self.vault_key {
+            Some(vk) => {
+                let conn = self.db.lock().unwrap();
+                let env = wheel_kernel::vault::spawn_env(
+                    &conn,
+                    vk,
+                    agent,
+                    fallback.as_ref().map(|(id, _)| *id),
+                    use_fallback,
+                )?;
+                for skipped in &env.skipped {
+                    log_line_bus(
+                        &self.events,
+                        &conn,
+                        agent,
+                        "engine",
+                        &skipped_line(&conn, skipped),
+                    );
+                }
+                env.vars
+            }
+            None => Vec::new(),
+        };
+        let secrets: Vec<String> = vault_env.iter().map(|(_, v)| v.clone()).collect();
+        for (k, v) in vault_env {
+            cmd.env(k, v);
+        }
+
         // How the child reaches its board. WHEEL_TOKEN is deliberately NOT set:
         // the CLI errors loudly if it finds one, so a future regression that
         // reintroduces an env token is noisy rather than silent.
@@ -1105,45 +1155,6 @@ impl Supervisor {
         // `/data` entirely rather than under it.
         cmd.env("CARGO_TARGET_DIR", self.cargo_target_dir()?);
         cmd.env("TMPDIR", self.tmp_dir(agent)?);
-        // Stored credentials, if any. Absent is not an error: the harness may
-        // hold OAuth credentials in its own config dir, and the authoritative
-        // answer is its probe rather than our guess.
-        //
-        // Not on a fallback spawn: that runs as the fallback vault's account
-        // and nothing else, so a token the agent planted in its own config dir
-        // cannot ride along into it (credential-distribution rule).
-        if !use_fallback {
-            for (k, v) in wheel_kernel::auth::credential_env(&spec.config_dir, agent_cfg.harness) {
-                cmd.env(k, v);
-            }
-        }
-
-        // Wired vaults, last, so a vault-supplied credential wins over a
-        // pasted one: the vault is the thing the operator can see and change
-        // on the board, and it is how a project runs several accounts.
-        //
-        // The third and final ambiguity check. The wire and the write are both
-        // refused earlier, but only this one is guaranteed to run before a
-        // child exists — a board restored from an export, or wires written
-        // before this rule existed, reach here without passing either.
-        let vault_env = match &self.vault_key {
-            Some(vk) => {
-                let conn = self.db.lock().unwrap();
-                wheel_kernel::vault::env_for_spawn(
-                    &conn,
-                    vk,
-                    agent,
-                    fallback.as_ref().map(|(id, _)| *id),
-                    use_fallback,
-                )?
-            }
-            None => Vec::new(),
-        };
-        let secrets: Vec<String> = vault_env.iter().map(|(_, v)| v.clone()).collect();
-        for (k, v) in vault_env {
-            cmd.env(k, v);
-        }
-
         let run_id = Uuid::new_v4();
         // The driver spawns the child and hands back a live session. It is
         // the ONLY place a harness's own argv and environment are applied.
@@ -3109,6 +3120,19 @@ fn set_session(conn: &rusqlite::Connection, agent: Uuid, session: &str) {
     );
 }
 
+/// What the operator is told about a vault value left out of an environment.
+/// Names only.
+pub fn skipped_line(conn: &rusqlite::Connection, skipped: &wheel_kernel::vault::Skipped) -> String {
+    let vault = wheel_kernel::db::board::get(conn, skipped.vault)
+        .ok()
+        .flatten()
+        .map_or_else(|| skipped.vault.to_string(), |n| n.name.to_string());
+    format!(
+        "vault {vault} key {} was not set: {} is a reserved name, {}",
+        skipped.key, skipped.name, skipped.reason
+    )
+}
+
 /// Append a log line and broadcast it. Returns nothing: the broadcast is part
 /// of writing a line, so no call site can persist one and forget to publish it.
 fn log_line_bus(
@@ -3389,7 +3413,10 @@ mod tests {
         let cfg = Arc::new(Config {
             project_id: Uuid::new_v4(),
             engine_secret: "0123456789abcdef".into(),
-            vault_key: None,
+            vault_key: Some(base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                [7u8; 32],
+            )),
             data_dir: dir.clone(),
             listen: wheel_board::ListenAddr::parse("tcp://127.0.0.1:7999").unwrap(),
             json_logs: false,
@@ -4952,7 +4979,7 @@ done
         let vk = {
             use base64::Engine as _;
             wheel_kernel::vault::VaultKey::from_base64(
-                &base64::engine::general_purpose::STANDARD.encode([9u8; 32]),
+                &base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
             )
             .unwrap()
         };
@@ -5073,7 +5100,7 @@ done
         let vk = {
             use base64::Engine as _;
             wheel_kernel::vault::VaultKey::from_base64(
-                &base64::engine::general_purpose::STANDARD.encode([9u8; 32]),
+                &base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
             )
             .unwrap()
         };
@@ -5570,6 +5597,69 @@ done
     }
 
     /// A harness that records the environment it was actually given.
+    /// Task 31: an `inject` wire puts exactly its selection in the child, and a
+    /// reserved name that reached storage is left out and reported.
+    #[tokio::test]
+    async fn a_spawn_takes_only_what_each_vault_wire_selects() {
+        let (sup, id, dir) = shim_supervisor("inject-env", ENV_DUMP_HARNESS);
+        {
+            let conn = sup.db.lock().unwrap();
+            let vk = sup.vault_key().unwrap();
+            let vault = |name: &str, keys: &[&str]| {
+                let v = wheel_board::Node::new(
+                    Uuid::new_v4(),
+                    name.parse().unwrap(),
+                    wheel_board::Position::default(),
+                    wheel_board::NodeConfig::Vault(wheel_board::VaultConfig { keys: vec![] }),
+                );
+                board::create(&conn, &v).unwrap();
+                for key in keys {
+                    let value = format!("value-of-{key}");
+                    wheel_kernel::vault::put(&conn, vk, v.id, key, &value).unwrap();
+                }
+                v.id
+            };
+            let picked = vault("picked", &["PICKED", "LEFT_OUT"]);
+            // Stored while nothing read it, then wired whole.
+            let old = vault("old", &["LD_LIBRARY_PATH"]);
+            board::create_wire(
+                &conn,
+                id,
+                picked,
+                wheel_board::WireType::Read,
+                Some(vec![wheel_board::InjectKey {
+                    key: "PICKED".into(),
+                    env: Some("SERVICE_TOKEN".into()),
+                }]),
+            )
+            .unwrap();
+            // The board refuses this wire, so write the row an older one left.
+            conn.execute(
+                "INSERT INTO wires (from_id, to_id, type, created_at) VALUES (?1, ?2, 'read', 0)",
+                [id.to_string(), old.to_string()],
+            )
+            .unwrap();
+        }
+        let mut events = sup.events().subscribe();
+
+        sup.start(id).await.unwrap();
+        let dumped = dir.join("child-env");
+        until("the child to report its environment", || dumped.exists()).await;
+        sup.stop(id, StopReason::User).await.unwrap();
+        let env = std::fs::read_to_string(&dumped).unwrap();
+
+        assert!(env.contains("SERVICE_TOKEN=value-of-PICKED\n"), "{env}");
+        assert!(!env.contains("LEFT_OUT"), "{env}");
+        assert!(!env.contains("value-of-LD_LIBRARY_PATH"), "{env}");
+        let mut reported = false;
+        while let Ok(event) = events.try_recv() {
+            let line = serde_json::to_string(&event).unwrap();
+            reported |= line.contains("vault old key LD_LIBRARY_PATH was not set");
+            assert!(!line.contains("value-of-"), "names only: {line}");
+        }
+        assert!(reported, "the skipped key is named on the agent's log");
+    }
+
     const ENV_DUMP_HARNESS: &str = r#"#!/bin/sh
 dir=$(dirname "$0")
 env > "$dir/child-env.tmp"
