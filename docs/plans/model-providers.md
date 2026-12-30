@@ -240,10 +240,16 @@ on both events, because authentication can fail at start or during a turn. Class
 - `close()` is TERM, grace, KILL on the whole group, which removes `pgid()` from this contract. The supervisor stops using
   `pgid()` (sdk-runtime). Built-ins stay native `HarnessDriver`s, so this changes nothing for them;
 - the **driver** matches session ids (F008) and emits `ForeignSession` for a mismatch. `Delta` and `RateLimited` carry no
-  id, so the engine cannot check them;
+  id, so the engine cannot check them. The engine does not rely on the driver alone: wherever an event carries a session id
+  (today `Started`, and any event that gains one), it checks it again;
 - `next()` is cancel-safe;
 - **usage** (cost, turns) is cumulative **for this child process, from zero**. A provider whose own total survives a resume
-  (Claude does after a clean exit) subtracts the restored total, or the supervisor counts it twice;
+  (Claude does after a clean exit) subtracts the restored total, or the supervisor counts it twice. So that finding 071 does
+  not become part of this contract (adversary G1):
+  - the subtracted baseline **never comes from a node-writable file** (AN2): it comes from the harness's own top-level event
+    for this child, or from the engine's record. The second needs a field in `SessionContext`, which is sdk-core's to add;
+  - the engine treats a child's totals as **monotonic**: it ignores a decrease and logs it, and the agent's and project's
+    spend totals only grow. Test: a driver reporting a total lower than its previous report leaves budget spend unchanged;
 - `ToolCall` and `Delta` are for display: the engine never executes a tool from them;
 - an `AgentTurn`'s content is the envelope the engine built, with role user.
 
@@ -790,7 +796,8 @@ creates, proved by a credential this deployment issued). wheeld's one local owne
 them (board apply still never does). Any other ApiToken is refused, on `wheeld` too. Tests: on hosted, an operator's
 ApiToken with a matching `consent` object is refused; on `wheeld`, a token of any account but the token-only owner is
 refused. The exemption reaches the engine as `may-consent`, stamped by `wheeld`'s front. Residual: on wheeld, an owner
-token placed in a vault can create these wires.
+token placed in a vault can create these wires, and on a single-uid `wheeld` (`shared_uid`) an agent can read the engine
+secret and stamp `may-consent: 1` itself, so **F1 does not protect `wheeld`** (the same uid can already write the database).
 
 Unchanged from api's design: the `Operator` and `ProjectAdmin` extractors with 404 on refusal; E1; the dedicated
 per-project route under F4's push protocol (`extensions:<project>` layer, generation counter, echo, restore/`resolve`); the
