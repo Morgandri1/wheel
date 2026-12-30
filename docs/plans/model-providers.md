@@ -3,6 +3,9 @@
 Primary editor: sdk-extensions. Status: **revision 2, to Morgan's correction and sdk's rulings on it; adversary to review
 the delta. No code.**
 
+**Decided (Morgan, via PM):** extensions are compiled in and take effect by an engine restart, and crates can declare new
+node types.
+
 **Correction (Morgan, via PM), verbatim:** "Incorrect implementation. An extension is a rust crate that is installed from
 GitHub or a similar source, then loaded. That rust crate can export any of the previously mentioned capabilities (the
 attributes of the Extensions registry)."
@@ -32,7 +35,7 @@ Goals:
    with no edit to Wheel's source.
 
 Non-goals (v1):
-- Dynamic loading (§3.3). No `dlopen`.
+- Dynamic loading: considered and rejected (§3.3). No `dlopen`.
 - A seam for replacing envelope framing and escaping, wire enforcement, auth or redaction. An extension is trusted code and
   *could* subvert them; there is no registry seam that invites it.
 - A marketplace, search, automatic updates or signatures.
@@ -101,9 +104,12 @@ pub fn register(ext: &mut wheel_core::Extensions) -> Result<(), wheel_core::Regi
 Built-ins register first, so a crate cannot take their names. **Fixed, not a seam:** the `agent-prompt` envelope and its
 escaping.
 
-### 3.3 Static link, not dynamic load
+### 3.3 Static link (decided)
 
-| | Static link, host-side rebuild (chosen) | `cdylib` + `abi_stable` |
+Extensions are statically linked by a host-side rebuild and take effect at a restart. Dynamic loading was **considered and
+rejected**:
+
+| | Static link (decided) | Rejected: `cdylib` + `abi_stable` |
 |---|---|---|
 | ABI | None needed: one compiler, one build | Rust has no stable ABI; every trait, `Arc<dyn>`, future and tokio type at the boundary needs a stable wrapper: a registry redesign |
 | Author's code | Ordinary Rust against `wheel-core` | Against the wrapper types |
@@ -111,8 +117,7 @@ escaping.
 | Swap | One engine restart | One engine restart: loading happens at start anyway (Q1) |
 | Failure | A named build error; the old binary keeps running | A crash or memory unsafety at load |
 
-`dlopen` buys nothing once a restart is accepted. The registry's own doc leaves the door open: lookups go through
-`Arc<dyn Trait>`, so a loader later changes only how a registration is produced.
+`dlopen` buys nothing once a restart is accepted.
 
 ### 3.4 Seams the engine must grow before a registration does anything
 
