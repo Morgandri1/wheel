@@ -287,7 +287,12 @@ fn a_log_that_does_not_fit_the_database_is_set_aside_unopened() {
     other.resize(64, 0);
     for planted in [other, b"short".to_vec()] {
         std::fs::write(&wal, &planted).unwrap();
-        assert!(check_uids(&data.0, block()).is_err());
+        check_uids(&data.0, block()).unwrap();
+        let notes = migration_notes(&data.0).unwrap();
+        assert!(
+            notes.iter().any(|n| n.contains("database_log_set_aside")),
+            "{notes:?}"
+        );
         assert_eq!(std::fs::read(&wal).unwrap(), planted);
 
         migrate(&data).unwrap();

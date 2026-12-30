@@ -97,12 +97,6 @@ fn distinct_scratch_keys(nodes: &[Node]) -> Result<()> {
 /// a release can run it against a live project before stopping it.
 pub fn check_uids(data_dir: &Path, block: UidBlock) -> Result<()> {
     let data_dir = &std::fs::canonicalize(data_dir)?;
-    // Before the first open.
-    database_names(data_dir)?;
-    anyhow::ensure!(
-        wal_fits(data_dir)?,
-        "database_untrusted: wheel.db-wal does not fit wheel.db, and is not opened"
-    );
     let nodes = board_of(data_dir)?;
     distinct_scratch_keys(&nodes)?;
     enough_slots(data_dir, &nodes, block)?;
@@ -128,16 +122,29 @@ fn enough_slots(data_dir: &Path, nodes: &[Node], block: UidBlock) -> Result<()> 
     Ok(())
 }
 
+/// The database, read without writing to it. A log that does not fit it is not opened: the file
+/// is read alone, which is what the migration will see once it has set the log aside.
 fn read_only(data_dir: &Path) -> Result<Connection> {
+    database_names(data_dir)?;
+    let path = data_dir.join("wheel.db");
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    if wal_fits(data_dir)? {
+        return Ok(Connection::open_with_flags(path, flags)?);
+    }
+    let path = path.to_str().context("a utf-8 data dir")?;
+    // What a URI would take for its own syntax.
+    let path = path
+        .replace('%', "%25")
+        .replace('?', "%3f")
+        .replace('#', "%23");
     Ok(Connection::open_with_flags(
-        data_dir.join("wheel.db"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        format!("file:{path}?immutable=1"),
+        flags | OpenFlags::SQLITE_OPEN_URI,
     )?)
 }
 
 /// The board, read without writing to it.
 fn board_of(data_dir: &Path) -> Result<Vec<Node>> {
-    database_names(data_dir)?;
     board::list(&read_only(data_dir)?)
 }
 
@@ -148,6 +155,13 @@ pub fn migration_notes(data_dir: &Path) -> Result<Vec<String>> {
     let nodes = board_of(data_dir)?;
     let mut notes = migrate_repos::unfinished(data_dir, &agents(&nodes))?;
     notes.extend(anonymous_workspaces(&nodes));
+    if !wal_fits(data_dir)? {
+        notes.push(
+            "WARNING: database_log_set_aside: wheel.db-wal does not fit wheel.db; it is not \
+             opened, the migration renames it aside, and what only it held is lost"
+                .into(),
+        );
+    }
     Ok(notes)
 }
 
