@@ -894,13 +894,13 @@ Provider tests run against `qa/harness/fake-acp` (extended with per-capability s
 says so, against the real pinned built-ins. Every "absent"/"refused" row has a positive control in the same test: the
 same check passes for the case that must work.
 
-**Trust model (Morgan's ruling, via PM 2026-12-30 00:29Z; plan b68a6b47 §8): an installed extension is TRUSTED code.**
-Rows that tested containment OF an extension (consent text, revoke-by-hash, the unprivileged unpacker, detect-only
-mode, an extension's own self-reports, codec/dialer/connector limits) are cut. What stays: (a) agents read secrets
-only through their own wires, incl. C4; (b) agents cannot write or swap extension code or the config that selects it
-(C1, W1, A1, C8, unpack refusals, integrity); load/enable/disable by engine restart. The WASM rows contain
-AGENT-written scripts and are **pending Q16** (script-run confinement, open with Morgan): if Q16 is answered "not
-confined", `EXT-wasm-confined` and `EXT-wasm-gate-q14` are cut and `EXT-wasm-call-wired` stays.
+**Trust model (Morgan's rulings, via PM 2026-12-30): installed extensions AND scripts are TRUSTED code (Q16:
+trusted script mode).** Rows that tested containment of an extension or of a script run (consent text,
+revoke-by-hash, the unprivileged unpacker, detect-only mode, an extension's self-reports, codec/dialer/connector
+limits, WASM confinement, the Q14 gate) are cut. What stays: (a) agents read secrets only through their own wires,
+incl. C4 (subscription policy) and the script callback token scoped to the script's wires; (b) agents cannot write or
+swap extension code, script source or the config that selects it (C1, W1, A1, C8, unpack refusals, integrity,
+`may_write_scripts`, finding 070's trusted-mode conditions); C3 as correctness; load/enable/disable by engine restart.
 
 ### M0 — built-ins through the registry, zero behaviour change (plan §6.1, §4.1, §9)
 
@@ -921,6 +921,10 @@ confined", `EXT-wasm-confined` and `EXT-wasm-gate-q14` are cut and `EXT-wasm-cal
 | `EXT-script-token-revoked` | The token is refused after the run ends normally, after a timeout kill, and after the process group is killed; a token from run A is refused in run B. | **S1** | M1a (L1) |
 | `EXT-script-depth-cap` | A script that `wheel run`s itself, and A → B → A, stop at the call-depth limit (default 4) with a named refusal; reachable from an endpoint → script wire, and the same cap holds there. | **S1** | M1a (L2) |
 | `EXT-script-concurrency-cap` | Concurrent script runs in one project beyond the cap are refused with a named reason; runs in another project are unaffected. | S2 | M1a (L2) |
+| `EXT-script-trusted-optin` | A script runs only in trusted mode: `WHEEL_SCRIPT_EXEC=trusted` on the engine. Unset, `1`, or any other value refuses every run with a named reason, and nothing is spawned. | **S1** | M1a (Q16) |
+| `EXT-may-write-scripts` | `may_write_scripts` gates EVERY path that sets or changes script source: node create, PATCH of `config.source` or `language`, board apply, import and templates, `wheel place`/`wheel update` by an agent, and a direct write to the scripts dir. Each is refused for an agent without it (named, nothing stored, the old source still runs) and works with it. The user/API path is unaffected. | **S1** | M1a (Q16) |
+| `EXT-script-trusted-paths` | Trusted mode refuses a run (named reason, nothing spawned) unless none of these is writable by any agent uid: the script dir and each ancestor, the module or interpreter paths, and the run's cwd and HOME. Each made agent-writable alone refuses; restoring it lets the run proceed. (Finding 070, conditions 2–4.) | **S1** | M1a (Q16) |
+| `EXT-script-engine-state` | The engine db and `scripts_dir` are not writable by the agent uid. If either is, trusted mode refuses to run scripts and says why. Checked on every backend, including a single-uid wheeld. (Finding 070, condition 1.) | **S1** | M1a (Q16) |
 | `EXT-language-validate` | `ScriptConfig.language` is a validated string: an unknown language is refused at node create/PATCH, `/v1/board/validate` and apply, with the engine's list in the error; web lists exactly what the engine reports. | S2 | M1a |
 
 ### M1b — providers in the engine (plan §6.2, §6.3)
@@ -955,10 +959,9 @@ confined", `EXT-wasm-confined` and `EXT-wasm-gate-q14` are cut and `EXT-wasm-cal
 | `EXT-lang-shapes-run` | The `greet-cli` (shape a) and `greet-wasm` (shape b) examples are built, packed, installed, loaded and run in CI from `examples/extensions/`; each prints its greeting and sends one `wheel msg` that arrives. | S2 | M2 |
 | `EXT-lang-r1-r7` | Task 30's R1–R7 tests run against an installed language of EACH shape (not only python). | **S1** | M2 |
 | `EXT-lang-argv-fixed` | Caller args after the fixed argv lists can never become interpreter options (an arg `--eval …` / `-e` reaches the program as data). | **S1** | M2 |
-| `EXT-wasm-confined` | A WASM module cannot open a file outside its read-only run dir, write inside it, open a socket, read any env var, read the token, or exceed fuel/epoch and memory limits (looping, allocating and oversized modules each end the run with one stderr line, not the engine). | **S1** | M2, pending Q16 |
+| `EXT-wasm-runner-child` | The WASM runner is a separate child process, never in the engine: its pid and process group differ from the engine's, it gets the same spawn path as any script run (timeout kill of the group), and a runner that aborts, OOMs or is SIGKILLed ends that run with a named error while the engine keeps serving. | **S1** | M2 |
 | `EXT-wasm-call-wired` | `wheel.call` serves only the `/v1/cli/*` surface with the script node's token: a call through a wire the node lacks is refused; the module never sees the token. | **S1** | M2 |
 | `EXT-wasm-no-precompiled` | The runner refuses a `.cwasm` (precompiled) module from anywhere, and compiles from `.wasm` on every run (no cache in v1). | **S1** | M2 (L3) |
-| `EXT-wasm-gate-q14` | A WASM script runs before task 26's Landlock ONLY when all five §3.4 conditions hold. Each condition removed alone keeps it refused: V1 absent (engine dumpable); runner without `no_new_privs`/seccomp (`ptrace`, `process_vm_readv`/`writev`, `execve` each tried from inside a module or the runner and denied); a module granted env, sockets or a writable preopen; `WHEEL_SCRIPT_EXEC` unset; a language that merely names itself `wasm` but is not run by the engine's runner. | **S1** | M2 (Q14), pending Q16 |
 | `EXT-swap-1` | (plan `EXT-SWAP-1`) Start with fake provider X; restart the same binary on the same data dir with Y instead: Y usable; X's agent kept and refuses with `409 provider_unavailable` naming X; board byte-identical; a built-in agent resumes its session id. Swapping back restores X. | S2 | M2 |
 | `EXT-flag-off-identical` | With `installed_extensions` off: the §7 routes are absent (404), `WHEEL_EXTENSIONS` is ignored, the registry equals the built-ins, and child argv/env equal `EXT-golden-argv-env`. `WHEEL_FLAGS=-installed_extensions` is a kill switch. Integrity checks, reserved names and authorization still apply with the flag on and cannot be flagged off. | **S1** | M2 |
 
