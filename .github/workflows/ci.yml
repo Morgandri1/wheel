@@ -291,17 +291,24 @@ jobs:
       # SEC-uid-split-wire-write-refused. This target needs root, so it is #[ignore]d everywhere
       # else and run here with --ignored. The count check fails the step if it runs nothing
       # (0 passed), so a rename or a lost filter cannot turn into a silent green.
-      - name: Uid-split root tests (SEC-uid-split-wire-write-refused, SEC-uid-split-sticky-parents, SEC-uid-split-builder-run-dir)
+      - name: Uid-split root tests (SEC-uid-split-wire-write-refused, SEC-uid-split-sticky-parents, SEC-uid-split-builder-run-dir, SEC-uid-split-child-identity)
         run: |
           set -o pipefail
-          for target in "wheel-engine uid_split_forge 1" "wheel-engine uid_split_scratch 1" \
-                        "wheel-std-extensions uid_split_builder 8" \
-                        "wheel-std-extensions uid_split_program 1"; do
-            read -r package name expected <<< "$target"
+          # package, test target, exact pass count, and whether the target is #[ignore]d.
+          # uid_drop is not ignored: unprivileged it takes its refusal arm, so it only proves the
+          # real drop when it runs here as root.
+          for target in "wheel-engine uid_split_forge 1 ignored" \
+                        "wheel-engine uid_split_scratch 1 ignored" \
+                        "wheel-std-extensions uid_split_builder 8 ignored" \
+                        "wheel-std-extensions uid_split_program 1 ignored" \
+                        "wheel-kernel uid_drop 1 plain"; do
+            read -r package name expected kind <<< "$target"
+            filter=()
+            [ "$kind" = ignored ] && filter=(--ignored)
             sudo env "PATH=$PATH" \
               "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=$RUNNER_TEMP/cargo-home-root" \
               WHEEL_CI_HAS_ROOT=1 CARGO_TARGET_DIR=target-root \
-              "$(command -v cargo)" test --locked -p "$package" --test "$name" -- --ignored \
+              "$(command -v cargo)" test --locked -p "$package" --test "$name" -- "${filter[@]}" \
               | tee "$RUNNER_TEMP/$name-root.log"
             grep -Eq "test result: ok\. $expected passed; 0 failed" "$RUNNER_TEMP/$name-root.log" \
               || { echo "::error::$name: expected $expected root test(s) to pass, 0 failed"; exit 1; }
