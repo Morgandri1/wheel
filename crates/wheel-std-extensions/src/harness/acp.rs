@@ -438,9 +438,19 @@ for line in sys.stdin:
 
     /// Starts a session and returns the `(method, params)` that set it up.
     async fn setup_request(resume: Option<&str>, advertise: bool) -> (String, serde_json::Value) {
+        setup_request_from(resume, advertise, Some("board preamble".into())).await
+    }
+
+    /// `prompt` is what the spec carries; the prompt file always exists.
+    async fn setup_request_from(
+        resume: Option<&str>,
+        advertise: bool,
+        prompt: Option<String>,
+    ) -> (String, serde_json::Value) {
         let dir = std::env::temp_dir().join(format!("wheel-acp-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("requests");
+        std::fs::write(dir.join("prompt"), "preamble from the file").unwrap();
         let spec = SpawnSpec {
             node_id: uuid::Uuid::new_v4(),
             node_name: "test".into(),
@@ -451,7 +461,7 @@ for line in sys.stdin:
             config_dir: dir.clone(),
             cwd: dir.clone(),
             run_as: wheel_kernel::spawn::NodeUid::for_slot(0).unwrap(),
-            prompt: Some("board preamble".into()),
+            prompt,
             mcp_servers: None,
         };
         let capability = if advertise { "advertise" } else { "omit" };
@@ -515,6 +525,17 @@ for line in sys.stdin:
         let (method, params) = setup_request(Some("wheel-session"), true).await;
         assert_eq!(method, "session/load");
         assert_carries_prompt_and_model(&params);
+    }
+
+    #[tokio::test]
+    async fn a_spec_with_only_a_prompt_file_still_carries_the_prompt() {
+        let (_, params) = setup_request_from(None, true, None).await;
+        assert!(
+            params["systemPrompt"]
+                .to_string()
+                .contains("preamble from the file"),
+            "{params}"
+        );
     }
 
     // Current behaviour, unreachable with the two pinned adapters (both
