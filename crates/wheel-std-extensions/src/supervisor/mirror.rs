@@ -45,7 +45,7 @@ const POLICY: [&str; 10] = [
 /// One spelling of a remote, used for the policy check, the mirror's key, the
 /// pinned address, askpass and git alike.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Remote {
+pub(super) struct Remote {
     host: String,
     url: String,
 }
@@ -53,7 +53,7 @@ struct Remote {
 /// Only `https://host[:443]/path`. What could be read two ways is refused rather
 /// than rewritten: user info, another port, an IP address, a non-ASCII host
 /// (write it as punycode), escapes, queries, fragments and dot segments.
-fn canonical(url: &str) -> Result<Remote> {
+pub(super) fn canonical(url: &str) -> Result<Remote> {
     let refuse = |why: &str| anyhow::anyhow!("the mirror's remote URL {why}");
     if !url
         .bytes()
@@ -260,7 +260,7 @@ pub async fn fetch(
 }
 
 /// Where `remote` is mirrored for one credential: 32 hex of HMAC-SHA256.
-fn mirror_of(mirror: &Path, remote: &Remote, key: Key<'_>) -> PathBuf {
+pub(super) fn mirror_of(mirror: &Path, remote: &Remote, key: Key<'_>) -> PathBuf {
     let mut mac = Hmac::<Sha256>::new_from_slice(key.salt).expect("any key length is accepted");
     mac.update(format!("{}\n{}", remote.url, key.credential).as_bytes());
     let digest = mac.finalize().into_bytes();
@@ -519,6 +519,28 @@ mod tests {
         assert!(!env.iter().any(|(k, _)| k.starts_with("GIT_CONFIG_KEY")));
         let said = args.iter().chain(env.iter().map(|(_, v)| v));
         assert!(!said.into_iter().any(|s| s.contains("s3cret")));
+        std::fs::remove_dir_all(&run).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_anonymous_fetch_is_offered_no_token_and_no_helper() {
+        let args = fetch_args(
+            Path::new("/d/mirror/r"),
+            &remote(),
+            "2001:db8::1".parse().unwrap(),
+        );
+        let helper = args.iter().position(|a| a == "credential.helper=").unwrap();
+        assert_eq!(args[helper - 1], "-c");
+        assert!(helper < args.iter().position(|a| a == "fetch").unwrap());
+
+        let run = std::env::temp_dir().join(format!("wheel-mirror-{}", Uuid::new_v4()));
+        let run_as = NodeUid::system(SystemUid::Fetch);
+        let env = stage(run_as, &run, "example.invalid", None).await.unwrap();
+        assert!(!run.join("token").exists());
+        assert!(!env
+            .iter()
+            .any(|(k, _)| k.contains("ASKPASS") || k.starts_with("GIT_CONFIG_KEY")));
+        assert!(env.contains(&("GIT_TERMINAL_PROMPT", "0".into())));
         std::fs::remove_dir_all(&run).unwrap();
     }
 

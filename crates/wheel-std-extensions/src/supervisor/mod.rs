@@ -4638,6 +4638,29 @@ done
         );
     }
 
+    /// The remote does not resolve, so what comes back is the mirror an earlier fetch would have
+    /// left under the key this one looked for.
+    #[tokio::test]
+    async fn a_workspace_without_a_vault_ref_is_mirrored_under_the_anon_key() {
+        let (sup, id, _dir) = fake_supervisor("mirror-anon", serde_json::Value::Null, |_| {});
+        wired_vault(&sup, id, "forge", "TOKEN", "s3cret-fixture");
+        let engine_tmp = sup.cfg.data_dir.join(wheel_kernel::layout::ENGINE_TMP.name);
+        std::fs::create_dir_all(&engine_tmp).unwrap();
+        let salt = mirror::salt(&engine_tmp).unwrap();
+        let url = "https://example.invalid/o/r.git";
+        let repo = mirror::mirror_of(
+            &sup.cfg.data_dir.join(wheel_kernel::layout::MIRROR.name),
+            &mirror::canonical(url).unwrap(),
+            mirror::Key {
+                salt: &salt,
+                credential: "anon",
+            },
+        );
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(sup.mirrored(id, url, None).await.unwrap(), repo);
+    }
+
     fn choose_fallback(sup: &Supervisor, agent: Uuid, vault: Uuid) {
         let conn = sup.db.lock().unwrap();
         let mut node = board::get(&conn, agent).unwrap().unwrap();

@@ -165,7 +165,7 @@ impl Supervisor {
         mirrors
     }
 
-    async fn mirrored(
+    pub(super) async fn mirrored(
         &self,
         agent: Uuid,
         url: &str,
