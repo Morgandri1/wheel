@@ -852,3 +852,11 @@ in parallel, but it means little until this lands.
   the report; a clean shutdown leaves an honest `-wal` checkpointed, so it passes. This closes SQLite's
   uninitialised page-cache read on the migration's first open until the rusqlite 0.41 bump lands. The
   `deny.toml` ignore expires 2027-01-31 and is not extended without this check. Owner: sdk-runtime.
+- **L1 scope (docker backend).** The docker backend runs a split engine with `WHEEL_LISTEN=tcp://0.0.0.0:7000`
+  inside the container (the host reaches it over the container network), so an unconditional L1 would stop
+  every docker engine booting. L1 therefore refuses a TCP listen under a block **unless** the engine was
+  started by the docker engine entry (`WHEEL_ROLE=engine`, root step done). Node children share the
+  container's network namespace and can connect to that port, but every route still needs the engine
+  bearer, which lives only in the engine's environment (`/proc/<pid>/environ` is unreadable across uids).
+  This is a named residual of the docker backend, which is the local-dev backend; the process backend
+  (production) always listens on its unix socket and L1 applies there without exception.
