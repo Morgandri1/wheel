@@ -263,6 +263,8 @@ fn main() -> std::process::ExitCode {
   seccomp allowlist on `socket()` and `socketpair()` permits `AF_UNIX` only, so `AF_INET`, `AF_INET6`, `AF_NETLINK`,
   `AF_PACKET` and the rest are denied, with the syscall architecture check (U2 of the uid split). It must also deny
   `io_uring_setup`, which can create sockets without those calls. It needs no capability.
+  `AF_UNIX` still reaches abstract-namespace sockets, which have no file permissions, so the build uid also gets Landlock's
+  abstract-socket scope where the kernel has it (ABI 6, Linux 6.12). Elsewhere this is a recorded residual (R3a).
 - The fetch and build uids are **host** uids outside every project's uid block and group, with no capability.
 - All processes of the build uid are killed when a build ends.
 - **Self-check, run as the build uid:** the new binary runs `--check-extensions` (register, freeze, provider checks, exit).
@@ -574,6 +576,8 @@ by any path; an API token cannot install or remove on hosted.
 
 | Id | Condition | Milestone |
 |---|---|---|
+| T1 to T5 | Vault taint closure, rechecked on every graph change; no vault wire on owned nodes; transitive placeable; output redaction | M1c |
+| R3a | Abstract unix sockets scoped from the build uid where the kernel can | M2 |
 | N1 to N8 | Node types: namespacing, static cells, no laundering, config and vault refs, disabled means deny, engine-checked verbs, engine-made envelope, events (§12) | M1c |
 | K1 | https and SSRF, no credentials; commit pin; committed lock; no version outside or missing from the merged locks | M2 |
 | K2 | Isolated build uid, own `CARGO_HOME` and target, caps, network for fetch only | M2 |
@@ -646,6 +650,7 @@ Open, with recommendations:
 | O7 | Store a node type as `type: "extension"` with `{extension, kind}`, not a new type string (§12.1)? | Yes: already on main, no migration, older engines that know `extension` keep loading it |
 | O8 | `NodeTypeHandler` in `wheel-core`, replacing the proposal's `NodeKind` in `wheel-kernel`? | Yes, so a crate has one dependency; sdk-core to confirm |
 | O9 | The strict lock rule means frequent `lock_conflict` and stale sets after Wheel dependency updates. Accept? | Ruled; if it hurts, relax to "Wheel's version wins within a compatible range, listed in the audit" after adversary review |
+| O10 | May a vault-using extension node's output reach agents by default (§12.2)? | No: per-wire consent, as written |
 | Q4, Q9 | Custom base URLs: built into the crate. Resume after a version change: try, surface a failure | |
 
 ## 12. Node types
@@ -705,11 +710,28 @@ an agent what neither shows. Engine-enforced:
 - An agent may place an extension node only if the type declares itself `placeable` **and** has no such outgoing cell.
   `may_place` alone is not enough.
 - C4 applies to these vault wires: no Claude subscription credential passes through one.
-- **Proposed, beyond N3:** an extension node with a vault wire cannot also be wired to by an agent, directly or through other
-  extension nodes, and the reverse. Refused at wire creation and on apply.
 
-These guard (a) against honest handlers with a gap. They are no boundary against the crate itself (K4). An agent wired to a
-node can still get whatever its handler returns from that node's other wires, so the board shows both.
+**Vault taint (mandatory; review T1 to T5).** Data flows along a `write` or `send` wire from source to target, and along a
+`read` wire from target to source. An extension node with a vault `read` or inject wire is **tainted**, and so is
+everything its data can flow to, through built-in and extension nodes alike.
+
+- **No tainted flow reaches an agent**: not by the built-in `extension → agent (send)` cell, not through a `ctx`, `table` or
+  `chest` an agent reads, not through another extension node. And no agent holds a wire into the node or into anything
+  whose data feeds it. The only exception is a **per-wire consent by a user, naming the vault**, on the wire that would
+  complete the path; it is never a default.
+- **T2:** the closure is rechecked on **every** wire create, `grant`, apply, version enable (new cells) and restore, including
+  wires that do not touch the extension node. A `grant` into a tainted component is refused with `vault_taint`.
+- **T3:** a node with `owner_node` set takes no vault wire, so its owner cannot redirect a secret by changing settings.
+- **T4:** `placeable` is transitive: a type whose cells chain to a type with a vault cell is not placeable.
+- **T5:** the engine redacts the node's resolved vault values from its message bodies, replies, `node.state` and stored
+  values, as it does for transcripts. This catches accidents and is not containment.
+
+Built-in script and tool nodes keep today's rules. This guards (a) against honest handlers with a gap, not against the
+crate (K4).
+
+**Open (O10, for Morgan):** this makes an extension node that uses a secret unable to answer an agent without consent. The
+alternative is to treat it like a tool node, where agent-visible output is the product and T5 is the only guard. Only an
+explicit ruling changes the rule above.
 
 ### 12.3 Engine handling
 
@@ -717,7 +739,8 @@ node can still get whatever its handler returns from that node's other wires, so
 pointer), then the handler's `validate`. `extension`, `kind` and `version` are fixed at creation; settings are at most
 64 KiB and show as `{}` to guests. Schema keywords that fetch or execute (a `$ref` to a URL and the like) are refused at
 registration. **A credential-bearing field is a vault reference, never an inline value.** The schema marks it, the engine
-resolves it at call time only over the node's own vault wire, and `/v1/board` never resolves it. The engine can only guard
+resolves it at call time only over the node's own vault wire, and `/v1/board` never resolves it. A reference naming a vault
+the node is not wired to is refused at PATCH and again at resolve. The engine can only guard
 fields the schema marks. This changes main's rule that settings hold no vault references (`extension.rs`).
 
 **Storage.** The node is a row like any other. Handler data goes only through the engine's per-node store: a key and JSON
@@ -794,7 +817,9 @@ templates refuse extension nodes until the engine has a validate-only route.
 
 Every forbidden cell fails registration; a traversal and denial matrix over the extension routes; a verb without its wire is
 denied before the handler runs; an undeclared method is
-405; the vault and agent wires are refused together, including through a second extension node; no node token places a type that is not
+405; tainted flow to an agent is refused
+through a table and through a send cell, including via a second extension node; an agent `grant` that would close a path is
+refused; an owned node takes no vault wire; a type chaining to a vault cell is not placeable; no node token places a type that is not
 placeable or has a vault or manage cell, or creates such a wire; apply without `allow_wire` creates none; a disabled
 type's wires grant nothing; disable, restart and re-enable returns the same node, wires, settings and data; a schema change
 gives `config_invalid`; rollback below the floor is refused while such a node exists.
