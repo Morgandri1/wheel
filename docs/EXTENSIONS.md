@@ -45,8 +45,8 @@ A manifest is a JSON file. Unknown fields are refused.
   "id": "acme-models",
   "version": "1.2.0",
   "artifacts": [{
-    "platform": "linux-x86_64",
-    "url": "https://example.com/acme-1.2.0-linux-x86_64.tar.gz",
+    "platform": "x86_64-unknown-linux-gnu",
+    "url": "https://example.com/acme-1.2.0-x86_64-unknown-linux-gnu.tar.gz",
     "sha256": "<64 hex characters>",
     "size": 1048576,
     "runtime": "binary",
@@ -74,16 +74,16 @@ A manifest is a JSON file. Unknown fields are refused.
 | `manifest_version` | integer | `1`. Checked first, so a newer manifest reports its version rather than an unknown field. |
 | `id` | string | The extension id. |
 | `version` | string | A semantic version. |
-| `artifacts` | array | At least one; one per platform. All share the same entrypoint. |
+| `artifacts` | array | At least one; one per platform, with a shared entrypoint. |
 | `languages` | array | Default empty. See 2.3. |
-| `providers` | array | See 2.4. **Open:** whether a languages-only manifest may omit it. The examples omit it. |
+| `providers` | array | Default empty. See 2.4. At least one of `languages` and `providers` must be non-empty. |
 | `codecs`, `dialers`, `listeners` | array | Forward keys. A non-empty one is refused in v1, naming the key and saying it needs a newer engine. |
 
 ### 2.2 `artifacts[]`
 
 | Field | Type | Rules |
 |---|---|---|
-| `platform` | string | For example `linux-x86_64`. `any` for `wasm`. |
+| `platform` | string | Required. `any` for `node` and `wasm`; a platform triple such as `x86_64-unknown-linux-gnu` for `binary`. |
 | `url` | string | `https` only. Private, loopback and link-local addresses are refused. |
 | `sha256` | string | Of the archive, hex. |
 | `size` | integer | Of the archive, in bytes. |
@@ -164,8 +164,9 @@ dependencies: nothing is installed or run when it is fetched.
 
 The archive is refused if it has symlinks, hard links, device files, absolute
 or `..` paths, setuid or setgid bits, duplicate entries, or exceeds the size or
-file-count caps (sparse files count at their full size). The caps' values are
-**open**. Installed files become root-owned, mode `0755` or `0644`.
+file-count caps (sparse files count at their full size). By default the caps are
+64 MiB for the archive, 256 MiB unpacked and 10,000 files; the operator can
+change them. Installed files become root-owned, mode `0755` or `0644`.
 
 ```sh
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
@@ -224,9 +225,8 @@ an operator token file, the command refuses with exit 3.
 - **Revoke** refuses that hash from the next start of any process, disables it
   in every project and stops its running processes without waiting.
 - **Upgrade:** each version is a different `id@sha256`, and two can be
-  installed together. Install the new one, then move each project to it.
-  **Open:** whether `enable` of a new hash replaces the old one or needs a
-  `disable` first.
+  installed together. Enabling the new one for a project replaces the old one
+  in a single restart; do not disable first.
 
 ### 4.3 A single-user machine running `wheeld` (M2)
 
@@ -236,8 +236,14 @@ system package:
 
 ```sh
 sudo wheeld extension install <manifest url> --sha256 <hex>
-sudo wheeld extension remove <id>@<sha256>    # exact arguments: open
+sudo wheeld extension remove <id>@<sha256>
 ```
+
+In M2, before the `wheel extension` commands exist, you enable an installed
+extension by listing its `id@sha256` for a project in the root-owned config
+under `/etc/wheel` (file and key names: open). On a hosted deployment the host
+passes the enabled list to the engine.
+
 
 - Run it only from a `wheeld` binary owned by root. `sudo` on a binary an agent
   can write would run the agent's code as root.
@@ -313,8 +319,8 @@ wheel read notes
 ```
 
 A call with no wire for it exits 3. Calls that start more runs are limited:
-call depth (default 4) and concurrent runs per project. Both refuse with a
-reason; the error names are **open**.
+call depth (default 4, `script_depth_exceeded`) and concurrent runs per project
+(default 8, `script_concurrency_exceeded`).
 
 ## 6. WASM modules (M2)
 
@@ -324,32 +330,42 @@ Build a WASI preview 1 **command** module (`wasm32-wasip1`, entry `_start`).
 
 | | |
 |---|---|
-| arguments | WASI argv: your fixed lists, the file, then the caller's arguments. **Open:** what `argv[0]` holds. |
-| files | only the run's directory, **read-only**. **Open:** the path it appears at inside the module; use the file argument as given. |
+| arguments | WASI argv: `argv[0]` is your language id, then `argv_before_file`, the file, `argv_after_file`, the caller's arguments |
+| files | only the run's directory, **read-only**, at `/work`; the file argument is `/work/<main_file>` |
 | environment | nothing from the host |
 | network | none: no sockets |
-| limits | the script time limit, plus fuel and memory caps (values **open**) |
+| limits | 256 MiB of memory; CPU bounded by the script's time limit (`timeout_secs`, default 60, at most 300) |
 | exit | your `proc_exit` code; a trap is a failed run with one line on stderr |
 
 The module is compiled from your `.wasm` on every run; keep it small.
 
-### 6.1 `wheel.call` (proposed)
+### 6.1 `wheel.call` (v1 ABI, M2)
 
 A host import is the module's only way to the board. The runner makes the
 request with the run's token; the module never sees the token. It reaches only
 `/v1/cli/*`, under the Script node's wires.
 
-The plan does not define the signature. This is the **proposed** one, used by
-`greet-wasm`, and it may change:
-
 ```
 module "wheel", function "call"
-  (request_ptr, request_len, response_ptr, response_cap, response_len_ptr) -> i32
+  (req_ptr, req_len, resp_ptr, resp_cap, resp_len_ptr) -> i32
 
-request:  {"method": "POST", "path": "/v1/cli/msg",
-           "body": {"to": "planner", "body": "hello"}}
-result:   the HTTP status, or a negative number if no call was made
+request: {"method": "POST", "path": "/v1/cli/msg",
+          "body": {"to": "planner", "body": "hello"}}
 ```
+
+`path` must start with `/v1/cli/`; anything else is refused.
+
+| Result | Meaning |
+|---|---|
+| 100 and above | the HTTP status; the response is in `resp_ptr` |
+| `-1` | refused before sending: bad path, or call depth |
+| `-2` | the response is larger than `resp_cap`; `*resp_len_ptr` is the size needed |
+| `-3` | runner error |
+
+`*resp_len_ptr` is always written. After `-2` you may call again with a larger
+buffer, but **assume the first request was carried out**: retrying a call that
+changes something, such as sending a message, may do it twice. Give such calls a
+large enough buffer the first time.
 
 ## 7. What an extension can and cannot reach (M2)
 
@@ -385,6 +401,7 @@ would give code in it the project's files.
 |---|---|---|
 | Manifest refused, unknown field | A misspelled or unsupported field | Compare with section 2 |
 | Refused, "needs a newer engine" | A non-empty `codecs`, `dialers` or `listeners`, or a `probe` | Remove it |
+| `script_depth_exceeded`, `script_concurrency_exceeded` | Too many nested or simultaneous runs | Flatten the call chain, or wait for runs to finish |
 | Refused, reserved or already claimed name | A variable name, provider id or language id is taken | Choose another |
 | Fetch stores nothing | A hash or size differs from the manifest or from `--sha256` | Re-hash the exact bytes you serve |
 | Unpack refused | Links, device files, unsafe paths, setuid bits, duplicates or caps (section 3) | Rebuild the archive |

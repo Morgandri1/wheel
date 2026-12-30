@@ -1,8 +1,8 @@
 # greet-wasm: a script language as a WASI module
 
 > **Not loadable yet.** No engine reads extension manifests or runs WASM
-> today (milestone M2). The `wheel.call` import that `send` uses has a
-> **proposed** signature that may change. This source has not been compiled.
+> today (milestone M2). `send` uses the v1 `wheel.call` ABI, which is not
+> implemented yet. This source has not been compiled.
 > See [docs/EXTENSIONS.md](../../../docs/EXTENSIONS.md).
 
 The same toy language as [greet-cli](../greet-cli/), compiled to

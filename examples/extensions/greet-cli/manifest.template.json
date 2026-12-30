@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "artifacts": [
     {
-      "platform": "linux-x86_64",
+      "platform": "any",
       "url": "@URL@",
       "sha256": "@SHA256@",
       "size": "@SIZE@",

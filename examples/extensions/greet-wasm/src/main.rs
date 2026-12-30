@@ -8,8 +8,7 @@
 
 use std::process::ExitCode;
 
-/// The import that reaches the board. PROPOSED SIGNATURE: the plan names
-/// `wheel.call` but does not define it yet. Only this module depends on it.
+/// The import that reaches the board: the `wheel.call` v1 ABI.
 mod host {
     #[cfg(target_arch = "wasm32")]
     #[link(wasm_import_module = "wheel")]
@@ -23,14 +22,16 @@ mod host {
         ) -> i32;
     }
 
-    /// Returns the HTTP status, or `None` if the host could not make the call.
+    /// Returns the HTTP status, or the negative `wheel.call` code.
     #[cfg(target_arch = "wasm32")]
-    pub fn status_of(request: &str) -> Option<u16> {
+    pub fn status_of(request: &str) -> i32 {
+        // Ample for a send receipt. A send is never retried on -2, because
+        // that could deliver the message twice.
         let mut response = [0u8; 4096];
         let mut response_len = 0usize;
         // SAFETY: each pointer is valid for the length passed with it, and the
         // host keeps none of them after returning.
-        let status = unsafe {
+        unsafe {
             call(
                 request.as_ptr(),
                 request.len(),
@@ -38,13 +39,12 @@ mod host {
                 response.len(),
                 &mut response_len,
             )
-        };
-        u16::try_from(status).ok()
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn status_of(_request: &str) -> Option<u16> {
-        None
+    pub fn status_of(_request: &str) -> i32 {
+        -3
     }
 }
 
@@ -81,10 +81,12 @@ fn send(agent: &str, text: &str) -> Result<(), Failure> {
         json_string(text),
     );
     match host::status_of(&request) {
-        Some(200..=299) => Ok(()),
-        Some(403) => Err(failure(3, format!("no send wire to {agent}"))),
-        Some(status) => Err(failure(1, format!("send to {agent}: status {status}"))),
-        None => Err(failure(1, "the host could not make the call")),
+        200..=299 => Ok(()),
+        403 => Err(failure(3, format!("no send wire to {agent}"))),
+        -1 => Err(failure(1, "the call was refused before sending")),
+        -2 => Err(failure(1, "the reply was too large; the send may have happened")),
+        -3 => Err(failure(1, "the runner could not make the call")),
+        status => Err(failure(1, format!("send to {agent}: status {status}"))),
     }
 }
 
