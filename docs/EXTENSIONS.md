@@ -175,8 +175,9 @@ your own type or a built-in. Each is `read`, `write` or `send`. A cell that brea
 Cells are fixed data. The engine checks the wire. **Your handler never decides whether a wire or a caller is allowed**, and
 never sees a call that is not; the engine tells you who called and over which wire.
 
-Wires from your node to a vault, or that manage an agent, are made only by a user, in the UI or API, with confirmation.
-Board apply refuses them (`wire_needs_user`), and so does `grant`. An agent can place your node only if you declare it placeable and it has no such cell. A node with a
+Wires from your node to a vault, or that manage an agent, are made only by a user or the operator, with confirmation (board
+apply needs `allow_wire`, and refuses them with `wire_needs_user` without it). `grant` never makes them. An agent can place
+your node only if you declare it placeable and it has no such cell. A node with a
 vault wire is closed to agents: nothing it sends or writes may reach one, directly or through other nodes, and no agent may
 wire into it or into what feeds it, unless a user consents on that wire, naming the vault. Design your node so it is
 useful that way. A node an agent created takes no vault wire, and the engine redacts your node's vault values from what it
