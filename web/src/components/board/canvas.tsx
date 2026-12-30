@@ -39,7 +39,7 @@ import {
   type RegisteredKinds,
 } from "@/lib/wire-matrix";
 import { clampPosition, suggestName } from "@/lib/validate";
-import { envPending, initialInject, vaultWireBadge, vaultWireSource } from "@/lib/vault-wire";
+import { drawnWireInject, envPending, vaultWireBadge, vaultWireSource } from "@/lib/vault-wire";
 import { dropOverride, settleOverrides, storedPosition } from "@/lib/drag-overrides";
 import { newNodeInput } from "@/lib/node-defaults";
 import { useBoardStore } from "@/store/board";
@@ -301,23 +301,13 @@ function CanvasInner({ nodes, api, onChanged, projectId, boardProjectId, nodeKin
   );
 
   /** A vault wire drawn here is created in its intended mode (plan §5), never as a full read. */
-  const drawnInject = useCallback(
-    (fromId: string, toId: string, type: WireType): InjectKey[] | undefined => {
-      const from = byId.get(fromId);
-      const to = byId.get(toId);
-      const source = from && to ? vaultWireSource(from.type, to.type, type) : null;
-      return from && to && source ? initialInject(source, from, to) : undefined;
-    },
-    [byId],
-  );
-
   const commitWire = useCallback(
     async (type: WireType) => {
       if (!pendingWire) return;
       const { from, to } = pendingWire;
       setWireError(null);
-      const inject = drawnInject(from, to, type);
       try {
+        const inject = drawnWireInject(byId, from, to, type);
         await api.createWire(from, to, type, inject);
         setPendingWire(null);
         // A vault wire opens in the inspector on the mode it was created with.
@@ -335,7 +325,7 @@ function CanvasInner({ nodes, api, onChanged, projectId, boardProjectId, nodeKin
         onChanged();
       }
     },
-    [api, onChanged, pendingWire, setPendingWire, drawnInject],
+    [api, byId, onChanged, pendingWire, setPendingWire],
   );
 
   const create = useCallback(

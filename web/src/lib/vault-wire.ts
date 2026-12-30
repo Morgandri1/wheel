@@ -37,7 +37,8 @@ export function modeWording(mode: "read" | "inject", source: VaultWireSource): s
 export const TO_READ_CONSEQUENCE = "Every key in this vault becomes readable by the agent and its AI provider.";
 export const MCP_INJECT_NOTE = "Used once MCP servers are attached.";
 export const NOT_FOR_AGENT_HINT = "Give this secret to a tool or script instead.";
-export const PER_PROJECT_SCOPE = "Injected values are isolated per project, not per agent, on this host.";
+export const PER_PROJECT_SCOPE =
+  "Each injected value is shared per project: other agents, scripts and MCP servers on this board can read it until per-node isolation lands.";
 export const SCRIPT_MASKING_NOTE = "Values are masked from callers that can't read them.";
 
 /** The credentials a harness signs in with; an agent wire pre-selects whichever the vault holds. */
@@ -115,6 +116,26 @@ export function initialInject(source: VaultWireSource, from: WheelNode, vault: W
     case "mcp":
       return [];
   }
+}
+
+export const UNRESOLVED_WIRE_END = "One end of that wire is no longer on the board. Nothing was created.";
+
+/**
+ * The `inject` a wire drawn from `fromId` to `toId` is created with; undefined for a non-vault
+ * wire. An end that can't be resolved refuses the draw: falling back to a create without inject
+ * would make a vault wire `read`.
+ */
+export function drawnWireInject(
+  byId: ReadonlyMap<string, WheelNode>,
+  fromId: string,
+  toId: string,
+  type: WireType,
+): InjectKey[] | undefined {
+  const from = byId.get(fromId);
+  const to = byId.get(toId);
+  if (!from || !to) throw new Error(UNRESOLVED_WIRE_END);
+  const source = vaultWireSource(from.type, to.type, type);
+  return source ? initialInject(source, from, to) : undefined;
 }
 
 export interface EnvRow {

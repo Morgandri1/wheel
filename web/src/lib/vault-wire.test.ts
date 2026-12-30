@@ -8,6 +8,8 @@ import {
   envPending,
   envNameProblem,
   initialInject,
+  drawnWireInject,
+  UNRESOLVED_WIRE_END,
   isReservedEnvName,
   modeWording,
   toolFillKeys,
@@ -179,5 +181,24 @@ describe("an agent whose env is waiting for the park", () => {
     expect(envPending(withState({ kind: "agent", status: "running" }))).toBe(false);
     expect(envPending(withState(null))).toBe(false);
     expect(envPending(withState(undefined))).toBe(false);
+  });
+});
+
+describe("the inject a drawn wire is created with", () => {
+  const agent = node("agent");
+  const keys = vault("keys", ["CLAUDE_CODE_OAUTH_TOKEN", "GITHUB_TOKEN"]);
+  const byId = new Map([agent, keys].map((n) => [n.id, n]));
+
+  it("starts a drawn agent → vault wire on the inference keys", () => {
+    expect(drawnWireInject(byId, agent.id, keys.id, "read")).toEqual([{ key: "CLAUDE_CODE_OAUTH_TOKEN" }]);
+  });
+
+  it("sends no inject on a wire that is not a vault wire", () => {
+    expect(drawnWireInject(byId, keys.id, agent.id, "send")).toBeUndefined();
+  });
+
+  it("refuses the draw, rather than create a read wire, when an end is not on the board", () => {
+    expect(() => drawnWireInject(byId, agent.id, "gone", "read")).toThrow(UNRESOLVED_WIRE_END);
+    expect(() => drawnWireInject(byId, "gone", keys.id, "read")).toThrow(UNRESOLVED_WIRE_END);
   });
 });

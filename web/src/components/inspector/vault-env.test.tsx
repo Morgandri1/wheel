@@ -26,11 +26,11 @@ describe("the environment an agent gets from its vaults", () => {
     expect(screen.getByTestId("vault-env-GONE").textContent).toContain("skipped: not in the vault");
   });
 
-  it("says injected values are isolated per project, not per agent", () => {
+  it("says who else on the board can read an injected value until per-node isolation lands", () => {
     const agent = withWires("agent", [{ to: "v2", type: "read" }]);
     render(<VaultEnv node={agent} nodes={[agent, gh]} />);
     expect(screen.getByTestId("vault-env").textContent).toContain(
-      "Injected values are isolated per project, not per agent, on this host.",
+      "Each injected value is shared per project: other agents, scripts and MCP servers on this board can read it until per-node isolation lands.",
     );
     expect(screen.queryByText("Values are masked from callers that can't read them.")).toBeNull();
   });
