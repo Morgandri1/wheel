@@ -49,7 +49,7 @@ formats.
 All files live in `<data>/engine-tmp/` (engine 0700, created by the host's layout step if absent).
 The host never wipes it, except once at migration: a pre-split `engine-tmp` may hold a planted file,
 so it is quarantined after the manifest is read and made fresh (adversary B3). The engine rewrites
-`retired-slots.json` at boot, so that loses nothing. Every engine-written file is read only with the
+`uid-retired.json` at boot, so that loses nothing. Every engine-written file is read only with the
 block quiet, through `O_NOFOLLOW`, as a regular file owned by the engine uid with one link, under a
 size cap, against a schema with `deny_unknown_fields`. Any failure refuses the start, or for
 recycling keeps that slot retired, and changes nothing.
@@ -69,16 +69,17 @@ recycling keeps that slot retired, and changes nothing.
    `ws/`. Every path and shared workspace is claimed once. A share is owned by a node's uid.
    `retired` uids are slots, unique and no live node's; they are only checked here, because nothing
    before the split ran as a slot. `shared_workspaces` and `retired` default to empty.
-2. **Retired slots** `retired-slots.json`, written by the engine atomically (new file plus rename,
-   0600) at every retire and at boot:
-   `{"version": 1, "base": B, "retired": [{"uid": U, "key": "<dir name>", "scratch_key": "<12 hex>"}]}`.
-   Same uid, key and scratch_key rules as the manifest. The host derives the per-node dirs from
-   `key` (`creds run oauth-staging tmp repos`/`<key>`) and never takes paths from the engine.
-3. **Freed slots** `slots-freed.json`, written by root as a new engine-owned 0600 file under a
-   random name, then renamed into place: `{"version": 1, "base": B, "freed": [U, ...]}`. At boot the
-   engine releases only uids that are in it AND retired in its DB, then deletes the file. When a
-   retired uid is given to a new node, the engine drops it from `retired-slots.json` before that
-   node starts.
+2. **Retired slots** `uid-retired.json`, written by the engine atomically (new file plus rename,
+   0600) at every retire and at boot (sdk-runtime 7d1bed55):
+   `{"version": 1, "base": B, "nodes": [<node entry as in the manifest>]}`. Each entry's `paths`
+   are its disposable dirs, `creds run oauth-staging tmp`/`<key>`. `ws/` and `repos/` are work,
+   and are handed to the engine rather than removed. Checked with the manifest's node rules
+   (slot uid; unique uid, node, key and scratch_key; paths only its own).
+3. **Recycled slots** `uid-recycled.json`, written by root as a new engine-owned 0600 file under a
+   random name, then renamed into place: `{"version": 1, "base": B, "recycled": [U, ...]}`. At
+   boot the engine releases only uids that are both in it and retired in its DB, then deletes the
+   file. When a retired uid is given to a new node, the engine drops it from `uid-retired.json`
+   before that node starts.
 4. **Env** the host passes: `WHEEL_UID_BASE`, `WHEEL_UID_STRIDE` (64), `WHEEL_SCRATCH_DIR`
    (`/tmp/wheel-scratch/<B>`), `TMPDIR` (`<data>/engine-tmp`), and the disk caps
    `WHEEL_SCRATCH_NODE_CAP_BYTES`, `WHEEL_SCRATCH_PROJECT_CAP_BYTES`, `WHEEL_DATA_MIN_FREE_BYTES`
@@ -89,7 +90,7 @@ Recycling, per retired slot (H6), at project start after the block's leftovers h
    runs as the uid; `/proc` can't be read; the uid owns a per-node dir under a key that isn't its
    own (the slot is already another node's).
 2. Otherwise:
-   - remove its per-node dirs and `S/<scratch_key>` where the uid owns them;
+   - remove the entry's `paths` and `S/<scratch_key>` where the uid owns them (never `S/<key>`);
    - remove anything else it owns in `S`, and in `/tmp`, `/var/tmp`, `/dev/shm` and `/run/lock` at
      any depth, without entering the scratch root;
    - hand what it owns elsewhere under `<data>` to the engine, workspaces included. Handed-over
