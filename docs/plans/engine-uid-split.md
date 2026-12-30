@@ -48,7 +48,7 @@ trusted-script gate (7afce48c `script_gate`) expects `scripts/` 0711 engine-owne
 | `sock/` | engine : agent group | 0750, not setgid (`cli.sock` 0666 inside; access is bounded by this dir and the peer-uid check) |
 | `mirror/` (the git mirror, borrowed read-only through git alternates; `hooks/` empty) | fetch uid `base + 61` : its own gid `base + 61` | 0755 dirs, 0644 files (read-only to nodes); the dir itself created by the host's root step |
 | `/tmp/wheel-scratch` (the root of every project's scratch) | root : root | 0711, created by the host as root at boot |
-| scratch root `S = /tmp/wheel-scratch/<P>` (off `/data`, on the container's large ephemeral disk) | engine : agent group | 1730 (sticky), created by the host as root at each project start |
+| scratch root `S = /tmp/wheel-scratch/<P>`, where `<P>` is the project's base uid `WHEEL_UID_BASE` (short, for the `sockaddr_un` budget of sockets under it; a block is never given to another project) (off `/data`, on the container's large ephemeral disk) | engine : agent group | 1730 (sticky), created by the host as root at each project start |
 | `S/<node>/` holding `cargo/` (`CARGO_HOME`: that node's own registry and git caches), `target/` (`CARGO_TARGET_DIR`) and `tmp/` (`TMPDIR`) | node uid : agent group | 0700 (V1: private) |
 | `ws/<workspace>` the operator configured on SEVERAL nodes | first user's uid : that workspace's gid `g_ws` | 2770 (setgid; only the sharing nodes hold `g_ws`) |
 
@@ -271,8 +271,8 @@ host's root step at each project start, because the engine is not in the agent g
 `CAP_CHOWN`, so it cannot create a group-owned or other-uid directory: the agent-group parents
 (`creds/`, `run/`, `oauth-staging/`, `tmp/`, `ws/`, `repos/`, `sock/`), `engine-tmp/`, the system-uid
 dirs (`builder-run/`, `oauth-refresh/`, `fetch-run/`, `mirror/`), `/tmp/wheel-scratch` and `S`. The
-host passes `S` (= `/tmp/wheel-scratch/<project id>`) to the engine as `WHEEL_SCRATCH_DIR`. The engine treats it as
-untrusted input: it must equal exactly `/tmp/wheel-scratch/<its own WHEEL_PROJECT_ID>` (else boot refuses with
+host passes `S` (= `/tmp/wheel-scratch/<base uid>`) to the engine as `WHEEL_SCRATCH_DIR`. The engine treats it as
+untrusted input: it must equal exactly `/tmp/wheel-scratch/<its own WHEEL_UID_BASE>` (else boot refuses with
 `scratch_root_untrusted`), and then passes the owner/mode check like every other entry; the path alone is
 never trusted (adversary). The engine
 verifies all of them with `lstat` (wheel-kernel `layout::verify_chain`). A parent that exists with the wrong
