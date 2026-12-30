@@ -28,6 +28,9 @@ use wheel_kernel::{
     spawn::{uid_block, NodeUid, UidBlock},
 };
 
+#[cfg(feature = "supervisor")]
+use crate::supervisor::Supervisor;
+
 /// How a language is turned into a command.
 #[derive(Debug, Clone)]
 pub struct CommandSpec {
@@ -61,7 +64,8 @@ impl CommandSpec {
     /// it can actually run.
     pub fn for_language(language: &str) -> Option<Self> {
         match language {
-            "python" | "py" => Some(Self::new("python3").file("main.py")),
+            // `-I`: no user site directory, no `PYTHON*`, nothing from the cwd.
+            "python" | "py" => Some(Self::new("python3").arg("-I").file("main.py")),
             "js" => Some(Self::new("node").file("main.js")),
             // Node 22 strips TypeScript types behind this flag, so no second
             // interpreter is needed in the image.
@@ -92,6 +96,17 @@ pub struct CommandProgram {
     run_as: NodeUid,
     /// The socket a node calls the engine on under a uid split.
     cli_socket: Option<PathBuf>,
+    #[cfg(feature = "supervisor")]
+    node_runs: Option<NodeRuns>,
+}
+
+/// The script node a program is, who takes its runs one at a time, and the board that says
+/// which uid is the node's.
+#[cfg(feature = "supervisor")]
+struct NodeRuns {
+    supervisor: std::sync::Arc<Supervisor>,
+    db: std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>,
+    node: uuid::Uuid,
 }
 
 impl CommandProgram {
@@ -114,6 +129,8 @@ impl CommandProgram {
             work_root,
             run_as,
             cli_socket: None,
+            #[cfg(feature = "supervisor")]
+            node_runs: None,
         }
     }
 
@@ -121,6 +138,24 @@ impl CommandProgram {
     /// `wheel` in the program refuses to send. Ignored when there is no split.
     pub fn with_cli_socket(mut self, socket: Option<PathBuf>) -> Self {
         self.cli_socket = socket;
+        self
+    }
+
+    /// Run as script node `node`: one run at a time, shared with the engine's script route,
+    /// each ended by killing all its uid owns. A uid split refuses a program without this, and
+    /// one whose `run_as` is not the uid `db` has for `node`.
+    #[cfg(feature = "supervisor")]
+    pub fn with_node_runs(
+        mut self,
+        supervisor: std::sync::Arc<Supervisor>,
+        db: std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>,
+        node: uuid::Uuid,
+    ) -> Self {
+        self.node_runs = Some(NodeRuns {
+            supervisor,
+            db,
+            node,
+        });
         self
     }
 
@@ -154,9 +189,179 @@ impl CommandProgram {
         Ok(dir)
     }
 
-    async fn remove_run_dir(&self, dir: &Path) {
-        let _ = as_node::remove_tree(self.run_as, dir).await;
+    fn has_node_runs(&self) -> bool {
+        #[cfg(feature = "supervisor")]
+        return self.node_runs.is_some();
+        #[cfg(not(feature = "supervisor"))]
+        false
     }
+
+    fn failed(&self, what: &str, e: std::io::Error) -> ProgramError {
+        ProgramError::runtime(&self.language, format!("{what}: {e}"))
+    }
+
+    fn refused(&self, why: impl Into<String>) -> ProgramError {
+        ProgramError::runtime(&self.language, why)
+    }
+
+    /// Under a split the run's sweep kills everything `run_as` owns, so it has to be the uid of
+    /// `node`'s own live slot.
+    #[cfg(feature = "supervisor")]
+    fn require_own_uid(&self, runs: &NodeRuns) -> Result<(), ProgramError> {
+        if uid_block().is_none() {
+            return Ok(());
+        }
+        let slots = {
+            let conn = runs.db.lock().map_err(|_| self.refused("db poisoned"))?;
+            wheel_kernel::db::slots::all(&conn).map_err(|e| self.refused(e.to_string()))?
+        };
+        let own = slots.iter().any(|held| {
+            held.node == runs.node
+                && !held.retired
+                && NodeUid::for_slot(held.slot).is_ok_and(|uid| uid.uid() == self.run_as.uid())
+        });
+        match own && self.run_as.uid().is_some() {
+            true => Ok(()),
+            false => Err(self.refused("the program's uid is not its script node's own")),
+        }
+    }
+
+    /// Start the program in `dir`, wait for it, and kill its process group however it ended.
+    async fn execute(
+        &self,
+        source: &str,
+        dir: &Path,
+        input: ProgramInput,
+    ) -> Result<Exited, ProgramError> {
+        // Write the source, if this interpreter reads a file.
+        if let Some(name) = &self.spec.file_name {
+            as_node::write(self.run_as, &dir.join(name), 0o600, source.as_bytes())
+                .await
+                .map_err(|e| self.failed("writing the source", e))?;
+        }
+
+        // The ONE way a child is started: `env_clear` then the platform
+        // allowlist. A program is deterministic input-to-output, so what it
+        // sees must be the input it was given plus the machine's own
+        // non-secret variables — and nothing else. The engine's secrets
+        // are in the environment this clears.
+        //
+        // The allowlist matters as much as the clear: a script behind a
+        // private CA needs `SSL_CERT_FILE`, and a script writing scratch
+        // files needs `TMPDIR`. Clearing without allowing them breaks
+        // those for no security gain — the allowlist is machine facts, and
+        // a process can read its own `/proc/self/environ` whatever uid it
+        // runs as.
+        let mut cmd = wheel_kernel::spawn::child_command(&self.spec.program, self.run_as, dir);
+        // The input's own environment wins over the allowlist: a program
+        // that asks for a variable gets the value it was given.
+        for (k, v) in &input.env {
+            if let Some(s) = v.as_str() {
+                cmd.env(k, s);
+            } else {
+                cmd.env(k, v.to_string());
+            }
+        }
+        // After the input's environment, which must not replace it.
+        name_engine(&mut cmd, uid_block(), self.cli_socket.as_deref());
+        keep_tmp_in(&mut cmd, dir, uid_block(), &input.env);
+        cmd.args(&self.spec.args);
+        if let Some(name) = &self.spec.file_name {
+            cmd.arg(dir.join(name));
+        }
+        cmd.args(&input.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| self.failed(&format!("could not start {}", self.spec.program), e))?;
+
+        // Not `kill_on_drop`: the engine cannot signal another uid's
+        // process itself. Covers a run that is cancelled part way.
+        let mut guard = as_node::KillGuard::group(&child, self.run_as);
+        let pgid = child.id().and_then(|p| libc::pid_t::try_from(p).ok());
+
+        // What the child actually got, before a byte of its output is read.
+        if uid_block().is_some() && child.id().and_then(real_uid_of) != self.run_as.uid() {
+            return Err(self.refused("the child did not start under the script node's uid"));
+        }
+
+        let stdout = child.stdout.take().expect("stdout was piped");
+        let stderr = child.stderr.take().expect("stderr was piped");
+        let cap = self.output_cap;
+        let stdout = tokio::spawn(read_capped(stdout, cap));
+        let stderr = tokio::spawn(read_capped(stderr, cap));
+        let handle = child.stdin.take();
+
+        // Feeding stdin counts against the timeout: a program need not read it.
+        let waited = tokio::time::timeout(self.timeout, async {
+            let fed = match (input.stdin, handle) {
+                // The handle is dropped here, so a reader sees EOF.
+                (Some(stdin), Some(mut handle)) => {
+                    use tokio::io::AsyncWriteExt;
+                    handle.write_all(stdin.as_bytes()).await
+                }
+                _ => Ok(()),
+            };
+            (fed, child.wait().await)
+        })
+        .await;
+        if let Some(pgid) = pgid {
+            let _ = as_node::signal_group(self.run_as, pgid, libc::SIGKILL).await;
+        }
+        let timed_out = waited.is_err();
+        if timed_out {
+            let _ = child.wait().await;
+        }
+        guard.disarm();
+        let exit_code = match waited {
+            Ok((fed, status)) => {
+                fed.map_err(|e| self.failed("writing stdin", e))?;
+                status.map_or(-1, |s| s.code().unwrap_or(-1))
+            }
+            Err(_) => -1,
+        };
+        Ok(Exited {
+            exit_code,
+            timed_out,
+            stdout,
+            stderr,
+        })
+    }
+}
+
+/// The real uid of a process, a zombie's included.
+fn real_uid_of(pid: u32) -> Option<u32> {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// A program that has ended, its output still being drained.
+struct Exited {
+    exit_code: i32,
+    timed_out: bool,
+    stdout: tokio::task::JoinHandle<(Vec<u8>, bool)>,
+    stderr: tokio::task::JoinHandle<(Vec<u8>, bool)>,
+}
+
+/// The input variables a split refuses: all of them, since whoever chooses one can choose what
+/// the interpreter loads. `TMPDIR` passes because it is replaced.
+fn refused_env(input_env: &serde_json::Map<String, serde_json::Value>) -> Vec<&str> {
+    input_env
+        .keys()
+        .map(String::as_str)
+        .filter(|name| *name != "TMPDIR")
+        .collect()
 }
 
 /// Where the engine is, and the uid the CLI checks is serving there.
@@ -209,123 +414,73 @@ impl Program for CommandProgram {
                 })?
                 .to_string();
 
-            let dir = self.make_run_dir().await.map_err(|e| {
-                ProgramError::runtime(&language, format!("creating the run directory: {e}"))
-            })?;
-
-            // Write the source, if this interpreter reads a file.
-            if let Some(name) = &self.spec.file_name {
-                let file = dir.join(name);
-                if let Err(e) = as_node::write(self.run_as, &file, 0o600, source.as_bytes()).await {
-                    self.remove_run_dir(&dir).await;
-                    return Err(ProgramError::runtime(
-                        &language,
-                        format!("writing the source: {e}"),
-                    ));
-                }
+            // A shared uid cannot be swept after a run without ending another's.
+            if uid_block().is_some() && !self.has_node_runs() {
+                return Err(self.refused("under a uid split a program runs only as a script node"));
+            }
+            let refused = refused_env(&input.env);
+            if uid_block().is_some() && !refused.is_empty() {
+                return Err(self.refused(format!(
+                    "under a uid split a program takes no environment: {}",
+                    refused.join(", ")
+                )));
             }
 
-            // The ONE way a child is started: `env_clear` then the platform
-            // allowlist. A program is deterministic input-to-output, so what it
-            // sees must be the input it was given plus the machine's own
-            // non-secret variables — and nothing else. The engine's secrets
-            // are in the environment this clears.
-            //
-            // The allowlist matters as much as the clear: a script behind a
-            // private CA needs `SSL_CERT_FILE`, and a script writing scratch
-            // files needs `TMPDIR`. Clearing without allowing them breaks
-            // those for no security gain — the allowlist is machine facts, and
-            // a process can read its own `/proc/self/environ` whatever uid it
-            // runs as.
-            let mut cmd = wheel_kernel::spawn::child_command(&self.spec.program, self.run_as, &dir);
-            // The input's own environment wins over the allowlist: a program
-            // that asks for a variable gets the value it was given.
-            for (k, v) in &input.env {
-                if let Some(s) = v.as_str() {
-                    cmd.env(k, s);
-                } else {
-                    cmd.env(k, v.to_string());
+            // Declared before the child's guard in `execute`, so a cancelled run
+            // kills the group before this sweeps.
+            #[cfg(feature = "supervisor")]
+            let mut turn = match &self.node_runs {
+                Some(runs) => {
+                    // Before the turn, which may sweep, and again after waiting for
+                    // it, since the node may have been deleted meanwhile.
+                    self.require_own_uid(runs)?;
+                    let turn = runs
+                        .supervisor
+                        .begin_script_run(runs.node, self.run_as)
+                        .await
+                        .map_err(|e| {
+                            self.failed("kill_failed: an earlier run is still running", e)
+                        })?;
+                    self.require_own_uid(runs)?;
+                    Some(turn)
                 }
-            }
-            // After the input's environment, which must not replace it.
-            name_engine(&mut cmd, uid_block(), self.cli_socket.as_deref());
-            keep_tmp_in(&mut cmd, &dir, uid_block(), &input.env);
-            cmd.args(&self.spec.args);
-            if let Some(name) = &self.spec.file_name {
-                cmd.arg(dir.join(name));
-            }
-            cmd.args(&input.args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            #[cfg(unix)]
-            cmd.process_group(0);
-
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    self.remove_run_dir(&dir).await;
-                    return Err(ProgramError::runtime(
-                        &language,
-                        format!("could not start {}: {e}", self.spec.program),
-                    ));
-                }
+                None => None,
             };
 
-            // Not `kill_on_drop`: the engine cannot signal another uid's
-            // process itself. Covers a run that is cancelled part way.
-            let mut guard = as_node::KillGuard::group(&child, self.run_as);
-            let pgid = child.id().and_then(|p| libc::pid_t::try_from(p).ok());
-
-            if let Some(stdin) = input.stdin {
-                if let Some(mut handle) = child.stdin.take() {
-                    use tokio::io::AsyncWriteExt;
-                    if let Err(e) = handle.write_all(stdin.as_bytes()).await {
-                        let _ = child.wait().await;
-                        guard.disarm();
-                        self.remove_run_dir(&dir).await;
-                        return Err(ProgramError::runtime(
-                            &language,
-                            format!("writing stdin: {e}"),
-                        ));
-                    }
-                    // Dropped here, closing the pipe so a reader sees EOF.
-                }
+            let dir = self
+                .make_run_dir()
+                .await
+                .map_err(|e| self.failed("creating the run directory", e))?;
+            // The turn removes it after its sweep, which would kill a removal
+            // running as the node.
+            #[cfg(feature = "supervisor")]
+            if let Some(turn) = &mut turn {
+                turn.remove_at_end(dir.clone());
             }
 
-            let stdout = child.stdout.take().expect("stdout was piped");
-            let stderr = child.stderr.take().expect("stderr was piped");
-            let cap = self.output_cap;
-            let out_task = tokio::spawn(read_capped(stdout, cap));
-            let err_task = tokio::spawn(read_capped(stderr, cap));
+            let ran = self.execute(&source, &dir, input).await;
 
-            let waited = tokio::time::timeout(self.timeout, child.wait()).await;
-            let timed_out = waited.is_err();
-            if timed_out {
-                if let Some(pgid) = pgid {
-                    let _ = as_node::signal_group(self.run_as, pgid, libc::SIGKILL).await;
-                }
-                let _ = child.wait().await;
+            // Before the output: what left the group may hold the pipes open.
+            #[cfg(feature = "supervisor")]
+            if let Some(turn) = turn {
+                turn.end().await;
             }
-            guard.disarm();
-            let exit_code = match waited {
-                Ok(Ok(status)) => status.code().unwrap_or(-1),
-                _ => -1,
-            };
-            let (stdout_bytes, stdout_truncated) = out_task.await.unwrap_or_default();
-            let (stderr_bytes, stderr_truncated) = err_task.await.unwrap_or_default();
+            if !self.has_node_runs() {
+                let _ = as_node::remove_tree(self.run_as, &dir).await;
+            }
 
-            self.remove_run_dir(&dir).await;
-
+            let ran = ran?;
+            let (stdout_bytes, stdout_truncated) = ran.stdout.await.unwrap_or_default();
+            let (stderr_bytes, stderr_truncated) = ran.stderr.await.unwrap_or_default();
             let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
             let value = serde_json::from_str(&stdout).ok();
             Ok(ProgramOutcome {
-                exit_code,
+                exit_code: ran.exit_code,
                 stdout,
                 stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
                 stdout_truncated,
                 stderr_truncated,
-                timed_out,
+                timed_out: ran.timed_out,
                 value,
             })
         })
@@ -387,6 +542,7 @@ mod tests {
                 .as_deref(),
             Some("main.ts")
         );
+        assert_eq!(CommandSpec::for_language("py").unwrap().args, ["-I"]);
         assert!(CommandSpec::for_language("brainfuck").is_none());
     }
 
@@ -650,5 +806,75 @@ mod tests {
         );
         assert_eq!(tmpdir(None, serde_json::json!({})), Some("/run/dir".into()));
         assert_eq!(tmpdir(None, elsewhere), Some("/tmp".into()));
+    }
+
+    #[cfg(feature = "supervisor")]
+    fn supervisor() -> (
+        std::sync::Arc<Supervisor>,
+        std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>,
+    ) {
+        use std::sync::{Arc, Mutex};
+        use wheel_kernel::config::{Config, HarnessAuthPolicy, ScriptExec};
+        let cfg = Arc::new(Config {
+            project_id: uuid::Uuid::new_v4(),
+            engine_secret: "0123456789abcdef".into(),
+            vault_key: None,
+            data_dir: work_root(),
+            listen: wheel_board::ListenAddr::parse("tcp://127.0.0.1:7999").unwrap(),
+            json_logs: false,
+            tool_allow_hosts: Vec::new(),
+            startup_deadline_secs: wheel_kernel::config::DEFAULT_STARTUP_DEADLINE_SECS,
+            harness_auth: HarnessAuthPolicy::default(),
+            script_execution: ScriptExec::Isolated,
+            ingress_diagnostic_logging: false,
+        });
+        let db = Arc::new(Mutex::new(wheel_kernel::db::open_memory().unwrap()));
+        let events = Arc::new(wheel_kernel::events::Bus::new());
+        (Arc::new(Supervisor::new(cfg, db.clone(), events)), db)
+    }
+
+    /// Each run marks `log` going in and coming out.
+    #[cfg(feature = "supervisor")]
+    #[tokio::test]
+    async fn runs_of_one_script_node_take_turns_and_other_nodes_do_not_wait() {
+        let (supervisor, db) = supervisor();
+        let root = work_root();
+        let program = |node, script: String| {
+            CommandProgram::new(
+                "sh",
+                CommandSpec::new("bash").file("main.sh"),
+                ProgramSource::inline("sh", script),
+                root.clone(),
+                uid(),
+            )
+            .with_node_runs(supervisor.clone(), db.clone(), node)
+        };
+        let log = root.join("log");
+        let log_path = log.display();
+        let marked = format!("echo in >>{log_path}; sleep 0.3; echo out >>{log_path}");
+
+        let node = uuid::Uuid::new_v4();
+        let (first, second) = (program(node, marked.clone()), program(node, marked));
+        let (a, b) = tokio::join!(
+            first.run(ProgramInput::empty()),
+            second.run(ProgramInput::empty())
+        );
+        assert!(a.unwrap().is_success() && b.unwrap().is_success());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "in\nout\nin\nout\n");
+
+        // Each waits for the other to have started, so neither passes if they take turns.
+        let meet = |mine: &str, theirs: &str| {
+            let dir = root.display();
+            format!("touch {dir}/{mine}; until [ -e {dir}/{theirs} ]; do sleep 0.05; done")
+        };
+        let one =
+            program(uuid::Uuid::new_v4(), meet("a", "b")).with_timeout(Duration::from_secs(10));
+        let other =
+            program(uuid::Uuid::new_v4(), meet("b", "a")).with_timeout(Duration::from_secs(10));
+        let (a, b) = tokio::join!(
+            one.run(ProgramInput::empty()),
+            other.run(ProgramInput::empty())
+        );
+        assert!(a.unwrap().is_success() && b.unwrap().is_success());
     }
 }
