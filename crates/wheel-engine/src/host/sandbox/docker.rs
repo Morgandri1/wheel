@@ -587,7 +587,7 @@ mod tests {
     }
 
     /// Fail closed (plan gate): the engine learns its block and is never told it may run
-    /// every node under one uid. Only wheeld sets `WHEEL_ISOLATION`.
+    /// every node under one uid. No production path sets `WHEEL_ISOLATION`.
     #[test]
     fn the_engine_is_told_its_uid_block_and_never_that_it_may_share_a_uid() {
         let docker =

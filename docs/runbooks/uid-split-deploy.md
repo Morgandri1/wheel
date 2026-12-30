@@ -59,6 +59,36 @@ wheeld (`WHEEL_ISOLATION=shared_uid`) does not migrate.
    files could pin it. Blocks are never reissued to another project, so this stays inside one
    project. A log line `stopped sweeping … after … entries of other uids` marks the second case.
 
+## If a migration is interrupted
+
+A host stop, a kill or a timeout can end a migration between the engine's step and root's. Start the
+project again with the NEW image: the retry finishes the job.
+
+- Root stores its pre-migration snapshot of `repos/` once, before the engine's step (process backend:
+  `projects.migrate_snapshot` in host.db; docker: root's `<data>/.uid-split-snapshot`), and the engine
+  journals every private git store it stages (`engine-tmp/repos-journal.json`). The retry reuses both, so
+  the stores the interrupted run made are handed to their nodes, and anything planted is still quarantined.
+- Only if root's stored snapshot is gone (the docker file was removed, or host.db was lost or restored
+  without it) does the retry quarantine the private stores the interrupted run made
+  (`repos/.quarantine-…`). The affected agents re-clone, or the operator restores the store from the
+  quarantine.
+- **Do not roll back between the interruption and the retry.** If you did, or agents ran in the meantime,
+  delete `engine-tmp/repos-journal.json` and the stored snapshot record before retrying: the retry then
+  quarantines every private store and the agents re-clone. Never delete a `repos/<node>` by hand: a
+  workspace already repointed into it has its only up-to-date branches there.
+- A `wheel.db-wal` that does not fit `wheel.db` is set aside, not opened: `--check` passes and its report
+  says `WARNING: database_log_set_aside`, and the run renames `wheel.db-shm` and `wheel.db-wal` to
+  `….set-aside-<uuid>` (0600, kept). Whatever only that log held is not in the migrated board.
+
+## Taking a private repository away from an agent
+
+A node that has borrowed from a git mirror keeps reading it: the mirror's path is a bearer capability to
+that repository's future objects for any node in the project that learns it. Removing the agent's vault
+wire stops its fetches only. Rotating the credential's value does not help, since the mirror is keyed by
+the credential's name. To end access, either point the workspace at a different vault/key name (a new
+mirror; the old one stops updating, but nodes that borrowed it keep what it holds), or delete
+`mirror/<key>` as the fetch uid while no node that borrows from it is running.
+
 ## Release steps
 
 0. **Preflight: `wheel-host migrate-check`, and any FAIL blocks the release.** It runs

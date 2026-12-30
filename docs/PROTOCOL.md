@@ -23,15 +23,15 @@ too — this is the index, not the only warning.
 
 | Capability | State today | Milestone |
 |---|---|---|
-| `script` nodes — execution | The runtime and an operator-only route (`POST /v1/scripts/:id/run`) exist but are **gated off by default** (`WHEEL_SCRIPT_EXEC`) pending F007 — see § Script nodes. The AGENT-facing half is still entirely missing: no `POST /v1/cli/run`, and **no `wheel run` subcommand** (it exits 1, "unknown command"). The agent preamble already advertises it, so agents will try it and fail. | M2 |
+| `script` nodes — execution | The runtime and an operator-only route (`POST /v1/scripts/:id/run`) exist but are **gated off by default** (`WHEEL_SCRIPT_EXEC`); `trusted` runs them only under a uid split — see § Script nodes and § Per-node uid split. The AGENT-facing half is still entirely missing: no `POST /v1/cli/run`, and **no `wheel run` subcommand** (it exits 1, "unknown command"). The agent preamble already advertises it, so agents will try it and fail. | M2 |
 | `chest` nodes — blob storage | Types, key normalisation and the sqlite index table exist; no blob I/O, no `/v1/chests/*` routes. All four CLI verbs answer an honest 400. | M2 |
 | `mcp` nodes — per-node servers | `McpConfig` is validated and stored, but wiring `agent → mcp` attaches nothing to the harness. It is accepted and silently does nothing. The `--mcp-config` the engine passes is the built-in `wheel mcp-serve` server, unrelated to these nodes. | M2 |
 | Size ceilings for the two above | `MAX_BLOB_BYTES` and `MAX_SCRIPT_OUTPUT_BYTES` are constants with no call sites. | with the above |
 
-**Isolation gap, stated because it is load-bearing for everything above.** One uid per project, not per node
-(§2's `base+1+n` is not built). Each node's token is distinct and its file is 0600, but a shared uid makes every
-sibling's token file readable, so any node can present as any other. Measured in production 2026-09-07. This
-gates script execution — see `docs/proposals/script-execution-scope.md`.
+**Isolation: one uid per node under `wheel-host`, one uid per project under `wheeld`.** A project started by
+`wheel-host` (process and docker backends) runs under a uid block: the engine as the block's base uid and every
+agent, script and fetch child as its own uid (§ Per-node uid split). `wheeld` runs every child as the user `wheeld`
+itself runs as (`isolation: shared_uid` on `GET /v1/engine`), where any node can still read any sibling's files.
 
 ---
 
@@ -488,7 +488,7 @@ bytes of `claude 2.1.261`, which are pinned in a test.
 restarted. A second `auth/begin` kills the first child rather than leaking a process per retry.
 
 A login that is abandoned — the common case, a user who signs in halfway and closes the tab — is collected
-after **15 minutes** by a timer armed when it starts, so nothing has to call back in for that child to be
+after **10 minutes** by a timer armed when it starts, so nothing has to call back in for that child to be
 reaped. One timer per login rather than a sweep: an engine where nobody is signing in must not wake up to
 discover that.
 
@@ -556,6 +556,11 @@ The point is to make it a decision rather than a surprise. The success response 
 listing the peers. A durable credential (`sk-ant-oat…`) never triggers this, and a provider API key has no
 expiry to begin with.
 
+**Only a signed-in session may write a credential to a vault.** `auth/begin` and `auth/complete` with
+`save_to_vault` from an API token (the proxy stamps how the caller authenticated) are `403 session_required`.
+Under a uid split a sign-in that will be saved must say so when it starts: completing with `save_to_vault` a
+login begun without it is `400 login_begun_without_vault`, and the remedy is to begin again naming the vault.
+
 The agent **must already have a `read` wire to the vault**; without one this is `403 wire_denied`. The
 wire is the capability here as everywhere else: an agent may not write its credential into a keyspace it
 has no relationship with.
@@ -616,7 +621,7 @@ The two harnesses need **opposite** flows, which is why `AuthMode` keeps them di
 |---|---|---|
 | Mode | `paste_code` — a **submit** | `device_code` — a **poll** |
 | Who makes the code | the browser | the CLI |
-| `auth/begin` | spawn `claude auth login --claudeai` on pipes, read the authorize URL off stdout, keep the child alive (TTL 15 min) | run `codex login --device-auth`, return `url` + `user_code` |
+| `auth/begin` | spawn `claude auth login --claudeai` on pipes, read the authorize URL off stdout, keep the child alive (TTL 10 min) | run `codex login --device-auth`, return `url` + `user_code` |
 | `auth/complete` | write `<code>#<state>\n` to that child's stdin | returns current status; the engine is already polling |
 | Pasted credential | `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN`, routed by prefix (above) | **`CODEX_API_KEY`** — *not* `OPENAI_API_KEY`, which `codex doctor` reports as fine but which is not in the auth chain |
 | Safe probe | `claude auth status --json` (`loggedIn`, `authMethod`) | `codex login status` |
@@ -1145,6 +1150,56 @@ above (ADVERSARY, 2026-09-12):**
   Fix it there, either by having `wheeld` engage this mechanism honestly or by
   this section stopping its claim that shared-uid mode is announced and
   single-project-enforced when, for `wheeld`, it is neither.
+
+### Per-node uid split
+
+Under `wheel-host` each project owns a block of `WHEEL_UID_STRIDE` uids starting at `WHEEL_UID_BASE` (docker:
+10001, stride 64). The engine runs as the base; base+1 is the agents' group; node slots start at base+2; the
+top three are the fetch uid (base+61), the vault-credential uid (base+62) and the Builder (base+63). Every
+child the engine starts runs as its node's uid with its own private `TMPDIR`; a deleted node's uid is retired
+and reissued only after the host has swept it (`uid-retired.json` / `uid-recycled.json` in `engine-tmp/`).
+
+**`WHEEL_ISOLATION`.** Read only by the `wheel-engine` binary. Unset: `WHEEL_UID_BASE` and
+`WHEEL_UID_STRIDE` are required, the engine must run as the base with a gid other than base+1, its effective capabilities
+must be exactly `CAP_SETUID`+`CAP_SETGID` and it must hold no supplementary group; otherwise it exits 2 naming the reason. `shared_uid` (with neither variable
+set) boots with every child on the engine's uid and refuses trusted script runs. `shared_uid` together with a
+base or stride, or any other value, exits 2. No production path sets it: the host never does, the docker entry
+refuses to start with it present, and `wheeld` builds its configuration itself. It exists for tests and manual
+single-user runs.
+
+**Listening.** Under a split the engine listens on its unix socket only. The one exception is the docker
+backend's `tcp://0.0.0.0:7000`, allowed only when `wheel-host engine-entry` started the engine; anything else
+exits 2 (`listen_refused`). Named residual, reported on the host's healthz as L1: inside the docker network
+node children and other projects' containers can reach :7000; every route still needs the engine bearer.
+
+**First start after the split** migrates the data dir once (`docs/runbooks/uid-split-deploy.md`). Refusals a
+caller can see: `uid_block_busy` (a process of the block is still alive), `database_untrusted` (a `wheel.db`,
+`-wal`, `-shm` or `-journal` that is not a regular file the engine owns), `migration_workspace_failed` (names every workspace
+that could not be carried over, including a SHA-256 git repository, which the migration cannot copy). A
+`wheel.db-wal` whose header does not fit `wheel.db` is never opened: `--check` reports it as
+`database_log_set_aside`, and the run renames `-shm` then `-wal` aside (kept, 0600). What only that log held is
+lost.
+
+**Workspaces and the git mirror.** A private repository is fetched once per (url, credential) by the fetch uid
+into `mirror/<key>` (0711, key = HMAC of the url and the credential's vault/key NAME), and each agent's store
+borrows from it. An agent without a read wire to the workspace's vault gets `workspace_vault_unwired`, never an
+anonymous or stale copy. The engine records every mirror it has lent a store and writes the store's
+`objects/info/alternates` from that record, never from the file. A workspace the credential scrub cannot search
+does not start (`scrub_failed`); a copied pack that fails `git index-pack --verify` at first checkout is moved
+to `objects/pack-quarantine` (`pack_quarantined`).
+
+Named residual: **a mirror's path is a bearer capability to that repository's future objects for any node in
+the project that learns it; revoking a credential wire stops new fetches by that agent but does not retract a
+mirror already handed out.** Rotating the credential's value does not help, because the mirror is keyed by the
+credential's name. Pointing the workspace at a different vault/key name starts a new mirror, but the engine
+keeps lending the old one to stores that borrowed from it. Only deleting `mirror/<key>` on the host (as the
+fetch uid, while no holder runs) ends it.
+
+**Scripts.** `WHEEL_SCRIPT_EXEC=trusted` runs a script as its node's uid and is refused unless a uid split is in
+effect and nothing a run reads (the interpreter, `PATH`, the scripts directory and every ancestor) can be
+changed by any uid but root and the engine. The source is named relatively in argv (`python3 -I main.py`).
+**Script arguments are on the child's command line, which every uid on the host can read: never pass a
+secret as a script argument.**
 
 ## Tool nodes (§3d)
 

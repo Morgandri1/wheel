@@ -1599,7 +1599,7 @@ mod tests {
     }
 
     /// The engine learns its uid block from the host and refuses to start without one on this
-    /// backend. `WHEEL_ISOLATION` is wheeld's alone, so the host never sets it.
+    /// backend. `WHEEL_ISOLATION` is only for tests and manual runs, so the host never sets it.
     #[test]
     fn the_engine_is_told_its_uid_block_and_never_that_it_may_share_a_uid() {
         let dir = tempdir();
