@@ -11,9 +11,11 @@
 //!
 //! With `base` the block's first uid:
 //! - `set{,re,res,fs}uid` accept only `base` and `[base + 2, base + 64)`;
-//! - `set{,re,res,fs}gid` accept only `base` and `base + 1`;
+//! - `set{,re,res,fs}gid` accept only `base`, `base + 1` (the agent group) and the system gids
+//!   `[base + 61, base + 64)`;
 //! - `-1` ("unchanged") is accepted where the call defines it;
-//! - `setgroups` accepts a list of at most 64 gids (BPF cannot read the list itself);
+//! - `setgroups` accepts a list of at most 60 gids (BPF cannot read the list itself, so its content
+//!   is the spawn path's job, verified in the child before exec);
 //! - `CLONE_NEWUSER` on `clone`, `unshare` and `setns` (and `setns` with any namespace type) is
 //!   refused, since a uid map written with `CAP_SETUID` could name any uid;
 //! - `clone3` answers `ENOSYS`, because its flags live in memory the filter cannot inspect, so libc
@@ -30,7 +32,9 @@ pub const BLOCK: u32 = crate::host::config::UID_BLOCK;
 const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 const UNCHANGED: u32 = u32::MAX;
-const MAX_GROUPS: u32 = 64;
+const MAX_GROUPS: u32 = 60;
+/// The first system uid/gid (fetch, vault credentials, Builder); each runs in its own gid.
+const FIRST_SYSTEM: u32 = 61;
 
 const OFFSET_NR: u32 = 0;
 const OFFSET_ARCH: u32 = 4;
@@ -106,7 +110,11 @@ impl Program {
                 self.jump(GE, base + 2, Label::Here(0), Label::Deny);
                 self.jump(GE, base + BLOCK, Label::Deny, ok);
             }
-            Ids::Gid => self.jump(EQ, base + 1, ok, Label::Deny),
+            Ids::Gid => {
+                self.jump(EQ, base + 1, ok, Label::Here(0));
+                self.jump(GE, base + FIRST_SYSTEM, Label::Here(0), Label::Deny);
+                self.jump(GE, base + BLOCK, Label::Deny, ok);
+            }
         }
         self.place(ok);
     }
@@ -357,13 +365,13 @@ mod tests {
     }
 
     #[test]
-    fn gids_are_the_engine_and_the_agent_group_only() {
+    fn gids_are_the_engine_the_agent_group_and_the_system_gids_only() {
         let b = BASE as u64;
-        for gid in [b, b + 1] {
+        for gid in [b, b + 1, b + 61, b + 62, b + 63] {
             assert_eq!(call(libc::SYS_setgid, &[gid]), Verdict::Allow);
             assert_eq!(call(libc::SYS_setresgid, &[gid, gid, gid]), Verdict::Allow);
         }
-        for gid in [0, b + 2, b + 63, M1] {
+        for gid in [0, b + 2, b + 60, b + 64, b - 1, M1] {
             assert_eq!(call(libc::SYS_setgid, &[gid]), EPERM, "{gid}");
         }
         assert_eq!(call(libc::SYS_setresgid, &[b, b + 1, 0]), EPERM);
@@ -385,8 +393,8 @@ mod tests {
     #[test]
     fn setgroups_is_bounded_by_size() {
         assert_eq!(call(libc::SYS_setgroups, &[0, 0]), Verdict::Allow);
-        assert_eq!(call(libc::SYS_setgroups, &[64, 0]), Verdict::Allow);
-        assert_eq!(call(libc::SYS_setgroups, &[65, 0]), EPERM);
+        assert_eq!(call(libc::SYS_setgroups, &[60, 0]), Verdict::Allow);
+        assert_eq!(call(libc::SYS_setgroups, &[61, 0]), EPERM);
     }
 
     #[test]

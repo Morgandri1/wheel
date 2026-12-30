@@ -159,6 +159,14 @@ async fn provision_creates_private_dirs_and_is_idempotent() {
         assert_owned(&project.join(parent), uid, uid + 1, 0o1730);
     }
     assert_owned(&project.join("sock"), uid, uid + 1, 0o750);
+    for (dir, system, mode) in [
+        ("builder-run", 63, 0o700),
+        ("oauth-refresh", 62, 0o700),
+        ("fetch-run", 61, 0o700),
+        ("mirror", 61, 0o755),
+    ] {
+        assert_owned(&project.join(dir), uid + system, uid + system, mode);
+    }
 }
 
 /// The two scratch preparations on the way to a spawn: what they make, and what they refuse.

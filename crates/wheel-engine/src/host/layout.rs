@@ -5,8 +5,8 @@
 //! The directories the host (root) creates for a project's engine and its nodes (finding 070 H4,
 //! plan `engine-uid-split.md`, layout table).
 //!
-//! The host creates only what needs root: the project dir and the dirs whose group is the agent
-//! group, which the engine is not in and so cannot hand out. The engine creates its own engine-only
+//! The host creates only what needs root: the project dir, the dirs whose group is the agent group
+//! (which the engine is not in and so cannot hand out), and the dirs a system uid owns. The engine creates its own engine-only
 //! dirs (`chest/`, `scripts/`, `builder/` …) itself, and each node's own dirs are created by a child
 //! already running as that node.
 //!
@@ -26,6 +26,12 @@ pub struct Ids {
     pub engine_uid: u32,
     pub engine_gid: u32,
     pub agent_gid: u32,
+    /// The git mirror fetcher, `base + 61`. Each system uid runs in the gid of the same number.
+    pub fetch: u32,
+    /// Vault credentials (OAuth refresh, vault-bound login), `base + 62`.
+    pub vault_credentials: u32,
+    /// The Builder, `base + 63`.
+    pub builder: u32,
 }
 
 impl Ids {
@@ -34,6 +40,9 @@ impl Ids {
             engine_uid: base,
             engine_gid: base,
             agent_gid: base + 1,
+            fetch: base + 61,
+            vault_credentials: base + 62,
+            builder: base + 63,
         }
     }
 }
@@ -71,6 +80,18 @@ pub fn entries(ids: Ids) -> Vec<Entry> {
     let mut all = vec![engine("", 0o711), engine(ENGINE_TMP, 0o700)];
     all.extend(NODE_PARENTS.iter().map(|rel| shared(rel, NODE_PARENT_MODE)));
     all.push(shared("sock", 0o750));
+    let system = |rel, uid, mode| Entry {
+        rel,
+        uid,
+        gid: uid,
+        mode,
+    };
+    all.extend([
+        system("builder-run", ids.builder, 0o700),
+        system("oauth-refresh", ids.vault_credentials, 0o700),
+        system("fetch-run", ids.fetch, 0o700),
+        system("mirror", ids.fetch, 0o755),
+    ]);
     all
 }
 
@@ -168,6 +189,9 @@ mod tests {
             engine_uid: uid,
             engine_gid: gid,
             agent_gid: gid,
+            fetch: uid,
+            vault_credentials: uid,
+            builder: uid,
         }
     }
 
@@ -193,6 +217,10 @@ mod tests {
                 ("ws", 20_000, 20_001, 0o1730),
                 ("repos", 20_000, 20_001, 0o1730),
                 ("sock", 20_000, 20_001, 0o750),
+                ("builder-run", 20_063, 20_063, 0o700),
+                ("oauth-refresh", 20_062, 20_062, 0o700),
+                ("fetch-run", 20_061, 20_061, 0o700),
+                ("mirror", 20_061, 20_061, 0o755),
             ]
         );
     }
