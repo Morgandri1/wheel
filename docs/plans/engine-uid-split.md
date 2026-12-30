@@ -522,11 +522,10 @@ script run dir.
   backend (U6). The entrypoint drops to `base` with ambient caps. The `docker.rs` note
   says to add the grant back in the same commit as the setuid calls, which this is.
 - **wheeld (single uid, no root).** It cannot split, so it stays `isolation: shared_uid`, documented.
-  Trusted script mode refuses there for hosted engines. Exception (PM a67230ac, adversary W1–W4): on a single-tenant `shared_uid` wheeld, operator-only
-  trusted mode is allowed before the split. It runs only from the operator's Session route; ingress→script
-  is refused under trusted; a test pins that the run's env carries no secret, token or vault value; and the
-  boot WARN and docs say a trusted script has the same power as any agent, including the board database.
-  Hosted engines keep refusing trusted until the split.
+  Trusted script mode (PM, accepting 7afce48c as it is; supersedes a67230ac/71bef8cf and the W1–W5
+  exception) refuses on every engine, hosted or wheeld, while any agent uid can write the database, the
+  scripts dir or an interpreter path. It therefore refuses on `shared_uid` and starts working by itself
+  once the split makes those paths agent-unwritable.
 
 ## Gate tests (adversary 070 conditions 1–4 are acceptance)
 
@@ -569,8 +568,8 @@ script run dir.
   on `/v1/engine`, never from config or env. Test: two script nodes forced onto one slot (fixture)
   make `=1` refuse.
   Under the split it passes and `WHEEL_SCRIPT_EXEC=1` (isolated) runs; on a single-uid wheeld
-  (`isolation: shared_uid`) the gate fails and `=1` still refuses. On hosted engines "trusted" requires
-  the uid split plus the checks above; a single-tenant wheeld has the operator-only exception above. Gate test: `=1` runs under the split, refuses on shared_uid.
+  (`isolation: shared_uid`) the gate fails and `=1` still refuses. "Trusted" requires the uid split
+  plus the checks above on every engine (no wheeld exception). Gate test: `=1` runs under the split, refuses on shared_uid.
 
 ## Acceptance criteria 5–8 (PM, from adversary's run-verified 070 follow-up)
 
@@ -649,8 +648,8 @@ choice that merges the sharers' trust domains.
 - **The script gate.** Runs now execute under the script node's own uid, so `uids_prove_isolation` can
   pass for real (child uid differs from the engine's and from every agent's). `WHEEL_SCRIPT_EXEC=1`
   (isolated) becomes meaningful, and the trusted vs isolated rulings still apply.
-- **Single-uid wheeld.** It reports `isolation: shared_uid`. Trusted scripts refuse on shared_uid for
-  hosted engines; a single-tenant wheeld has the operator-only exception (W1–W4).
+- **Single-uid wheeld.** It reports `isolation: shared_uid`. Trusted scripts refuse on shared_uid
+  (agent uids can write the database and scripts), with no wheeld exception.
 
 Estimate: plus about one day on top of the shared-uid work, in the same range.
 
@@ -672,5 +671,5 @@ Base: origin/main 257b727a. Branches: `sdk-core/uid-split-drop`, `api/uid-split-
 Estimate: S0 half a day. S1 half a day. S2 and S3 1.5–2 days each, in parallel after S1. Review and
 QA 1 day. About 3–4 working days to a reviewed range, plus about 1 day for per-node uids if ruled in.
 
-Hosted trusted script mode waits behind this (wheeld's operator-only exception does not). The rest of task 31 (inject) can still be reviewed
+Trusted script mode waits behind this on every engine. The rest of task 31 (inject) can still be reviewed
 in parallel, but it means little until this lands.
