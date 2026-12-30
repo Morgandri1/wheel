@@ -116,3 +116,51 @@ pub fn gone_within(pid: i32, timeout: Duration) -> bool {
     }
     !exists(pid)
 }
+
+/// A daemon that bound the port itself. A port picked in advance can be taken before the daemon
+/// binds it, and whoever took it may well answer `/healthz`, so this waits for the line our own
+/// log gets only after the bind, and starts over on a new port if the bind lost.
+///
+/// `command` builds the daemon for one port over a data directory that does not exist yet.
+pub fn start_daemon(
+    dir: &Path,
+    log: &Path,
+    mut command: impl FnMut(u16) -> std::process::Command,
+) -> (std::process::Child, u16) {
+    for _ in 0..5 {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let out = std::fs::File::create(log).unwrap();
+        let mut child = command(port)
+            .stdout(out.try_clone().unwrap())
+            .stderr(out)
+            .spawn()
+            .expect("wheeld starts");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let said = std::fs::read_to_string(log).unwrap_or_default();
+            if said.contains("wheel is ready") {
+                return (child, port);
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                let said = std::fs::read_to_string(log).unwrap_or_default();
+                assert!(
+                    said.contains("Address already in use"),
+                    "wheeld exited during boot ({status}): {said}"
+                );
+                std::fs::remove_dir_all(dir).ok();
+                break;
+            }
+            if Instant::now() >= deadline {
+                child.kill().ok();
+                child.wait().ok();
+                panic!("wheeld never became ready: {said}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    panic!("five ports in a row were taken before wheeld could bind them");
+}

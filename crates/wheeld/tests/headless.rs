@@ -12,16 +12,7 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+use std::process::{Child, Command};
 
 fn wheeld(args: &[&str], env: &[(&str, &str)]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_wheeld"));
@@ -47,40 +38,21 @@ struct Daemon {
 
 impl Daemon {
     fn start(dir: &Path, env: &[(&str, &str)]) -> Self {
-        let port = free_port();
+        Self::start_on("127.0.0.1", dir, env)
+    }
+
+    /// Bound to `host`, and reached over loopback.
+    fn start_on(host: &str, dir: &Path, env: &[(&str, &str)]) -> Self {
         let log = dir.with_extension("log");
-        let mut child = wheeld(
-            &[
-                "--data-dir",
-                &dir.display().to_string(),
-                "--bind",
-                &format!("127.0.0.1:{port}"),
-            ],
-            env,
-        )
-        .stdout(Stdio::from(std::fs::File::create(&log).unwrap()))
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("wheeld starts");
+        let (child, port) = common::start_daemon(dir, &log, |port| {
+            let data = dir.display().to_string();
+            wheeld(
+                &["--data-dir", &data, "--bind", &format!("{host}:{port}")],
+                env,
+            )
+        });
         let base = format!("http://127.0.0.1:{port}");
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while Instant::now() < deadline {
-            if reqwest::blocking::get(format!("{base}/healthz"))
-                .is_ok_and(|r| r.status().is_success())
-            {
-                return Self { child, base, log };
-            }
-            if let Ok(Some(status)) = child.try_wait() {
-                panic!(
-                    "wheeld exited during boot ({status}): {}",
-                    std::fs::read_to_string(&log).unwrap_or_default()
-                );
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        child.kill().ok();
-        child.wait().ok();
-        panic!("wheeld never served {base}/healthz");
+        Self { child, base, log }
     }
 
     fn status(&self, path: &str, headers: &[(&str, &str)]) -> u16 {
@@ -219,31 +191,16 @@ fn a_fresh_data_dir_boots_headless_with_a_working_operator_token() {
 #[test]
 fn an_exposed_bind_says_so_and_a_closed_signup_is_closed() {
     let dir = data_dir("exposed");
-    let port = free_port();
-    let log = dir.with_extension("log");
-    let mut child = wheeld(
-        &[
-            "--data-dir",
-            &dir.display().to_string(),
-            "--bind",
-            &format!("0.0.0.0:{port}"),
-        ],
+    let daemon = Daemon::start_on(
+        "0.0.0.0",
+        &dir,
         &[
             ("PUBLIC_BASE_URL", "https://wheel.example"),
             ("WHEEL_TRUSTED_PROXIES", "127.0.0.1/32"),
         ],
-    )
-    .stdout(Stdio::from(std::fs::File::create(&log).unwrap()))
-    .stderr(Stdio::null())
-    .spawn()
-    .unwrap();
-    let base = format!("http://127.0.0.1:{port}");
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !reqwest::blocking::get(format!("{base}/healthz")).is_ok_and(|r| r.status().is_success())
-    {
-        assert!(Instant::now() < deadline, "wheeld never came up");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    );
+    let base = daemon.base.clone();
+    let port = base.rsplit(':').next().unwrap();
 
     let signup = reqwest::blocking::Client::new()
         .post(format!("{base}/v1/auth/signup"))
@@ -293,9 +250,7 @@ fn an_exposed_bind_says_so_and_a_closed_signup_is_closed() {
         )
     );
 
-    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
-    child.wait().unwrap();
-    let log = std::fs::read_to_string(&log).unwrap();
+    let log = daemon.stop();
     assert!(log.contains("WARN"), "{log}");
     assert!(
         log.contains(&format!("0.0.0.0:{port}")) && log.contains("every network interface"),
@@ -331,7 +286,7 @@ fn a_bad_signup_setting_refuses_to_start() {
             "--data-dir",
             &dir.display().to_string(),
             "--bind",
-            &format!("127.0.0.1:{}", free_port()),
+            "127.0.0.1:0",
         ],
         &[("WHEEL_SIGNUP", "sometimes")],
     )
