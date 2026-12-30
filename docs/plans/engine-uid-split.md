@@ -59,6 +59,16 @@ only its own cache, so no node can poison another's. A shared read-only crate st
 it is an optional later optimisation. Its precondition is adversary's D1–D3 and Q1: written only by the
 fetcher uid `base + 61`, never run as `base`, crates.io sources only, and if cargo is used, run on copies
 of `Cargo.toml`/`Cargo.lock` in a fresh directory with a root-owned `CARGO_HOME` config.
+Adversary reviewed the no-cargo design (`__fetch-crates`: crates.io over https, checked against the lock
+checksum, regular files only) and prefers it. Its conditions C1–C5 are preconditions for that later work:
+- C1: the store is created by the fetch uid at boot (host root step) and lstat-verified before every
+  fetch and every node spawn;
+- C2: staging is a fetch-uid-owned dir on the same filesystem, so publishing is an atomic rename;
+- C3: unpack limits apply to bytes actually written, plus an entry-count cap, with every entry under
+  `<name>-<version>/` and modes set by the fetcher;
+- C4: names are normalised as cargo does, and on a collision the first verified copy wins;
+- C5: per-node rate limits and logged evictions;
+- and its gate tests.
 Today's per-PROJECT shared `S/cargo-target` goes away: a target dir that one node writes and another
 executes (build scripts, test binaries) is a cross-node poisoning channel. Each node gets its own
 `S/<node>/target/`. The old shared
