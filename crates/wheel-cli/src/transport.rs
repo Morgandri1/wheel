@@ -21,7 +21,14 @@ use anyhow::{bail, Context, Result};
 pub struct Engine {
     target: Target,
     token: String,
+    /// Under a uid split, the engine's uid: the only one a unix socket may be
+    /// served by. `None` when children share it and there is nothing to tell
+    /// apart.
+    server_uid: Option<u32>,
 }
+
+/// Set by the engine on its children only when it runs them as other uids.
+const ENV_UID_BASE: &str = "WHEEL_UID_BASE";
 
 enum Target {
     Http(String),
@@ -52,6 +59,7 @@ impl Engine {
         Ok(Self {
             target,
             token: read_token()?,
+            server_uid: parse_server_uid(std::env::var_os(ENV_UID_BASE))?,
         })
     }
 
@@ -62,6 +70,7 @@ impl Engine {
         Self {
             target: Target::Http("http://127.0.0.1:1".into()),
             token: "test-token".into(),
+            server_uid: None,
         }
     }
 
@@ -70,6 +79,7 @@ impl Engine {
         Self {
             target: Target::Unix(sock),
             token: "test-token".into(),
+            server_uid: None,
         }
     }
 
@@ -129,6 +139,18 @@ impl Engine {
     ) -> Result<Reply> {
         let mut stream = UnixStream::connect(sock)
             .with_context(|| format!("connecting to the engine socket {}", sock.display()))?;
+        // Before a byte is written: the request carries this node's token.
+        if let Some(expected) = self.server_uid {
+            let actual = peer_uid(&stream)
+                .with_context(|| format!("identifying who serves {}", sock.display()))?;
+            if actual != expected {
+                bail!(
+                    "engine_socket_impostor: {} is served by uid {actual}, not the engine's \
+                     uid {expected}; nothing was sent",
+                    sock.display()
+                );
+            }
+        }
 
         let payload = body.map(|b| b.to_string()).unwrap_or_default();
         let mut req = format!(
@@ -180,6 +202,50 @@ impl Engine {
     }
 }
 
+/// A value that is set and unreadable is refused: skipping the check would
+/// hand the token to whoever holds the socket.
+fn parse_server_uid(raw: Option<std::ffi::OsString>) -> Result<Option<u32>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    raw.to_str()
+        .and_then(|s| s.trim().parse().ok())
+        .map(Some)
+        .with_context(|| format!("{ENV_UID_BASE}={raw:?} is not a uid"))
+}
+
+#[cfg(target_os = "linux")]
+fn peer_uid(stream: &UnixStream) -> std::io::Result<u32> {
+    use std::os::fd::AsRawFd;
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: SO_PEERCRED writes at most `len` bytes into `cred`, which is
+    // that large.
+    let got = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::addr_of_mut!(cred).cast(),
+            &mut len,
+        )
+    };
+    if got != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(cred.uid)
+}
+
+/// A uid split exists only on Linux, so one configured elsewhere is refused.
+#[cfg(not(target_os = "linux"))]
+fn peer_uid(_: &UnixStream) -> std::io::Result<u32> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 /// Read the node token from its 0600 file.
 ///
 /// If the legacy env var is set instead, say so loudly rather than falling back
@@ -216,6 +282,50 @@ mod tests {
         Engine {
             target: Target::Unix(sock),
             token: "test-token".into(),
+            server_uid: None,
+        }
+    }
+
+    fn own_uid() -> u32 {
+        // SAFETY: getuid always succeeds.
+        unsafe { libc::getuid() }
+    }
+
+    #[test]
+    fn a_socket_served_by_another_uid_is_refused_before_the_token_is_sent() {
+        let sock = crate::test_sock::socket_path("imp");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let impostor = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            stream.read_to_end(&mut got).unwrap();
+            got
+        });
+        let mut engine = engine_on(sock.clone());
+        engine.server_uid = Some(own_uid().wrapping_add(1));
+
+        let err = engine.get("/v1/cli/whoami").unwrap_err().to_string();
+        assert!(err.contains("engine_socket_impostor"), "{err}");
+        assert_eq!(impostor.join().unwrap(), b"", "the impostor was sent bytes");
+        std::fs::remove_dir_all(sock.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn the_engines_own_uid_is_accepted() {
+        let sock = crate::test_sock::socket_path("own");
+        let _server = serve_once(&sock, "HTTP/1.1 200 OK\r\n\r\n{}");
+        let mut engine = engine_on(sock.clone());
+        engine.server_uid = Some(own_uid());
+        assert_eq!(engine.get("/v1/cli/whoami").unwrap().status, 200);
+        std::fs::remove_dir_all(sock.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn a_uid_base_that_is_not_a_uid_is_refused_rather_than_skipped() {
+        assert_eq!(parse_server_uid(None).unwrap(), None);
+        assert_eq!(parse_server_uid(Some("20000".into())).unwrap(), Some(20000));
+        for bad in ["", "-1", "engine", "99999999999"] {
+            assert!(parse_server_uid(Some(bad.into())).is_err(), "{bad:?}");
         }
     }
 
