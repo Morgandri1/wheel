@@ -230,7 +230,7 @@ made by the loader at engine start. A duplicate id (built-in or another extensio
   under §8.2's S1 rule: the runner is installed root-owned and exec-only, so it is non-dumpable from `execve`.
 - **Recursion and fan-out (adversary L2).** With a callback a script can `wheel run` itself, or A → B → A, and an
   endpoint → script wire makes that reachable from public ingress. The run token carries a call depth (default limit 4), and a
-  project has a cap on concurrent script runs (default 8). They refuse with `script_depth_exceeded` and
+  project has a cap on concurrent script runs (default 4). They refuse with `script_depth_exceeded` and
   `script_concurrency_exceeded`. Test both. These are robustness limits against runaway runs, not containment.
 
 **Manifest.** `languages` leaves the forward keys and becomes real in M2 (this amends the §4.3 text; sdk-core owns the
@@ -318,10 +318,11 @@ How a run maps, the same for both shapes:
   refused before sending, and `req_len` is checked against it **before any copy or
   allocation from guest memory**. Test: a `req_len` over 1 MiB with an out-of-bounds `req_ptr` returns `-1`, not a trap,
   so nothing was read.
-- **Host memory for buffers (W4).** Worst case per project: 8 concurrent runs × depth 4 × (1 MiB request + 1 MiB
-  response) = 64 MiB, counted against the runner and engine budget. If a deployment cannot spare it, **the concurrency
-  default is what gives first** (operator-configurable); the size caps and depth stay. This is buffers only: module
-  memory (256 MiB per run) is separate and larger, up to 2 GiB at 8 runs. Test: at the cap, the runner's counted buffer
+- **Host memory (W4; sdk ruling).** Defaults: 4 concurrent runs per project, depth 4, 256 MiB per run. Worst case per
+  project is about 1 GiB of module memory (4 × 256 MiB) plus about 32 MiB of buffers (4 × 4 × (1 MiB request + 1 MiB
+  response)), counted against the runner and engine budget. Both the concurrency cap and the per-run memory cap are
+  operator-configurable in host config (the root config on wheeld), never per request. If a deployment cannot spare
+  this, the concurrency cap is what gives first. Test: at the cap, the runner's counted buffer
   bytes stay within the bound, and one more run is refused with `script_concurrency_exceeded`. The engine still applies each route's own limit (message 256 KiB, ctx or table row 1 MiB), so
   a chest blob over 1 MiB cannot go through `wheel.call` in v1, in either direction; the `wheel` CLI and chest routes
   carry it.
@@ -912,7 +913,7 @@ extension:
   installed, operator-approved versions, but cannot add or change extension code.**
 - **Default limits (sdk ruling), operator-configurable in the root config:** archive 64 MiB, unpacked 256 MiB,
   10,000 files; WASM memory 256 MiB, with an epoch deadline equal to the script's `timeout_secs` (default 60, max 300);
-  8 concurrent script runs per project. Refusal codes: `script_depth_exceeded`, `script_concurrency_exceeded`.
+  4 concurrent script runs per project. Refusal codes: `script_depth_exceeded`, `script_concurrency_exceeded`.
 - No signatures in v1 (Q8): the operator choosing the hash is the trust decision.
 
 Tests: a root-owned store loads; a user-owned store is refused; a root-owned store holding one user-writable file is
