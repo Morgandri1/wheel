@@ -152,7 +152,7 @@ Secrets reach it only over an `inject` wire on the script node, under the extens
 selected keys only, T1 taint, and no vault wire on an owned node (T3). Changing a Script node's language to such a program
 is refused while the node holds a vault wire, so an existing wire is never turned into consent. A data-only
 `LanguageCommand` child is its own process under the node's uid and keeps built-in script rules. Any exception is for PM or
-Morgan to rule. Test: an in-process program on a node with a vault `read` wire sees no vault value; with an `inject` wire it
+Morgan to rule. Test: a script→vault `read` wire made by `grant` or `place` (or by hand) gives an in-process program no vault env; with an `inject` wire it
 sees exactly the selected keys; the language change is refused.
 
 **Agents and providers: the session contract (ruled by sdk on sdk-harness's review; sdk-core to confirm the `wheel-core`
