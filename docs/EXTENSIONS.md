@@ -89,8 +89,8 @@ pub fn register(ext: &mut Extensions) -> Result<(), RegistryError> {
 Rules:
 
 - A name can be taken once. A clash with a built-in or another extension fails the build and names both.
-- `register` runs when the engine starts, and once during the build as a self-check. Keep it cheap and free of side
-  effects. Return `RegistryError::failed("why")` if you cannot register.
+- `register` runs when the engine starts, and once during the build as a self-check. It only registers: **no IO, no
+  threads, no environment reads**. Return `RegistryError::failed("why")` if you cannot register.
 - You cannot replace the message envelope, wire checks, authentication or redaction. There is no seam for them.
 
 ## 4. Programs: a Script language
@@ -164,7 +164,12 @@ When you write one:
 - `wheel-core` will export a **conformance kit** (one-line framing, session id match, turn completion). Run it in your
   tests.
 
-A provider's credentials come from a **vault** wired to the node. In v1 there is no login flow and no `fallback_vault`.
+A provider's credentials come from a **vault** wired to the node. In v1 there is no login flow, no `fallback_vault` and no
+background credential refresh.
+
+If your provider runs an agent program, your crate does not ship it: the operator installs it at a pinned version, and a
+hosted engine refuses a copy that an agent could write. Each node has a config directory per provider, and a session is never
+resumed under a different provider.
 
 **Claude subscription logins are never given to an extension's agents**, under any variable name. Use an API key.
 
