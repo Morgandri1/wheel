@@ -70,6 +70,7 @@ A manifest is a JSON file. Unknown fields are refused.
 ```
 
 **Ids.** Extension, provider and agent ids match `^[a-z][a-z0-9-]{0,62}$`.
+`resolve` is reserved and cannot be an extension id.
 
 ### 2.1 Top level
 
