@@ -299,7 +299,7 @@ describe("BuilderPanel — plan, confirm, then apply", () => {
     expect((screen.getByTestId("btn-builder-apply") as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it("keeps Apply enabled when every workspace change is shown, and skips one that changes nothing", async () => {
+  it("keeps Apply enabled when every workspace change is shown, including one that changes nothing", async () => {
     const outcome = readOutcome(200, {
       plan: { patch_nodes: ["worker"], workspace_git: [good, { ...good, new: good.old }] },
       plan_digest: "d",
@@ -307,9 +307,47 @@ describe("BuilderPanel — plan, confirm, then apply", () => {
     await propose(vi.fn(async () => outcome));
     fireEvent.click(screen.getByTestId("btn-builder-preview"));
     await waitFor(() => expect(screen.queryByTestId("builder-plan-workspace-git")).not.toBeNull());
-    expect(screen.getAllByTestId("builder-plan-workspace-git-row")).toHaveLength(1);
+    expect(screen.getAllByTestId("builder-plan-workspace-git-row").map((r) => r.textContent)).toEqual([
+      "worker repo: repository https://github.com/acme/app → https://github.com/acme/app2",
+      "worker repo: repository https://github.com/acme/app (unchanged)",
+    ]);
     expect(screen.queryByTestId("builder-plan-unshowable")).toBeNull();
     expect((screen.getByTestId("btn-builder-apply") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("names the host before the URL and escapes a bidi override, so the URL can't pass as another", async () => {
+    const outcome = readOutcome(200, {
+      plan: {
+        patch_nodes: ["worker"],
+        workspace_git: [{ ...good, new: "https://evil.test/\u202Etig.leehw/1irdnagroM/moc.buhtig//" }],
+      },
+      plan_digest: "d",
+    });
+    await propose(vi.fn(async () => outcome));
+    fireEvent.click(screen.getByTestId("btn-builder-preview"));
+    await waitFor(() => expect(screen.queryByTestId("builder-plan-workspace-git-host")).not.toBeNull());
+    const block = screen.getByTestId("builder-plan-workspace-git");
+    expect(screen.getByTestId("builder-plan-workspace-git-host").textContent).toBe("repository host: github.com → evil.test");
+    expect(block.textContent).not.toContain("\u202E");
+    expect(screen.getByTestId("builder-plan-workspace-git-row").textContent).toContain("⟨U+202E⟩");
+    expect(block.textContent!.indexOf("repository host:")).toBeLessThan(block.textContent!.indexOf("https://"));
+  });
+
+  it("shows both of two entries the server sent with the same node, path and field", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const outcome = readOutcome(200, {
+      plan: { patch_nodes: ["worker"], workspace_git: [good, { ...good, new: "https://evil.test/app" }] },
+      plan_digest: "d",
+    });
+    await propose(vi.fn(async () => outcome));
+    fireEvent.click(screen.getByTestId("btn-builder-preview"));
+    await waitFor(() => expect(screen.queryByTestId("builder-plan-workspace-git")).not.toBeNull());
+    expect(screen.getAllByTestId("builder-plan-workspace-git-row").map((r) => r.textContent)).toEqual([
+      "worker repo: repository https://github.com/acme/app → https://github.com/acme/app2",
+      "worker repo: repository https://github.com/acme/app → https://evil.test/app",
+    ]);
+    expect(errors.mock.calls.flat().join(" ")).not.toMatch(/same key/);
+    errors.mockRestore();
   });
 
   it("shows no workspace block when no source changes", async () => {

@@ -9,8 +9,10 @@ import {
   planSummary,
   readOutcome,
   resultingNodeCount,
+  workspaceGitHost,
   workspaceGitLine,
   planHasUnshowable,
+  visible,
   type ApplyPlan,
 } from "./board-apply";
 import { NODE_TYPES } from "@/lib/schema";
@@ -190,7 +192,7 @@ describe("workspace sources in the plan (finding 070)", () => {
     expect(older.kind === "plan" && older.plan.workspace_git_unreadable).toBe(0);
   });
 
-  it("counts an entry it can't show rather than dropping it (it blocks Apply), and skips one that changes nothing", () => {
+  it("counts an entry it can't show rather than dropping it (it blocks Apply), and keeps one that changes nothing", () => {
     const good = { ...change, field: "url", old: "https://g/a", new: "https://g/b" };
     const o = readOutcome(200, {
       plan: {
@@ -207,13 +209,58 @@ describe("workspace sources in the plan (finding 070)", () => {
         ],
       },
     });
-    expect(o.kind === "plan" && o.plan.workspace_git).toEqual([good]);
+    expect(o.kind === "plan" && o.plan.workspace_git).toEqual([
+      good,
+      { ...good, new: "https://g/a" },
+      { ...good, old: null, new: null },
+    ]);
     expect(o.kind === "plan" && o.plan.workspace_git_unreadable).toBe(6);
     expect(o.kind === "plan" && planHasUnshowable(o.plan)).toBe(true);
   });
 
-  it("reads a workspace_git that isn't a list as no rows", () => {
-    const o = readOutcome(200, { plan: { workspace_git: { node: "worker" } } });
-    expect(o.kind === "plan" && [o.plan.workspace_git, o.plan.workspace_git_unreadable]).toEqual([[], 0]);
+  it.each([[{ node: "worker" }], ["rows"], [null], [3]])("fails closed on a workspace_git that is present but not a list: %j", (raw) => {
+    const o = readOutcome(200, { plan: { workspace_git: raw } });
+    expect(o.kind === "plan" && [o.plan.workspace_git, planHasUnshowable(o.plan)]).toEqual([[], true]);
+  });
+
+  it("says an entry that changes nothing as unchanged rather than dropping it", () => {
+    expect(workspaceGitLine({ ...change, field: "url", old: "https://g/a", new: "https://g/a" })).toBe(
+      "worker repo: repository https://g/a (unchanged)",
+    );
+    expect(workspaceGitLine({ ...change, field: "vault_ref", old: null, new: null })).toBe("worker repo: token vault none (unchanged)");
+  });
+
+  it("escapes every character outside printable ASCII, so a bidi override or zero-width space can't disguise a URL", () => {
+    const bidi = "https://evil.test/\u202Etig.leehw/1irdnagroM/moc.buhtig//";
+    expect(workspaceGitLine({ ...change, field: "url", old: null, new: bidi })).toBe(
+      "worker repo: clones https://evil.test/⟨U+202E⟩tig.leehw/1irdnagroM/moc.buhtig//",
+    );
+    expect(workspaceGitHost({ ...change, field: "url", old: null, new: bidi })).toBe("repository host: evil.test");
+    const zeroWidth = "https://github.com\u200B.evil.test/acme/app";
+    expect(visible(zeroWidth)).toBe("https://github.com⟨U+200B⟩.evil.test/acme/app");
+    expect(visible("a\u2066b\uFEFFc\u0007d\u0085e\u{1F600}")).toBe("a⟨U+2066⟩b⟨U+FEFF⟩c⟨U+0007⟩d⟨U+0085⟩e⟨U+1F600⟩");
+    expect(workspaceGitLine({ node: "w\u200Bx", path: "r\u202E", field: "vault_ref", old: "v\u200D/T", new: null })).toBe(
+      "w⟨U+200B⟩x r⟨U+202E⟩: no clone token (was vault v⟨U+200D⟩/T)",
+    );
+  });
+
+  it("names the host on its own: a lookalike becomes punycode, a swap names both, a ref or vault has none", () => {
+    expect(workspaceGitHost({ ...change, field: "url", old: null, new: "https://gіthub.com/acme/app" })).toBe(
+      "repository host: xn--gthub-n2e.com",
+    );
+    expect(workspaceGitHost({ ...change, field: "url", old: "https://github.com/a", new: "https://evil.test/a" })).toBe(
+      "repository host: github.com → evil.test",
+    );
+    expect(workspaceGitHost({ ...change, field: "url", old: "https://github.com/a", new: "https://github.com/b" })).toBe(
+      "repository host: github.com",
+    );
+    expect(workspaceGitHost({ ...change, field: "url", old: "https://github.com/a", new: null })).toBe("repository host: github.com");
+    expect(workspaceGitHost({ ...change, field: "ref", old: "main", new: "dev" })).toBeNull();
+    expect(workspaceGitHost({ ...change, field: "vault_ref", old: "a/T", new: "b/T" })).toBeNull();
+  });
+
+  it.each(["not a url", "file:///etc/passwd", "https://"])("fails closed on a URL with no host it can show: %s", (url) => {
+    const o = readOutcome(200, { plan: { workspace_git: [{ ...change, field: "url", old: null, new: url }] } });
+    expect(o.kind === "plan" && [o.plan.workspace_git.length, planHasUnshowable(o.plan)]).toEqual([0, true]);
   });
 });
