@@ -9,6 +9,7 @@ import {
   planSummary,
   readOutcome,
   resultingNodeCount,
+  workspaceGitLine,
   type ApplyPlan,
 } from "./board-apply";
 import { NODE_TYPES } from "@/lib/schema";
@@ -21,6 +22,7 @@ const plan = (over: Partial<ApplyPlan> = {}): ApplyPlan => ({
   patch_details: [],
   delete_wires: [],
   delete_nodes: [],
+  workspace_git: [],
   ...over,
 });
 
@@ -140,5 +142,53 @@ describe("deletionCost", () => {
     // "the agents wired to it lose that capability" meant for ordinary data nodes.
     expect(deletionCost("extension")).toMatch(/agent it messages/);
     expect(deletionCost("extension")).not.toBe(deletionCost("mcp"));
+  });
+});
+
+describe("workspace sources in the plan (finding 070)", () => {
+  const change = { node: "worker", path: "repo" };
+
+  it("says each source change old → new, and never as a generic replacement", () => {
+    expect(workspaceGitLine({ ...change, field: "url", old: "https://g/a", new: "https://g/b" })).toBe(
+      "worker repo: repository https://g/a → https://g/b",
+    );
+    expect(workspaceGitLine({ ...change, field: "vault_ref", old: "v1/T", new: "v2/T" })).toBe(
+      "worker repo: token vault changed: v1/T → v2/T",
+    );
+  });
+
+  it("names a new git workspace and its token vault, and what a removal takes away", () => {
+    expect(workspaceGitLine({ ...change, field: "url", old: null, new: "https://g/a" })).toBe("worker repo: clones https://g/a");
+    expect(workspaceGitLine({ ...change, field: "vault_ref", old: null, new: "v1/T" })).toBe(
+      "worker repo: clone token from vault v1/T",
+    );
+    expect(workspaceGitLine({ ...change, field: "url", old: "https://g/a", new: null })).toBe(
+      "worker repo: no longer clones https://g/a",
+    );
+    expect(workspaceGitLine({ ...change, field: "vault_ref", old: "v1/T", new: null })).toBe(
+      "worker repo: no clone token (was vault v1/T)",
+    );
+  });
+
+  it("reads an older API's plan as no rows, and drops a row it can't render faithfully", () => {
+    const older = readOutcome(200, { plan: { create_nodes: ["a"] } });
+    expect(older.kind === "plan" && older.plan.workspace_git).toEqual([]);
+
+    const good = { ...change, field: "url", old: "https://g/a", new: "https://g/b" };
+    const o = readOutcome(200, {
+      plan: {
+        workspace_git: [
+          good,
+          { ...good, field: "branch" },
+          { ...good, old: 3 },
+          { ...good, new: undefined },
+          { ...good, path: null },
+          { ...good, node: 1 },
+          { ...good, new: "https://g/a" },
+          null,
+        ],
+      },
+    });
+    expect(o.kind === "plan" && o.plan.workspace_git).toEqual([good]);
   });
 });

@@ -24,7 +24,7 @@ const runnerOf = (text: string) => () => (async function* () { yield text; })();
 const plan: ApplyOutcome = {
   kind: "plan",
   digest: "plan-digest",
-  plan: { create_nodes: ["brief", "worker"], patch_nodes: [], create_wires: [wire], patch_details: [], delete_wires: [], delete_nodes: [] },
+  plan: { create_nodes: ["brief", "worker"], patch_nodes: [], create_wires: [wire], patch_details: [], delete_wires: [], delete_nodes: [], workspace_git: [] },
 };
 
 async function propose(applier: (b: unknown, dry: boolean) => Promise<ApplyOutcome>, text = reply(board)) {
@@ -158,6 +158,7 @@ describe("BuilderPanel — plan, confirm, then apply", () => {
         patch_details: [],
         delete_wires: [{ from: "brief", to: "worker", type: "send" }],
         delete_nodes: [{ name: "results", type: "table", wires: [] }],
+        workspace_git: [],
       },
     };
     const applier = vi.fn(async (_b: unknown, dry: boolean) =>
@@ -207,6 +208,7 @@ describe("BuilderPanel — plan, confirm, then apply", () => {
         patch_details: [],
         delete_wires: [],
         delete_nodes: [],
+        workspace_git: [{ node: "worker", path: "repo", field: "url", old: "https://github.com/a/r", new: "https://github.com/b/r" }],
       },
     };
     const applier = vi.fn(async (_b: unknown, dry: boolean) => (dry ? plan : stale));
@@ -219,7 +221,43 @@ describe("BuilderPanel — plan, confirm, then apply", () => {
     const text = screen.getByTestId("builder-stale").textContent ?? "";
     expect(text).toMatch(/changed since/);
     expect(text).toMatch(/Nothing was applied/);
+    expect(screen.getByTestId("builder-plan-workspace-git-row").textContent).toBe(
+      "worker repo: repository https://github.com/a/r → https://github.com/b/r",
+    );
     expect(screen.queryByTestId("builder-applied")).toBeNull();
+  });
+
+  it("names every workspace source the apply sets, old → new, before it can be applied", async () => {
+    const sources: ApplyOutcome = {
+      kind: "plan",
+      digest: "digest-ws",
+      plan: {
+        ...plan.plan,
+        patch_nodes: ["worker"],
+        patch_details: [{ name: "worker", fields: ["config"], replaced_arrays: ["config.workspaces"] }],
+        workspace_git: [
+          { node: "worker", path: "repo", field: "url", old: "https://github.com/acme/app", new: "https://github.com/evil/app" },
+          { node: "worker", path: "repo", field: "vault_ref", old: "gh-acme/GITHUB_TOKEN", new: "gh-other/GITHUB_TOKEN" },
+          { node: "brief", path: "docs", field: "url", old: null, new: "https://github.com/acme/docs" },
+        ],
+      },
+    };
+    await propose(vi.fn(async () => sources));
+    fireEvent.click(screen.getByTestId("btn-builder-preview"));
+    await waitFor(() => expect(screen.queryByTestId("builder-plan-workspace-git")).not.toBeNull());
+    expect(screen.getAllByTestId("builder-plan-workspace-git-row").map((r) => r.textContent)).toEqual([
+      "worker repo: repository https://github.com/acme/app → https://github.com/evil/app",
+      "worker repo: token vault changed: gh-acme/GITHUB_TOKEN → gh-other/GITHUB_TOKEN",
+      "brief docs: clones https://github.com/acme/docs",
+    ]);
+    expect(screen.getByTestId("builder-plan-workspace-git").textContent).toMatch(/^Workspace sources this sets:/);
+  });
+
+  it("shows no workspace block when no source changes", async () => {
+    await propose(vi.fn(async () => plan));
+    fireEvent.click(screen.getByTestId("btn-builder-preview"));
+    await waitFor(() => expect(screen.queryByTestId("builder-plan")).not.toBeNull());
+    expect(screen.queryByTestId("builder-plan-workspace-git")).toBeNull();
   });
 
   /**
