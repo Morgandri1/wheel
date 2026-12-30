@@ -20,7 +20,8 @@ use serde::Deserialize;
 use super::layout::{Ids, ENGINE_TMP, NODE_PARENTS};
 use super::migrate::{
     block_process, check_header, cstr, fstat, kind, last_os, lstat_at, names, open_dir,
-    open_dir_at, read_engine_file, rm_at, validate_nodes, walk, Chown, Distinct, NodeEntry,
+    open_dir_at, read_engine_file, rm_at, validate_nodes, walk, walk_counting, Chown, Distinct,
+    NodeEntry,
 };
 
 /// Written by the engine at every retire and at boot.
@@ -29,12 +30,22 @@ pub const RETIRED: &str = "uid-retired.json";
 /// then removes the file.
 pub const RECYCLED: &str = "uid-recycled.json";
 
-/// Where a retired uid may have left files outside the data dir.
-pub const SHARED_TEMP: [&str; 4] = ["/tmp", "/var/tmp", "/dev/shm", "/run/lock"];
+/// Where a retired uid may have left files outside the data dir. `/dev/mqueue` holds POSIX message
+/// queues an `open(O_CREAT)` there can make even with `mq_open` denied (adversary 7 on ef07aaa7).
+pub const SHARED_TEMP: [&str; 5] = ["/tmp", "/var/tmp", "/dev/shm", "/run/lock", "/dev/mqueue"];
 
-/// Names in a shared temp dir the owner sweep never enters: the scratch root and its quarantines,
-/// where each project's `S` is swept by that project alone.
-const SWEEP_SKIP: &str = "wheel-scratch";
+/// The scratch root, which the owner sweep never enters: each project's `S` is swept by that
+/// project alone. Root's own `<root>.quarantine-*` dirs are skipped too. Only these exact,
+/// root-owned names are skipped; any other name starting the same way is swept like the rest
+/// (adversary 3 on ef07aaa7).
+const SCRATCH_ROOT_NAME: &[u8] = b"wheel-scratch";
+const SCRATCH_QUARANTINE_PREFIX: &[u8] = b"wheel-scratch.quarantine-";
+
+fn is_scratch_root_entry(name: &[u8], st: &libc::stat) -> bool {
+    kind(st) == libc::S_IFDIR
+        && st.st_uid == 0
+        && (name == SCRATCH_ROOT_NAME || name.starts_with(SCRATCH_QUARANTINE_PREFIX))
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -158,7 +169,7 @@ fn recycle_one(
                 scratch.as_fd(),
                 places.scratch,
                 (node.uid, ids.agent_gid),
-                None,
+                false,
                 notes,
             )?;
         }
@@ -246,6 +257,7 @@ fn hand_to_engine(
             libc::S_IFDIR => {
                 if mine {
                     let sub = open_dir_at(dir, entry)?;
+                    same_entry(sub.as_fd(), entry, st)?;
                     owner.chown(sub.as_fd(), None, ids.engine_uid, ids.engine_gid)?;
                     defang(sub.as_fd(), st.st_mode)?;
                 }
@@ -253,6 +265,7 @@ fn hand_to_engine(
             }
             libc::S_IFREG if mine && st.st_nlink == 1 => {
                 if let Some(file) = open_file_nofollow(dir, entry)? {
+                    same_entry(file.as_fd(), entry, st)?;
                     owner.chown(file.as_fd(), None, ids.engine_uid, ids.engine_gid)?;
                     defang(file.as_fd(), st.st_mode)?;
                 }
@@ -272,6 +285,24 @@ fn hand_to_engine(
             _ => Ok(false),
         }
     })
+}
+
+/// What was opened is still what the walk's lstat saw: same device, inode and owner, and still a
+/// single link for a non-dir. A live node that swaps another file or dir in under the retired
+/// uid's name between the two gets an error, never a hand-over of its swap (adversary 2 on
+/// ef07aaa7); the slot then stays retired.
+fn same_entry(fd: BorrowedFd, name: &std::ffi::CStr, seen: &libc::stat) -> Result<()> {
+    let now = fstat(fd)?;
+    let single = kind(&now) == libc::S_IFDIR || now.st_nlink == 1;
+    anyhow::ensure!(
+        now.st_dev == seen.st_dev
+            && now.st_ino == seen.st_ino
+            && now.st_uid == seen.st_uid
+            && single,
+        "{} changed between its lstat and its open",
+        name.to_string_lossy()
+    );
+    Ok(())
 }
 
 /// Clears group/other write and setuid/setgid on what a retired uid hands over.
@@ -318,27 +349,32 @@ fn sweep(root: &Path, slot: (u32, u32), notes: &mut Vec<String>) -> Result<()> {
         Err(e) if missing(&e) => return Ok(()),
         Err(e) => return Err(e.context(format!("opening {}", root.display()))),
     };
-    sweep_owned(dir.as_fd(), root, slot, Some(SWEEP_SKIP), notes)
+    sweep_owned(dir.as_fd(), root, slot, true, notes)
 }
 
 /// Every entry under `root` that `uid` owns is removed, at any depth, without following a link or
-/// entering another filesystem; top-level names starting with `skip` are not entered. Bounded by
-/// the walk's caps, past which it refuses (the slot then stays retired). What the uid owns is
-/// deleted by `rm` running as that uid in the directory that holds it; root only walks.
+/// entering another filesystem; with `skip_scratch`, the root-owned scratch root and its
+/// quarantines at the top are not entered. Only the uid's own entries count toward the walk's
+/// entry cap, and a dir of anyone else at the depth cap is left with a note rather than refusing,
+/// so another tenant's files in a shared dir never keep this slot retired (adversary 6 on
+/// ef07aaa7). Whatever the uid left below the depth cap inside another tenant's tree stays: the
+/// named residual. What the uid owns is deleted by `rm` running as that uid in the directory that
+/// holds it; root only walks.
 fn sweep_owned(
     root: BorrowedFd,
     shown: &Path,
     slot: (u32, u32),
-    skip: Option<&str>,
+    skip_scratch: bool,
     notes: &mut Vec<String>,
 ) -> Result<()> {
     let dev = fstat(root)?.st_dev;
     let top = open_dir_at(root, &cstr(".")?)?;
-    walk(
+    walk_counting(
         top,
         &shown.display().to_string(),
+        |st| st.st_uid == slot.0,
         |dir, entry, st, depth| {
-            if depth == 0 && skip.is_some_and(|s| entry.to_bytes().starts_with(s.as_bytes())) {
+            if depth == 0 && skip_scratch && is_scratch_root_entry(entry.to_bytes(), st) {
                 return Ok(false);
             }
             if st.st_uid == slot.0 {
@@ -350,7 +386,18 @@ fn sweep_owned(
                 ));
                 return Ok(false);
             }
-            Ok(kind(st) == libc::S_IFDIR && st.st_dev == dev)
+            if kind(st) != libc::S_IFDIR || st.st_dev != dev {
+                return Ok(false);
+            }
+            if depth + 1 >= super::migrate::REMOVE_MAX_DEPTH {
+                notes.push(format!(
+                    "left {} under {}: another uid's tree past the depth cap",
+                    entry.to_string_lossy(),
+                    shown.display()
+                ));
+                return Ok(false);
+            }
+            Ok(true)
         },
     )
 }
@@ -887,10 +934,11 @@ mod tests {
     }
 
     #[test]
-    fn the_temp_sweep_finds_the_uid_at_any_depth_and_never_enters_the_scratch_root() {
+    fn the_temp_sweep_finds_the_uid_at_any_depth_and_skips_only_the_root_owned_scratch_root() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempdir();
         write(&tmp.join("a/b/c/mine"), "x");
+        write(&tmp.join("wheel-scratchX/mine"), "x");
         write(&tmp.join("wheel-scratch/p/mine"), "x");
         write(&tmp.join("wheel-scratch.quarantine-x/mine"), "x");
         let mut notes = Vec::new();
@@ -900,11 +948,83 @@ mod tests {
         assert!(tmp.join("a/b/c/mine").exists(), "another uid's files stay");
         sweep(&tmp, (me(), 0), &mut notes).unwrap();
         assert!(!tmp.join("a").exists(), "found below the top level");
-        assert!(tmp.join("wheel-scratch/p/mine").exists());
-        assert!(tmp.join("wheel-scratch.quarantine-x/mine").exists());
+        assert!(
+            !tmp.join("wheel-scratchX").exists(),
+            "a look-alike name is swept like the rest"
+        );
+        // The scratch root is skipped only when root owns it: as a plain uid this test's own
+        // copies are swept, and as root they stay.
+        let root = me() == 0;
+        assert_eq!(tmp.join("wheel-scratch/p/mine").exists(), root);
+        assert_eq!(tmp.join("wheel-scratch.quarantine-x/mine").exists(), root);
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)).unwrap();
         sweep(&tmp.join("absent"), (me(), 0), &mut notes).unwrap();
         std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn only_the_exact_root_owned_scratch_root_and_its_quarantines_are_skipped() {
+        // SAFETY: a zeroed stat is a valid value.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        st.st_mode = libc::S_IFDIR | 0o711;
+        assert!(is_scratch_root_entry(b"wheel-scratch", &st));
+        assert!(is_scratch_root_entry(b"wheel-scratch.quarantine-ab12", &st));
+        assert!(!is_scratch_root_entry(b"wheel-scratchX", &st));
+        assert!(!is_scratch_root_entry(b"wheel-scratch.other", &st));
+        st.st_uid = 20_002;
+        assert!(!is_scratch_root_entry(b"wheel-scratch", &st), "a squat");
+        st.st_uid = 0;
+        st.st_mode = libc::S_IFREG | 0o644;
+        assert!(!is_scratch_root_entry(b"wheel-scratch", &st), "not a dir");
+        assert!(SHARED_TEMP.contains(&"/dev/mqueue"));
+    }
+
+    /// Another uid's tree in a shared temp dir, deeper than the walk's cap, leaves a note and
+    /// never refuses the sweep, so it cannot keep anyone's slot retired (adversary 6 on ef07aaa7).
+    #[test]
+    fn another_uids_tree_past_the_depth_cap_does_not_fail_the_sweep() {
+        let tmp = tempdir();
+        deep_chain(&tmp, "theirs", super::super::migrate::REMOVE_MAX_DEPTH + 5);
+        let mut notes = Vec::new();
+        sweep(&tmp, (me() + 1, 0), &mut notes).unwrap();
+        assert!(
+            notes.iter().any(|n| n.contains("past the depth cap")),
+            "{notes:?}"
+        );
+        assert!(tmp.join("theirs").exists());
+        rm_at(
+            open_dir(&tmp).unwrap().as_fd(),
+            &cstr("theirs").unwrap(),
+            None,
+        )
+        .unwrap();
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    /// The hand-over acts only on what its lstat saw: an fd that is another file is refused.
+    #[test]
+    fn a_swapped_entry_is_never_handed_over() {
+        let dir = tempdir();
+        write(&dir.join("mine"), "x");
+        write(&dir.join("theirs"), "y");
+        let d = open_dir(&dir).unwrap();
+        let seen = lstat_at(d.as_fd(), &cstr("mine").unwrap())
+            .unwrap()
+            .unwrap();
+        let mine = open_file_nofollow(d.as_fd(), &cstr("mine").unwrap())
+            .unwrap()
+            .unwrap();
+        same_entry(mine.as_fd(), &cstr("mine").unwrap(), &seen).unwrap();
+        let theirs = open_file_nofollow(d.as_fd(), &cstr("theirs").unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(same_entry(theirs.as_fd(), &cstr("mine").unwrap(), &seen).is_err());
+        std::fs::hard_link(dir.join("mine"), dir.join("second")).unwrap();
+        assert!(
+            same_entry(mine.as_fd(), &cstr("mine").unwrap(), &seen).is_err(),
+            "a second link appeared"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -298,9 +298,17 @@ pub(crate) fn names(dir: BorrowedFd) -> std::io::Result<Vec<CString>> {
     unsafe { libc::rewinddir(stream) };
     let mut out = Vec::new();
     loop {
+        // SAFETY: errno is this thread's; readdir sets it only on an error, so a NULL with it
+        // still 0 is the end of the stream (adversary L10).
+        unsafe { *libc::__errno_location() = 0 };
         // SAFETY: stream is open; the entry is copied before the next call.
         let entry = unsafe { libc::readdir(stream) };
         if entry.is_null() {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error().is_some_and(|n| n != 0) {
+                unsafe { libc::closedir(stream) };
+                return Err(e);
+            }
             break;
         }
         let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
@@ -310,6 +318,16 @@ pub(crate) fn names(dir: BorrowedFd) -> std::io::Result<Vec<CString>> {
     }
     unsafe { libc::closedir(stream) };
     Ok(out)
+}
+
+/// `<n>.<the original name's raw bytes>`, cut to fit NAME_MAX; the full name is in the log line
+/// (adversary L12: a lossy name could grow past NAME_MAX and refuse the migration forever).
+pub(crate) fn quarantine_entry_name(n: u32, name: &CStr) -> CString {
+    let mut out = format!("{n}.").into_bytes();
+    let room = 255usize.saturating_sub(out.len());
+    let raw = name.to_bytes();
+    out.extend_from_slice(&raw[..raw.len().min(room)]);
+    CString::new(out).expect("a CStr has no interior nul")
 }
 
 /// The only way the migration changes an owner, so a test can see every change without root.
@@ -446,7 +464,7 @@ impl<'a> Migration<'a> {
     fn quarantine(&mut self, dir: BorrowedFd, name: &CStr, why: &str) -> Result<()> {
         self.moved += 1;
         let shown = name.to_string_lossy().into_owned();
-        let to = cstr(&format!("{}.{}", self.moved, shown.replace('\0', "")))?;
+        let to = quarantine_entry_name(self.moved, name);
         let q = self.quarantine_dir()?.as_raw_fd();
         // SAFETY: valid fds and names; rename never follows the link it moves.
         if unsafe { libc::renameat(dir.as_raw_fd(), name.as_ptr(), q, to.as_ptr()) } != 0 {
@@ -900,17 +918,40 @@ fn marker_owner() -> u32 {
 
 /// Whether the data dir has been brought to (or created in) the split layout: the marker is a
 /// single-link regular file the migration's owner wrote, read through a no-follow fd. Anything
-/// else at that name is a plant, and the migration runs (and quarantines it).
-pub fn is_marked(data_dir: &Path) -> bool {
-    let Ok(data) = open_dir(data_dir) else {
-        return false;
+/// else at that name is a plant, and the migration runs (and quarantines it). Only a missing dir
+/// or marker reads as unmarked; any other error is an error, so running out of fds never re-runs
+/// the migration on a split dir (adversary L9).
+pub fn is_marked(data_dir: &Path) -> Result<bool> {
+    let data = match open_dir(data_dir) {
+        Ok(d) => d,
+        Err(e) if is_not_found(&e) => return Ok(false),
+        Err(e) => return Err(e),
     };
-    match open_nofollow(data.as_fd(), MARKER) {
-        Ok(Some(fd)) => fstat(fd.as_fd()).is_ok_and(|st| {
+    let marked = match open_nofollow(data.as_fd(), MARKER) {
+        Ok(Some(fd)) => {
+            let st = fstat(fd.as_fd())?;
             kind(&st) == libc::S_IFREG && st.st_nlink == 1 && st.st_uid == marker_owner()
-        }),
-        _ => false,
-    }
+        }
+        Ok(None) => false,
+        // A link at the marker's name: O_NOFOLLOW refuses it, and a plant is not a marker.
+        Err(e)
+            if e.root_cause()
+                .downcast_ref::<std::io::Error>()
+                .and_then(|io| io.raw_os_error())
+                == Some(libc::ELOOP) =>
+        {
+            false
+        }
+        Err(e) => return Err(e),
+    };
+    Ok(marked)
+}
+
+fn is_not_found(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    })
 }
 
 /// `name` in `dir` opened read-only without following a link or blocking on a fifo; `None` if
@@ -946,20 +987,47 @@ pub(crate) const REMOVE_MAX_ENTRIES: u64 = 4_000_000;
 /// lstat, depth)` with `depth` 0 for `top`'s own entries, and returns whether to descend into that
 /// entry. A dir is opened only when its turn comes, so the fds held are bounded by the depth, not
 /// the width. Past [`REMOVE_MAX_DEPTH`] or [`REMOVE_MAX_ENTRIES`] it stops with an error naming
-/// `what`, never a panic or a stack overflow (adversary M2).
+/// `what`, never a panic or a stack overflow (adversary M2). A dir is re-opened by name when its
+/// turn comes and must still be the dir its lstat saw (same device and inode); one swapped in
+/// meanwhile stops the walk with an error (adversary 2/4 on ef07aaa7).
 pub(crate) fn walk(
     top: OwnedFd,
     what: &str,
+    visit: impl FnMut(BorrowedFd, &CStr, &libc::stat, usize) -> Result<bool>,
+) -> Result<()> {
+    walk_counting(top, what, |_| true, visit)
+}
+
+/// [`walk`], where only entries `counts` accepts count toward [`REMOVE_MAX_ENTRIES`]: a sweep of a
+/// shared dir counts only what the uid it sweeps owns, so another tenant's files can never trip
+/// the cap for it (adversary 6 on ef07aaa7).
+pub(crate) fn walk_counting(
+    top: OwnedFd,
+    what: &str,
+    counts: impl Fn(&libc::stat) -> bool,
     mut visit: impl FnMut(BorrowedFd, &CStr, &libc::stat, usize) -> Result<bool>,
 ) -> Result<()> {
     use std::rc::Rc;
     let mut seen = 0u64;
-    let mut stack: Vec<(Rc<OwnedFd>, Option<CString>, usize)> = vec![(Rc::new(top), None, 0)];
+    type Pending = (
+        Rc<OwnedFd>,
+        Option<(CString, libc::dev_t, libc::ino_t)>,
+        usize,
+    );
+    let mut stack: Vec<Pending> = vec![(Rc::new(top), None, 0)];
     while let Some((parent, name, depth)) = stack.pop() {
         let dir = match name {
             None => parent,
-            Some(n) => match open_dir_at(parent.as_fd(), &n) {
-                Ok(fd) => Rc::new(fd),
+            Some((n, dev, ino)) => match open_dir_at(parent.as_fd(), &n) {
+                Ok(fd) => {
+                    let st = fstat(fd.as_fd())?;
+                    anyhow::ensure!(
+                        st.st_dev == dev && st.st_ino == ino,
+                        "{} under {what} was replaced during the walk",
+                        n.to_string_lossy()
+                    );
+                    Rc::new(fd)
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => {
                     return Err(anyhow::Error::new(e)
@@ -971,7 +1039,9 @@ pub(crate) fn walk(
             let Some(st) = lstat_at(dir.as_fd(), &entry)? else {
                 continue;
             };
-            seen += 1;
+            if counts(&st) {
+                seen += 1;
+            }
             anyhow::ensure!(
                 seen <= REMOVE_MAX_ENTRIES,
                 "{what} holds more than {REMOVE_MAX_ENTRIES} entries"
@@ -981,7 +1051,7 @@ pub(crate) fn walk(
                     depth + 1 < REMOVE_MAX_DEPTH,
                     "{what} is deeper than {REMOVE_MAX_DEPTH} levels"
                 );
-                stack.push((dir.clone(), Some(entry), depth + 1));
+                stack.push((dir.clone(), Some((entry, st.st_dev, st.st_ino)), depth + 1));
             }
         }
     }
@@ -1001,10 +1071,7 @@ pub(crate) fn rm_at(dir: BorrowedFd, name: &CStr, owner: Option<(u32, u32)>) -> 
     let mut cmd = std::process::Command::new("/bin/rm");
     cmd.args(["-rf", "--one-file-system", "--"])
         .arg(std::ffi::OsStr::from_bytes(name.to_bytes()))
-        .env_clear()
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped());
+        .env_clear();
     // SAFETY: no arguments, cannot fail.
     if let (Some((uid, gid)), 0) = (owner, unsafe { libc::geteuid() }) {
         cmd.uid(uid).gid(gid);
@@ -1021,7 +1088,14 @@ pub(crate) fn rm_at(dir: BorrowedFd, name: &CStr, owner: Option<(u32, u32)>) -> 
             }
         });
     }
-    let out = cmd.output().with_context(|| format!("deleting {shown}"))?;
+    let out = output_within(cmd, RM_TIMEOUT)
+        .with_context(|| format!("deleting {shown}"))?
+        .with_context(|| {
+            format!(
+                "deleting {shown}: rm ran past {}s and was killed",
+                RM_TIMEOUT.as_secs()
+            )
+        })?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     anyhow::ensure!(
         out.status.success(),
@@ -1030,6 +1104,39 @@ pub(crate) fn rm_at(dir: BorrowedFd, name: &CStr, owner: Option<(u32, u32)>) -> 
         stderr.lines().last().unwrap_or("")
     );
     Ok(())
+}
+
+/// How long one [`rm_at`] may run before its process group is killed (adversary L14).
+pub(crate) const RM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
+
+/// Runs `cmd` in a process group of its own and collects its output, or kills the whole group and
+/// returns `None` once `limit` has passed.
+pub(crate) fn output_within(
+    mut cmd: std::process::Command,
+    limit: std::time::Duration,
+) -> Result<Option<std::process::Output>> {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = cmd.spawn().context("spawning")?;
+    let pgid = child.id() as libc::pid_t;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(limit) {
+        Ok(out) => Ok(Some(out.context("waiting")?)),
+        Err(_) => {
+            // SAFETY: the group this call made. It still has a member until the waiting thread
+            // finishes (the leader, or a child holding the output pipes open), so its id cannot
+            // belong to anyone else.
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            let _ = rx.recv();
+            Ok(None)
+        }
+    }
 }
 
 /// Bytes under `path`, without following a link or leaving its filesystem; 0 if it is missing.
@@ -1710,7 +1817,7 @@ mod tests {
         assert_eq!(mode(DB), 0o600);
         assert_eq!(mode(""), 0o711);
         assert_eq!(mode(MARKER), 0o600);
-        assert!(is_marked(&data));
+        assert!(is_marked(&data).unwrap());
         std::fs::remove_dir_all(&data).unwrap();
     }
 
@@ -1746,7 +1853,7 @@ mod tests {
         assert!(err.contains("wheel.db has 2 links"), "{err}");
         assert!(notes.iter().any(|n| n.contains("db-link")), "{notes:?}");
         assert!(chowns.iter().all(|(p, ..)| !p.ends_with("db-link")));
-        assert!(!is_marked(&data), "a refused migration runs again");
+        assert!(!is_marked(&data).unwrap(), "a refused migration runs again");
         std::fs::remove_dir_all(&data).unwrap();
     }
 
@@ -1782,7 +1889,7 @@ mod tests {
             drop(mig);
             assert!(rec.0.is_empty(), "{extra}: {:?}", rec.0);
             assert!(data.join("ws/team/src/notes").exists());
-            assert!(!is_marked(&data));
+            assert!(!is_marked(&data).unwrap());
             std::fs::remove_dir_all(&data).unwrap();
         }
     }
@@ -1797,7 +1904,7 @@ mod tests {
         mig.apply(&Manifest::empty(me())).unwrap();
         assert_eq!(mig.notes.len(), 2, "{:?}", mig.notes);
         drop(mig);
-        assert!(is_marked(&data));
+        assert!(is_marked(&data).unwrap());
         assert!(!data.join("creds/someone").exists());
         std::fs::remove_dir_all(&data).unwrap();
     }
@@ -2155,6 +2262,93 @@ mod tests {
         rm_at(data.as_fd(), &cstr("t").unwrap(), None).unwrap();
         assert!(!root.join("t").exists(), "rm has no such cap");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A dir swapped in under a name the walk already lstat'ed is never entered as if it were the
+    /// one it saw (adversary 2/4 on ef07aaa7).
+    #[test]
+    fn a_dir_replaced_between_its_lstat_and_its_open_stops_the_walk() {
+        let root = tempdir();
+        write(&root.join("a/keep"), "x");
+        write(&root.join("other/secret"), "x");
+        let fd = open_dir(&root).unwrap();
+        let mut entered = Vec::new();
+        let e = walk(fd, "root", |_, entry, _, depth| {
+            entered.push((depth, entry.to_string_lossy().into_owned()));
+            if depth == 0 && entry.to_bytes() == b"a" {
+                std::fs::rename(root.join("a"), root.join("a-old")).unwrap();
+                std::fs::rename(root.join("other"), root.join("a")).unwrap();
+                return Ok(true);
+            }
+            Ok(false)
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("replaced during the walk"), "{e}");
+        assert!(!entered.iter().any(|(_, n)| n == "secret"), "{entered:?}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Only what `counts` accepts counts toward the entry cap, so the visit still sees the rest.
+    #[test]
+    fn a_counting_walk_visits_what_it_does_not_count() {
+        let root = tempdir();
+        write(&root.join("a/b"), "x");
+        let mut seen = 0;
+        walk_counting(
+            open_dir(&root).unwrap(),
+            "root",
+            |_| false,
+            |_, _, st, _| {
+                seen += 1;
+                Ok(kind(st) == libc::S_IFDIR)
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, 2);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_quarantine_name_keeps_the_raw_bytes_and_never_passes_name_max() {
+        let long = CString::new(vec![0xffu8; 255]).unwrap();
+        let to = quarantine_entry_name(12, &long);
+        assert_eq!(to.to_bytes().len(), 255);
+        assert!(to.to_bytes().starts_with(b"12."));
+        assert!(to.to_bytes()[3..].iter().all(|b| *b == 0xff));
+        let short = quarantine_entry_name(1, &cstr("x").unwrap());
+        assert_eq!(short.to_bytes(), b"1.x");
+    }
+
+    /// Absent reads as unmarked, a planted link at the marker's name is not a marker, and any
+    /// other failure is an error rather than a reason to migrate a split dir again (adversary L9).
+    #[test]
+    fn only_a_missing_marker_reads_as_unmarked_and_other_failures_are_errors() {
+        let root = tempdir();
+        assert!(!is_marked(&root.join("absent")).unwrap());
+        assert!(!is_marked(&root).unwrap());
+        std::os::unix::fs::symlink("/etc/hostname", root.join(MARKER)).unwrap();
+        assert!(!is_marked(&root).unwrap());
+        write(&root.join("file"), "x");
+        assert!(is_marked(&root.join("file")).is_err(), "not a dir");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A child past its limit is killed with its whole group, and the call returns promptly.
+    #[test]
+    fn a_command_past_its_limit_is_killed_with_its_group() {
+        let started = std::time::Instant::now();
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 30 & sleep 30"]);
+        let out = output_within(cmd, std::time::Duration::from_millis(200)).unwrap();
+        assert!(out.is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "echo done"]);
+        let out = output_within(cmd, std::time::Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.stdout, b"done\n");
     }
 
     /// A chain `depth` deep, made one level at a time through fds: no path is ever that long.

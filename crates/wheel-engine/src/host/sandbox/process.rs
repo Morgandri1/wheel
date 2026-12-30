@@ -287,7 +287,7 @@ impl ProcessSandbox {
             };
             let data = self.project_dir(&id);
             if self.store.uid_split(&id).await?
-                || crate::host::migrate::is_marked(&data)
+                || crate::host::migrate::is_marked(&data)?
                 || std::fs::symlink_metadata(data.join("wheel.db")).is_err()
             {
                 continue;
@@ -619,7 +619,7 @@ impl Sandbox for ProcessSandbox {
         #[cfg(target_os = "linux")]
         if std::fs::symlink_metadata(&data).is_ok()
             && !self.store.uid_split(id).await?
-            && !crate::host::migrate::is_marked(&data)
+            && !crate::host::migrate::is_marked(&data)?
         {
             // From before the uid split: the next start migrates it, once it has stopped
             // everything the project runs.
@@ -632,7 +632,7 @@ impl Sandbox for ProcessSandbox {
         {
             // Every start, before the engine (adversary B2).
             crate::host::migrate::check_engine_files(&data, ids.engine_uid)?;
-            if !crate::host::migrate::is_marked(&data) {
+            if !crate::host::migrate::is_marked(&data)? {
                 let fd = crate::host::migrate::open_dir(&data)?;
                 crate::host::migrate::write_marker(
                     std::os::fd::AsFd::as_fd(&fd),
@@ -670,7 +670,7 @@ impl Sandbox for ProcessSandbox {
         self.reap_leftovers(id, uid).await?;
         self.migrate_if_needed(id, secrets, uid).await?;
         self.provision(id, secrets).await?;
-        self.recycle_retired(id, uid)?;
+        crate::host::blocking(|| self.recycle_retired(id, uid))?;
 
         let socket = self.socket_path(id);
         // A stale socket from an unclean shutdown would make bind fail.
@@ -837,7 +837,8 @@ fn leftover_pids(proc_root: &Path, range: &std::ops::Range<u32>) -> Result<Vec<i
     })?;
 
     let mut out = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.with_context(|| format!("listing {}", proc_root.display()))?;
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
             continue;
         };
@@ -845,7 +846,7 @@ fn leftover_pids(proc_root: &Path, range: &std::ops::Range<u32>) -> Result<Vec<i
             continue;
         }
         let status = entry.path().join("status");
-        if let Some(uid) = real_uid(&status) {
+        if let Some(uid) = real_uid(&status)? {
             if range.contains(&uid) && !is_dead(&status) {
                 out.push(pid);
             }
@@ -865,12 +866,15 @@ fn stray_pids(
     Ok(leftover_pids(proc_root, given_out)?
         .into_iter()
         .filter(|pid| {
-            real_uid(&proc_root.join(pid.to_string()).join("status")).is_some_and(|uid| {
-                !crate::host::uid_floor::is_reserved(uid)
-                    && !restoring
-                        .iter()
-                        .any(|&base| uid >= base && uid - base < stride)
-            })
+            real_uid(&proc_root.join(pid.to_string()).join("status"))
+                .ok()
+                .flatten()
+                .is_some_and(|uid| {
+                    !crate::host::uid_floor::is_reserved(uid)
+                        && !restoring
+                            .iter()
+                            .any(|&base| uid >= base && uid - base < stride)
+                })
         })
         .collect())
 }
@@ -904,15 +908,29 @@ pub(crate) async fn kill_strays(cfg: &Config, store: &Store) -> Result<()> {
 }
 
 /// The real uid from a `/proc/<pid>/status` file — field 1 of the `Uid:` line (real, not effective:
-/// a process that dropped privileges is still the project's to clean up).
-fn real_uid(status: &Path) -> Option<u32> {
-    let text = std::fs::read_to_string(status).ok()?;
-    text.lines()
-        .find_map(|l| l.strip_prefix("Uid:"))?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()
+/// a process that dropped privileges is still the project's to clean up). `None` only when the
+/// process is gone; a status that cannot be read or parsed is an error, never "not this uid"
+/// (adversary L2/L11).
+fn real_uid(status: &Path) -> Result<Option<u32>> {
+    let text = match std::fs::read_to_string(status) {
+        Ok(t) => t,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            return Ok(None)
+        }
+        Err(e) => {
+            return Err(anyhow::Error::new(e).context(format!("reading {}", status.display())))
+        }
+    };
+    let uid = text
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .and_then(|l| l.split_whitespace().next())
+        .and_then(|u| u.parse().ok())
+        .with_context(|| format!("no real uid in {}", status.display()))?;
+    Ok(Some(uid))
 }
 
 /// A zombie waiting to be collected: nothing SIGKILL can do to it, and nothing it can do. A leader
@@ -1177,7 +1195,49 @@ mod tests {
             std::fs::metadata(&creds).unwrap().permissions().mode() & 0o7777,
             0o700
         );
-        assert!(!crate::host::migrate::is_marked(&sb.project_dir(&id)));
+        assert!(!crate::host::migrate::is_marked(&sb.project_dir(&id)).unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&run).ok();
+    }
+
+    /// Every start of a split project checks the engine's database files on the process backend
+    /// too, not only in the docker entry: a second link to wheel.db refuses before any engine runs
+    /// (adversary B2, item 1 on ef07aaa7).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn provision_refuses_a_split_project_whose_database_has_a_second_link() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::host::skip_unless_root() {
+            return;
+        }
+        let dir = tempdir();
+        let mut cfg = Config::for_tests(&dir.display().to_string());
+        let run = std::path::PathBuf::from(format!(
+            "/tmp/wr-{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ));
+        cfg.run_dir = run.display().to_string();
+        let store = Arc::new(Store::open(&dir.join("host.db").display().to_string()).unwrap());
+        let sb = ProcessSandbox::new(cfg, store);
+        let id = Uuid::new_v4();
+        sb.store.upsert(&id, "s", "k").await.unwrap();
+        let base = sb.uid_for(&id).await.unwrap();
+        sb.store.mark_uid_split(&id).await.unwrap();
+        let data = sb.project_dir(&id);
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o711)).unwrap();
+        let db = data.join("wheel.db");
+        std::fs::write(&db, "x").unwrap();
+        std::os::unix::fs::chown(&db, Some(base), Some(base)).unwrap();
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let secrets = Secrets {
+            engine_secret: "s".into(),
+            vault_key: "k".into(),
+        };
+        sb.provision(&id, &secrets).await.unwrap();
+        std::fs::hard_link(&db, data.join("creds").join("planted")).unwrap();
+        let e = format!("{:#}", sb.provision(&id, &secrets).await.unwrap_err());
+        assert!(e.contains("wheel.db is 2 links"), "{e}");
         std::fs::remove_dir_all(&dir).ok();
         std::fs::remove_dir_all(&run).ok();
     }
@@ -1568,16 +1628,23 @@ mod tests {
         assert_eq!(leftover_pids(&proc, &(20_000..20_064)).unwrap(), vec![4242]);
     }
 
+    /// A process that is gone is skipped; a status that is there but has no real uid is never
+    /// guessed to be someone else's: it refuses (adversary L11).
     #[test]
-    fn unreadable_and_malformed_entries_are_skipped_rather_than_guessed() {
+    fn a_gone_process_is_skipped_and_a_malformed_status_refuses() {
         let proc = fake_proc(&[
-            ("100", "Name:\tx\nPPid:\t1\n"),
-            ("101", "Uid:\tnot-a-number\n"),
-            ("102", ""),
             ("kthreadd", &status_for(20_000)),
             ("103", &status_for(20_001)),
         ]);
+        std::fs::create_dir(proc.join("104")).unwrap();
         assert_eq!(leftover_pids(&proc, &(20_000..20_064)).unwrap(), vec![103]);
+        for bad in ["Name:\tx\nPPid:\t1\n", "Uid:\tnot-a-number\n", ""] {
+            let proc = fake_proc(&[("100", bad), ("103", &status_for(20_001))]);
+            assert!(
+                leftover_pids(&proc, &(20_000..20_064)).is_err(),
+                "{bad:?} was read as some uid"
+            );
+        }
     }
 
     #[test]
@@ -1595,7 +1662,8 @@ mod tests {
             "Name:\tx\nUid:\t20005\t20009\t20009\t20009\n",
         )
         .unwrap();
-        assert_eq!(real_uid(&root.join("status")), Some(20_005));
+        assert_eq!(real_uid(&root.join("status")).unwrap(), Some(20_005));
+        assert_eq!(real_uid(&root.join("absent")).unwrap(), None);
     }
 
     // Liveness of a child is `wait`, never `kill(pid, 0)`: an exited child we have not reaped is a

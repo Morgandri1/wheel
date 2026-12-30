@@ -65,13 +65,8 @@ impl Block<'_> {
         Fut: Future<Output = Result<()>>,
     {
         let data = self.data;
-        if recorded || std::fs::symlink_metadata(data).is_err() || migrate::is_marked(data) {
+        if recorded || std::fs::symlink_metadata(data).is_err() || migrate::is_marked(data)? {
             return Ok(());
-        }
-        let needed = migrate::space_needed(data)?;
-        let free = crate::host::disk::space(data)?.free_bytes;
-        if free < needed {
-            bail!("refusing to start: migration_disk_low: the uid split migration needs {needed} bytes free on the data volume and {free} are");
         }
         let has_db = std::fs::symlink_metadata(data.join("wheel.db")).is_ok();
         let now = unix_now();
@@ -83,6 +78,9 @@ impl Block<'_> {
             run_migrate_uids(true).await.map_err(backed_off)?;
         }
         self.ensure_quiet()?;
+        // Only once nothing of the block runs, so no live agent can grow what is measured
+        // (adversary 4 on ef07aaa7).
+        crate::host::blocking(|| self.check_space())?;
         let repos_before = migrate::repos_snapshot(data)?;
         let quarantines_before = migrate::quarantines_snapshot(data)?;
         if has_db {
@@ -90,6 +88,28 @@ impl Block<'_> {
             run_migrate_uids(false).await.map_err(backed_off)?;
             self.ensure_quiet()?;
         }
+        crate::host::blocking(|| self.split(has_db, repos_before, quarantines_before))
+    }
+
+    fn check_space(&self) -> Result<()> {
+        let data = self.data;
+        let needed = migrate::space_needed(data)?;
+        let free = crate::host::disk::space(data)?.free_bytes;
+        if free < needed {
+            bail!("refusing to start: migration_disk_low: the uid split migration needs {needed} bytes free on the data volume and {free} are");
+        }
+        Ok(())
+    }
+
+    /// The migration's own steps, once the engine has written its manifest: all of it blocking
+    /// file work and `rm` children, so the async caller runs it off its worker (adversary L14).
+    fn split(
+        &self,
+        has_db: bool,
+        repos_before: std::collections::HashSet<(u64, u64)>,
+        quarantines_before: std::collections::HashSet<(u64, u64)>,
+    ) -> Result<()> {
+        let data = self.data;
         let mut owner = migrate::Kernel;
         let mut mig = migrate::Migration::new(data, self.ids(), &mut owner)?
             .with_repos_before(repos_before)
@@ -133,7 +153,7 @@ impl Block<'_> {
         let ids = self.ids();
         layout::ensure(self.data, ids)?;
         migrate::check_engine_files(self.data, ids.engine_uid)?;
-        if !migrate::is_marked(self.data) {
+        if !migrate::is_marked(self.data)? {
             let fd = migrate::open_dir(self.data)?;
             migrate::write_marker(std::os::fd::AsFd::as_fd(&fd), &mut migrate::Kernel)?;
         }
@@ -345,34 +365,13 @@ pub(crate) fn migration_timed_out(limit: std::time::Duration, check: bool) -> an
 /// Runs `cmd` in its own process group, at most `limit`. Past it, the whole group is killed (a
 /// copy the engine started must not outlive it) and the error is [`migration_timed_out`].
 pub(crate) fn run_bounded(
-    mut cmd: std::process::Command,
+    cmd: std::process::Command,
     limit: std::time::Duration,
     check: bool,
 ) -> Result<std::process::Output> {
-    use std::os::unix::process::CommandExt;
-    cmd.process_group(0)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let child = cmd
-        .spawn()
-        .context("spawning wheel-engine --migrate-uids")?;
-    let pgid = child.id() as libc::pid_t;
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output());
-    });
-    match rx.recv_timeout(limit) {
-        Ok(out) => out.context("waiting for wheel-engine --migrate-uids"),
-        Err(_) => {
-            // SAFETY: the group this call made. It still has a member until the waiting thread
-            // finishes (the leader, or a child holding the output pipes open), so its id cannot
-            // belong to anyone else.
-            unsafe { libc::killpg(pgid, libc::SIGKILL) };
-            let _ = rx.recv();
-            Err(migration_timed_out(limit, check))
-        }
-    }
+    migrate::output_within(cmd, limit)
+        .context("running wheel-engine --migrate-uids")?
+        .ok_or_else(|| migration_timed_out(limit, check))
 }
 
 pub(crate) fn migrate_outcome(

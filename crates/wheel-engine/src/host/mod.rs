@@ -573,6 +573,18 @@ pub(crate) fn clear_quarantine(old: &std::path::Path, bases: &[u32], stride: u32
     }
 }
 
+/// Runs blocking file work and `rm` children from async code without stalling the runtime's
+/// worker: on a multi-thread runtime the worker hands its tasks off first; anywhere else (a
+/// current-thread test runtime, or no runtime) it simply runs (adversary L14).
+pub(crate) fn blocking<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
 /// The uid and gid a delete runs as for a file `uid` owns: the block's engine for its base, the
 /// agent group for any other uid of the block; `None` outside every block.
 #[cfg(unix)]
