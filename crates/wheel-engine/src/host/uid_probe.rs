@@ -820,6 +820,25 @@ mod tests {
         assert!(other.wait().expect("still ours to reap").success());
     }
 
+    /// A child that dies before its handshake byte is seen as EOF, because the parent closed the
+    /// child's pipe ends after the fork: reported as unavailable, promptly, not a hang.
+    #[test]
+    fn a_probe_child_that_dies_before_the_handshake_is_reported_not_waited_on_forever() {
+        let dies = || {
+            // SAFETY: the child only _exits.
+            let pid = unsafe { libc::fork() };
+            if pid == 0 {
+                unsafe { libc::_exit(0) };
+            }
+            pid
+        };
+        let started = std::time::Instant::now();
+        let line = block_namespace_with(61_504, dies);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(line.verdict, Verdict::Info);
+        assert!(line.detail.starts_with("unavailable"), "{}", line.detail);
+    }
+
     const STATUS: &str = "Name:\tx\nUid:\t0\t0\t0\t0\nCapEff:\t000001ffffffffff\n\
                           CapBnd:\t000001ffffffffff\nNoNewPrivs:\t0\nSeccomp:\t0\n";
 
