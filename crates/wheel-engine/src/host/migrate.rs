@@ -1609,6 +1609,28 @@ pub fn move_aside(
     Ok(aside)
 }
 
+/// Every quarantine [`reset_scratch_root`] has made of `<parent>/<name>`, this boot's and earlier
+/// ones': root's own 0700 `<name>.quarantine-*` dirs, never a link or anyone else's look-alike.
+/// Each boot clears them all, so a quarantine whose entries could not go yet does not leak disk
+/// (sdk on 98102a3f).
+pub fn leftover_quarantines(parent: &Path, name: &str, root_uid: u32) -> Result<Vec<String>> {
+    let prefix = format!("{name}.quarantine-");
+    let parent_fd = open_dir(parent)?;
+    let mut out = Vec::new();
+    for n in names(parent_fd.as_fd())? {
+        if !n.to_bytes().starts_with(prefix.as_bytes()) {
+            continue;
+        }
+        let own = lstat_at(parent_fd.as_fd(), &n)?.is_some_and(|st| {
+            kind(&st) == libc::S_IFDIR && st.st_uid == root_uid && st.st_mode & 0o7777 == 0o700
+        });
+        if own {
+            out.extend(n.into_string().ok());
+        }
+    }
+    Ok(out)
+}
+
 /// Prefix of the dirs [`clear_quarantine`] hands to one owner for its delete.
 const HANDOFF_PREFIX: &str = ".handoff-";
 
@@ -2396,6 +2418,53 @@ mod tests {
         );
         assert!(clear_quarantine(&parent, "not-one", &ours, &mut rec).is_err());
         std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    /// sdk on 98102a3f: quarantines left by earlier boots are found and cleared like this one's;
+    /// a link or a dir not root's 0700 under that name is not one.
+    #[test]
+    fn quarantines_from_earlier_boots_are_found_and_cleared_too() {
+        let parent = tempdir();
+        let root = parent.join("wheel-scratch");
+        let mut rec = Recorder::default();
+        let mut made = Vec::new();
+        for _ in 0..2 {
+            write(&root.join("20000/a"), "x");
+            made.push(reset_scratch_root(&root, &mut rec, me()).unwrap().unwrap());
+            std::fs::remove_dir_all(&root).ok();
+        }
+        let outside = tempdir();
+        std::os::unix::fs::symlink(&outside, parent.join("wheel-scratch.quarantine-link")).unwrap();
+        std::fs::create_dir(parent.join("wheel-scratch.quarantine-open")).unwrap();
+        std::fs::set_permissions(
+            parent.join("wheel-scratch.quarantine-open"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        let mut found = leftover_quarantines(&parent, "wheel-scratch", me()).unwrap();
+        found.sort();
+        let mut want: Vec<String> = made
+            .iter()
+            .map(|p| p.file_name().unwrap().to_str().unwrap().to_string())
+            .collect();
+        want.sort();
+        assert_eq!(found, want, "both boots' quarantines, nothing else");
+
+        let ours = |u: u32| (u == me()).then_some((me(), me()));
+        for aside in &found {
+            assert!(clear_quarantine(&parent, aside, &ours, &mut rec)
+                .unwrap()
+                .is_empty());
+        }
+        for m in &made {
+            assert!(!m.exists(), "{} cleared", m.display());
+        }
+        assert!(parent.join("wheel-scratch.quarantine-link").exists());
+        assert!(parent.join("wheel-scratch.quarantine-open").exists());
+        for d in [parent, outside] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
     }
 
     #[test]

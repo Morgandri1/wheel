@@ -527,16 +527,28 @@ fn reset_scratch_root(root: &std::path::Path, bases: Vec<u32>, stride: u32) {
     let mut root_ok = true;
     match migrate::reset_scratch_root(root, &mut migrate::Kernel, 0) {
         Ok(None) => {}
-        Ok(Some(old)) => {
-            tracing::warn!(
-                quarantine = %old.display(),
-                "quarantined a scratch root the host did not make"
-            );
-            std::thread::spawn(move || clear_quarantine(&old, &bases, stride));
-        }
+        Ok(Some(old)) => tracing::warn!(
+            quarantine = %old.display(),
+            "quarantined a scratch root the host did not make"
+        ),
         Err(e) => {
             root_ok = false;
             tracing::error!(error = ?e, "could not make the scratch root the host's own")
+        }
+    }
+    // This boot's quarantine and every earlier one's, so none leaks disk (sdk on 98102a3f).
+    if let (Some(parent), Some(name)) = (root.parent(), root.file_name().and_then(|n| n.to_str())) {
+        match migrate::leftover_quarantines(parent, name, 0) {
+            Ok(quarantines) if !quarantines.is_empty() => {
+                let parent = parent.to_path_buf();
+                std::thread::spawn(move || {
+                    for aside in quarantines {
+                        clear_quarantine(&parent.join(aside), &bases, stride);
+                    }
+                });
+            }
+            Ok(_) => {}
+            Err(e) => tracing::error!(error = ?e, "could not list old scratch quarantines"),
         }
     }
     let unfinished = migrate::leftover_resets(root, 0).unwrap_or_default();
