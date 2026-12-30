@@ -15,6 +15,7 @@ use uuid::Uuid;
 use wheel_kernel::db::slots;
 use wheel_kernel::layout;
 use wheel_kernel::spawn::UidBlock;
+use wheel_std_extensions::supervisor::scratch_key;
 
 use crate::migrate::{write_private, NodeEntry};
 
@@ -62,6 +63,7 @@ fn entry(node: Uuid, uid: u32) -> NodeEntry {
     let key = node.to_string();
     NodeEntry {
         node,
+        scratch_key: scratch_key(node),
         uid,
         paths: DISPOSABLE
             .iter()

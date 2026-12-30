@@ -358,6 +358,12 @@ fn name_what_is_missing(
     anyhow::Error::from(error).context(missing)
 }
 
+/// The name of a node's directory under the project's scratch: short, to leave room in a
+/// socket path. No two nodes of a project may share one.
+pub fn scratch_key(node: Uuid) -> String {
+    node.simple().to_string()[..12].to_string()
+}
+
 /// The socket nodes call the engine on, where they cannot use its control
 /// socket: a split engine listening on a unix socket. Over TCP the token alone
 /// authenticates, and they keep using that.
@@ -755,7 +761,7 @@ impl Supervisor {
             Self::private_scratch_dir(self.usable_scratch_root()?.join("tmp"), "scratch tmp dir")?;
         // Twelve characters, not the whole id: tools put unix sockets in `$TMPDIR`, and a socket
         // path has to fit in about a hundred bytes.
-        let name = &node.simple().to_string()[..12];
+        let name = &scratch_key(node);
         Self::private_scratch_dir(shared.join(name), "scratch tmp dir")
     }
 
@@ -780,7 +786,7 @@ impl Supervisor {
             return Ok(dirs);
         }
         // Twelve characters for the same reason as [`Self::tmp_dir`].
-        let own = self.scratch_root().join(&node.simple().to_string()[..12]);
+        let own = self.scratch_root().join(scratch_key(node));
         for (var, name) in TOOL_CACHES {
             dirs.push((*var, own.join(name.trim_start_matches('.'))));
         }
@@ -946,7 +952,7 @@ impl Supervisor {
     pub async fn remove_node_state(&self, node: Uuid, run_as: NodeUid) {
         let id = node.to_string();
         let data = &self.cfg.data_dir;
-        let scratch = self.scratch_root().join(&node.simple().to_string()[..12]);
+        let scratch = self.scratch_root().join(scratch_key(node));
         for dir in [
             self.cfg.creds_dir().join(&id),
             self.cfg.node_run_dir(node),

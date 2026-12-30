@@ -78,6 +78,25 @@ fn each_node_is_given_its_own_uid_over_its_own_directories() {
 }
 
 #[test]
+fn nodes_whose_scratch_keys_collide_are_refused_and_named() {
+    let data = data();
+    let conn = db::open(&data.0.join("wheel.db")).unwrap();
+    for (name, last) in [("one", 1u128), ("two", 2)] {
+        let node = Node::new(
+            Uuid::from_u128(0x1234_5678_9abc_4000_8000_0000_0000_0000 | last),
+            name.parse().unwrap(),
+            Position::default(),
+            NodeConfig::Agent(AgentConfig::default()),
+        );
+        board::create(&conn, &node).unwrap();
+    }
+    let why = format!("{:#}", migrate_uids(&data.0, block()).unwrap_err());
+    assert!(why.contains("scratch_key_collision"), "{why}");
+    assert!(why.contains("one") && why.contains("two"), "{why}");
+    assert!(!written(&data).exists());
+}
+
+#[test]
 fn every_node_token_ends_at_migration() {
     let data = data();
     agent(&data, "one");

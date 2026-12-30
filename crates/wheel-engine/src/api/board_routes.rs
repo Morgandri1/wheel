@@ -8,6 +8,7 @@ use axum::{extract::State, http::StatusCode, Json};
 use uuid::Uuid;
 use wheel_board::node::RedactCredentials;
 use wheel_board::{Event, Node, NodeState, NodeType, NodeWithState, Timestamp, WireSpec};
+use wheel_std_extensions::supervisor::scratch_key;
 
 use axum::extract::Path;
 use serde::Deserialize;
@@ -137,6 +138,16 @@ pub async fn create_node(
     };
     {
         let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
+        let key = scratch_key(node.id);
+        let taken =
+            board::list(&conn).map_err(|e| ApiError::internal(format!("listing nodes: {e}")))?;
+        if taken.iter().any(|n| scratch_key(n.id) == key) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "scratch_key_collision",
+                "the new node's id begins like another's; create it again",
+            ));
+        }
         board::create_with(&conn, &node, &s.cfg.tool_allow_hosts)?;
     }
     // Before anything announces the id.

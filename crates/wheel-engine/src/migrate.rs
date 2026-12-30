@@ -9,6 +9,7 @@
 //! changing, and treats the manifest as input an agent may have steered: the
 //! database it comes from was agent-writable before the split.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -21,6 +22,7 @@ use wheel_board::{Node, NodeConfig, NodeType};
 use wheel_kernel::db::{self, board, slots};
 use wheel_kernel::layout;
 use wheel_kernel::spawn::UidBlock;
+use wheel_std_extensions::supervisor::scratch_key;
 
 use crate::migrate_repos;
 
@@ -36,6 +38,8 @@ pub struct NodeEntry {
     pub node: Uuid,
     /// The node's directory name under each per-node parent.
     pub key: String,
+    /// The node's directory name under the project's scratch.
+    pub scratch_key: String,
     pub uid: u32,
     /// `<parent>/<name>`, relative to the data directory.
     pub paths: Vec<String>,
@@ -74,6 +78,20 @@ fn agents(nodes: &[Node]) -> Vec<migrate_repos::Agent> {
         .collect()
 }
 
+/// Two nodes with one scratch directory would share it.
+fn distinct_scratch_keys(nodes: &[Node]) -> Result<()> {
+    let mut seen = HashMap::new();
+    for node in nodes {
+        if let Some(other) = seen.insert(scratch_key(node.id), &node.name) {
+            anyhow::bail!(
+                "scratch_key_collision: the ids of {other} and {} begin alike",
+                node.name
+            );
+        }
+    }
+    Ok(())
+}
+
 /// `--migrate-uids --check`: everything the migration would refuse for, found without writing, so
 /// a release can run it against a live project before stopping it.
 pub fn check_uids(data_dir: &Path, block: UidBlock) -> Result<()> {
@@ -83,6 +101,7 @@ pub fn check_uids(data_dir: &Path, block: UidBlock) -> Result<()> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     let nodes = board::list(&conn)?;
+    distinct_scratch_keys(&nodes)?;
     let needed = nodes
         .iter()
         .filter(|n| matches!(n.node_type(), NodeType::Agent | NodeType::Script))
@@ -106,6 +125,7 @@ pub fn migrate_uids(data_dir: &Path, block: UidBlock) -> Result<Vec<NodeEntry>> 
     let mut nodes = board::list(&conn)?;
     // So a board that does not fit is refused at the same node every time.
     nodes.sort_by_key(|node| node.id);
+    distinct_scratch_keys(&nodes)?;
     // Before the listing below, so each node's new store is in the manifest.
     migrate_repos::privatise(data_dir, &agents(&nodes))?;
     for node in nodes {
@@ -125,6 +145,7 @@ pub fn migrate_uids(data_dir: &Path, block: UidBlock) -> Result<Vec<NodeEntry>> 
         entries.push(NodeEntry {
             node: node.id,
             key: id.clone(),
+            scratch_key: scratch_key(node.id),
             uid,
             paths,
         });

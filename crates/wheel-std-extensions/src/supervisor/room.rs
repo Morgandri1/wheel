@@ -49,7 +49,7 @@ fn set_aside(own: &Path, uid: u32) -> std::io::Result<Option<u32>> {
 impl Supervisor {
     fn node_scratch(&self, node: Uuid) -> PathBuf {
         // Twelve characters keep socket paths under it short enough to bind.
-        self.scratch_root().join(&node.simple().to_string()[..12])
+        self.scratch_root().join(super::scratch_key(node))
     }
 
     /// Checked before every use: another project's uid, or a redeploy, can change what is there.
