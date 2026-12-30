@@ -27,6 +27,7 @@ migration (U1e), and a test enumerates a real data dir against it.
 | `builder-run/` (replaces `run/builder`) | system uid `base + 63` : its own gid | 0700, created by the host's root step at each project start |
 | `builder-run/<uuid>` (one Builder turn: HOME, CLAUDE_CONFIG_DIR, `system.md`) | system uid `base + 63` : its own gid `base + 63` | 0700 |
 | `oauth-refresh/` | vault-credential uid `base + 62` : its own gid | 0700, created by the host's root step at each project start |
+| `fetch-run/` (per mirror fetch: the askpass token file) | fetch uid `base + 61` : its own gid | 0700, created by the host's root step at each project start |
 | `oauth-refresh/<uuid>` (one vault OAuth renewal: the CLI's config dir) | vault-credential uid `base + 62` : its own gid `base + 62` | 0700 |
 | `chest/`, `scripts/` (and run dirs) | engine : engine | 0700, except `scripts/`: run dirs 0755, files 0644, set explicitly |
 | `creds/`, `run/`, `oauth-staging/`, `tmp/` (per-node scratch) | engine : agent group | 1730 (sticky, group may create, nobody lists) |
@@ -51,6 +52,11 @@ copied per node. Each node's new objects go into its own `repos/<node>`. The mir
   engine config, never from a URL a node supplies, with `env_clear`, no global or system git config
   (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`), `HOME` set to an empty fetcher-owned dir,
   `protocol.allow=never` with `protocol.https.allow=always`, and no credential in the URL.
+- A private remote (D4 follow-up): the token comes from the vault the workspace config names. The engine
+  writes it with as_node `write` as the fetch uid to `fetch-run/<uuid>/token` (0600). `GIT_ASKPASS`
+  points at a fixed root-owned helper in the image that prints that file. The run dir is removed with
+  `remove_tree` when the fetch ends, whatever the outcome. The token is never in the URL, the env or argv.
+  The fetch uid holds it only for the length of one fetch.
 - It is never pruned: an object referenced only by a node's clone would vanish.
 - No group-writable git config or hooks exist anywhere.
 Crates (PM 4d21a58b, superseding the earlier shared-store ruling): each node keeps its OWN cargo registry
