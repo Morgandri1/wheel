@@ -189,10 +189,13 @@ describe("a change made while the agent runs", () => {
     await waitFor(() => expect(onAgentStopped).toHaveBeenCalledOnce());
   });
 
-  it("Stop now is one interrupt to the wire's agent, never /stop, and names Stop when it narrowed", async () => {
+  it.each([
+    ["narrowed", { env_pending_narrows: true }],
+    ["unknown (older engine)", {}],
+  ])("Stop now is one interrupt to the wire's agent, never /stop, and names Stop when %s", async (_, narrows) => {
     const narrowing = {
       ...node("agent", "builder"),
-      state: { kind: "agent", status: "idle", env_pending: true, env_pending_narrows: true },
+      state: { kind: "agent", status: "idle", env_pending: true, ...narrows },
     } as unknown as WheelNode;
     const actions = { interrupt: vi.fn().mockResolvedValue({ status: "idle" }), stop: vi.fn() };
     const api = { agent: vi.fn(() => actions) };

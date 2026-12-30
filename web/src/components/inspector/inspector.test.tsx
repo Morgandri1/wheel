@@ -227,15 +227,23 @@ describe("the agent panel's pending env (task 31)", () => {
     expect(agentActions.stop).not.toHaveBeenCalled();
   });
 
-  it("names Stop in the toast when the agent may still hold narrowed values", async () => {
+  it.each([
+    ["narrowed", { env_pending_narrows: true }],
+    ["unknown (older engine)", {}],
+  ])("names Stop in the toast when the agent may still hold old values: %s", async (_, narrows) => {
+    agentActions.interrupt.mockClear();
+    agentActions.stop.mockClear();
+    vi.mocked(toast).mockClear();
     agentActions.interrupt.mockResolvedValueOnce({ status: "idle" });
     const narrowing = {
       ...node("agent"),
-      state: { kind: "agent", status: "idle", env_pending: true, env_pending_narrows: true },
+      state: { kind: "agent", status: "idle", env_pending: true, ...narrows },
     } as unknown as WheelNode;
     renderInspector(narrowing);
     fireEvent.click(screen.getByTestId("btn-env-pending-stop"));
-    await waitFor(() => expect(toast).toHaveBeenCalled());
-    expect(vi.mocked(toast).mock.calls.at(-1)![0]).toContain("To cut it off now, use Stop (ends the session).");
+    await waitFor(() => expect(toast).toHaveBeenCalledOnce());
+    expect(agentActions.interrupt).toHaveBeenCalledOnce();
+    expect(agentActions.stop).not.toHaveBeenCalled();
+    expect(vi.mocked(toast).mock.calls[0]![0]).toContain("To cut it off now, use Stop (ends the session).");
   });
 });
