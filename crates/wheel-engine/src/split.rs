@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use wheel_board::ListenAddr;
 use wheel_kernel::layout::{self, verify_chain, LayoutError, Owner};
-use wheel_kernel::spawn::UidBlock;
+use wheel_kernel::spawn::{Isolation, UidBlock};
 
 const CAP_SETGID: u64 = 1 << 6;
 const CAP_SETUID: u64 = 1 << 7;
@@ -29,6 +29,8 @@ pub enum BootRefusal {
     Capabilities(u64),
     #[error("capabilities_unknown: no CapEff line in this process's status")]
     CapabilitiesUnknown,
+    #[error("groups_wrong: the engine holds supplementary groups {0:?}, want none")]
+    Groups(String),
     #[error("hardlinks_unprotected: fs.protected_hardlinks is {0:?}, want 1")]
     Hardlinks(String),
     #[error("layout_untrusted: {0}")]
@@ -208,6 +210,17 @@ pub fn check_capabilities(status: &str) -> Result<(), BootRefusal> {
     }
 }
 
+/// The host drops every supplementary group. One that survived would open what it is the group
+/// of. `status` is the text of `/proc/self/status`.
+pub fn check_groups(status: &str) -> Result<(), BootRefusal> {
+    match status.lines().find_map(|line| line.strip_prefix("Groups:")) {
+        Some(held) if held.trim().is_empty() => Ok(()),
+        held => Err(BootRefusal::Groups(
+            held.map_or_else(|| "unknown".into(), |held| held.trim().to_string()),
+        )),
+    }
+}
+
 /// `value` is the text of `/proc/sys/fs/protected_hardlinks`.
 pub fn check_hardlinks(value: &str) -> Result<(), BootRefusal> {
     match value.trim() {
@@ -250,12 +263,27 @@ fn dumpable() -> libc::c_int {
 pub fn prepare(block: UidBlock, data_dir: &Path, scratch: &Path) -> Result<(), BootRefusal> {
     let read = |path: &str| std::fs::read_to_string(path).map_err(unreadable(Path::new(path)));
     check_dumpable(dumpable())?;
-    check_capabilities(&read("/proc/self/status")?)?;
+    let status = read("/proc/self/status")?;
+    check_capabilities(&status)?;
+    check_groups(&status)?;
     check_hardlinks(&read("/proc/sys/fs/protected_hardlinks")?)?;
     // SAFETY: takes an integer and cannot fail. Children set their own.
     unsafe { libc::umask(0o077) };
     check_scratch_name(block, scratch)?;
-    prepare_layout(data_dir, scratch, &|owner| owner.ids(block), (0, 0))
+    prepare_layout(data_dir, scratch, &|owner| owner.ids(block), (0, 0))?;
+    let _ = PASSED.set(());
+    Ok(())
+}
+
+/// Set once every check above has passed.
+static PASSED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// What this engine has found itself to be, rather than what it was configured to be.
+pub(crate) fn measured_isolation() -> Isolation {
+    match PASSED.get() {
+        Some(()) => Isolation::EngineSplit,
+        None => Isolation::SharedUid,
+    }
 }
 
 #[cfg(test)]

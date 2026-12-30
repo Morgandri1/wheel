@@ -321,3 +321,13 @@ fn a_split_engine_listens_on_tcp_only_as_the_docker_entry() {
         assert!(why.to_string().contains("listen_refused"), "{why}");
     }
 }
+
+#[test]
+fn any_supplementary_group_refuses() {
+    check_groups("Name:\tx\nGroups:\t\n").unwrap();
+    check_groups("Groups:\t \n").unwrap();
+    for status in ["Groups:\t20001 \n", "Groups:\t0\n", "Name:\tx\n"] {
+        let why = check_groups(status).unwrap_err();
+        assert!(why.to_string().contains("groups_wrong"), "{why}");
+    }
+}
