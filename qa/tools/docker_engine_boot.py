@@ -232,10 +232,18 @@ def split_engine_problems(status_text: str, container_env: list[str], block: tup
     return problems
 
 
-def check_split_engine(name: str, block: tuple[int, int]) -> list[str]:
+def seccomp_filters_seen(status_text: str) -> str:
+    """How the PASS line reports the filter count, so a kernel that hides it shows as a skip."""
+    for line in status_text.splitlines():
+        if line.startswith("Seccomp_filters:"):
+            return "Seccomp_filters " + line.split(":", 1)[1].strip()
+    return "Seccomp_filters unchecked (kernel < 5.9)"
+
+
+def check_split_engine(name: str, block: tuple[int, int]) -> tuple[list[str], str]:
     status = docker("exec", name, "sh", "-c", ENGINE_STATUS, check=False).stdout
     env = docker("inspect", "-f", "{{json .Config.Env}}", name, check=False).stdout
-    return split_engine_problems(status, json.loads(env or "[]"), block)
+    return split_engine_problems(status, json.loads(env or "[]"), block), seccomp_filters_seen(status)
 
 
 def healthz_within(name: str, started: float) -> tuple[bool, str]:
@@ -279,13 +287,14 @@ def main() -> int:
             print(f"FAIL BACK-docker-prod-image-boots: docker run failed: {created.stderr.strip()}")
             return 1
         ok, detail = healthz_within(name, started)
+        filters = ""
         if ok and settings["block"]:
-            problems = check_split_engine(name, settings["block"])
+            problems, filters = check_split_engine(name, settings["block"])
             if problems:
                 ok, detail = False, "split engine: " + "; ".join(problems)
         if ok:
             print(f"PASS BACK-docker-prod-image-boots: /healthz 200 in {time.monotonic() - started:.1f}s"
-                  + (f"; engine uid {settings['block'][0]}, all Cap* sets {SPLIT_ENGINE_CAPS}, NoNewPrivs 1, Seccomp 2" if settings["block"] else ""))
+                  + (f"; engine uid {settings['block'][0]}, all Cap* sets {SPLIT_ENGINE_CAPS}, NoNewPrivs 1, Seccomp 2, {filters}" if settings["block"] else ""))
             return 0
         print(f"FAIL BACK-docker-prod-image-boots: {detail}")
         print("---- container logs ----")
