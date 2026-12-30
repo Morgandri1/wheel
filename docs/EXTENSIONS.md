@@ -275,8 +275,10 @@ In containers, the store must be a read-only mount, and the engine must not hold
 ## 5. How a script runs (M1a; installed languages M2)
 
 > Not built yet. In addition, **no Script node runs at all on current engines**
-> when scripts would share the engine's user id. That needs the script sandbox
-> work (task 26) and `WHEEL_SCRIPT_EXEC` set by the operator.
+> when scripts would share the engine's user id. A coming change lets the
+> operator turn script runs on with `WHEEL_SCRIPT_EXEC=trusted`, and lets only
+> agents the operator has given `may_write_scripts` (off by default) create or
+> edit script source.
 
 The command is:
 
@@ -391,7 +393,7 @@ Your extension is trusted code. The limits below protect the project from its
 
 A **provider** starts the way any agent does: its node's own token and therefore
 its node's wires, vault values wired to that node, and none of the engine's
-secrets, and no Claude subscription credential. It receives the
+secrets. It receives the
 prompts and conversation of every agent that uses it.
 Treat those agents' text as untrusted input.
 
@@ -410,9 +412,13 @@ files other than the agent's private directory.
 
 A **language** runs source in a Script node, and scripts are **trusted**: Wheel
 does not contain a run. Its board token is limited to the Script node's wires,
-as for any node, but the process is not otherwise sandboxed. Whoever can write a
-script's source can do what your interpreter lets the script do, so keep the
-set of agents with that access small.
+as for any node, but the process is not otherwise sandboxed. **A script can
+read the project's secrets, and so can any agent allowed to write scripts**
+(`may_write_scripts`).
+
+**A limit you will hit:** an installed provider never receives a Claude
+subscription login (`CLAUDE_OAUTH_SESSION`, `CLAUDE_CODE_OAUTH_TOKEN`, or any
+value shaped like one), even from a vault wired to the agent. Use an API key.
 
 ## 8. When something is refused (M2 and M3)
 
