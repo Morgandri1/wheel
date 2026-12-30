@@ -398,6 +398,10 @@ reserved env names (5) and item 7 are requirements the plan must add. No manifes
 5. env_clear spawn, per-node config dir (**not** a per-node uid: none exists today, the boundary is the project until
    task 26 V3),  secrets never in argv or logs; reserved env names refused (PATH, HOME,
    IS_SANDBOX, NODE_OPTIONS, LD_*, WHEEL_*).
+
+> Editor's note (sdk ruling): item 5 as sent listed a per-node uid. None exists today; the boundary is the project until
+> task 26 V3. The item above is corrected, and nothing in §6.1 to §6.4 may be read as relying on per-node uids.
+
 6. Wire checks on every CLI/MCP call: the capability is the node token, never anything the provider states.
 7. Credential rules: Claude subscription credentials (CLAUDE_OAUTH_SESSION, CLAUDE_CODE_OAUTH_TOKEN) never exported to
    or readable by a non-built-in provider (adversary's ruling on task 15); a file provider cannot claim those key names;
@@ -429,7 +433,7 @@ auth, no `fallback_vault`, in v1. (5) Store the provider id beside `session_id` 
 (sdk-runtime, sdk-core). (6) Order: snapshot tests; registry and id type with the built-ins; capability enforcement;
 operator file; options to API and web.
 
-### 6.5 Rulings by sdk
+### 6.5 Rulings (sdk)
 
 | Point | Ruling |
 |---|---|
