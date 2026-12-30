@@ -664,8 +664,9 @@ wheel extension revoke <id>@<sha256>           emergency: disable everywhere and
   its bounding capability set holds `CAP_SYS_ADMIN` (with it, root could remount the store or mount over it). Otherwise the engine refuses the extension with a named reason. That is what makes "verify at load,
   exec at spawn" safe.
 - **The loader picks the mode (C1, Q15), per extension, at load,** from the owner and mode of the store, of **every
-  file** and of every ancestor, and from whether the engine uid or a project uid can write any of them. Ownership alone
-  never chooses detect-only:
+  file** and of every ancestor, and from whether the engine uid or a project uid can write any of them. The store, every
+  file in it and every ancestor are judged, and the **weakest one decides**: one user-writable file inside a root-owned
+  store refuses the extension (neither full nor detect-only). Ownership alone never chooses detect-only:
 
   | What it finds | Operator opt-in | Result |
   |---|---|---|
@@ -676,7 +677,8 @@ wheel extension revoke <id>@<sha256>           emergency: disable everywhere and
   | Anything else: another owner, group- or other-writable, or a user-owned store where uids are separated | either | Refused, with a named reason |
 
   Tests: root-owned gives full; user-owned with opt-in gives detect with the warning; user-owned without it is refused;
-  a mixed tree is refused, opt-in set or not.
+  a mixed tree is refused, opt-in set or not, including a root-owned store holding a single
+  user-writable file.
 - **Recommended for wheeld: a root-owned store, installed with sudo like a system package.** It meets the precondition,
   so a single-uid wheeld gets full protection for extension files. wheeld, running as the user, cannot write that store,
   so fetch and `rm` are `sudo wheeld extension install <manifest url> --sha256 <hex>` and `… remove`; the API and CLI
@@ -684,9 +686,21 @@ wheel extension revoke <id>@<sha256>           emergency: disable everywhere and
   unpacks in the unprivileged child (C2), and must be run from a root-owned `wheeld` binary: sudo on a binary that an
   agent can write would run the agent's code as root. A wheeld that itself runs as root needs the read-only mount, as
   docker does.
+- **`wheeld extension install` and `remove` run as root on a host where an agent has the operator's uid (adversary
+  A1).** A root-owned binary is necessary but not sufficient. These subcommands:
+  - read no config file or plugin from a user-writable location: nothing under `~/.config/wheeld`, `$HOME` (sudo may
+    keep it) or a path relative to the working directory;
+  - take no behaviour from the inherited environment beyond a fixed allowlist. Proxy variables are ignored; the command
+    resolves and fetches by the SSRF rules itself;
+  - write only under the root-owned store;
+  - drop to the unprivileged unpack child (C2) before touching the archive.
+
+  Test: a user-owned config file or environment variable that would redirect the store path or the URL has no effect.
 - **Residual on single-uid, even with a root-owned store.** The daemon's own state, which records which installed
   `id@hash` pairs are enabled, stays user-writable. So an agent can switch between or disable **installed** root-owned
-  hashes, but cannot introduce code into that store. It is not isolation between agents and wheeld: an agent can reach
+  hashes, but cannot introduce code into that store. Concretely, **on a single-uid wheeld an agent can change which
+  installed, root-owned extension versions a project enables, or disable them, through the daemon's own state; it cannot
+  introduce code.** Full protection buys that and no more. It is not isolation between agents and wheeld: an agent can reach
   whatever the daemon's user can.
 - **What "cannot introduce code" depends on.** The store path and the opt-in variable must come from root-owned
   configuration (the system service unit and `/etc/wheel`), as the recommended setup installs them. If the daemon's
@@ -782,6 +796,7 @@ Either of these would turn "no objection" into an objection:
 | C6 | Rollback floor enforced, shared with task 31 D1 | M0 release | §9 |
 | C7 | Revoke by hash: refuse, disable everywhere, stop children | M3 | §7.2, §7.3 |
 | C8 | Store location does not loosen the host data dir | M3 | §7.2 |
+| A1 | Root `wheeld extension install`: no user-writable config, env allowlist, writes only the store, unpacks unprivileged | M2 | §8.1 |
 | C9 | Auth and limits on the raw request before any codec; codec never sees `Authorization` | M4 | §3.3 |
 | C10 | Extension dialer gets resolved fills: stated, admin-chosen per tool node, built-in by default | M5 | §3.3 |
 | L1 | Script callback token: per run, revoked at end, file only | M1a | §3.4 |
