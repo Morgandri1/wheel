@@ -247,7 +247,12 @@ script run dir.
      - `set*uid` (all variants, -1 allowed where the call permits it) is allowed only for `base` and
        `[base + 2, base + 64)`;
      - `set*gid` is allowed only for `base`, `base + 1` and the system gids `base + 61` to `base + 63`;
-     - `setgroups` is allowed only with size 0, or with every listed gid in `[base + 1, base + 61)`;
+     - `setgroups` is allowed only with a size of at most 60. BPF cannot read the gid array behind
+       the pointer, so the CONTENT of the list (`[]` for system uids; `[base + 1]` plus the node's own
+       `g_ws` for nodes, all in `[base + 1, base + 61)`) is enforced by the single spawn path, and
+       verified after the drop by reading `/proc/self/status` `Groups:` in the child before exec (api's Q1).
+       A compromised engine could choose other supplementary gids, but it still cannot `setuid` outside
+       the block, so the reach stays inside the project;
      - anything else returns EPERM.
      - **U2a, user namespaces:** with `CAP_SETUID` in the parent namespace, a `uid_map` write can map any
        uid, and seccomp cannot filter that write. So `clone`, `unshare` and `setns` carrying
@@ -452,7 +457,8 @@ script run dir.
   reports its own node's uid (`base + 2 + slot`), gid `base + 1` and `CapEff == 0`; two agents get different uids, and neither can open the other's `/proc/<pid>/environ`, token file or `creds/<node>`.
 - The seccomp filter, from the engine, refuses `setuid(0)`, `setuid(base + 1)`, `setuid(base + 64)`,
   `setuid(<another project's base>)`, a `setgid` outside `{base, base + 1, base + 61, base + 62, base + 63}`,
-  and a `setgroups` with a gid outside `[base + 1, base + 61)`. It allows `setuid(base + 2)` as the control. A node child (no caps)
+  and a `setgroups` larger than 60. A child whose `Groups:` line differs from its
+  expected list refuses to exec. It allows `setuid(base + 2)` as the control. A node child (no caps)
   cannot `setuid` to a sibling slot.
 - End to end under the split (adversary M1): a Builder turn, a vault OAuth refresh, a `save_to_vault`
   login, a crate fetch and a mirror fetch each actually run and complete. Each system uid creates its
