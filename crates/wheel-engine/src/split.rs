@@ -14,6 +14,7 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use wheel_board::ListenAddr;
 use wheel_kernel::layout::{self, verify_chain, LayoutError, Owner};
 use wheel_kernel::spawn::UidBlock;
 
@@ -40,6 +41,10 @@ pub enum BootRefusal {
     },
     #[error("scratch_root_untrusted: {found} is not {want}")]
     ScratchName { found: PathBuf, want: PathBuf },
+    #[error(
+        "listen_refused: {0} is reachable by every child; a split engine listens on a unix socket"
+    )]
+    Listen(String),
     #[error("process_dumpable: a child of the same user could read the engine's memory")]
     Dumpable,
     #[error("boot_unreadable: {path}: {source}")]
@@ -208,6 +213,16 @@ pub fn check_hardlinks(value: &str) -> Result<(), BootRefusal> {
     match value.trim() {
         "1" => Ok(()),
         other => Err(BootRefusal::Hardlinks(other.to_string())),
+    }
+}
+
+/// `entry` is `WHEEL_ENGINE_ENTRY`, which only the docker backend's root step sets: its host has
+/// to reach the engine over the container network.
+pub fn check_listen(listen: &ListenAddr, entry: Option<&str>) -> Result<(), BootRefusal> {
+    match listen {
+        ListenAddr::Unix(_) => Ok(()),
+        ListenAddr::Tcp(addr) if entry == Some("docker") && addr == "0.0.0.0:7000" => Ok(()),
+        ListenAddr::Tcp(addr) => Err(BootRefusal::Listen(format!("tcp://{addr}"))),
     }
 }
 

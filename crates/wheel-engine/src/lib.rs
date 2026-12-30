@@ -157,6 +157,8 @@ pub async fn serve_until_with(
     if let Some(block) = wheel_kernel::spawn::uid_block() {
         let scratch = std::env::var_os(supervisor::ENV_HOST_SCRATCH)
             .context("the host names a scratch directory for every split project")?;
+        let entry = std::env::var(host::engine_entry::ENV_ENGINE_ENTRY).ok();
+        split::check_listen(&cfg.listen, entry.as_deref())?;
         split::prepare(block, &cfg.data_dir, Path::new(&scratch))?;
     }
 

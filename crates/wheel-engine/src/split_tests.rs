@@ -305,3 +305,19 @@ fn only_this_projects_scratch_directory_is_accepted() {
         );
     }
 }
+
+#[test]
+fn a_split_engine_listens_on_tcp_only_as_the_docker_entry() {
+    let tcp = |addr: &str| ListenAddr::Tcp(addr.into());
+    check_listen(&ListenAddr::Unix("/run/e.sock".into()), None).unwrap();
+    check_listen(&tcp("0.0.0.0:7000"), Some("docker")).unwrap();
+    for (addr, entry) in [
+        ("0.0.0.0:7000", None),
+        ("0.0.0.0:7000", Some("process")),
+        ("0.0.0.0:7001", Some("docker")),
+        ("127.0.0.1:7000", Some("docker")),
+    ] {
+        let why = check_listen(&tcp(addr), entry).unwrap_err();
+        assert!(why.to_string().contains("listen_refused"), "{why}");
+    }
+}

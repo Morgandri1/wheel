@@ -912,8 +912,8 @@ impl Supervisor {
     }
 
     /// Make a new node's own directories as that node, so that under a split
-    /// no other node can take those names first. Failure is only logged: the
-    /// spawn makes them again, and refuses anything it does not own.
+    /// no other node can take those names first. A failure here is only logged;
+    /// the start makes them again and refuses the node if it cannot.
     pub async fn provision_node(&self, node: &wheel_board::Node) {
         if wheel_kernel::spawn::uid_block().is_none()
             || !matches!(node.node_type(), NodeType::Agent | NodeType::Script)
@@ -1196,6 +1196,12 @@ impl Supervisor {
             anyhow::bail!(reason);
         }
 
+        // A node that could not be given its own directories does not start.
+        if let Err(e) = self.make_own_dirs(&node).await {
+            let reason = format!("provisioning_failed: {e:#}");
+            self.set_status(agent, AgentStatus::Error, Some(reason.clone()));
+            anyhow::bail!(reason);
+        }
         let run_dir = self.cfg.node_run_dir(agent);
         make_node_dir(run_as, &run_dir).await?;
         // The agent's own working copy (§3e), not the data root. See
@@ -7056,6 +7062,19 @@ done
             [(1, true), (2, true), (3, true)],
             "interrupt"
         );
+    }
+
+    #[tokio::test]
+    async fn a_node_that_cannot_be_provisioned_does_not_start() {
+        let (sup, id, dir) = shim_supervisor("unprovisioned", SLOW_TURN_HARNESS);
+        std::fs::create_dir_all(dir.join("tmp")).unwrap();
+        std::fs::write(dir.join("tmp").join(id.to_string()), "in the way").unwrap();
+
+        let why = sup.start(id).await.unwrap_err();
+
+        assert!(why.to_string().contains("provisioning_failed"), "{why:#}");
+        assert_eq!(status_of(&sup, id), AgentStatus::Error);
+        assert_eq!(runs(&dir), 0);
     }
 
     fn send_user(sup: &Supervisor, to: Uuid, body: &str) -> Uuid {
