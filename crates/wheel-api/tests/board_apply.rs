@@ -40,6 +40,16 @@ enum Engine {
     FloodsWireErrors,
     /// The board read answers with more than the engine body ceiling.
     FloodsBoard,
+    /// Each of these answers its one call with a success body past the small-reply ceiling.
+    FloodsCapabilities,
+    FloodsCreatedNode,
+    FloodsWireReply,
+}
+
+/// A success body past the 64 KiB small-reply ceiling, with a marker that must never be relayed.
+fn flooded(mut v: serde_json::Value) -> serde_json::Value {
+    v["flood"] = json!("z".repeat(100 * 1024));
+    v
 }
 
 /// A mock engine that REMEMBERS what it created, so a second apply is a genuine "improve" against
@@ -65,9 +75,13 @@ async fn mock_engine(behaviour: Engine) -> String {
     let app =
         Router::new()
             .route("/v1/engine", get(|State(s): State<EngineState>| async move {
-                axum::Json(json!({"version":"test", "build":"test", "api_version":"v1",
+                let info = json!({"version":"test", "build":"test", "api_version":"v1",
                     "harnesses": if matches!(s.behaviour, Engine::AcceptsCodex) { vec!["claude", "codex"] } else { vec!["claude"] },
-                    "profiles":["sandboxed"], "features":[]}))
+                    "profiles":["sandboxed"], "features":[]});
+                if matches!(s.behaviour, Engine::FloodsCapabilities) {
+                    return axum::Json(flooded(info));
+                }
+                axum::Json(info)
             }))
             .route(
                 "/v1/board",
@@ -93,7 +107,13 @@ async fn mock_engine(behaviour: Engine) -> String {
                             "config": body["config"],
                             "wires": [],
                         }));
-                        (StatusCode::CREATED, axum::Json(json!({"id": id}))).into_response()
+                        let reply = json!({"id": id});
+                        let reply = if matches!(s.behaviour, Engine::FloodsCreatedNode) {
+                            flooded(reply)
+                        } else {
+                            reply
+                        };
+                        (StatusCode::CREATED, axum::Json(reply)).into_response()
                     },
                 ),
             )
@@ -135,7 +155,11 @@ async fn mock_engine(behaviour: Engine) -> String {
                     |State(s): State<EngineState>,
                      axum::Json(body): axum::Json<serde_json::Value>| async move {
                         match s.behaviour {
-                            Engine::Accepts | Engine::AcceptsCodex | Engine::FloodsBoard => {
+                            Engine::Accepts
+                            | Engine::AcceptsCodex
+                            | Engine::FloodsBoard
+                            | Engine::FloodsCapabilities
+                            | Engine::FloodsCreatedNode => {
                                 let from = body["from"].as_str().unwrap_or_default().to_string();
                                 let mut nodes = s.nodes.lock().unwrap();
                                 for node in nodes.iter_mut() {
@@ -148,6 +172,9 @@ async fn mock_engine(behaviour: Engine) -> String {
                                     }
                                 }
                                 StatusCode::NO_CONTENT.into_response()
+                            }
+                            Engine::FloodsWireReply => {
+                                axum::Json(flooded(json!({"warning": "w"}))).into_response()
                             }
                             Engine::FloodsWireErrors => {
                                 (StatusCode::BAD_REQUEST, "y".repeat(100 * 1024)).into_response()
@@ -808,6 +835,39 @@ async fn an_engine_error_body_over_the_ceiling_is_named_not_relayed() {
     let error = failures[0]["error"].as_str().unwrap_or_default();
     assert!(error.contains("larger than 65536 bytes"), "{body}");
     assert!(!error.contains("yyyy"), "no part of the flood is relayed");
+}
+
+/// Each small success reply of an apply (the engine's capabilities, a created node's id, a wire's
+/// warning) is agent-controlled too. Past the 64 KiB ceiling it is refused by name and none of it
+/// is relayed: the capabilities read fails the whole apply as a 502 before anything is created; a
+/// node or wire reply fails that step in the report.
+#[tokio::test]
+async fn every_small_reply_over_the_ceiling_is_named_not_relayed() {
+    let app_ = app(Engine::FloodsCapabilities).await;
+    let (token, id) = project(&app_).await;
+    let (status, body) = apply(&app_, &token, &id, legal_board()).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "capabilities: {body}");
+    assert_eq!(body["error"]["code"], "engine_response_too_large", "{body}");
+    assert!(!body.to_string().contains("zzzz"));
+
+    for engine in [Engine::FloodsCreatedNode, Engine::FloodsWireReply] {
+        let app_ = app(engine).await;
+        let (token, id) = project(&app_).await;
+        let (status, body) = apply(&app_, &token, &id, legal_board()).await;
+        assert_eq!(status, StatusCode::MULTI_STATUS, "{body}");
+        let failures = body["report"]["failures"].as_array().unwrap();
+        assert!(
+            failures.iter().any(|f| f["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("larger than 65536 bytes")),
+            "{body}"
+        );
+        assert!(
+            !body.to_string().contains("zzzz"),
+            "no part of the flood is relayed"
+        );
+    }
 }
 
 /// The board read is bounded by the engine body ceiling, and a breach is a named 502.
