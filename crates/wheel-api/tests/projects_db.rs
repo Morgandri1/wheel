@@ -45,6 +45,7 @@ fn dev_config(db_url: &str) -> Config {
         host_url: "http://host.invalid".into(),
         host_secret: Secret::new("host-secret"),
         engine_port: 7000,
+        engine_reads: wheel_api::config::EngineReads::DEFAULT,
         public_base_url: "http://localhost".into(),
         max_projects_per_user: 3,
         // These tests make several projects per fresh account and are not about the new-account
@@ -166,6 +167,9 @@ async fn app() -> Option<(axum::Router, wheel_api::db::Db)> {
         orch: std::sync::Arc::new(NoopOrchestrator) as std::sync::Arc<dyn Orchestrator>,
         ingress_limiter: wheel_api::http::ratelimit::RateLimiter::new(60),
         auth_limiter: wheel_api::http::authlimit::AuthLimiter::new(1000, 1000),
+        mcp_reads: tokio::sync::Semaphore::new(
+            wheel_api::config::EngineReads::DEFAULT.mcp_max_in_flight,
+        ),
         engine_base_override: None,
         membership: wheel_api::membership::MembershipEvents::new(),
         external_jwks: None,

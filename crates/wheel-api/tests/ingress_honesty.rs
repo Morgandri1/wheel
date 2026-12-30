@@ -39,6 +39,8 @@ enum Engine {
     Answers,
     /// A webhook hit was accepted: the engine enqueued it for the wired agents.
     AcceptsWebhook,
+    /// An endpoint's own 404 whose body never ends: one chunk, then nothing, forever.
+    EndlessNotFound,
 }
 
 async fn mock_engine(behaviour: Engine) -> String {
@@ -54,6 +56,17 @@ async fn mock_engine(behaviour: Engine) -> String {
                 )
                     .into_response(),
                 Engine::Answers => (StatusCode::OK, "hello").into_response(),
+                Engine::EndlessNotFound => {
+                    let first = futures_util::stream::once(async {
+                        Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"first"))
+                    });
+                    let never = futures_util::stream::pending();
+                    (
+                        StatusCode::NOT_FOUND,
+                        Body::from_stream(futures_util::StreamExt::chain(first, never)),
+                    )
+                        .into_response()
+                }
                 Engine::AcceptsWebhook => (
                     StatusCode::ACCEPTED,
                     axum::Json(json!({"accepted": true, "queued": 1})),
@@ -85,6 +98,7 @@ fn cfg(db_url: &str) -> Config {
         host_url: "http://host.invalid".into(),
         host_secret: Secret::new("host-secret"),
         engine_port: 7000,
+        engine_reads: wheel_api::config::EngineReads::DEFAULT,
         public_base_url: "https://api.wheel.test".into(),
         max_projects_per_user: 20,
         project_creates: wheel_api::config::CreateLimits::DEFAULT,
@@ -116,6 +130,9 @@ async fn app(behaviour: Engine) -> Router {
         orch: Arc::new(NoopOrchestrator) as Arc<dyn Orchestrator>,
         ingress_limiter: wheel_api::http::ratelimit::RateLimiter::new(600),
         auth_limiter: wheel_api::http::authlimit::AuthLimiter::new(1000, 1000),
+        mcp_reads: tokio::sync::Semaphore::new(
+            wheel_api::config::EngineReads::DEFAULT.mcp_max_in_flight,
+        ),
         engine_base_override: Some(mock_engine(behaviour).await),
         membership: wheel_api::membership::MembershipEvents::new(),
         external_jwks: None,
@@ -268,4 +285,31 @@ async fn an_accepted_webhook_reports_what_was_queued_not_what_was_delivered() {
         v.get("delivered").is_none(),
         "nothing has been delivered when this response is written: {v}"
     );
+}
+
+/// An endpoint's 404 body is agent-controlled, so the API must not read it whole: only enough to
+/// tell "no ingress route" (empty) from an answer. A body that never ends would hang a buffering
+/// proxy forever; this one answers at once and relays the first chunk as it arrives.
+#[tokio::test]
+async fn a_404_body_is_streamed_not_buffered() {
+    use futures_util::StreamExt;
+    let app = app(Engine::EndlessNotFound).await;
+    let id = project_with_ingress(&app).await;
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!("/p/{id}/tg"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(5), app.clone().oneshot(req))
+        .await
+        .expect("the response must not wait for the whole body")
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let mut stream = resp.into_body().into_data_stream();
+    let first = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+        .await
+        .expect("the first chunk is relayed as it arrives")
+        .unwrap()
+        .unwrap();
+    assert_eq!(&first[..], b"first");
 }

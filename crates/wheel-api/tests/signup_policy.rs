@@ -42,6 +42,7 @@ fn cfg(url: &str, auth_mode: AuthMode, signup: SignupPolicy) -> Config {
         host_url: "http://host.invalid".into(),
         host_secret: Secret::new("host-secret"),
         engine_port: 7000,
+        engine_reads: wheel_api::config::EngineReads::DEFAULT,
         public_base_url: "https://api.wheel.test".into(),
         max_projects_per_user: 20,
         project_creates: wheel_api::config::CreateLimits::DEFAULT,
@@ -75,6 +76,9 @@ fn router(db: &Db, url: &str, auth_mode: AuthMode, signup: SignupPolicy) -> Rout
             orch: Arc::new(NoopOrchestrator) as Arc<dyn Orchestrator>,
             ingress_limiter: wheel_api::http::ratelimit::RateLimiter::new(60),
             auth_limiter: wheel_api::http::authlimit::AuthLimiter::new(1000, 1000),
+            mcp_reads: tokio::sync::Semaphore::new(
+                wheel_api::config::EngineReads::DEFAULT.mcp_max_in_flight,
+            ),
             engine_base_override: None,
             membership: wheel_api::membership::MembershipEvents::new(),
             external_jwks: None,

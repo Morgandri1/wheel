@@ -381,9 +381,16 @@ async fn bridge_websocket(
     // A peer that completes the TCP connection and then simply never finishes the WebSocket
     // handshake would otherwise pin this task, and the client's connection with it, for as long as
     // it liked — one slow-loris connection per request, with no ceiling.
+    // Explicit ceilings rather than tungstenite's 64 MiB message / 16 MiB frame: the engine's
+    // side is agent-controlled, and a replica holds one buffered message per live bridge. A breach
+    // ends that bridge with an error the pump logs; nothing is truncated.
+    let max = state.cfg.engine_reads.ws_message_max_bytes;
+    let limits = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(max))
+        .max_frame_size(Some(max));
     let connect = tokio::time::timeout(
         WS_HANDSHAKE_TIMEOUT,
-        tokio_tungstenite::connect_async(request),
+        tokio_tungstenite::connect_async_with_config(request, Some(limits), false),
     );
     let (upstream, _resp) = match connect.await {
         Ok(Ok(c)) => c,
@@ -403,6 +410,7 @@ async fn bridge_websocket(
         user_id: scope.user.id().to_string(),
         tier: scope.tier,
     };
+    let upgrade = upgrade.max_message_size(max).max_frame_size(max);
     Ok(upgrade.on_upgrade(move |client| {
         // The slot rides into the pump and is released when this future ends, however it ends.
         async move {
@@ -559,7 +567,26 @@ async fn pump(
             }
 
             outgoing = up_rx.next() => {
-                let Some(Ok(msg)) = outgoing else { break };
+                let msg = match outgoing {
+                    Some(Ok(msg)) => msg,
+                    Some(Err(tokio_tungstenite::tungstenite::Error::Capacity(e))) => {
+                        tracing::warn!(
+                            project_id = %watch.project_id,
+                            cap = watch.state.cfg.engine_reads.ws_message_max_bytes,
+                            error = %e,
+                            "engine websocket message over its size cap; bridge closed"
+                        );
+                        why = "engine message over the size cap";
+                        let _ = client_tx
+                            .send(AxumMsg::Close(Some(axum::extract::ws::CloseFrame {
+                                code: axum::extract::ws::close_code::SIZE,
+                                reason: "engine message over the size cap".into(),
+                            })))
+                            .await;
+                        break;
+                    }
+                    _ => break,
+                };
                 let out = match msg {
                     TungMsg::Text(t) => AxumMsg::Text(t.as_str().into()),
                     TungMsg::Binary(b) => AxumMsg::Binary(b),

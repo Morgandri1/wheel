@@ -497,10 +497,30 @@ learn whether an id exists.
 | Body over the cap (5 MiB default) | `413` | `payload_too_large` |
 | Ingress over the rate limit | `429` | `rate_limited` |
 | Host unreachable | `502` | `bad_gateway` |
+| A buffered engine response over its ceiling (see [Engine response ceilings](#engine-response-ceilings)) | `502` | `engine_response_too_large` |
 | Host too slow (30 s default) | `504` | `gateway_timeout` |
 
 The 401 body is identical for every cause. The specific reason is logged for operators but never
 returned, so the response cannot be used as an oracle for which part of a forged token was wrong.
+
+### Engine response ceilings
+
+Whatever answers on a project's engine socket is reachable by that project's agents, which share
+the engine's uid, so treat every engine response as agent-controlled. Replicas serve every tenant,
+so the API never reads an engine body whole without a ceiling. A breach is an error that names the
+ceiling and is logged with it (`engine response over its size cap`); it is never a truncated body.
+
+| Where | Ceiling | On a breach |
+|-------|---------|-------------|
+| `POST /v1/mcp` tool calls | `ENGINE_BODY_MAX_BYTES` (16 MiB) | A tool error naming the ceiling. At most `ENGINE_MCP_MAX_IN_FLIGHT` (8) of these reads run at once per replica; the rest wait, so parallel calls cannot multiply the ceiling. |
+| `board/apply`: the board read | `ENGINE_BODY_MAX_BYTES` | `502 engine_response_too_large`. |
+| `board/apply`: created ids, wire warnings, error bodies, engine capabilities | 64 KiB | An error body is reported as too large in the step's failure, never relayed; the other replies fail the step or the request the same way. |
+| The events WebSocket bridge, both directions | `ENGINE_WS_MESSAGE_MAX_BYTES` (8 MiB) per message and per frame | An engine message over it closes the client's socket with `1009` and the reason `engine message over the size cap`. A client message over it ends the bridge. |
+| Ingress (`/p/<id>/…`) | none needed: streamed | Only the first non-empty chunk of an engine `404` is read, to tell "no ingress route" from the endpoint's own 404; the rest streams through. |
+| The generic engine proxy and `builder` | none needed: streamed | Bodies are relayed as streams, never buffered. |
+
+Reads from the host itself (project status, lifecycle errors) are capped at 64 KiB as well. None of
+them relays an engine body; the cap is so that this never has to be re-proven.
 
 ### Error body
 
@@ -1296,6 +1316,9 @@ route, not to smooth traffic. A sliding window in Redis is the upgrade path.
 | `HOST_CONNECT_TIMEOUT_SECS` | no | `3` | How long to wait for a TCP connection to the host before calling it unreachable. Separate from `PROXY_TIMEOUT_SECS` on purpose — see below. |
 | `WS_MAX_BRIDGES_PER_PROJECT` | no | `16` | Live WebSocket bridges one project may hold **on this replica**. Per replica, not global: with N replicas the effective ceiling is N times this. It is a blast-radius bound, not a quota (ADVERSARY 011). |
 | `WS_MAX_LIFETIME_SECS` | no | `3600` | Absolute lifetime of a bridge; the client then takes a new ws-ticket. |
+| `ENGINE_BODY_MAX_BYTES` | no | `16777216` | Ceiling on a buffered engine body (MCP answers, the board read). See [Engine response ceilings](#engine-response-ceilings). `0` or junk refuses to boot. |
+| `ENGINE_MCP_MAX_IN_FLIGHT` | no | `8` | MCP engine reads one replica buffers at once. `0` or junk refuses to boot. |
+| `ENGINE_WS_MESSAGE_MAX_BYTES` | no | `8388608` | Largest message and frame on the events bridge, either direction. `0` or junk refuses to boot. |
 | `WHEEL_FLAGS` | no | empty | Comma-separated `+name` / `-name`; locks those flags (see [Feature flags](#feature-flags)). A name this binary does not know, a malformed entry or a repeat **refuses to boot**; a retired name is a startup warning. The resolved set is logged in one line at startup. |
 | `WHEEL_OPERATOR_USER_ID` | no | unset | The user id of the deployment operator, compared as an exact string. Unset or empty: nobody, so `/v1/admin/flags` is 404 for everyone. |
 

@@ -67,6 +67,9 @@ async fn serve_api(engine: String) -> Option<(String, wheel_api::db::Db)> {
         orch: Arc::new(NoopOrchestrator) as Arc<dyn Orchestrator>,
         ingress_limiter: wheel_api::http::ratelimit::RateLimiter::new(60),
         auth_limiter: wheel_api::http::authlimit::AuthLimiter::new(1000, 1000),
+        mcp_reads: tokio::sync::Semaphore::new(
+            wheel_api::config::EngineReads::DEFAULT.mcp_max_in_flight,
+        ),
         engine_base_override: Some(engine),
         membership: wheel_api::membership::MembershipEvents::new(),
         external_jwks: None,

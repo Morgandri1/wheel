@@ -54,6 +54,12 @@ async fn mock_engine_ws() -> (String, UpgradeLog) {
                     ws.on_upgrade(|mut socket| async move {
                         // Echo, so a test can prove the bridge still relays while bounded.
                         while let Some(Ok(msg)) = socket.recv().await {
+                            let msg = match msg {
+                                axum::extract::ws::Message::Text(t) if t.as_str() == "flood" => {
+                                    axum::extract::ws::Message::Text("z".repeat(FLOOD).into())
+                                }
+                                other => other,
+                            };
                             if socket.send(msg).await.is_err() {
                                 break;
                             }
@@ -87,6 +93,7 @@ fn cfg(db_url: &str, engine: &str, max_bridges: usize, lifetime: u64) -> Config 
         host_url: "http://host.invalid".into(),
         host_secret: Secret::new("host-secret"),
         engine_port: 7000,
+        engine_reads: wheel_api::config::EngineReads::DEFAULT,
         public_base_url: "https://api.wheel.test".into(),
         max_projects_per_user: 20,
         project_creates: wheel_api::config::CreateLimits::DEFAULT,
@@ -109,23 +116,44 @@ struct Api {
 }
 
 async fn serve(max_bridges: usize, lifetime: u64) -> Api {
+    serve_with(
+        max_bridges,
+        lifetime,
+        wheel_api::config::EngineReads::DEFAULT,
+    )
+    .await
+}
+
+/// What the mock engine answers to "flood": past the ceiling the size tests set, under the default.
+const FLOOD: usize = 4096;
+
+async fn serve_with(
+    max_bridges: usize,
+    lifetime: u64,
+    reads: wheel_api::config::EngineReads,
+) -> Api {
     let (engine_base, engine) = mock_engine_ws().await;
     let path = std::env::temp_dir().join(format!("wheel-wsb-{}.db", uuid::Uuid::new_v4()));
     let url = format!("sqlite://{}", path.display());
     let db = Db::connect(&url).await.expect("connect and migrate");
     let membership = wheel_api::membership::MembershipEvents::new();
 
+    let mut cfg = cfg(&url, &engine_base, max_bridges, lifetime);
+    cfg.engine_reads = reads;
     let state = AppState::new(Inner {
         jwks: wheel_api::auth::jwks::JwksCache::new(
             "https://clerk.test/jwks".into(),
             reqwest::Client::new(),
         ),
-        cfg: cfg(&url, &engine_base, max_bridges, lifetime),
+        cfg,
         db: db.clone(),
         http: reqwest::Client::new(),
         orch: Arc::new(NoopOrchestrator) as Arc<dyn Orchestrator>,
         ingress_limiter: wheel_api::http::ratelimit::RateLimiter::new(10_000),
         auth_limiter: wheel_api::http::authlimit::AuthLimiter::new(10_000, 10_000),
+        mcp_reads: tokio::sync::Semaphore::new(
+            wheel_api::config::EngineReads::DEFAULT.mcp_max_in_flight,
+        ),
         engine_base_override: Some(engine_base),
         membership: membership.clone(),
         external_jwks: None,
@@ -555,5 +583,94 @@ async fn disabling_one_of_two_identities_leaves_the_bridge_open() {
     assert!(
         closes(&mut socket, 10).await,
         "with every identity disabled the bridge stayed open"
+    );
+}
+
+fn small_ws_messages() -> wheel_api::config::EngineReads {
+    wheel_api::config::EngineReads {
+        ws_message_max_bytes: 1024,
+        ..wheel_api::config::EngineReads::DEFAULT
+    }
+}
+
+/// The engine end of the bridge is agent-controlled. A message over the ceiling closes the bridge
+/// with 1009 (message too big) and a reason, rather than being buffered on a shared replica.
+#[tokio::test]
+async fn an_engine_message_over_the_ceiling_closes_the_bridge_with_1009() {
+    use futures_util::SinkExt;
+    let api = serve_with(4, 3600, small_ws_messages()).await;
+    let (token, _) = signup(&api.base, "flood@example.com").await;
+    let pid = project(&api.base, &token).await;
+    let mut socket = open(&api.base, &token, &pid).await.expect("bridge");
+    assert!(still_relays(&mut socket).await, "small messages still pass");
+
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            "flood".into(),
+        ))
+        .await
+        .unwrap();
+    let close = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match socket.next().await {
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Close(frame))) => return frame,
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) => {
+                    panic!("an over-ceiling message was relayed ({} bytes)", t.len())
+                }
+                Some(Ok(_)) => continue,
+                other => panic!("the bridge ended without a close frame: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the bridge closes");
+    let frame = close.expect("a close frame with a reason");
+    assert_eq!(u16::from(frame.code), 1009);
+    assert!(frame.reason.contains("size cap"), "{}", frame.reason);
+}
+
+/// The default ceiling relays the same message: the cap is what closed it, not the message.
+#[tokio::test]
+async fn the_same_engine_message_passes_under_the_default_ceiling() {
+    use futures_util::SinkExt;
+    let api = serve(4, 3600).await;
+    let (token, _) = signup(&api.base, "noflood@example.com").await;
+    let pid = project(&api.base, &token).await;
+    let mut socket = open(&api.base, &token, &pid).await.expect("bridge");
+    socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            "flood".into(),
+        ))
+        .await
+        .unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) = socket.next().await
+            {
+                return t.len();
+            }
+        }
+    })
+    .await
+    .expect("relayed");
+    assert_eq!(got, FLOOD);
+}
+
+/// The client end is bounded the same way.
+#[tokio::test]
+async fn a_client_message_over_the_ceiling_ends_the_bridge() {
+    use futures_util::SinkExt;
+    let api = serve_with(4, 3600, small_ws_messages()).await;
+    let (token, _) = signup(&api.base, "loud@example.com").await;
+    let pid = project(&api.base, &token).await;
+    let mut socket = open(&api.base, &token, &pid).await.expect("bridge");
+    let _ = socket
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            "q".repeat(FLOOD).into(),
+        ))
+        .await;
+    assert!(
+        closes(&mut socket, 5).await,
+        "an oversized client message must end the bridge"
     );
 }

@@ -54,6 +54,11 @@ pub enum ApiError {
     #[error("upstream timed out")]
     GatewayTimeout,
 
+    /// The engine's response was larger than the ceiling this read allows (`http::bounded`).
+    /// Nothing was relayed: a truncated body would read as a complete one.
+    #[error("engine response too large")]
+    EngineResponseTooLarge { cap: usize },
+
     /// The machine hosting the project has no room to start it.
     #[error("the host is out of disk")]
     InsufficientStorage,
@@ -151,6 +156,14 @@ impl ApiError {
                 StatusCode::BAD_GATEWAY,
                 "bad_gateway",
                 "The project engine is not reachable.".into(),
+            ),
+            ApiError::EngineResponseTooLarge { cap } => (
+                StatusCode::BAD_GATEWAY,
+                "engine_response_too_large",
+                format!(
+                    "The project engine's response was larger than {cap} bytes, so it was not \
+                     relayed."
+                ),
             ),
             ApiError::GatewayTimeout => (
                 StatusCode::GATEWAY_TIMEOUT,
