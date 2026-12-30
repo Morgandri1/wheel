@@ -9,6 +9,8 @@
 //! must work, `wheeld token` must manage it, a revoked one must stop working, and a request
 //! addressed to a stranger's host name must be refused.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -339,4 +341,133 @@ fn a_bad_signup_setting_refuses_to_start() {
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(said.contains("WHEEL_SIGNUP"), "{said}");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A project owned by a signed-in person, holding an agent wired to read a vault: everything an
+/// `auth/complete` with `save_to_vault` needs.
+struct SignIn {
+    daemon: Daemon,
+    dir: PathBuf,
+    session: String,
+    complete: String,
+}
+
+impl SignIn {
+    fn new(tag: &str) -> Self {
+        let dir = data_dir(tag);
+        let daemon = Daemon::start(&dir, &[]);
+        let base = daemon.base.clone();
+        let operator = std::fs::read_to_string(dir.join("operator-token")).unwrap();
+        let person =
+            serde_json::json!({"email": "owner@example.test", "password": "Correct-Horse-9!"});
+        post(
+            &base,
+            "/v1/auth/users",
+            &[("x-auth-token", operator.trim())],
+            &person,
+            201,
+        );
+        let login = post(&base, "/v1/auth/login", &[], &person, 200);
+        let session = login["token"].as_str().unwrap().to_string();
+        let auth = [("x-auth-token", session.as_str())];
+
+        let project = serde_json::json!({"name": "sign-in"});
+        let project = post(&base, "/v1/projects", &auth, &project, 201);
+        let engine = format!("/v1/projects/{}/engine/v1", project["id"].as_str().unwrap());
+        let node = |body: serde_json::Value| {
+            let made = post(&base, &format!("{engine}/nodes"), &auth, &body, 201);
+            made["id"].as_str().unwrap().to_string()
+        };
+        let agent = node(common::agent_node("signer"));
+        let vault = node(serde_json::json!({
+            "name": "anthropic",
+            "type": "vault",
+            "position": {"x": 1, "y": 0},
+            "config": {"keys": []}
+        }));
+        let wire = serde_json::json!({"from": agent, "to": vault, "type": "read"});
+        post(&base, &format!("{engine}/wires"), &auth, &wire, 201);
+
+        let complete = format!("{engine}/agents/{agent}/auth/complete");
+        Self {
+            daemon,
+            dir,
+            session,
+            complete,
+        }
+    }
+
+    fn save_to_vault(&self, headers: &[(&str, &str)]) -> (u16, serde_json::Value) {
+        let body = serde_json::json!({
+            "api_key": "sk-ant-api03-not-a-real-key",
+            "save_to_vault": "anthropic"
+        });
+        send(&self.daemon.base, &self.complete, headers, &body)
+    }
+
+    fn end(self) {
+        self.daemon.stop();
+        std::fs::remove_dir_all(&self.dir).ok();
+    }
+}
+
+fn send(
+    base: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &serde_json::Value,
+) -> (u16, serde_json::Value) {
+    let mut req = reqwest::blocking::Client::new()
+        .post(format!("{base}{path}"))
+        .json(body);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let response = req.send().unwrap();
+    let status = response.status().as_u16();
+    (status, response.json().unwrap_or_default())
+}
+
+fn post(
+    base: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &serde_json::Value,
+    want: u16,
+) -> serde_json::Value {
+    let (status, answer) = send(base, path, headers, body);
+    assert_eq!(status, want, "{path}: {answer}");
+    answer
+}
+
+#[test]
+fn a_signed_in_person_may_save_a_credential_to_a_vault() {
+    let rig = SignIn::new("vault-session");
+
+    let (status, answer) = rig.save_to_vault(&[("x-auth-token", &rig.session)]);
+
+    assert_eq!(status, 200, "{answer}");
+    assert!(answer["vault"].is_object(), "{answer}");
+    rig.end();
+}
+
+#[test]
+fn an_api_token_claiming_to_be_a_session_may_not_save_to_a_vault() {
+    let rig = SignIn::new("vault-forged");
+    let token = post(
+        &rig.daemon.base,
+        "/v1/auth/tokens",
+        &[("x-auth-token", &rig.session)],
+        &serde_json::json!({"name": "script"}),
+        201,
+    );
+
+    let (status, answer) = rig.save_to_vault(&[
+        ("x-auth-token", token["token"].as_str().unwrap()),
+        ("x-wheel-actor-credential", "session"),
+    ]);
+
+    assert_eq!(status, 403, "{answer}");
+    assert_eq!(answer["error"]["code"], "session_required", "{answer}");
+    rig.end();
 }
