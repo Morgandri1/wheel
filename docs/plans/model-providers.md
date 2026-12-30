@@ -148,7 +148,8 @@ trait NodeProcess: Send {
 - **spawn**: cleared environment, the node's uid and working directory. The engine applies the context's credential
   environment and `WHEEL_*` itself, the request's `env` cannot override a reserved name, and a second live process in one
   session is refused. A driver never sees a uid or a pid.
-- **pipes** are `OwnedFd`, so a driver (or the ACP SDK) wraps them in its own async types.
+- **pipes** are `OwnedFd`, so a driver (or the ACP SDK) wraps them in its own async types. They are **real pipes**, in test
+  doubles too: `tokio::net::unix::pipe::{Sender, Receiver}::from_owned_fd` refuses anything else.
 - **signals and `Drop`** reach the whole group: `Child::kill` and `kill_on_drop` fail under the uid split.
 - **files** are those of the node's config directory, which is closed to the engine. What they return is written by the
   node, so it is **untrusted** (AN2); the trait docs say so.
@@ -209,18 +210,39 @@ process-wide state.
 - `Log { line }` (stderr; the engine redacts it);
 - `Complete { .., failure: Option<Failure> }` and `Closed { exit_code, failure: Option<Failure>, reason }`.
 
-`Failure` is `#[non_exhaustive]`: `NotLoggedIn`, `ResumeRejected`, `Misconfigured(String)`. It is one enum on both events,
-because authentication can fail at start or during a turn. **`ResumeRejected` is the resume signal**: a driver must never
-silently start a fresh session; the engine decides whether to reopen with `resume = None`. Classification stays inside the
-driver, so `classify_startup_failure` leaves the engine-facing contract.
+`Failure` is `#[non_exhaustive]`: `NotLoggedIn`, `ResumeRejected`, `Misconfigured(String)`, `Other(String)`. It is one enum
+on both events, because authentication can fail at start or during a turn. Classification stays inside the driver, so
+`classify_startup_failure` leaves the engine-facing contract.
+
+- **`Misconfigured`** is only for a configuration error the driver positively recognises, whatever session is resumed. The
+  engine keeps the session on it, so a driver that used it as a catch-all would retry a dead session id for ever.
+- **`Other`** is every failure the driver does not recognise, a crash included.
+- **`ResumeRejected`** is for a driver that can tell the session is gone. Drivers usually cannot, so it is an explicit extra,
+  not the only trigger for starting fresh. A driver must never silently start a fresh session.
+
+**Opening and failing.**
+
+- `open()` returns once the process is spawned, and errs only if it could not be. Handshake failures arrive as `Closed`.
+- **The engine rule:** `Closed` before `Started` with `ctx.resume` set clears the stored session, so the next start is fresh,
+  whatever the failure, `None` included. **The one exception is `Misconfigured`, which keeps it.** This changes today's
+  behaviour, where every exit before init while resuming clears the session: a fixed configuration now resumes.
+- Before `Started`, `Closed { failure: None }` is a plain stop, not an error. `NotLoggedIn` asks for auth; `Misconfigured`
+  and `Other` are errors with their text; `ResumeRejected` is a plain stop. After `Started`, `Closed`'s failure does not
+  affect status.
+- `Complete { failure: Some(NotLoggedIn) }` replaces the supervisor's `classify_startup_failure` call on turn text. The
+  engine **keeps** its quota text fallback, because `RateLimited` is optional.
+- **Login:** v1 crate providers are key-only (vault). There is no login trait.
 
 **Semantics**, written down in `wheel-core` in place of `DriverSession`:
 
 - the driver encodes inside `send()`, and the supervisor's panic belt wraps that future;
 - `interrupt()` may end the session; the engine then reopens with `resume`;
-- `close()` is TERM, grace, KILL on the whole group, which removes `pgid()`;
+- `close()` is TERM, grace, KILL on the whole group, which removes `pgid()` from this contract. The supervisor stops using
+  `pgid()` (sdk-runtime). Built-ins stay native `HarnessDriver`s, so this changes nothing for them;
+- the **driver** matches session ids (F008) and emits `ForeignSession` for a mismatch. `Delta` and `RateLimited` carry no
+  id, so the engine cannot check them;
 - `next()` is cancel-safe;
-- **usage** (cost, turns) is cumulative **for this child process only**. A provider whose own total survives a resume
+- **usage** (cost, turns) is cumulative **for this child process, from zero**. A provider whose own total survives a resume
   (Claude does after a clean exit) subtracts the restored total, or the supervisor counts it twice;
 - `ToolCall` and `Delta` are for display: the engine never executes a tool from them;
 - an `AgentTurn`'s content is the envelope the engine built, with role user.
