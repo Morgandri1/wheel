@@ -655,14 +655,22 @@ impl Updater {
     /// The one way previous binaries are put back, so the floor cannot be
     /// walked around. `target` names them in a refusal.
     fn restore_previous(&self, target: &str) -> Result<RollBack> {
-        let below: Vec<floor::Floor> = floor::FLOORS
-            .iter()
-            .filter(|f| !self.driver.previous_has(f.feature))
-            .copied()
-            .collect();
+        let mut below = Vec::new();
+        let mut unanswered = None;
+        for floor in floor::FLOORS {
+            match self.driver.previous_has(floor.feature) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(why) => unanswered = Some(why),
+            }
+            below.push(*floor);
+        }
         if !below.is_empty() {
             let data_dir = self.data_dir()?;
-            if let Some(why) = floor::refusal(data_dir, target, &below) {
+            if let Some(mut why) = floor::refusal(data_dir, target, &below) {
+                if let Some(reason) = unanswered {
+                    why = format!("{reason}: {why}");
+                }
                 let actor = match floor::take_override(data_dir) {
                     Some(Ok(actor)) => actor,
                     other => {

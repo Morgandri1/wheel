@@ -7,8 +7,10 @@
 //! (docs/proposals/auto-update.md, "Drivers").
 
 use anyhow::{bail, Context, Result};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use super::policy::{Policy, BINARIES};
 
@@ -61,8 +63,9 @@ pub trait UpdateDriver: Send + Sync {
     /// Put back what the last swap replaced.
     fn rollback(&self) -> Result<()>;
     /// Whether the daemon `rollback` would restore reports `feature`. True when
-    /// there is none to restore; false when it cannot say.
-    fn previous_has(&self, feature: &str) -> bool;
+    /// there is none to restore; false when it cannot say; `Err` with the
+    /// reason when it does not answer at all.
+    fn previous_has(&self, feature: &str) -> Result<bool, &'static str>;
     /// After a healthy restart: make the source match what runs.
     fn settle(&self, target: &str) -> Result<()>;
 }
@@ -401,21 +404,12 @@ impl UpdateDriver for SourceDriver {
         Ok(())
     }
 
-    fn previous_has(&self, feature: &str) -> bool {
+    fn previous_has(&self, feature: &str) -> Result<bool, &'static str> {
         let prev = self.bin_dir.join("wheeld.prev");
         if matches!(prev.try_exists(), Ok(false)) {
-            return true;
+            return Ok(true);
         }
-        Command::new(&prev)
-            .arg("--features")
-            .stdin(Stdio::null())
-            .output()
-            .is_ok_and(|out| {
-                out.status.success()
-                    && String::from_utf8_lossy(&out.stdout)
-                        .lines()
-                        .any(|line| line == feature)
-            })
+        probe(&prev, feature, PROBE_TIMEOUT)
     }
 
     fn settle(&self, target: &str) -> Result<()> {
@@ -424,6 +418,52 @@ impl UpdateDriver for SourceDriver {
         }
         Ok(())
     }
+}
+
+/// How long a previous daemon has to name its features.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Far more than a list of feature names needs.
+const PROBE_OUTPUT_MAX: u64 = 64 * 1024;
+
+/// Whether `binary --features` lists `feature`. One that is still running, or
+/// still holding its output open, after `limit` is killed with its group.
+fn probe(binary: &Path, feature: &str, limit: Duration) -> Result<bool, &'static str> {
+    use std::os::unix::process::CommandExt;
+    let deadline = Instant::now() + limit;
+    let spawned = Command::new(binary)
+        .arg("--features")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn();
+    let Ok(mut child) = spawned else {
+        return Ok(false);
+    };
+    let group = child.id() as libc::pid_t;
+    let (send, answer) = std::sync::mpsc::channel();
+    if let Some(stdout) = child.stdout.take() {
+        // Its own thread: a grandchild can hold the pipe past the child's exit.
+        std::thread::spawn(move || {
+            let mut said = String::new();
+            let read = stdout.take(PROBE_OUTPUT_MAX).read_to_string(&mut said);
+            let _ = send.send(read.map(|_| said));
+        });
+    }
+    let answered = answer.recv_timeout(limit);
+    let status = loop {
+        match child.try_wait() {
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            other => break other,
+        }
+    };
+    let (Ok(said), Ok(Some(status))) = (answered, status) else {
+        // SAFETY: a signal to the group this call made.
+        unsafe { libc::killpg(group, libc::SIGKILL) };
+        let _ = child.wait();
+        return Err("floor_probe_timeout");
+    };
+    Ok(status.success() && said.is_ok_and(|said| said.lines().any(|line| line == feature)))
 }
 
 #[cfg(test)]
@@ -712,7 +752,11 @@ pub(crate) mod tests {
     fn only_a_previous_daemon_that_names_a_feature_has_it() {
         let (r, _) = repos();
         let d = driver(&r);
-        assert!(d.previous_has("inject-wires"), "nothing to restore");
+        assert_eq!(
+            d.previous_has("inject-wires"),
+            Ok(true),
+            "nothing to restore"
+        );
         for (script, has) in [
             ("echo other; echo inject-wires", true),
             ("echo inject-wires-not", false),
@@ -721,7 +765,26 @@ pub(crate) mod tests {
             let prev = d.bin_dir.join("wheeld.prev");
             std::fs::write(&prev, format!("#!/bin/sh\n{script}\n")).unwrap();
             std::fs::set_permissions(&prev, std::fs::Permissions::from_mode(0o755)).unwrap();
-            assert_eq!(d.previous_has("inject-wires"), has, "{script}");
+            assert_eq!(d.previous_has("inject-wires"), Ok(has), "{script}");
+        }
+    }
+
+    #[test]
+    fn a_previous_daemon_that_never_answers_is_killed_and_timed_out() {
+        let (r, _) = repos();
+        let d = driver(&r);
+        let prev = d.bin_dir.join("wheeld.prev");
+        // The second leaves a grandchild holding the output after it has exited.
+        for script in ["sleep 60", "echo inject-wires; sleep 60 &"] {
+            std::fs::write(&prev, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&prev, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let started = Instant::now();
+            assert_eq!(
+                probe(&prev, "inject-wires", Duration::from_millis(500)),
+                Err("floor_probe_timeout"),
+                "{script}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(20), "{script}");
         }
     }
 

@@ -116,8 +116,8 @@ impl UpdateDriver for FakeDriver {
         self.note("rollback");
         Ok(())
     }
-    fn previous_has(&self, _feature: &str) -> bool {
-        !self.previous_is_old.load(Ordering::SeqCst)
+    fn previous_has(&self, _feature: &str) -> Result<bool, &'static str> {
+        Ok(!self.previous_is_old.load(Ordering::SeqCst))
     }
     fn settle(&self, _target: &str) -> Result<()> {
         self.note("settle");
