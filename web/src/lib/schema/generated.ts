@@ -38,6 +38,10 @@ export interface AgentState {
    */
   budget_status?: BudgetStatus | null;
   /**
+   * The vault environment changed after this process started, so it still holds the old one until it next spawns.
+   */
+  env_pending?: boolean;
+  /**
    * Spawns use the agent's `fallback_vault` credential until this moment, because the primary credential's window is closed until then.
    */
   fallback_until?: Timestamp | null;
@@ -387,6 +391,10 @@ export type NodeState = {
    * The ceiling the BOARD sets. `quota` below is the one the ACCOUNT sets, and an agent can be well inside one and stopped by the other.
    */
   budget_status?: BudgetStatus | null;
+  /**
+   * The vault environment changed after this process started, so it still holds the old one until it next spawns.
+   */
+  env_pending?: boolean;
   /**
    * Spawns use the agent's `fallback_vault` credential until this moment, because the primary credential's window is closed until then.
    */

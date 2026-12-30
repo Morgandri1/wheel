@@ -16,7 +16,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { randomUUID } from "node:crypto";
 import { TicketStore } from "./tickets";
 import { WebSocketServer, type WebSocket } from "ws";
-import type { AgentNode, EngineEvent, InjectKey, NodeState, WheelNode, WireType } from "@/lib/schema";
+import type { AgentNode, EngineEvent, InjectKey, WheelNode, WireType } from "@/lib/schema";
 import {
   EngineRefusal,
   OWNER,
@@ -533,10 +533,10 @@ async function engine(
 function parkAfterTurn(record: ProjectRecord, node: WheelNode) {
   const status = node.type === "agent" ? node.state?.status : undefined;
   if (status !== "running" && status !== "idle" && status !== "starting") return;
-  setAgentState(record, node as AgentNode, { env_pending: true } as Partial<NodeState>);
+  setAgentState(record, node as AgentNode, { env_pending: true });
   setTimeout(() => {
-    if (!(node.state as { env_pending?: boolean } | null)?.env_pending) return; // Stopped meanwhile.
-    setAgentState(record, node as AgentNode, { status: "parked", env_pending: false } as Partial<NodeState>);
+    if (!node.state?.env_pending) return; // Stopped meanwhile.
+    setAgentState(record, node as AgentNode, { status: "parked", env_pending: false });
     boardChanged(record);
   }, PARK_AFTER_TURN_MS);
 }

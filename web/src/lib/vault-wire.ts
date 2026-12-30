@@ -195,5 +195,5 @@ export const STOP_NOW_HINT = "Stop it to apply now.";
  * parks it after the current turn. Read through here so the field's name lives in one place.
  */
 export function envPending(node: WheelNode): boolean {
-  return (node.state as { env_pending?: boolean } | null | undefined)?.env_pending === true;
+  return node.state?.env_pending === true;
 }

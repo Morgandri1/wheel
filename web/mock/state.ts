@@ -212,7 +212,7 @@ function skippedAtSpawn(record: ProjectRecord, node: AgentNode): SkippedEnv[] {
 
 export function stopAgent(record: ProjectRecord, node: AgentNode) {
   appendLog(record, node.id, "engine", "stopping harness");
-  setAgentState(record, node, { status: "stopped", session_id: null, env_pending: false } as Partial<NodeState>);
+  setAgentState(record, node, { status: "stopped", session_id: null, env_pending: false });
 }
 
 export function clearContext(record: ProjectRecord, node: AgentNode) {
