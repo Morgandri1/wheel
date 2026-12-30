@@ -55,9 +55,10 @@ copied per node. Each node's new objects go into its own `repos/<node>`. The mir
 - No group-writable git config or hooks exist anywhere.
 Crates (PM 4d21a58b, superseding the earlier shared-store ruling): each node keeps its OWN cargo registry
 and git caches in `S/<node>/cargo` (`CARGO_HOME`), which is private (0700) and off `/data`. A node writes
-only its own cache, so no node can poison another's. A shared read-only crate store is an optional later
-optimisation. If it is ever built, adversary's D1–D3 and Q1 apply: written only by the fetcher uid
-`base + 61`, fed by strictly parsed lockfiles (crates.io with checksums only), and never run as `base`.
+only its own cache, so no node can poison another's. A shared read-only crate store is NOT built in 070;
+it is an optional later optimisation. Its precondition is adversary's D1–D3 and Q1: written only by the
+fetcher uid `base + 61`, never run as `base`, crates.io sources only, and if cargo is used, run on copies
+of `Cargo.toml`/`Cargo.lock` in a fresh directory with a root-owned `CARGO_HOME` config.
 Today's per-PROJECT shared `S/cargo-target` goes away: a target dir that one node writes and another
 executes (build scripts, test binaries) is a cross-node poisoning channel. Each node gets its own
 `S/<node>/target/`. The old shared
