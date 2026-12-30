@@ -375,7 +375,7 @@ async fn write_mcp_config(
     run_as: NodeUid,
     run_dir: &std::path::Path,
     token_file: &std::path::Path,
-) -> Result<(std::path::PathBuf, serde_json::Value)> {
+) -> Result<(std::path::PathBuf, String)> {
     let path = run_dir.join("mcp.json");
     let mut config = serde_json::json!({
         "mcpServers": {
@@ -393,8 +393,9 @@ async fn write_mcp_config(
     if let Some(uid) = engine_uid() {
         config["mcpServers"]["wheel"]["env"][wheel_kernel::config::ENV_UID_BASE] = uid.into();
     }
-    write_node_file(run_as, &path, &serde_json::to_vec_pretty(&config)?).await?;
-    Ok((path, config))
+    let text = serde_json::to_string_pretty(&config)?;
+    write_node_file(run_as, &path, text.as_bytes()).await?;
+    Ok((path, text))
 }
 
 /// Said when a project has no vault key at all — a provisioning gap in
@@ -1202,7 +1203,7 @@ impl Supervisor {
         // The board as MCP tools (§3c#1). Written per start, next to the
         // prompt, so a harness that reads it once at launch gets the current
         // shape -- and so the token file it points at is this run's.
-        let (mcp_config, mcp) = write_mcp_config(run_as, &run_dir, &token_file).await?;
+        let (mcp_config, mcp_servers) = write_mcp_config(run_as, &run_dir, &token_file).await?;
 
         let spec = SpawnSpec {
             node_id: agent,
@@ -1213,9 +1214,9 @@ impl Supervisor {
             resume,
             config_dir,
             cwd,
-            run_as,
-            prompt,
-            mcp: Some(mcp),
+            run_as: Some(run_as),
+            prompt: Some(prompt),
+            mcp_servers: Some(mcp_servers),
         };
 
         self.set_status(agent, AgentStatus::Starting, None);
@@ -1229,7 +1230,6 @@ impl Supervisor {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
             // Its own process group, so stopping the agent can reach everything it started.
             .process_group(0);
         // How the child reaches its board. WHEEL_TOKEN is deliberately NOT set:

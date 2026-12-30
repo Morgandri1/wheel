@@ -122,12 +122,13 @@ pub struct SpawnSpec {
     pub cwd: PathBuf,
     /// Who the child runs as, and so who has to signal it: the engine cannot
     /// signal another uid's process, and `kill_on_drop` fails silently.
-    pub run_as: NodeUid,
+    /// `None` for a child the engine runs as itself.
+    pub run_as: Option<NodeUid>,
     /// What is in `prompt_file`. A driver that needs the text takes it from
     /// here: under a split the engine never reads a node's files back.
-    pub prompt: String,
-    /// What is in `mcp_config`, for the same reason.
-    pub mcp: Option<serde_json::Value>,
+    pub prompt: Option<String>,
+    /// The text of `mcp_config`, for the same reason.
+    pub mcp_servers: Option<String>,
 }
 
 /// What the engine understood from one line of harness stdout.

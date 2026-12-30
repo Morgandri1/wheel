@@ -321,9 +321,9 @@ for line in sys.stdin:
                 let dir = std::env::temp_dir().join(format!("wheel-acp-{}", uuid::Uuid::new_v4()));
                 std::fs::create_dir_all(&dir).unwrap();
                 let spec = SpawnSpec {
-                    run_as: wheel_kernel::spawn::NodeUid::for_slot(0).unwrap(),
-                    prompt: String::new(),
-                    mcp: None,
+                    run_as: Some(wheel_kernel::spawn::NodeUid::for_slot(0).unwrap()),
+                    prompt: None,
+                    mcp_servers: None,
                     node_id: uuid::Uuid::new_v4(),
                     node_name: "test".into(),
                     model: None,
@@ -404,7 +404,7 @@ for line in sys.stdin:
     async fn handshake_failure_becomes_an_exit_instead_of_hanging_launch() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let dir = std::env::temp_dir();
-            let spec = SpawnSpec { run_as: wheel_kernel::spawn::NodeUid::for_slot(0).unwrap(), prompt: String::new(), mcp: None, node_id: uuid::Uuid::nil(), node_name: "test".into(), model: None,
+            let spec = SpawnSpec { run_as: Some(wheel_kernel::spawn::NodeUid::for_slot(0).unwrap()), prompt: None, mcp_servers: None, node_id: uuid::Uuid::nil(), node_name: "test".into(), model: None,
                 prompt_file: dir.join("unused"), mcp_config: None, resume: None, config_dir: dir.clone(), cwd: dir };
             let driver = AcpDriver::with_program(AcpAdapter::Codex, "python3", vec!["-u".into(), "-c".into(),
                 "import sys,json; r=json.loads(sys.stdin.readline()); print(json.dumps({'jsonrpc':'2.0','id':r['id'],'error':{'code':-32000,'message':'authentication required'}}),flush=True); sys.stdin.read()".into()]);
@@ -444,9 +444,9 @@ for line in sys.stdin:
         let prompt_file = dir.join("prompt");
         std::fs::write(&prompt_file, "board preamble").unwrap();
         let spec = SpawnSpec {
-            run_as: wheel_kernel::spawn::NodeUid::for_slot(0).unwrap(),
-            prompt: String::new(),
-            mcp: None,
+            run_as: Some(wheel_kernel::spawn::NodeUid::for_slot(0).unwrap()),
+            prompt: None,
+            mcp_servers: None,
             node_id: uuid::Uuid::new_v4(),
             node_name: "test".into(),
             model: Some("chosen-model".into()),
@@ -552,9 +552,9 @@ for line in sys.stdin:
         let dir = std::env::temp_dir().join(format!("wheel-acp-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let spec = SpawnSpec {
-            run_as: wheel_kernel::spawn::NodeUid::for_slot(0).unwrap(),
-            prompt: String::new(),
-            mcp: None,
+            run_as: Some(wheel_kernel::spawn::NodeUid::for_slot(0).unwrap()),
+            prompt: None,
+            mcp_servers: None,
             node_id: uuid::Uuid::new_v4(),
             node_name: "test".into(),
             model: None,
@@ -620,9 +620,9 @@ for line in sys.stdin:
             std::fs::write(dir.join("projects/-work/s1.jsonl"), text).unwrap();
         }
         let spec = SpawnSpec {
-            run_as: wheel_kernel::spawn::NodeUid::for_slot(0).unwrap(),
-            prompt: String::new(),
-            mcp: None,
+            run_as: Some(wheel_kernel::spawn::NodeUid::for_slot(0).unwrap()),
+            prompt: None,
+            mcp_servers: None,
             node_id: uuid::Uuid::new_v4(),
             node_name: "test".into(),
             model: None,
