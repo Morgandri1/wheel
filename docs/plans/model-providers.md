@@ -621,7 +621,7 @@ operator file; options to API and web.
 
 ## 7. Host fetch and enable (API and CLI)
 
-**Status: editor's draft; api's and sdk-runtime's sections pending.**
+**Status: the API part is api's (§7.4, sdk-ruled); sdk-runtime's part is still the editor's draft.**
 
 ### 7.1 Who can do what
 
@@ -638,14 +638,9 @@ operator file; options to API and web.
 - **Store location (adversary C8).** Project uids must read the store, so it must not loosen the host data dir: it lives
   outside the directory holding `host.db` and host secrets. Where a platform gives one volume (Railway `/data`), it is a
   subdirectory, and a test proves traversal grants nothing else: `host.db` is 0600 and no secret file is readable.
-- `POST /host/v1/extensions {url | upload, sha256}`, `GET /host/v1/extensions`, `DELETE /host/v1/extensions/{id}/{manifest_sha256}`
-  (409 while any project enables it).
-- `PUT /host/v1/projects/{id}` carries the project's enabled list; the host refuses entries it does not hold and sets
-  `WHEEL_EXTENSIONS` in the spawn contract. The API stores the list in Postgres with an audit row
-  (`actor, project, id, manifest_sha256, action, ts`). The host is authoritative over what may run; any engine copy
-  is only a cache (§4.6 c). The host passes each entry's digest-list hash itself; the API never supplies it (C1).
-- Public API: `GET|POST|DELETE /v1/admin/extensions`, `GET /v1/projects/:id/extensions`,
-  `PUT|DELETE /v1/projects/:id/extensions/:extension {manifest_sha256}`. The response says running and saved state, as flags do.
+- Host routes, the per-project enabled set, the API routes and the audit trail are in §7.4. The host is authoritative
+  over what may run; any engine copy is only a cache (§4.6 c). The host passes each entry's digest-list hash itself;
+  the API never supplies it (C1).
 - Enable and disable save at once, then the host restarts that project's engine once, after drain. The response lists
   the agents affected and whether the restart has happened.
 - **Upgrade (sdk ruling):** enabling a new hash of an already enabled id replaces it atomically, in one restart. No
@@ -679,6 +674,168 @@ wheel extension rm <id>@<sha256>
   `WHEEL_API_TOKEN_FILE`), an existing API token. No token on argv. `wheeld`'s operator-token file works directly.
 - If `WHEEL_TOKEN_FILE` is set and no operator token file is given, the command refuses (exit 3) before any request.
 - Exit codes follow the CLI: 3 denied, 4 not found, 1 other.
+
+### 7.4 API: routes, storage, fetch, audit, flags (api)
+
+**Principles.** The host is authoritative for what is installed and what may run. The API holds who enabled what, the audit trail, and the push to the host. Nothing else. Nothing that board data, an agent, a script or a node token can reach names a URL, fetches, enables or touches the store (§8.6).
+
+#### (1) Endpoints
+
+Host operator: the F4 `Operator` extractor. `WHEEL_OPERATOR_USER_ID` exact match, or the token-only owner via ApiToken/local Session. Every rejection, auth included, is **404 before the body is read**, and other methods get 404 too, as on the flags routes.
+
+| Route | Does |
+|---|---|
+| `GET /v1/admin/extensions` | Installed list, read from the host: `id, version, manifest_sha256, digest_list_sha256, size, source_url, fetched_at, fetched_by`, plus `enabled_in` (the project ids that have it enabled). |
+| `GET /v1/admin/extensions/{id}/{manifest_sha256}` | Manifest and file list, from the host. |
+| `POST /v1/admin/extensions {"url", "sha256"}` | API forwards to `POST /host/v1/extensions`; the host fetches (3). Idempotent on `(id, manifest_sha256)`: an existing install answers 200 with it, so retrying after a timeout is safe. 201 on a new install. |
+| `DELETE /v1/admin/extensions/{id}/{manifest_sha256}` | Host refuses with `409 extension_enabled {projects}` while any project enables it, so a rollback target can't vanish. |
+| `GET /v1/admin/extensions/audit?since=` | The audit trail (4). |
+
+Project admin: the F4 `ProjectAdmin` extractor, 404 below admin, the path id cross-checked against `x-project-id`.
+
+| Route | Does |
+|---|---|
+| `GET /v1/projects/:id/extensions` | Host-installed list, each with `saved` (this project's enabled hash or null), `running` (from the engine's `/v1/engine`), `pending` (saved ≠ host-acknowledged), `restart` (`none` \| `pending` \| `done` \| `failed`), plus recent history. |
+| `PUT /v1/projects/:id/extensions/{id} {"manifest_sha256"}` | Enable, or upgrade to another installed hash (one restart, no disable first, sdk ruling). |
+| `DELETE /v1/projects/:id/extensions/{id}` | Disable. Deletes nothing. |
+
+- Write responses: `{saved, pushed, restart, affected_agents: [{id, name}]}`. `affected_agents` lists the agents whose provider this changes (disable or upgrade) and is computed from the board read. A disable is allowed; the list is the warning.
+- Write errors:
+  - 400 `bad_extension` for a malformed hash;
+  - 409 `extension_not_installed` for a hash the host doesn't hold, checked against the host list before the write transaction;
+  - 409 `diverged` while the layer is diverged (as in flags);
+  - on wheeld, 409 `extensions_managed_by_root`, whose message names the `sudo wheeld extension …` command (sdk ruling).
+- No route for members below admin, guests, node tokens, MCP tools or the CLI's node-token path.
+- Board apply, import, templates, components and instantiate never carry or change an enablement. They have no field for it and none is accepted.
+- The engine proxy must not reach `/host/v1/extensions*`. Proxied paths are confined under `/host/v1/projects/{p}/engine/`. A traversal-matrix test like F4's (`flags.rs:1194`) covers the new host paths.
+
+**Host contract (sdk-runtime implements, M3):**
+- `POST /host/v1/extensions {url, sha256}`
+- `GET /host/v1/extensions`
+- `GET /host/v1/extensions/{id}/{sha}`
+- `DELETE /host/v1/extensions/{id}/{sha}`
+- `PUT /host/v1/projects/{id}/extensions {generation, enabled: [{id, manifest_sha256}]}`: a full replace, 404 if the project record is missing.
+- `GET /host/v1/projects/{id}/extensions` → `{generation, enabled, running}`
+
+The per-project PUT is a **dedicated route, not `PUT /host/v1/projects/{id}`**, for the reason F4 gave: an enablement write must never carry `engine_secret` or `vault_key`, and must never re-create a deleted project. The plan draft's "`PUT /host/v1/projects/{id}` carries the project's enabled list" should change to this. The host computes `digest_list_sha256` itself and the API never supplies it (C1).
+
+**Push protocol: reuse F4 §2.4a unchanged.**
+- A project's enabled set is one more layer, `extensions:<project>`, on the same never-reset generation counter, bumped in the write transaction.
+- The echo rule applies: pushed only on a 200 echo equal to the sent generation. A 409 `stale_generation` means superseded.
+- Restore detection marks the layer diverged with no auto-push, resolved by `POST /v1/projects/:id/extensions/resolve {keep}`. Resend applies to a host that lost the layer.
+- Adding `"resolve"` to the reserved segments is not needed (extension ids live under `/{id}`), but the route table must keep `resolve` unusable as an extension id. The manifest validator reserves it, and so does sdk-core's id rule.
+- Recommended: one protocol with two reviewed callers, not a second one.
+
+**Who restarts (recommended):**
+- The host restarts the project's engine itself when it accepts a changed set: drained, as task 28 §2.3a does. The API never calls `/restart` for it, so one change can't cause two restarts.
+- Changes landing during a drain coalesce: one restart, with the newest accepted generation.
+- A stopped project restarts nothing; the set applies at its next start.
+- The host reports restart state in `GET …/extensions`, and the API shows it as `restart`.
+
+#### (2) Storage
+
+- **Host: authoritative for installs and running.**
+  - `host.db` table `extensions (id, manifest_sha256, digest_list_sha256, version, size, source_url, fetched_at)`, plus the store `<store>/<id>/<manifest_sha256>/` (§7.2, §8.2 C8: outside the directory holding `host.db`, root-owned, read-only to project uids).
+  - Per-project enabled sets with their generation in `host.db`.
+- **API (Postgres/SQLite): who wants what, and the trail.**
+  - `project_extensions (project_id, extension_id, manifest_sha256, generation, updated_at, updated_by)`, with the layer state (`pushed_generation`, `resend`, `diverged_generation`) in the F4 layer table.
+  - The `extension_audit` table (4).
+  - **No catalog mirror:** the installed list is always read from the host, so the two can't drift. The API holds no manifests or artifacts.
+  - Deleting a project deletes its rows; the host drops its set with the project record.
+- **Hand-off to an engine.** At spawn the host sets `WHEEL_EXTENSIONS=id@manifest_sha256@digest_list_sha256,…` (sorted by id) for the enabled entries it holds, and makes the store readable:
+  - docker: a read-only bind mount, checked by the engine (§8.1);
+  - process backend: the root-owned store path, read-only to the project uid.
+  - Entries the host doesn't hold are never passed. The engine verifies every file against the digest list (C1) and skips a failure loudly (Q6).
+
+#### (3) Fetch path
+
+- **Only the host fetches.**
+  - The API forwards `{url, sha256}` and reads no extension body itself, so engine-body-caps style ceilings never have to cover 64 MiB archives on a shared API replica.
+  - The engine has no fetch code path for extensions.
+  - Nothing inside a sandbox can reach a fetch: there's no route a node token passes, the host routes are bearer-gated, and the proxy-confinement test above covers them.
+- **Sources:**
+  - `https` only.
+  - The operator supplies the manifest's SHA-256 (required, 64 hex). A hash served next to the download is never trusted.
+  - Each artifact is pinned by the manifest's own `sha256` and `size`. Only the artifact for this host's platform is fetched.
+  - No credentials are sent (no auth headers, no vault refs) in v1. A private source isn't supported. Recommended: say so; don't add a vault ref.
+- **SSRF:** the same policy as tool calls and `mcp.url` (contract §3d, and the shared `wheel_board` checker the engine uses):
+  - resolve once and pin the IP;
+  - at most 3 redirects, each re-validated, never https → http;
+  - deny loopback, RFC1918, link-local, `*.internal`, `*.railway.internal` and the host's own addresses;
+  - normalise IPv6-mapped, octal and decimal forms.
+  - No allowlist bypass for the operator. A test fetches from a redirect to `127.0.0.1` and from a name that resolves private, and both are refused with `400 fetch_refused {reason}`.
+- **Limits:**
+  - manifest ≤ 1 MiB, its hash verified before parsing;
+  - each archive capped at the smaller of its declared `size` and 64 MiB, hashed while streaming, aborted the moment it passes the cap;
+  - unpacked ≤ 256 MiB and 10,000 files (§8.1 defaults, operator-configurable in host config, not per request);
+  - timeouts of 10 s connect and 120 s per artifact.
+  - The API holds the request open up to 180 s on this route only (its own timeout, not `PROXY_TIMEOUT_SECS`). Past that, a 504 is safe to retry because the fetch is idempotent.
+- **Atomicity:** unpack into a temporary directory in the store's filesystem, verify everything, then rename. Any failure stores nothing (§8.1). Concurrent fetches of the same `(id, sha)` coalesce on the host.
+- Fetch failures are named:
+  - `fetch_refused` (SSRF or scheme);
+  - `hash_mismatch` (manifest or artifact);
+  - `too_large`;
+  - `bad_archive` (link, device, `..`, setuid or a duplicate entry);
+  - `bad_manifest`;
+  - `no_artifact_for_platform`.
+  - API answers 400/422 with the code; 502 only when the host is unreachable.
+
+#### (4) Audit and events
+
+- **`extension_audit` table:**
+  - Columns: `ts, actor, actor_kind (user | api_token | system), scope (host | project), project, extension_id, manifest_sha256, from_sha256, action, outcome, detail`.
+  - Actions: `fetch`, `remove`, `enable`, `disable`, `upgrade`, `resolve`, `restore`, `restart`.
+  - Outcomes: `saved | pushed | refused:<code> | done | failed`.
+  - The actor is resolved like flags: `user:<id>`, `system:restore`, `system:host`.
+- **Written in the same transaction as the change**, the F4 Low 1 lesson: setting, generation bump, audit row and pending mark together, all or nothing.
+- **What gets a row:**
+  - A fetch or remove gets one row after the host answers, success or a named refusal: refusals are audited too, since a refused fetch of an odd URL is exactly what an operator wants to see.
+  - Restart outcomes are `system:host` rows, written when the API next reads the host's state for that layer (each write, each GET).
+- One request-log line per change. No values are secret, but URLs are logged without query strings, in case an operator pastes a pre-signed URL.
+- **Readers:**
+  - The operator reads all of it via `GET /v1/admin/extensions/audit`.
+  - A project admin sees their project's rows in `GET /v1/projects/:id/extensions`.
+  - No pruning in v1.
+- **Live event:** none from the API, since the API has no event bus. The engine's `/v1/engine` and `/v1/primitives` after the restart are the running truth, and the web shows `saved` vs `running` as it does for flags.
+
+#### (5) Flags and rollback (task 28)
+
+- **`installed_extensions`** (`apply: Restart`, `stage: off`, host scope) gates three things:
+  - the API routes above, which answer 404 while off (the same "never says it exists" rule as the operator routes);
+  - the host's `/host/v1/extensions*` routes;
+  - the engine's `WHEEL_EXTENSIONS` load.
+  - Enabling it host-wide needs `confirm_experimental` (F4).
+- **Off keeps the data:** enablements, installs and the audit stay. The host passes an empty `WHEEL_EXTENSIONS` and drain-restarts every project whose set was non-empty, through `POST /host/v1/flags/apply`. Turning it back on restores each saved set, again with one restart per affected project.
+- **Kill switch:** `WHEEL_FLAGS=-installed_extensions` on the host. It's env-locked, so the admin API can't turn it back on.
+- **Per-project rollback** is a disable, or an "upgrade" back to an older installed hash, one restart either way. That's why `DELETE` of an installed hash is refused while any project enables it.
+- **Not flaggable:** integrity checks, the operator and admin gates, SSRF, size limits, reserved ids, C4 withholding.
+- **Binary rollback:** C6's floor applies. The API adds nothing beyond refusing writes for provider ids the engine reports as unknown.
+
+#### Open questions (api), with recommendations
+
+**sdk accepted API1 to API8 as written.** On hosted the host drain-restarts and coalesces; on wheeld `enable` and
+`disable` print the restart message (§7.2).
+
+| | Question | Recommendation |
+|---|---|---|
+| API1 | Synchronous fetch or a job with polling? | Synchronous, 180 s, idempotent on `(id, sha)`. It's operator-only and rare; a job table is more surface for no user. |
+| API2 | Upload through the API (`upload` in the §7.2 draft)? | Not in v1. A 64 MiB body through shared API replicas undoes the body caps. Operators host the file, or use `sudo wheeld extension install` locally. |
+| API3 | Carry the enabled set on `PUT /host/v1/projects/{id}`? | No: a dedicated route under F4's protocol (secrets never re-sent, no re-create on delete, stale/echo/restore already reviewed). |
+| API4 | Who triggers the restart? | The host, on accepting a changed set: drained and coalesced. The API never calls `/restart` for it. |
+| API5 | Can members below admin see the installed list? | No: the providers an agent can use already show in engine info and the agent inspector. The list itself is admin. |
+| API6 | Cap on extensions enabled per project? | 16, with a refusal code `too_many_extensions`. It bounds spawn env size and load time. |
+| API7 | Should the API mirror the catalog? | No: the host is authoritative, and a mirror is a second truth that can drift. |
+| API8 | Remove the last version an enabled project could roll back to? | Refused only while enabled, as drafted. Keeping older hashes around is the operator's choice. `GET` shows `enabled_in`, so the cost is visible. |
+
+Tests (QA assigns IDs):
+- every write route with a node token, guest, prompter, member and non-owner → 404, and nothing reaches the host;
+- the proxy-confinement matrix for `/host/v1/extensions*`;
+- an enable of a hash the host doesn't hold → 409 and nothing saved;
+- a late, out-of-order push of an older set never lands, using F4's tests 1, 2 and 11 reused on the new layer;
+- fetch SSRF refusals (redirect to loopback, private resolution);
+- a hash mismatch stores nothing;
+- the flag off → routes 404 and an empty `WHEEL_EXTENSIONS` at the next spawn;
+- an audit row exists for every change and every refusal, and a failed audit insert rolls back the change.
 
 ## 8. Security (for adversary)
 
