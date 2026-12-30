@@ -23,8 +23,8 @@ An extension is a **Rust crate**, installed from a git repository at one commit,
 projects that enable it. Nothing is loaded into a running engine: changing a project's extensions builds an engine binary
 (unless one is cached) and restarts that engine once.
 
-**An extension is trusted like the engine.** Its code runs inside a project's engine with the engine's privileges,
-including that project's vault key, database and agents' messages. Wheel does not contain it. Its `build.rs` and proc
+**An extension is trusted like the engine.** It runs inside the engine process and can read the vault key, every vault
+value, the database and the agents' messages. Wheel does not contain it. Its `build.rs` and proc
 macros also run on the host while it builds.
 
 ## 2. The crate
@@ -43,9 +43,20 @@ When Wheel builds your crate, it substitutes its own `wheel-core`. If your versi
 build fails with `wheel_core_mismatch` and names both versions. While `wheel-core` is 0.x, a change to its traits raises
 the minor version.
 
-- **Commit your `Cargo.lock`.** A crate without one, or with a stale one, is refused. Install fetches exactly what it lists.
-  One binary holds one copy of each compatible dependency, so where Wheel or another extension locks a different version,
-  yours is built against that one; the operator is shown which.
+- **Commit your `Cargo.lock`.** A crate without one, or with a stale one, is refused. Every `build.rs` and proc macro in
+  your dependencies runs on the host, so the whole graph is pinned.
+- **Your lock must agree with Wheel's.** The build keeps every version in your lock and in Wheel's, and one program can hold
+  only one version of each compatible package. If you lock `serde 1.0.2` and Wheel locks `1.0.3`, the build fails with
+  `lock_conflict`. Start from Wheel's lock, which Cargo then keeps for the packages you share:
+
+```sh
+cp /path/to/wheel/Cargo.lock .   # from the Wheel version you target
+cargo build                      # drops unused entries and adds yours; do not run `cargo update`
+git add Cargo.lock
+```
+
+  Another extension in the same project must agree with you too. When a Wheel update moves a shared dependency, do this
+  again and publish a new commit.
 - **Proposed:** every other dependency comes from crates.io.
 
 ## 3. The entry point (M0)
@@ -251,12 +262,16 @@ On a hosted deployment (M3):
 wheel extension ls [--project <id>]
 wheel extension show <id>[@<commit>]
 wheel extension install <git url> --rev <commit>     # operator, signed in with `wheel login`
-wheel extension enable  <id>@<commit> --project <id> # project admin
+wheel extension enable  <id>@<commit> --project <id> # project admin, signed in
 wheel extension disable <id> --project <id>
 wheel extension rm <id>@<commit>                     # operator; refused while enabled
 ```
 
 Agents, scripts and node tokens can do none of this, and importing a board never does.
+
+Enabling and disabling start builds, so on a hosted deployment they also need a `wheel login` session, not an API token.
+On your own machine, a Wheel self-update cannot rebuild by itself: your extensions stay on the old engine until you rebuild
+with `sudo`.
 
 **What happens then.** Install fetches the commit and vendors what your `Cargo.lock` lists; it runs no code. Enable builds the
 engine for the project's set, without network access, as a user with no secrets. The project shows `building`, finishes the
@@ -271,7 +286,7 @@ Only the codes in `code` are fixed by the plan.
 | `rev_not_found`, `not_a_crate` | Wrong commit, or no package at the root | Check the URL and commit |
 | `no_lockfile` | No committed `Cargo.lock`, or it is out of date | Run `cargo generate-lockfile`, commit it, install the new commit |
 | `wheel_core_mismatch` | Your `wheel-core` requirement does not accept the host's | Update the requirement and code, push, install the new commit |
-| `lock_conflict` | Your dependencies cannot resolve with those already installed | Loosen version requirements |
+| `lock_conflict` | Your locked versions differ from Wheel's or another enabled extension's | Rebuild your lock from Wheel's (section 2) and publish a new commit |
 | `source_refused` | The URL or a dependency comes from a source that is not allowed | Use `https` and crates.io |
 | `extension_build_failed` | It does not compile, a name is taken, or a limit was hit. The log's end is shown; the old engine keeps running | Fix, push, install the new commit |
 | `extension_engine_stale` | It no longer builds with the updated Wheel; the project stays on the old binary | As above |
