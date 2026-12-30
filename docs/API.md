@@ -1129,7 +1129,10 @@ only).
   was last seen holding less of it than it had acknowledged (it lost the layer, e.g. a rebuilt
   store). A lost layer is noticed whenever the API next reads the host (the next flag write, API
   boot or project start), sent again then, and reads as pending until the
-  host acknowledges it. The acknowledged generation itself never moves back. `WHEEL_FLAGS` is the
+  host acknowledges it. The acknowledged generation itself never moves back. One interleaving
+  is accepted: if the answer to a push of exactly the acknowledged generation was still in flight
+  when the host lost the layer, that answer settles the re-send, and the layer reads delivered
+  until the next flag write, API boot or project start reads the host again. `WHEEL_FLAGS` is the
   kill switch meanwhile.
 - `diverged`: `null`, or `{"host_generation": 9, "host_settings": {"<name>": bool, …},
   "host_copy_changed": false}` when the layer diverged from the host. Shown beside `saved` so the
