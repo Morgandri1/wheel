@@ -149,7 +149,7 @@ describe("deletionCost", () => {
   });
 });
 
-describe("workspace sources in the plan (finding 070)", () => {
+describe("workspace sources in the plan", () => {
   const change = { node: "worker", path: "repo" };
 
   it("says each source change old → new, and never as a generic replacement", () => {
@@ -203,6 +203,7 @@ describe("workspace sources in the plan (finding 070)", () => {
           { ...good, path: null },
           { ...good, node: 1 },
           { ...good, old: { hidden: true } },
+          { ...good, old: 1 },
           null,
           { ...good, new: "https://g/a" },
           { ...good, old: null, new: null },
@@ -214,7 +215,7 @@ describe("workspace sources in the plan (finding 070)", () => {
       { ...good, new: "https://g/a" },
       { ...good, old: null, new: null },
     ]);
-    expect(o.kind === "plan" && o.plan.workspace_git_unreadable).toBe(6);
+    expect(o.kind === "plan" && o.plan.workspace_git_unreadable).toBe(7);
     expect(o.kind === "plan" && planHasUnshowable(o.plan)).toBe(true);
   });
 
