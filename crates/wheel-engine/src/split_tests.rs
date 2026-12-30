@@ -8,18 +8,24 @@
 use std::os::unix::fs::symlink;
 
 use super::*;
+use wheel_kernel::spawn::{NodeUid, SystemUid};
 
-fn mine() -> Ids {
+fn own_ids() -> (u32, u32) {
     // SAFETY: neither call takes arguments or can fail.
-    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-    Ids {
-        engine_uid: uid,
-        engine_gid: gid,
-        agent_gid: gid,
-        fetch: uid,
-        vault_credentials: uid,
-        builder: uid,
-    }
+    unsafe { (libc::geteuid(), libc::getegid()) }
+}
+
+fn mine(_: Owner) -> (u32, u32) {
+    own_ids()
+}
+
+/// Every directory the host's root step makes, with its mode.
+fn hosted(data: &Path, scratch: &Path) -> Vec<(PathBuf, u32)> {
+    layout::HOST_DIRS
+        .iter()
+        .map(|dir| (data.join(dir.name), dir.mode))
+        .chain([(scratch.to_path_buf(), layout::PROJECT_SCRATCH.mode)])
+        .collect()
 }
 
 struct Temp(PathBuf);
@@ -42,10 +48,10 @@ fn project() -> Project {
     std::fs::create_dir(&root.0).unwrap();
     let data = root.0.join("data");
     let scratch = root.0.join("scratch");
-    for dir in made_by_host(&data, &scratch, mine()) {
-        // The data dir is not first by accident: its children need it.
-        std::fs::create_dir_all(&dir.path).unwrap();
-        std::fs::set_permissions(&dir.path, Permissions::from_mode(dir.mode)).unwrap();
+    // Root-most first, so each child's parent is already there.
+    for (path, mode) in hosted(&data, &scratch) {
+        std::fs::create_dir_all(&path).unwrap();
+        set_mode(&path, mode);
     }
     Project {
         _root: root,
@@ -56,12 +62,21 @@ fn project() -> Project {
 
 impl Project {
     fn prepare(&self) -> Result<(), BootRefusal> {
-        prepare_layout(&self.data, &self.scratch, mine())
+        prepare_layout(&self.data, &self.scratch, &mine)
     }
 
     fn refused_path(&self) -> PathBuf {
+        use LayoutError::*;
         match self.prepare() {
-            Err(BootRefusal::Layout { path, .. }) => path,
+            Err(BootRefusal::Database { path, .. }) => path,
+            Err(BootRefusal::Directory(
+                Symlink { path }
+                | NotADir { path }
+                | WrongOwner { path, .. }
+                | WrongGroup { path, .. }
+                | WrongMode { path, .. }
+                | Unreadable { path, .. },
+            )) => path,
             other => panic!("expected a layout refusal, got {other:?}"),
         }
     }
@@ -87,15 +102,16 @@ fn a_prepared_project_boots_and_gets_the_engines_own_directories() {
 
 #[test]
 fn any_wrong_mode_refuses_and_is_left_as_found() {
-    for dir in made_by_host(Path::new(""), Path::new("/nowhere"), mine()) {
+    let count = hosted(Path::new("d"), Path::new("s")).len();
+    for index in 0..count {
         let project = project();
-        let path = if dir.path == Path::new("/nowhere") {
-            project.scratch.clone()
-        } else {
-            project.data.join(&dir.path)
-        };
+        let (path, _) = hosted(&project.data, &project.scratch).swap_remove(index);
+        // Still enterable, so that what is refused is this directory.
         set_mode(&path, 0o777);
-        assert_eq!(project.refused_path(), path);
+        assert_eq!(
+            project.refused_path(),
+            path.components().collect::<PathBuf>()
+        );
         assert_eq!(mode_of(&path), 0o777, "{}", path.display());
     }
 }
@@ -105,7 +121,7 @@ fn a_directory_the_host_did_not_make_is_not_made_here() {
     let project = project();
     let creds = project.data.join("creds");
     std::fs::remove_dir(&creds).unwrap();
-    assert!(matches!(project.prepare(), Err(BootRefusal::Io { path, .. }) if path == creds));
+    assert_eq!(project.refused_path(), creds);
     assert!(!creds.exists());
 }
 
@@ -125,11 +141,20 @@ fn a_planted_symlink_is_refused_not_followed() {
 #[test]
 fn a_directory_owned_by_another_uid_refuses() {
     let project = project();
-    let mut ids = mine();
-    ids.builder += 1;
-    let refused = prepare_layout(&project.data, &project.scratch, ids);
+    let other_builder = |owner| {
+        let (uid, gid) = own_ids();
+        match owner {
+            Owner::System(SystemUid::Builder) => (uid + 1, gid),
+            _ => (uid, gid),
+        }
+    };
+    let refused = prepare_layout(&project.data, &project.scratch, &other_builder);
     assert!(
-        matches!(&refused, Err(BootRefusal::Layout { path, .. }) if path.ends_with("builder-run")),
+        matches!(
+            &refused,
+            Err(BootRefusal::Directory(LayoutError::WrongOwner { path, .. }))
+                if path.ends_with("builder-run")
+        ),
         "{refused:?}"
     );
 }

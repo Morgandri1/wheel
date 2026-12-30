@@ -12,13 +12,8 @@ use std::process::ExitCode;
 use wheel_engine::Config;
 
 fn main() -> ExitCode {
-    // A helper running as a node, not an engine: it must reach none of what follows.
-    let mut args = std::env::args_os().skip(1);
-    if args
-        .next()
-        .is_some_and(|a| a == wheel_kernel::as_node::SUBCOMMAND)
-    {
-        return ExitCode::from(wheel_kernel::as_node::serve(args) as u8);
+    if let Some(code) = wheel_engine::serve_as_node() {
+        return ExitCode::from(code as u8);
     }
     // First, so that no thread or child ever exists in an unhardened engine.
     if let Err(e) = wheel_engine::harden_process() {

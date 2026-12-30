@@ -31,6 +31,15 @@ mod split;
 
 pub use migrate::migrate_uids;
 
+/// Serves `__as-node` when that is what this process was started for, and says
+/// with what code to exit. Every binary that can run a split engine calls this
+/// first: a helper runs as a node and must reach nothing else.
+pub fn serve_as_node() -> Option<i32> {
+    let mut args = std::env::args_os().skip(1);
+    let helper = args.next()? == wheel_kernel::as_node::SUBCOMMAND;
+    helper.then(|| wheel_kernel::as_node::serve(args))
+}
+
 // The kernel's modules are re-exported so an existing caller that named
 // `wheel_engine::db` or `wheel_engine::config` keeps working, and so the
 // engine's own code can reach them as `crate::…`. The implementation lives in

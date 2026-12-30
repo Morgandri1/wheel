@@ -14,7 +14,8 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use wheel_kernel::spawn::{NodeUid, SystemUid, UidBlock};
+use wheel_kernel::layout::{self, verify_dir, LayoutError, Owner};
+use wheel_kernel::spawn::UidBlock;
 
 const CAP_SETGID: u64 = 1 << 6;
 const CAP_SETUID: u64 = 1 << 7;
@@ -29,8 +30,10 @@ pub enum BootRefusal {
     CapabilitiesUnknown,
     #[error("hardlinks_unprotected: fs.protected_hardlinks is {0:?}, want 1")]
     Hardlinks(String),
+    #[error("layout_untrusted: {0}")]
+    Directory(#[from] LayoutError),
     #[error("layout_untrusted: {path} is {found}, want {want}")]
-    Layout {
+    Database {
         path: PathBuf,
         found: String,
         want: String,
@@ -41,93 +44,30 @@ pub enum BootRefusal {
     Io { path: PathBuf, source: io::Error },
 }
 
-/// The ids a project's directories are owned by.
-#[derive(Debug, Clone, Copy)]
-pub struct Ids {
-    pub engine_uid: u32,
-    pub engine_gid: u32,
-    pub agent_gid: u32,
-    pub fetch: u32,
-    pub vault_credentials: u32,
-    pub builder: u32,
-}
-
-impl Ids {
-    /// Only after [`wheel_kernel::spawn::run_children_in`]: before it, every
-    /// system uid reads as the engine's own.
-    pub fn for_block(block: UidBlock, engine_gid: u32) -> Self {
-        let system = |which| NodeUid::system(which).uid().unwrap_or(block.base());
-        Ids {
-            engine_uid: block.base(),
-            engine_gid,
-            agent_gid: block.agent_gid(),
-            fetch: system(SystemUid::Fetch),
-            vault_credentials: system(SystemUid::VaultCredential),
-            builder: system(SystemUid::Builder),
-        }
-    }
-}
-
-struct Dir {
-    path: PathBuf,
-    uid: u32,
-    gid: u32,
-    mode: u32,
-}
-
-/// What the host's root step made: the engine is not in the agents' group and
-/// cannot create a directory for a system uid, so it can only check these.
-fn made_by_host(data_dir: &Path, scratch: &Path, ids: Ids) -> Vec<Dir> {
-    let dir = |path: PathBuf, uid, gid, mode| Dir {
-        path,
-        uid,
-        gid,
-        mode,
-    };
-    let engine = |rel: &str, mode| dir(data_dir.join(rel), ids.engine_uid, ids.engine_gid, mode);
-    let shared = |path, mode| dir(path, ids.engine_uid, ids.agent_gid, mode);
-    let system = |rel: &str, uid, mode| dir(data_dir.join(rel), uid, uid, mode);
-
-    let mut all = vec![
-        dir(
-            data_dir.to_path_buf(),
-            ids.engine_uid,
-            ids.engine_gid,
-            0o711,
-        ),
-        engine("engine-tmp", 0o700),
-        shared(data_dir.join("sock"), 0o750),
-        shared(scratch.to_path_buf(), 0o1730),
-        system("builder-run", ids.builder, 0o700),
-        system("oauth-refresh", ids.vault_credentials, 0o700),
-        system("fetch-run", ids.fetch, 0o700),
-        system("mirror", ids.fetch, 0o755),
-    ];
-    all.extend(
-        ["creds", "run", "oauth-staging", "tmp", "ws", "repos"]
-            .map(|rel| shared(data_dir.join(rel), 0o1730)),
-    );
-    all
-}
+/// Who each [`Owner`] is, as `(uid, gid)`.
+type Ids<'a> = &'a dyn Fn(Owner) -> (u32, u32);
 
 /// The engine's alone, so it makes them itself.
 const OWN_DIRS: [(&str, u32); 3] = [("chest", 0o700), ("scripts", 0o755), ("builder", 0o700)];
 
-/// Creates what is the engine's to create, then checks every directory it will
-/// trust. Run before any child exists: the first to need a parent would own it.
-pub fn prepare_layout(data_dir: &Path, scratch: &Path, ids: Ids) -> Result<(), BootRefusal> {
-    for dir in made_by_host(data_dir, scratch, ids) {
-        verify(&dir)?;
+/// Creates what is the engine's to create, and checks every directory it will
+/// trust. What the host's root step made is only checked: the engine is not in
+/// the agents' group and cannot create for a system uid. Run before any child
+/// exists, since the first to need a parent would own it.
+fn prepare_layout(data_dir: &Path, scratch: &Path, ids: Ids) -> Result<(), BootRefusal> {
+    let verify = |path: &Path, owner, mode| {
+        let (uid, gid) = ids(owner);
+        verify_dir(path, uid, gid, mode)
+    };
+    for dir in layout::HOST_DIRS {
+        verify(&data_dir.join(dir.name), dir.owner, dir.mode)?;
     }
+    let project = layout::PROJECT_SCRATCH;
+    verify(scratch, project.owner, project.mode)?;
     for (rel, mode) in OWN_DIRS {
-        let dir = Dir {
-            path: data_dir.join(rel),
-            uid: ids.engine_uid,
-            gid: ids.engine_gid,
-            mode,
-        };
-        create_if_missing(&dir.path, mode)?;
-        verify(&dir)?;
+        let path = data_dir.join(rel);
+        create_if_missing(&path, mode)?;
+        verify(&path, Owner::Engine, mode)?;
     }
     private_database(data_dir, ids)
 }
@@ -168,25 +108,11 @@ fn described(found: &Metadata) -> String {
     )
 }
 
-fn verify(dir: &Dir) -> Result<(), BootRefusal> {
-    let found = std::fs::symlink_metadata(&dir.path).map_err(unreadable(&dir.path))?;
-    let right = found.is_dir()
-        && found.uid() == dir.uid
-        && found.gid() == dir.gid
-        && found.mode() & 0o7777 == dir.mode;
-    if right {
-        return Ok(());
-    }
-    Err(BootRefusal::Layout {
-        path: dir.path.clone(),
-        found: described(&found),
-        want: format!("a directory {}:{} mode {:o}", dir.uid, dir.gid, dir.mode),
-    })
-}
-
 /// The database and its sidecars. A missing one is fine: SQLite creates it
 /// under the engine's umask.
 fn private_database(data_dir: &Path, ids: Ids) -> Result<(), BootRefusal> {
+    let (engine, _) = ids(Owner::Engine);
+    let (_, agents) = ids(Owner::AgentShared);
     for name in ["wheel.db", "wheel.db-wal", "wheel.db-shm"] {
         let path = data_dir.join(name);
         let found = match std::fs::symlink_metadata(&path) {
@@ -194,14 +120,10 @@ fn private_database(data_dir: &Path, ids: Ids) -> Result<(), BootRefusal> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(unreadable(&path)(e)),
         };
-        let writable_by_agents = found.mode() & 0o002 != 0
-            || (found.mode() & 0o020 != 0 && found.gid() == ids.agent_gid);
-        if !found.is_file()
-            || found.uid() != ids.engine_uid
-            || found.nlink() != 1
-            || writable_by_agents
-        {
-            return Err(BootRefusal::Layout {
+        let writable_by_agents =
+            found.mode() & 0o002 != 0 || (found.mode() & 0o020 != 0 && found.gid() == agents);
+        if !found.is_file() || found.uid() != engine || found.nlink() != 1 || writable_by_agents {
+            return Err(BootRefusal::Database {
                 found: described(&found),
                 path,
                 want: "a file of the engine's own that no agent can write".into(),
@@ -261,11 +183,9 @@ pub fn prepare(block: UidBlock, data_dir: &Path, scratch: &Path) -> Result<(), B
     check_dumpable(dumpable())?;
     check_capabilities(&read("/proc/self/status")?)?;
     check_hardlinks(&read("/proc/sys/fs/protected_hardlinks")?)?;
-    // SAFETY: takes no arguments and cannot fail.
-    let engine_gid = unsafe { libc::getegid() };
-    // SAFETY: as above. Children set their own.
+    // SAFETY: takes an integer and cannot fail. Children set their own.
     unsafe { libc::umask(0o077) };
-    prepare_layout(data_dir, scratch, Ids::for_block(block, engine_gid))
+    prepare_layout(data_dir, scratch, &|owner| owner.ids(block))
 }
 
 #[cfg(test)]
