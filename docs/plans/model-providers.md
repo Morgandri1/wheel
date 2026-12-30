@@ -36,7 +36,12 @@ Non-goals (v1):
 - A seam for replacing envelope framing and escaping, wire enforcement, auth or redaction. An extension is trusted code and
   *could* subvert them; there is no registry seam that invites it.
 - A marketplace, search, automatic updates or signatures.
-- Containing an extension. The properties kept are the ones about **agents** (§8).
+- Containing an extension. The properties kept are the ones about **agents** (§8). **Native extension code in the engine
+  can read the vault key and every value: (a) and C4 are not boundaries against the extension itself (K4).**
+- Extension **node types**. They are not a registry capability and are not designed here. If they are, adversary's N1 to N8
+  apply first: namespaced types; matrix cells as data; no capability laundering (a wire from an extension type to a vault or
+  to agent management is made only by the operator or a user, with consent); config schema rules; a disabled type denies;
+  verbs checked by token and wire; attribution; events.
 
 Acceptance tests (placeholders until QA assigns IDs):
 - `EXT-SWAP-1` (M2): with a fake provider crate X enabled, switch the project to crate Y. Y is usable; X's agent is kept
@@ -64,7 +69,7 @@ what each seam needs.
 ### 3.1 A crate
 
 - A git repository whose root is one Cargo package with a library target, addressed by `https` URL and a full 40-hex commit.
-  No tags, branches or short hashes.
+  No tags, branches or short hashes. It **commits its `Cargo.lock`**; a crate without one is refused (`no_lockfile`).
 - **Id** = the package name, `^[a-z][a-z0-9-]{0,62}$`. Refused: `wheel-core`, `wheel-engine`, `wheeld`, `resolve`,
   `claude`, `codex`. Two sources with one id cannot both be installed.
 - It depends on `wheel-core` by semver: `wheel-core = { git = "https://github.com/Morgandri1/wheel", version = "0.1" }`. At
@@ -204,11 +209,12 @@ e. Moving claude/codex token classification (kernel auth.rs matches on Harness) 
 1. Check the URL (`https`; the SSRF policy of §3d applied to its host) and the 40-hex commit.
 2. Fetch exactly that commit as the fetch uid, with a cleared environment, its own `CARGO_HOME`, no git config from any
    user, no hooks and no submodules. Verify `HEAD` equals the commit.
-3. Resolve the **host lockfile**: Wheel's own `Cargo.lock` plus every installed crate, existing versions preserved. It
-   changes only on install and remove.
-4. Check the `wheel-core` rule (§3.1) and `cargo vendor` the whole graph into the store. Any failure stores nothing.
+3. `cargo fetch --locked` against **the crate's committed `Cargo.lock`**, then `cargo vendor --locked --versioned-dirs`.
+   The host never resolves versions here: otherwise the operator's commit would pin the crate but not the code that runs.
+   A missing or stale lock is refused. Any failure stores nothing.
+4. Check the `wheel-core` rule (§3.1). Record the commit and the lock's sha256 in the audit row.
 
-`cargo generate-lockfile` and `cargo vendor` run no build scripts. **Proposed:** v1 refuses dependencies from anywhere but
+`cargo fetch` and `cargo vendor` run no build scripts. **Proposed:** v1 refuses dependencies from anywhere but
 crates.io, apart from `wheel-core`, so the only operator-chosen network destination is the crate's own URL. Cargo does its
 own networking, so the engine's IP-pinning SSRF guard cannot cover it; that residual is accepted for an operator-only action.
 
@@ -224,8 +230,13 @@ fn main() -> std::process::ExitCode {
 }
 ```
 
-- Its lockfile is the host lockfile pruned offline to this set; then `cargo build --locked --offline --frozen` from vendored
-  sources and a root-owned Wheel source tree and toolchain. No network at enable time.
+- Its sources are assembled from Wheel's vendor tree and those of **this set's crates only**. The set lockfile starts from
+  Wheel's `Cargo.lock` and is completed **offline** against that tree, so no version can appear that is not in Wheel's lock
+  or a committed one; the build checks this entry by entry. Then `cargo build --locked --offline --frozen`, with a
+  root-owned Wheel source tree and toolchain. No network at enable time.
+- **One limit on the pin.** A binary holds one copy of each semver-compatible dependency, so where Wheel's lock or another
+  crate's differs, a crate is built against that version and not the one its author locked (Wheel's first, otherwise the
+  highest committed). Every such substitution is listed in the audit row and shown at enable.
 - **Build key** = sha256(Wheel source commit, sorted (id, commit), set lockfile, rustc version, target). The last two are an
   addition to the ruling: without them a toolchain change silently reuses a binary. Binaries are cached by key; projects
   with the same set share one.
@@ -421,7 +432,7 @@ operator file; options to API and web.
 
 ### 7.2 Store
 
-`<store>/sources/<id>/<commit>/` (checkout), `<store>/vendor/`, `<store>/Cargo.lock` (host lockfile), `<store>/bin/<key>/`.
+`<store>/sources/<id>/<commit>/` (checkout with its lock), `<store>/vendor/<id>/<commit>/`, `<store>/bin/<key>/`.
 All root-owned, written by root from the fetch and build uids' output (§5), readable by project uids only under `bin/`. It
 lives outside the directory holding `host.db` and host secrets (C8); on a one-volume platform it is a subdirectory, and a
 test proves traversal grants nothing else.
@@ -430,7 +441,7 @@ test proves traversal grants nothing else.
 
 ```
 wheel extension ls [--project <id>]
-wheel extension show <id>[@<commit>]        url, commit, wheel-core requirement, dependency list
+wheel extension show <id>[@<commit>]        url, commit, lock hash, wheel-core requirement, dependency list
 wheel extension install <git url> --rev <commit>
 wheel extension enable  <id>@<commit> --project <id>
 wheel extension disable <id> --project <id>
@@ -455,12 +466,12 @@ Changed by the new format:
 
 | Was | Is |
 |---|---|
-| `POST /v1/admin/extensions {url, sha256}` (manifest) | `{url, rev}`; the host clones, locks and vendors. Idempotent on `(id, rev)` |
+| `POST /v1/admin/extensions {url, sha256}` (manifest) | `{url, rev}`; the host clones and vendors from the committed lock. Idempotent on `(id, rev)` |
 | `manifest_sha256`, `digest_list_sha256` | `commit`, `lock_sha256` |
 | `PUT /v1/projects/:id/extensions/{id} {manifest_sha256}` | `{commit}` |
 | `restart`: `none \| pending \| done \| failed` | adds `building` and `build_failed`, with the build key |
 | Artifact size and archive checks | Caps on checkout and vendor size (proposed 256 MiB and 50,000 files), fetch timeout 180 s |
-| Errors `hash_mismatch`, `bad_archive`, `bad_manifest`, `no_artifact_for_platform` | `rev_not_found`, `not_a_crate`, `wheel_core_mismatch`, `lock_conflict`, `source_refused` |
+| Errors `hash_mismatch`, `bad_archive`, `bad_manifest`, `no_artifact_for_platform` | `rev_not_found`, `not_a_crate`, `no_lockfile`, `wheel_core_mismatch`, `lock_conflict`, `source_refused` |
 | `WHEEL_EXTENSIONS` in the spawn env | The host picks the binary for the set; no extension env is passed |
 | Audit actions | adds `build`, with the key and outcome |
 
@@ -471,7 +482,7 @@ Fetch refusals are audited. Logs carry URLs without query strings or userinfo; a
 
 **Trust, plainly: enabling a crate trusts it like the engine.** Its code runs inside that project's engine with the engine's
 privileges, including the project's vault key, database and every agent's traffic. No capability check inside Wheel
-constrains it. `build.rs` and proc macros additionally run at build time as the build uid; that uid protects **host**
+constrains it. **(a) and C4 below hold against agents, never against the extension itself (K4).** `build.rs` and proc macros additionally run at build time as the build uid; that uid protects **host**
 secrets from a build, not the project from the crate.
 
 The two properties kept are about agents:
@@ -512,7 +523,8 @@ The registry records who registered each name (task 30 M0 already keeps this; it
 under any key name, nor any value of the OAuth shape. `install` refuses to nest, so a registration cannot relabel itself as
 built-in by calling it.
 
-This is a policy for honest crates. A crate that means to take the credential runs in the engine and can.
+It works against **agents** running on an extension provider. It is no boundary against the extension: its code runs in the
+engine and can read the vault key and every value (K4).
 
 ### 8.4 Invariants
 
@@ -585,12 +597,12 @@ Open, with recommendations:
 
 | | Question | Recommendation |
 |---|---|---|
-| N1 | `register(&mut Extensions)` rather than `&mut ExtensionsBuilder` (§3.1)? | Yes: it is what compiles against task 30 M0 |
-| N2 | How do agent and program traits get per-node context (§3.4)? | A session context and a source field; sdk-core and sdk-harness before M1 |
-| N3 | wheeld per-project sets (§5.4)? | Child engine process per project with a set |
-| N4 | Shared target directory (§5.2)? | Root-owned warm base, copied per build |
-| N5 | Refuse non-crates.io dependencies (§5.1)? | Yes in v1 |
-| N6 | A Rust toolchain on a user's machine is a new requirement for wheeld extensions | State it at install; root-owned toolchain only |
+| O1 | `register(&mut Extensions)` rather than `&mut ExtensionsBuilder` (§3.1)? | Yes: it is what compiles against task 30 M0 |
+| O2 | How do agent and program traits get per-node context (§3.4)? | A session context and a source field; sdk-core and sdk-harness before M1 |
+| O3 | wheeld per-project sets (§5.4)? | Child engine process per project with a set |
+| O4 | Shared target directory (§5.2)? | Root-owned warm base, copied per build |
+| O5 | Refuse non-crates.io dependencies (§5.1)? | Yes in v1 |
+| O6 | A Rust toolchain on a user's machine is a new requirement for wheeld extensions | State it at install; root-owned toolchain only |
 | Q4, Q9 | Custom base URLs: built into the crate. Resume after a version change: try, surface a failure | |
 
 ## Appendix A: guidance for crates that host WASM programs
