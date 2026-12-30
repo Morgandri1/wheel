@@ -179,12 +179,10 @@ fn migrate_uids(block: &Block<'_>, filter: Vec<libc::sock_filter>, check: bool) 
         cmd.arg("--check");
     }
     cmd.env("TMPDIR", block.engine_tmp())
-        .env("HOME", block.data)
-        .stdin(std::process::Stdio::null());
+        .env("HOME", block.data);
     become_engine_on_exec(&mut cmd, block.base, filter);
-    let out = cmd
-        .output()
-        .context("spawning wheel-engine --migrate-uids")?;
+    let limit = crate::host::config::migrate_timeout()?;
+    let out = crate::host::prepare::run_bounded(cmd, limit, check)?;
     crate::host::prepare::migrate_outcome(out.status, &out.stderr, check)
 }
 

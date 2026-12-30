@@ -73,6 +73,19 @@ pub struct Config {
     pub engine_disk_env: Vec<(&'static str, String)>,
 }
 
+/// How long `wheel-engine --migrate-uids` (and its `--check`) may run, apart from the healthz
+/// start timeout: the migration copies a git store per git node. Host config only.
+pub const MIGRATE_TIMEOUT_ENV: &str = "WHEEL_MIGRATE_TIMEOUT_SECS";
+pub const MIGRATE_TIMEOUT_DEFAULT_SECS: u64 = 1800;
+
+/// [`MIGRATE_TIMEOUT_ENV`], or its default. Read where it is used, and once at boot so a bad
+/// value refuses the host rather than every migration.
+pub fn migrate_timeout() -> Result<std::time::Duration> {
+    let secs: u64 = parse_or(MIGRATE_TIMEOUT_ENV, MIGRATE_TIMEOUT_DEFAULT_SECS)?;
+    anyhow::ensure!(secs > 0, "{MIGRATE_TIMEOUT_ENV} must be at least 1");
+    Ok(std::time::Duration::from_secs(secs))
+}
+
 /// The engine disk limits the host passes through, by name.
 pub const ENGINE_DISK_ENV: [&str; 3] = [
     "WHEEL_SCRATCH_NODE_CAP_BYTES",
@@ -224,6 +237,7 @@ impl Config {
             );
         }
 
+        migrate_timeout()?;
         let uid_range_start = parse_or("UID_RANGE_START", 20_000u32)?;
         let uid_stride = parse_or("UID_STRIDE", 64u32)?;
         let uid_range_end = parse_or("UID_RANGE_END", DEFAULT_UID_RANGE_END)?;

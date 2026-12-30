@@ -36,6 +36,11 @@ wheeld (`WHEEL_ISOLATION=shared_uid`) does not migrate.
      `status: error` with the reason in `last_error` (process backend). A migration that goes
      through removes the record. Docker backend (local dev only): the host cannot reach the volume,
      so an explicit start does not lift the hold there; delete the file in the volume to retry.
+   - **Timeout.** `--migrate-uids` (and `--check`) get their own limit, `WHEEL_MIGRATE_TIMEOUT_SECS`
+     (host config, default 1800), apart from the start timeout: the migration copies one git store
+     per git node. Past it the host kills the migration's whole process group, the engine's staging
+     is discarded, and the project is held exactly as above with `migration_timeout`. Raise the
+     limit for a large board, then start the project explicitly.
 5. **Every start after that:**
    - the layout is checked;
    - `wheel.db`, `-wal`, `-shm` and `-journal` must be the engine's, regular files with one link,
