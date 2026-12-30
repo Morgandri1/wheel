@@ -2123,7 +2123,7 @@ mod update_tests {
             node_with_token(&state, "other", NodeConfig::Agent(AgentConfig::default()));
         {
             let conn = state.db.lock().unwrap();
-            board::add_wire(&conn, me, other, wheel_board::WireType::Write, None).unwrap();
+            board::add_wire(&conn, me, other, wheel_board::WireType::Send, None).unwrap();
         }
         let value = r#"{"workspaces":[{"path":"w","git":{"url":"https://a.example/r","vault_ref":"v/k"}}]}"#;
         for addr in ["other", "asker"] {

@@ -206,6 +206,7 @@ mod tests {
                 "build",
                 "features",
                 "harnesses",
+                "isolation",
                 "node_kinds",
                 "profiles",
                 "version"

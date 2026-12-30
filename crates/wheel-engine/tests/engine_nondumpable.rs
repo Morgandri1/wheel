@@ -44,6 +44,7 @@ fn engine() -> Spawned {
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_wheel-engine"));
     cmd.env_clear()
+        .env("WHEEL_ISOLATION", "shared_uid")
         .env("WHEEL_PROJECT_ID", uuid::Uuid::new_v4().to_string())
         .env("WHEEL_ENGINE_SECRET", "nondumpable-engine-secret")
         .env("WHEEL_DATA_DIR", dir.join("data"))
