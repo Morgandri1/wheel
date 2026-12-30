@@ -11,14 +11,21 @@ afterEach(cleanup);
 
 const creds = { id: "v1", name: "creds", type: "vault", config: { keys: ["CLAUDE_CODE_OAUTH_TOKEN", "PATH"] } } as unknown as WheelNode;
 const gh = { id: "v2", name: "gh", type: "vault", config: { keys: ["GITHUB_TOKEN"] } } as unknown as WheelNode;
-const withWires = (type: string, wires: unknown[]) => ({ id: "n", name: "n", type, wires }) as unknown as WheelNode;
+const withWires = (type: string, wires: unknown[], state: unknown = null) => ({ id: "n", name: "n", type, wires, state }) as unknown as WheelNode;
 
 describe("the environment an agent gets from its vaults", () => {
   it("lists each variable with its vault, key and mode, and says what is skipped and why", () => {
     const agent = withWires("agent", [
       { to: "v1", type: "read" },
       { to: "v2", type: "read", inject: [{ key: "GITHUB_TOKEN", env: "GH_TOKEN" }, { key: "GONE" }] },
-    ]);
+    ], {
+      kind: "agent",
+      status: "idle",
+      skipped_env: [
+        { vault: "creds", key: "PATH", reason: "reserved" },
+        { vault: "gh", key: "GONE", reason: "missing" },
+      ],
+    });
     render(<VaultEnv node={agent} nodes={[agent, creds, gh]} />);
     expect(screen.getByTestId("vault-env-CLAUDE_CODE_OAUTH_TOKEN").textContent).toContain("creds/CLAUDE_CODE_OAUTH_TOKEN · read");
     expect(screen.getByTestId("vault-env-PATH").textContent).toContain("skipped: reserved name");

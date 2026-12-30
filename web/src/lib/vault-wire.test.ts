@@ -8,6 +8,7 @@ import {
   envPending,
   envNameProblem,
   initialInject,
+  skippedEnv,
   drawnWireInject,
   UNRESOLVED_WIRE_END,
   isReservedEnvName,
@@ -135,8 +136,10 @@ describe("an agent's environment from its vault wires", () => {
   const creds = vault("creds", ["CLAUDE_CODE_OAUTH_TOKEN", "PATH"], "v1");
   const gh = vault("gh", ["GITHUB_TOKEN"], "v2");
 
-  it("is every key of a read wire, with a reserved name marked skipped", () => {
-    const agent = node("agent", [{ to: "v1", type: "read" }]);
+  const skipped = (agent: WheelNode, skipped_env: unknown) => ({ ...agent, state: { kind: "agent", status: "idle", skipped_env } }) as unknown as WheelNode;
+
+  it("is every key of a read wire, marked skipped where the engine says it skipped it", () => {
+    const agent = skipped(node("agent", [{ to: "v1", type: "read" }]), [{ vault: "creds", key: "PATH", reason: "reserved" }]);
     expect(envFromVaults(agent, [agent, creds])).toEqual([
       { env: "CLAUDE_CODE_OAUTH_TOKEN", vault: "creds", key: "CLAUDE_CODE_OAUTH_TOKEN", mode: "read", skipped: null },
       { env: "PATH", vault: "creds", key: "PATH", mode: "read", skipped: "reserved name" },
@@ -144,11 +147,25 @@ describe("an agent's environment from its vault wires", () => {
   });
 
   it("is the selected keys of an inject wire, under their env names, with a missing key marked", () => {
-    const agent = node("agent", [{ to: "v2", type: "read", inject: [{ key: "GITHUB_TOKEN", env: "GH_TOKEN" }, { key: "GONE" }] }]);
+    const agent = skipped(
+      node("agent", [{ to: "v2", type: "read", inject: [{ key: "GITHUB_TOKEN", env: "GH_TOKEN" }, { key: "GONE" }] }]),
+      [{ vault: "gh", key: "GONE", reason: "missing" }],
+    );
     expect(envFromVaults(agent, [agent, gh])).toEqual([
       { env: "GH_TOKEN", vault: "gh", key: "GITHUB_TOKEN", mode: "inject", skipped: null },
       { env: "GONE", vault: "gh", key: "GONE", mode: "inject", skipped: "not in the vault" },
     ]);
+  });
+
+  it("marks nothing skipped until the engine reports a spawn, however the names look", () => {
+    const agent = node("agent", [{ to: "v1", type: "read" }]);
+    expect(envFromVaults(agent, [agent, creds]).map((r) => r.skipped)).toEqual([null, null]);
+    expect(skippedEnv(skipped(agent, "garbage"))).toEqual([]);
+  });
+
+  it("matches a skip on vault and key both", () => {
+    const agent = skipped(node("agent", [{ to: "v1", type: "read" }]), [{ vault: "other", key: "PATH", reason: "reserved" }]);
+    expect(envFromVaults(agent, [agent, creds]).map((r) => r.skipped)).toEqual([null, null]);
   });
 
   it("ignores wires to anything that is not a vault, and an empty inject list gives nothing", () => {

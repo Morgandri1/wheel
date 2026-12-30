@@ -11,6 +11,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { engineAllowsWire } from "./engine-matrix";
 import { defaultConfigFor } from "@/lib/node-defaults";
 import { deliveryOrder, senderKind } from "@/lib/message-state";
+import { isReservedEnvName, type SkippedEnv } from "@/lib/vault-wire";
 import type {
   AgentNode,
   AgentStatus,
@@ -177,11 +178,35 @@ export function startAgent(record: ProjectRecord, node: AgentNode) {
       appendLog(record, node.id, "stderr", "no credentials for this harness — authenticate to continue");
       return;
     }
-    setAgentState(record, node, { status: "idle", session_id: randomUUID(), last_activity: now() });
+    setAgentState(record, node, {
+      status: "idle",
+      session_id: randomUUID(),
+      last_activity: now(),
+      skipped_env: skippedAtSpawn(record, node),
+    } as Partial<NodeState>);
     appendLog(record, node.id, "engine", "system prompt applied; injected context nodes: see inspector");
     appendLog(record, node.id, "stdout", "ready");
     drain(record, node);
   });
+}
+
+/** Stand-in for the engine's spawn-time report (`state.skipped_env`). */
+function skippedAtSpawn(record: ProjectRecord, node: AgentNode): SkippedEnv[] {
+  const skipped: SkippedEnv[] = [];
+  for (const wire of node.wires ?? []) {
+    const vault = record.nodes.find((n) => n.id === wire.to);
+    if (vault?.type !== "vault" || wire.type !== "read") continue;
+    if (Array.isArray(wire.inject)) {
+      for (const { key } of wire.inject) {
+        if (!vault.config.keys.includes(key)) skipped.push({ vault: vault.name, key, reason: "missing" });
+      }
+    } else {
+      for (const key of vault.config.keys) {
+        if (isReservedEnvName(key)) skipped.push({ vault: vault.name, key, reason: "reserved" });
+      }
+    }
+  }
+  return skipped;
 }
 
 export function stopAgent(record: ProjectRecord, node: AgentNode) {

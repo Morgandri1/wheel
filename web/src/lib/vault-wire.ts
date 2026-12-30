@@ -143,24 +143,43 @@ export interface EnvRow {
   vault: string;
   key: string;
   mode: "read" | "inject";
-  /** Skipped at spawn: the key is gone from the vault, or a read-mode key has a reserved name. */
+  /** What the engine skipped at the last spawn, from `state.skipped_env`; null when it wasn't. */
   skipped: "not in the vault" | "reserved name" | null;
 }
 
+/** One vault key the engine left out of a child's environment at spawn (`state.skipped_env`). */
+export interface SkippedEnv {
+  vault: string;
+  key: string;
+  reason: "reserved" | "missing";
+}
+
+/** The engine's report of what it skipped at the last spawn; empty before one, and for non-agents. */
+export function skippedEnv(node: WheelNode): SkippedEnv[] {
+  const reported = (node.state as { skipped_env?: unknown } | null | undefined)?.skipped_env;
+  return Array.isArray(reported) ? (reported as SkippedEnv[]) : [];
+}
+
+const SKIPPED_WORDING = { reserved: "reserved name", missing: "not in the vault" } as const;
+
 /** Each environment variable an agent or script gets from its vault wires, derived from the board. */
 export function envFromVaults(node: WheelNode, nodes: readonly WheelNode[]): EnvRow[] {
+  const skipped = skippedEnv(node);
+  const skipOf = (vault: string, key: string) => {
+    const hit = skipped.find((s) => s.vault === vault && s.key === key);
+    return hit ? SKIPPED_WORDING[hit.reason] : null;
+  };
   const rows: EnvRow[] = [];
   for (const wire of node.wires ?? []) {
     const vault = nodes.find((n) => n.id === wire.to);
     if (vault?.type !== "vault" || vaultWireSource(node.type, vault.type, wire.type) === null) continue;
     if (Array.isArray(wire.inject)) {
       for (const pick of wire.inject) {
-        const held = vault.config.keys.includes(pick.key);
-        rows.push({ env: pick.env || pick.key, vault: vault.name, key: pick.key, mode: "inject", skipped: held ? null : "not in the vault" });
+        rows.push({ env: pick.env || pick.key, vault: vault.name, key: pick.key, mode: "inject", skipped: skipOf(vault.name, pick.key) });
       }
     } else {
       for (const key of vault.config.keys) {
-        rows.push({ env: key, vault: vault.name, key, mode: "read", skipped: isReservedEnvName(key) ? "reserved name" : null });
+        rows.push({ env: key, vault: vault.name, key, mode: "read", skipped: skipOf(vault.name, key) });
       }
     }
   }
