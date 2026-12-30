@@ -659,6 +659,83 @@ mod tests {
     /// Two agents cannot both hold one branch — `git worktree` refuses it — so
     /// checkouts are detached. If this ever became a branch checkout, the
     /// SECOND agent on a repo would fail to start.
+    /// Migration copies a store with its own objects and no alternates, because
+    /// no mirror exists yet. The next checkout after one does must borrow from it.
+    #[tokio::test]
+    async fn a_migrated_store_borrows_from_the_mirror_at_the_next_checkout() {
+        let root = scratch("migrated-alternates");
+        let origin = root.join("origin");
+        seed_repo(&origin);
+        let url = format!("file://{}", origin.display());
+        let (mirror, repos, run) = (root.join("mirror"), root.join("repos"), root.join("run"));
+        std::fs::create_dir_all(&run).unwrap();
+        let git_in = |at: &Path, args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(at)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        let store = store_dir(&repos, &url);
+        std::fs::create_dir_all(&repos).unwrap();
+        git_in(
+            &root,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                "--no-local",
+                &url,
+                store.to_str().unwrap(),
+            ],
+        );
+        let alternates = store.join("objects/info/alternates");
+        assert!(!alternates.exists());
+
+        // Only the mirror ever has this commit, so checking it out proves the borrow.
+        std::fs::write(origin.join("README"), "newer").unwrap();
+        git_in(&origin, &["commit", "-qam", "second"]);
+        git_in(
+            &root,
+            &["clone", "-q", "--bare", &url, mirror.to_str().unwrap()],
+        );
+
+        let ws = vec![Workspace {
+            path: "r".into(),
+            git: Some(GitSource {
+                url: url.clone(),
+                git_ref: Some("origin/main".into()),
+                vault_ref: None,
+            }),
+        }];
+        let mirrors = Mirrors::from([((url, None), Ok(mirror.clone()))]);
+        let out = materialise(
+            me(),
+            &repos,
+            &root.join("ws"),
+            &run,
+            &ws,
+            Source::Mirrored(&mirrors),
+        )
+        .await
+        .unwrap();
+        assert!(out.failures.is_empty(), "{:?}", out.failures);
+        assert_eq!(
+            std::fs::read_to_string(&alternates).unwrap(),
+            format!("{}\n", mirror.join("objects").display())
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.cwd.unwrap().join("README")).unwrap(),
+            "newer"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     #[tokio::test]
     async fn a_checkout_holds_no_branch_so_a_second_agent_can_have_one_too() {
         let root = scratch("detached");
