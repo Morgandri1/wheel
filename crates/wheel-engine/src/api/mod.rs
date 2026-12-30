@@ -41,6 +41,8 @@ mod engine_routes;
 pub mod events_route;
 pub mod ingress;
 pub mod script_routes;
+#[cfg(test)]
+mod script_write_guard_tests;
 mod table_routes;
 pub mod tool_routes;
 pub mod vault_routes;
