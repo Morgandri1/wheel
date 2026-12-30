@@ -6,6 +6,7 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+# Each entry: { id = "RUSTSEC-…", reason = "<why it does not apply, and until when (expiry date)>" }.
 ignore = []
 
 [sources]

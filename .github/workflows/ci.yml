@@ -158,7 +158,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
+      - name: rust toolchain (rustup on the runner image, no third-party action)
+        run: rustup toolchain install stable --profile minimal && rustup default stable
       - name: crates this change adds to Cargo.lock
         env:
           BASE_REF: ${{ github.base_ref }}

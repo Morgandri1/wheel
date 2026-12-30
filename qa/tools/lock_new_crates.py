@@ -73,11 +73,16 @@ def render(added, changed):
     return lines
 
 
+def cell(text):
+    """A lock value as an inert table cell: a code span, so markdown in it never renders."""
+    return "`" + text.replace("`", "'").replace("|", "\\|") + "`"
+
+
 def summary(added, changed):
     rows = ["### Cargo.lock: crates added or changed", "",
             "| change | crate | version | source |", "|---|---|---|---|"]
-    rows += [f"| new | `{n}` | {v} | {s} |" for n, v, s in added]
-    rows += [f"| version | `{n}` | {o} → {v} | {s} |" for n, o, v, s in changed]
+    rows += [f"| new | {cell(n)} | {cell(v)} | {cell(s)} |" for n, v, s in added]
+    rows += [f"| version | {cell(n)} | {cell(o)} → {cell(v)} | {cell(s)} |" for n, o, v, s in changed]
     if not added and not changed:
         rows.append("| none | | | |")
     return "\n".join(rows) + "\n"
@@ -118,6 +123,9 @@ dependencies = [
         (packages("")  == {}, "a missing base lock parses as empty"),
         ("NEW      c 2.0.0" in render(added, changed)[0], "render names the new crate first"),
         ("| new | `c` |" in summary(added, changed), "the step summary carries the new crate"),
+        (summary([("x|y", "1`2", "[a](https://e.invalid) ![i](https://e.invalid/i.png)")], []).splitlines()[-1]
+         == "| new | `x\\|y` | `1'2` | `[a](https://e.invalid) ![i](https://e.invalid/i.png)` |",
+         "a pipe, a backtick or markdown in a lock value stays inside its code-span cell"),
     ]
     bad = [why for ok, why in cases if not ok]
     for why in bad:
