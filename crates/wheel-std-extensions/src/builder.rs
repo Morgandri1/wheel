@@ -36,7 +36,7 @@ use wheel_kernel::{
     as_node,
     config::{Config, HarnessAuthPolicy},
     db::board,
-    spawn::NodeUid,
+    spawn::{NodeUid, SystemUid},
     vault::VaultKey,
 };
 
@@ -864,17 +864,17 @@ impl Drop for Scratch {
     }
 }
 
-/// Start a turn as `run_as`, the Builder's own system uid. The frames arrive on the receiver; the
+/// Start a turn under the Builder's own system uid. The frames arrive on the receiver; the
 /// child, its scratch directory and the project's one-turn permit all live exactly as long as the
 /// task that pumps it.
 pub async fn spawn_turn(
     builder: &Builder,
     cfg: &Config,
-    run_as: NodeUid,
     permit: OwnedSemaphorePermit,
     credential: ResolvedCredential,
     input: String,
 ) -> Result<mpsc::Receiver<String>> {
+    let run_as = NodeUid::system(SystemUid::Builder);
     let scratch = Scratch::create(cfg, run_as).await?;
     let prompt_file = scratch.path.join("system.md");
     as_node::write(run_as, &prompt_file, 0o600, PROMPT.as_bytes())
@@ -1799,7 +1799,6 @@ mod tests {
         let mut frames = spawn_turn(
             &builder,
             &cfg,
-            uid(),
             builder.try_begin().unwrap(),
             from_token("sk-ant-api03-key".into()),
             "hello".into(),
