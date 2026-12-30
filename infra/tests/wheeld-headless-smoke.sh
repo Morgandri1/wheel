@@ -13,8 +13,8 @@
 #
 #   infra/tests/wheeld-headless-smoke.sh [path/to/wheeld]
 #
-# The agent is qa/harness/fake-claude, put first on PATH as `claude`: deterministic, no network,
-# and it echoes what it was sent, which is what proves the message reached the agent.
+# The agent is qa/harness/fake-acp, put first on PATH as `claude-agent-acp` (what a claude agent
+# runs): deterministic, no network, and its reply quotes what it was sent.
 # Exit 0 pass, 1 fail, 77 could not run.
 set -uo pipefail
 
@@ -27,7 +27,7 @@ command -v curl >/dev/null || { echo "curl is required"; exit 77; }
 WORK="$(mktemp -d)"
 DATA="$WORK/data"
 mkdir -p "$WORK/bin"
-ln -s "$ROOT/qa/harness/fake-claude" "$WORK/bin/claude"
+ln -s "$ROOT/qa/harness/fake-acp" "$WORK/bin/claude-agent-acp"
 PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
 BASE="http://127.0.0.1:$PORT"
 
@@ -56,10 +56,13 @@ grep -q "$TOKEN_FILE" "$WORK/wheeld.log" || fail "the log does not name the toke
 grep -q "wht_" "$WORK/wheeld.log" && fail "a token value reached the log"
 ok "the log names the path and holds no token"
 
-# The README's own helper, verbatim apart from the port.
-wh() { local path=$1; shift
-       curl -fsS -H @<(printf 'x-auth-token: %s\n' "$(cat "${WHEEL_TOKEN_FILE:-$HOME/.wheel/operator-token}")") \
-            -H 'content-type: application/json' "$BASE$path" "$@"; }
+# The README's own helper, apart from the port and printing the body of a refusal. It goes to
+# stderr because most callers discard stdout.
+wh() { local path=$1 body rc; shift
+       body=$(curl -sS --fail-with-body -H @<(printf 'x-auth-token: %s\n' "$(cat "${WHEEL_TOKEN_FILE:-$HOME/.wheel/operator-token}")") \
+            -H 'content-type: application/json' "$BASE$path" "$@"); rc=$?
+       [ "$rc" = 0 ] || echo "$path: $body" >&2
+       printf '%s' "$body"; return "$rc"; }
 export WHEEL_TOKEN_FILE="$TOKEN_FILE"
 
 status() { curl -s -o /dev/null -w '%{http_code}' -H @<(printf 'x-auth-token: %s\n' "$(cat "$TOKEN_FILE")") "$BASE$1"; }
@@ -88,11 +91,11 @@ ok "agent started and messaged"
 
 REPLIED=""
 for _ in $(seq 1 300); do
-  if wh "/v1/projects/$P/engine/v1/agents/$(id worker)/log?limit=50" | grep -q "Say hello."; then REPLIED=1; break; fi
+  if wh "/v1/projects/$P/engine/v1/agents/$(id worker)/log?limit=50" | grep -qF "[fake-claude] turn 1"; then REPLIED=1; break; fi
   sleep 0.2
 done
-[ -n "$REPLIED" ] || fail "the agent never echoed the message into its log"
-ok "the agent received the message (fake-claude echoed it)"
+[ -n "$REPLIED" ] || fail "the agent's reply never reached its log"
+ok "the agent replied to the message"
 
 TOKEN_ID=$("$WHEELD" token list --data-dir "$DATA" | awk '$3 == "operator" {print $1}')
 [ -n "$TOKEN_ID" ] || fail "wheeld token list does not show the operator token"

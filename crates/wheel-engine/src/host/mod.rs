@@ -19,6 +19,7 @@ pub mod docker_proxy;
 pub mod proxy;
 pub mod sandbox;
 pub mod store;
+mod uid_floor;
 pub mod vault_key;
 
 use anyhow::Context as _;
@@ -294,6 +295,15 @@ mod shared_dir_tests {
     }
 
     #[test]
+    fn the_uid_floor_looks_wherever_a_tenant_can_leave_a_file() {
+        let cfg = config::Config::for_tests("/srv/wheel");
+        let dirs = project_owned_dirs(&cfg);
+        for dir in ["/tmp", "/var/tmp", "/dev/shm", "/srv/wheel/projects"] {
+            assert!(dirs.contains(&dir.into()), "{dir} is not floored from");
+        }
+    }
+
+    #[test]
     fn a_listable_shared_directory_is_refused_and_named() {
         let dir = std::env::temp_dir().join(format!("wheel-host-dirs-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -373,7 +383,15 @@ mod shared_dir_tests {
 /// Assemble the running state: sandbox backend, durable store, and an http client for the proxy.
 pub fn build_state(cfg: config::Config) -> anyhow::Result<HostState> {
     prepare_dirs(&cfg)?;
-    let store = Arc::new(store::Store::open(&format!("{}/host.db", cfg.data_dir))?);
+    let mut store = store::Store::open(&format!("{}/host.db", cfg.data_dir))?;
+    if cfg.backend == config::Backend::Process {
+        store.floor_uids_from(
+            project_owned_dirs(&cfg),
+            cfg.uid_range_start..cfg.uid_range_end,
+            cfg.uid_stride,
+        )?;
+    }
+    let store = Arc::new(store);
     #[cfg(unix)]
     if cfg.backend == config::Backend::Process {
         // SAFETY: geteuid takes no arguments and cannot fail.
@@ -400,11 +418,52 @@ pub fn build_state(cfg: config::Config) -> anyhow::Result<HostState> {
     })
 }
 
+/// World-writable directories: a tenant can leave files here that outlive `host.db`.
+const SHARED_TEMP_DIRS: [&str; 3] = ["/tmp", "/var/tmp", "/dev/shm"];
+
+/// Where the process backend leaves things owned by a project's uid.
+fn project_owned_dirs(cfg: &config::Config) -> Vec<std::path::PathBuf> {
+    let mut dirs: Vec<std::path::PathBuf> = vec![
+        cfg.scratch_dir.clone().into(),
+        std::path::Path::new(&cfg.data_dir).join("projects"),
+        cfg.run_dir.clone().into(),
+    ];
+    dirs.extend(SHARED_TEMP_DIRS.map(std::path::PathBuf::from));
+    dirs
+}
+
+/// Before any engine starts: end the processes no project accounts for, then remove their
+/// scratch.
+async fn clear_leftovers(state: &HostState) {
+    #[cfg(unix)]
+    if state.cfg.backend == config::Backend::Process {
+        // Only root can have left processes under project uids, and only root may end them.
+        // Anyone else's own uid can sit inside the range.
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            if let Err(e) = sandbox::process::kill_strays(&state.cfg, &state.store).await {
+                tracing::error!(error = ?e, "could not clear processes left under project uids");
+            }
+        }
+        match state.store.uid_bases().await {
+            Ok(bases) => uid_floor::sweep_scratch(
+                state.cfg.scratch_dir.as_ref(),
+                &(state.cfg.uid_range_start..state.cfg.uid_range_end),
+                &bases,
+                state.cfg.uid_stride,
+            ),
+            // Not knowing who holds what, nothing is removed.
+            Err(e) => tracing::error!(error = ?e, "could not read uids; scratch not swept"),
+        }
+    }
+}
+
 /// Restart whatever was running before we went down.
 ///
 /// The host is deliberately a single instance, so nothing else will notice that a project's engine
 /// died with us. Without this, a host restart silently stops every tenant's agents.
 pub async fn reconcile_on_boot(state: &HostState) {
+    clear_leftovers(state).await;
     let wanted = match state.store.all_desired_running().await {
         Ok(w) => w,
         Err(e) => {

@@ -107,6 +107,7 @@ fn cfg() -> Config {
         start_timeout_secs: 5,
         uid_range_start: 20_000,
         uid_stride: 64,
+        uid_range_end: 60_000,
         run_dir: "/tmp/wheel-run-test".into(),
         rlimit_nproc: 4096,
         rlimit_address_space_bytes: None,

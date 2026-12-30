@@ -305,6 +305,24 @@ type AgentSlots = Arc<AsyncMutex<HashMap<Uuid, AgentSlot>>>;
 /// call sites and tests name it as `supervisor::child_command`.
 pub use wheel_kernel::spawn::child_command;
 
+/// A spawn's "No such file or directory" is about the program or the working directory, and the
+/// OS error says neither.
+fn name_what_is_missing(
+    error: std::io::Error,
+    program: &str,
+    cwd: &std::path::Path,
+) -> anyhow::Error {
+    if error.kind() != std::io::ErrorKind::NotFound {
+        return error.into();
+    }
+    let missing = if cwd.is_dir() {
+        format!("program {program} not found")
+    } else {
+        format!("working directory {} missing", cwd.display())
+    };
+    anyhow::Error::from(error).context(missing)
+}
+
 /// Write the harness's MCP config: one stdio server, `wheel mcp-serve`.
 ///
 /// The engine URL and the token FILE are passed as env on the server entry
@@ -361,6 +379,10 @@ pub enum StopReason {
 /// Names this project's scratch directory, set by a host that created it as root. Where it is set
 /// the engine only uses what it finds there, and only if no other tenant could have arranged it.
 pub const ENV_HOST_SCRATCH: &str = "WHEEL_SCRATCH_DIR";
+
+/// Where a host puts those directories unless told otherwise. Short, as is every name below it:
+/// tools make unix sockets in `$TMPDIR`, and a socket's whole path has to fit in 107 bytes.
+pub const DEFAULT_HOST_SCRATCH_ROOT: &str = "/var/lib/wheel/s";
 
 /// Refuse a host-made scratch directory that another uid could rename, replace or read.
 #[cfg(unix)]
@@ -619,9 +641,13 @@ impl Supervisor {
     /// agent independently discovering this by hitting ENOSPC and pointing
     /// its own `CARGO_TARGET_DIR` at `/tmp` (as happened live on wheel-dev,
     /// more than once) is the same fix done N times instead of once, here.
+    ///
+    /// The `/tmp/wheel-scratch` fallback is for runs with no host only: `/tmp` is shared by
+    /// everyone on the machine, and nothing there separates one project from another.
     fn scratch_root(&self) -> std::path::PathBuf {
         self.host_scratch.clone().unwrap_or_else(|| {
-            std::path::PathBuf::from("/tmp/wheel-scratch").join(self.cfg.project_id.to_string())
+            let project = &self.cfg.project_id.simple().to_string()[..12];
+            std::path::PathBuf::from("/tmp/wheel-scratch").join(project)
         })
     }
 
@@ -1150,14 +1176,15 @@ impl Supervisor {
         let session = match driver.launch(cmd, &spec).await {
             Ok(session) => session,
             Err(error) => {
+                let error = name_what_is_missing(error, driver.program(), &spec.cwd);
                 self.set_status(
                     agent,
                     AgentStatus::Error,
-                    Some(format!("could not spawn harness: {error}")),
+                    Some(format!("could not spawn harness: {error:#}")),
                 );
                 let conn = self.db.lock().unwrap();
                 let _ = wheel_kernel::db::tokens::revoke(&conn, agent);
-                return Err(error).context("spawning the harness");
+                return Err(error.context("spawning the harness"));
             }
         };
 
@@ -5353,17 +5380,20 @@ done
             assert!(tmp.starts_with(sup.scratch_root()), "{}", tmp.display());
             let mode = std::fs::metadata(tmp).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700, "{}", tmp.display());
-            // Under the longest root a host hands out, with room left for a socket's name.
-            let hosted = tmp
-                .strip_prefix(sup.scratch_root())
-                .unwrap()
-                .as_os_str()
-                .len()
-                + "/var/lib/wheel/scratch/".len()
-                + 36;
+        }
+        // Room for a 40-byte socket name under the longest root each kind of deployment makes:
+        // a host's (named for a uid) and an engine's own.
+        let below = one
+            .strip_prefix(sup.scratch_root())
+            .unwrap()
+            .as_os_str()
+            .len();
+        let hosted = format!("{DEFAULT_HOST_SCRATCH_ROOT}/{}", u32::MAX).len();
+        for root in [hosted, sup.scratch_root().as_os_str().len()] {
+            let socket = root + 1 + below + 1 + 40;
             assert!(
-                hosted <= 75,
-                "a {hosted}-byte TMPDIR crowds out socket paths"
+                socket <= 107,
+                "a socket path of {socket} bytes does not fit"
             );
         }
         std::fs::remove_dir_all(sup.scratch_root()).ok();

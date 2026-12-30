@@ -474,16 +474,15 @@ mod tests {
 
     #[test]
     fn a_custom_codec_can_replace_the_identity_one_under_its_own_name() {
-        use crate::packet::JsonCodec;
         let ex = Extensions::builder()
-            .codec("json", Arc::new(JsonCodec))
+            .codec("custom", Arc::new(VecCodec))
             .build();
-        assert!(ex.codec("json").is_some());
+        assert!(ex.codec("custom").is_some());
         assert!(
             ex.codec("vec").is_some(),
             "the identity codec is always present"
         );
-        assert!(ex.codec_names().contains(&"json".to_string()));
+        assert!(ex.codec_names().contains(&"custom".to_string()));
     }
 
     /// A listener is registered and looked up by name, and its address is

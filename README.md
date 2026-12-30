@@ -74,7 +74,7 @@ names a concrete implementation.
 
 | Primitive | Trait | What it is | Required surface |
 |---|---|---|---|
-| **Agent** | `wheel_core::Agent` | An agnostic handle on any OpenAI-compatible source | `source()`, `open(resume)`; `ask()` is a provided one-shot |
+| **Agent** | `wheel_core::Agent` | An agnostic handle on any agent source | `source()`, `open(resume)`; `ask()` is a provided one-shot |
 | **Socket** | `wheel_core::Socket` | Any line of communication — pipe, TCP/UDP, unix socket, in-process channel | `kind()`, `local_addr()`, `send()`, `recv()`, `close()` |
 | **Packet** | `wheel_core::Packet` | Any finite, addressable piece of data | `from()`, `to()`, `body()`; `len()`/`digest()` are provided |
 | **Program** | `wheel_core::Program` | Any deterministic, authored compute object | `language()`, `source()`, `run(input)`; `run_ok()` is provided |
@@ -124,9 +124,9 @@ unix path, and a `host:port` are all the same kind of thing; the kinds Wheel
 itself uses are `node`, `socket`, `tcp`, `udp`, `unix`, `stdio`, `memory`,
 and a deployment may invent more. `EncodedPacket` is the wire form (bytes +
 addresses + carried digest, with `is_intact()` to refuse corruption), and a
-`PacketCodec` turns a decoded `Packet` into one and back. The two codecs in
-`wheel-core` (`JsonCodec`, `VecCodec`) are both the identity encoding — the
-names document intent; `vec` is the one every registry carries by default.
+`PacketCodec` turns a decoded `Packet` into one and back. The codec in
+`wheel-core` (`VecCodec`, the identity encoding) is the one every registry
+carries by default.
 
 ### Program
 
@@ -195,7 +195,7 @@ use wheel_core::Extensions;
 use wheel_std_extensions::adapters::socket::TcpDialer; // feature `adapters-net`
 
 let extensions = Extensions::builder()
-    .agent("openai", Arc::new(my_openai_agent))      // Arc<dyn Agent>
+    .agent("openai", Arc::new(my_agent))             // Arc<dyn Agent>
     .program("py", Arc::new(my_python_program))      // Arc<dyn Program>
     .dialer("tcp", Arc::new(TcpDialer))              // Arc<dyn SocketDialer>
     .build();
@@ -245,7 +245,6 @@ that drives a different CLI does not compile the Claude harness:
 | `supervisor` | The agent supervisor: one actor per agent node, owning its child process, message queue, idle parking, budgets, quota parking, credential refresh. Without it the engine serves a board and runs no agents. |
 | `harness-claude` | The Claude Code harness: how the supervisor drives the `claude` CLI (argv, env, stdin encoding, stdout parsing, startup-failure classification). |
 | `builder` | The Workflow Builder: a tool-less conversation that turns a request into a board proposal (`board/apply` + explicit user confirmation turns it into nodes). |
-| `adapters-http` | `OpenAiAgent` — an `Agent` over any OpenAI-compatible HTTP source (see Providers). Pulls in `reqwest`. |
 | `adapters-process` | `CommandProgram` — a `Program` that runs authored source through an interpreter/shell, with capped output, timeouts, and a private run directory. |
 | `adapters-net` | `Socket` adapters: `MemorySocket`, `StreamSocket` (TCP/unix, one `WHEELP1` framing), `UdpSocketAdapter`, TCP/unix listeners and dialers. |
 | `full` | All of the above — what `wheel-engine` and `wheeld` enable. |
@@ -275,9 +274,8 @@ Bundled *implementations* live in `wheel-std-extensions`, never in
 `wheel-core`, because implementations pull dependencies and Cargo unifies
 features workspace-wide: an HTTP client behind a `wheel-core` feature would
 leak into every crate that merely names a `Packet` (it did, into
-`wheel-cli`, which must never link one). `wheel-core`'s `http`/`process`/`net`
-features are kept as empty markers so `features = ["full"]` still means what
-it meant; the real gates are the `adapters-*` features above.
+`wheel-cli`, which must never link one). The gates are
+the `adapters-*` features above.
 
 **Writing your own extension** needs nothing from `wheel-std-extensions`: it
 is a crate that implements one or more of the four traits against
@@ -316,7 +314,7 @@ implementation; nothing above the host knows which is in use:
 | Backend | Setting | Isolation | Use |
 |---|---|---|---|
 | **Docker** | `SANDBOX_BACKEND=docker` (host default) | One container + volume per project (`wheel-p-<id>`, `wheel-p-<id>-data`), image from `ENGINE_IMAGE`, all capabilities dropped, `no-new-privileges`, memory/CPU/PID caps, **no published ports** — the engine is reachable only via the host, on the container network. | Local dev, any VM with a Docker daemon. |
-| **Process** | `SANDBOX_BACKEND=process` | No container runtime (production on Railway has no Docker daemon): a dedicated unix uid *range* per project (`UID_RANGE_START`, default 20000; `UID_STRIDE`, default 64), 0700 data dir owned by that uid, rlimits, `env_clear` spawn, and the engine control plane on a pathname unix socket (`/run/wheel/<id>/engine.sock`, 0600, peer-credential checked) — never TCP, never abstract sockets, never secrets on argv. Must run as root to setuid/chown. Leftover processes from a previous engine are reaped before a start. | Multi-tenant production on one machine. |
+| **Process** | `SANDBOX_BACKEND=process` | No container runtime (production on Railway has no Docker daemon): a dedicated unix uid *range* per project (`UID_RANGE_START`, default 20000; `UID_STRIDE`, default 64; `UID_RANGE_END`, default 2^30, at most 2^31−1, never handing out a block that holds 65534 or 65535, with a warning from 80 % used), 0700 data dir owned by that uid, rlimits, `env_clear` spawn, and the engine control plane on a pathname unix socket (`/run/wheel/<id>/engine.sock`, 0600, peer-credential checked) — never TCP, never abstract sockets, never secrets on argv. Must run as root to setuid/chown. Leftover processes from a previous engine are reaped before a start. | Multi-tenant production on one machine. |
 | **External** | `SANDBOX_BACKEND=external` | **None.** Forwards to an already-running engine at `ENGINE_BASE_URL`; lifecycle calls are no-ops. Refuses to load unless `WHEEL_ENV=dev`. | Dev inner loop only (e.g. macOS, where the Docker bridge network is unreachable from a native host). |
 | **Embedded** | wired directly by `wheeld`, not via `SANDBOX_BACKEND` | Each project's engine runs as a task *in the `wheeld` process*, on its own unix socket — same host proxy code path, deliberately no per-tenant OS isolation (one user, one machine). | The all-in-one `wheeld` binary. |
 
@@ -368,15 +366,11 @@ codebase:
    the direct Claude driver. `GET /v1/engine` advertises the running registry,
    and board application validates against that engine's capabilities.
 2. **`wheel_core::Agent` providers** (library-level, registered in
-   `Extensions`). `OpenAiAgent` (`adapters-http`) speaks to any base URL
-   that serves `/chat/completions` — OpenAI, a local llama.cpp server, a
-   gateway — and translates the Anthropic Messages shape when the source
-   kind is `anthropic`; its session is stateless server-side, with the
-   conversation held client-side. The engine's `HarnessAgent` adapter
-   presents a CLI child process as an `Agent` for turn-scoped use (the
-   Workflow Builder's shape). Neither is selectable as a board node's
-   `harness` today — board agents go through layer 1; you register layer-2
-   agents yourself when embedding the primitives.
+   `Extensions`). No HTTP provider is bundled; you implement the trait and
+   register your own. The engine's `HarnessAgent` adapter presents a CLI child
+   process as an `Agent` for turn-scoped use (the Workflow Builder's shape).
+   Neither is selectable as a board node's `harness` today — board agents go
+   through layer 1.
 
 **Agent credentials** are provider keys and logins, delivered only through
 wires: a **vault** node per account (values write-only through the API,

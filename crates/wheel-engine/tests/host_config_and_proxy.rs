@@ -66,6 +66,27 @@ fn config_validation() {
     std::env::set_var("SANDBOX_BACKEND", "process");
     assert_eq!(Config::from_env().unwrap().backend, Backend::Process);
 
+    // A range that holds only one project's block is a mistake, and the refusal names both ends.
+    base();
+    std::env::set_var("SANDBOX_BACKEND", "process");
+    std::env::set_var("UID_RANGE_END", "20064");
+    let refusal = Config::from_env().err().unwrap().to_string();
+    for name in ["UID_RANGE_END", "UID_RANGE_START", "20064"] {
+        assert!(refusal.contains(name), "{refusal}");
+    }
+    std::env::set_var("UID_RANGE_END", "20065");
+    assert_eq!(Config::from_env().unwrap().uid_range_end, 20_065);
+    std::env::set_var("UID_RANGE_END", "2147483648");
+    let refusal = Config::from_env().err().unwrap().to_string();
+    assert!(
+        refusal.contains("UID_RANGE_END (2147483648)") && refusal.contains("2147483647"),
+        "{refusal}"
+    );
+    std::env::set_var("UID_RANGE_END", "2147483647");
+    assert_eq!(Config::from_env().unwrap().uid_range_end, 2_147_483_647);
+    std::env::remove_var("UID_RANGE_END");
+    assert_eq!(Config::from_env().unwrap().uid_range_end, 1 << 30);
+
     base();
     std::env::set_var("SANDBOX_BACKEND", "nonsense");
     assert!(
@@ -206,6 +227,7 @@ fn cfg() -> Config {
         start_timeout_secs: 30,
         uid_range_start: 20_000,
         uid_stride: 64,
+        uid_range_end: 60_000,
         run_dir: "/tmp/wheel-run-test".into(),
         rlimit_nproc: 4096,
         rlimit_address_space_bytes: None,

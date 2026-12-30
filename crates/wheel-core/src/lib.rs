@@ -14,7 +14,7 @@
 //!
 //! | primitive | what it is                                    | trait            |
 //! |-----------|-----------------------------------------------|------------------|
-//! | **Agent** | an agnostic handle on any OpenAI-compatible source | [`Agent`]   |
+//! | **Agent** | an agnostic handle on any agent source       | [`Agent`]        |
 //! | **Socket**| any line of communication — a pipe, a tunnel  | [`Socket`]       |
 //! | **Packet**| any finite, addressable piece of data         | [`Packet`]       |
 //! | **Program**| any deterministic / authored compute object  | [`Program`]      |
@@ -39,7 +39,7 @@
 //!
 //! ## What is NOT here
 //!
-//! The bundled *implementations* — an OpenAI-compatible agent, a command
+//! The bundled *implementations* — a command
 //! program, sockets for memory, TCP, UDP and unix — live in
 //! `wheel-std-extensions`, one feature each. They are implementations, and
 //! implementations pull dependencies; a crate that wants only the traits must
@@ -60,12 +60,11 @@ pub mod timestamp;
 pub mod derived;
 
 pub use agent::{
-    Agent, AgentError, AgentEvent, AgentMessage, AgentReply, AgentSession, AgentSource, AgentTurn,
-    Usage,
+    Agent, AgentError, AgentEvent, AgentReply, AgentSession, AgentSource, AgentTurn, Usage,
 };
 pub use digest::{sha256, sha256_hex};
 pub use flags::{Flag, FlagDef, FlagSet, FlagState};
-pub use packet::{Address, AddressKind, CodecError, EncodedPacket, Packet, PacketCodec};
+pub use packet::{Address, CodecError, EncodedPacket, Packet, PacketCodec};
 pub use program::{Program, ProgramError, ProgramInput, ProgramOutcome, ProgramSource};
 pub use registry::Extensions;
 pub use socket::{Socket, SocketDialer, SocketError, SocketKind, SocketListener};

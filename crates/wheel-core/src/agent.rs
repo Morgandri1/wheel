@@ -2,7 +2,7 @@
 // Licensed under the PolyForm Noncommercial License 1.0.0.
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
-//! Agents: an agnostic handle on any OpenAI-compatible source.
+//! Agents: an agnostic handle on any agent source.
 //!
 //! Today "an agent" in Wheel is a Claude/Codex *child process*. That is one
 //! [`AgentSource`] among many. This module makes the concept agnostic: an
@@ -17,7 +17,7 @@
 //! wants and is a default method so an implementation only has to provide the
 //! session one.
 //!
-//! ## Why messages are [`AgentMessage`], not `wheel_core::Message`
+//! ## Why messages are [`AgentTurn`], not `wheel_core::Message`
 //!
 //! A board message carries delivery state, an envelope, attribution rules — it
 //! is the *packet* the board speaks. An agent turn is an OpenAI-shaped
@@ -31,7 +31,7 @@ use serde_json::Value;
 
 use crate::{Address, BoxFuture};
 
-/// Where an [`Agent`] gets its intelligence: some OpenAI-compatible source.
+/// Where an [`Agent`] gets its intelligence.
 ///
 /// Agnostic by construction — a base URL, a model name and a credential. A
 /// source that is not HTTP (a CLI child, an in-process mock) is described by
@@ -134,10 +134,6 @@ impl AgentTurn {
     }
 }
 
-/// A message as an agent source sees it: role + content. The neutral form the
-/// conversation is held in.
-pub type AgentMessage = AgentTurn;
-
 /// What a live session emits.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentEvent {
@@ -206,7 +202,7 @@ pub struct AgentReply {
     pub usage: Usage,
 }
 
-/// An agnostic handle on an OpenAI-compatible source.
+/// An agnostic handle on an agent source.
 ///
 /// Object-safe: the engine holds `Arc<dyn Agent>` and a deployment swaps the
 /// implementation wholesale. Only [`open`](Agent::open) and [`source`](Agent::source)
