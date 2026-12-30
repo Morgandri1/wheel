@@ -299,6 +299,7 @@ jobs:
           # real drop when it runs here as root.
           for target in "wheel-engine uid_split_forge 1 ignored" \
                         "wheel-engine uid_split_scratch 1 ignored" \
+                        "wheel-engine uid_split_isolation 1 ignored" \
                         "wheel-std-extensions uid_split_builder 8 ignored" \
                         "wheel-std-extensions uid_split_program 1 ignored" \
                         "wheel-kernel uid_drop 1 plain"; do
