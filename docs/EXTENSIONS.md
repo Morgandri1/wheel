@@ -240,7 +240,9 @@ resolves it only over your node's own `inject` wire.
 `enum`, `const`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `minLength`, `maxLength`, `pattern`,
 `minItems`, `maxItems`, `uniqueItems`, `additionalProperties`, `format` (not enforced), `title`, `description`, `default`,
 `examples`, `oneOf`, `anyOf`, `allOf`, `not`, a `$ref` to a local `#/...` pointer, and `x-wheel-vault-ref`. A schema with
-anything else is refused at registration; check what a schema generator emits (`$schema`, `$defs`). A message your node
+anything else is refused at registration; check what a schema generator emits (`$schema`, `$defs`).
+
+A message your node
 sends reaches the agent as `type="extension"` with your node type; you cannot set either.
 
 ### 6.2 The handler
