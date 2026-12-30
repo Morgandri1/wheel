@@ -406,6 +406,8 @@ mod tests {
         ] {
             let same = canonical(spelling).unwrap();
             assert_eq!(same, remote(), "{spelling}");
+            let shared = mirror_of(Path::new("/m"), &remote(), KEY);
+            assert_eq!(mirror_of(Path::new("/m"), &same, KEY), shared, "{spelling}");
         }
         assert_eq!(
             mirror_of(Path::new("/m"), &remote(), KEY).as_os_str().len(),
