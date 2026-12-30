@@ -681,7 +681,7 @@ mod tests {
             "Labels": { "wheel.project": id().to_string() },
             "HostConfig": {
                 "CapDrop": ["ALL"],
-                "CapAdd": ["SETUID", "SETGID", "CHOWN", "DAC_OVERRIDE", "FOWNER"],
+                "CapAdd": ["SETUID", "SETGID", "SETPCAP", "CHOWN", "DAC_OVERRIDE", "FOWNER"],
                 "SecurityOpt": ["no-new-privileges"],
                 "Memory": 1 << 30,
                 "MemorySwap": 1 << 30,
@@ -734,6 +734,14 @@ mod tests {
                 "privileged",
                 |b| b["HostConfig"]["Privileged"] = json!(true),
                 "\"Privileged\"",
+            ),
+            (
+                "the entry step's capabilities without SETPCAP",
+                |b| {
+                    b["HostConfig"]["CapAdd"] =
+                        json!(["SETUID", "SETGID", "CHOWN", "DAC_OVERRIDE", "FOWNER"])
+                },
+                "CapAdd",
             ),
             (
                 "a capability the entry step does not need",
@@ -812,6 +820,7 @@ mod tests {
                     b["HostConfig"]["CapAdd"] = json!([
                         "SETUID",
                         "SETGID",
+                        "SETPCAP",
                         "CHOWN",
                         "DAC_OVERRIDE",
                         "FOWNER",

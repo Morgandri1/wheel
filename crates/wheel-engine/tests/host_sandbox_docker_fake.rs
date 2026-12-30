@@ -252,7 +252,14 @@ async fn the_container_we_ask_for_is_the_locked_down_one() {
     assert_eq!(host["CapDrop"], serde_json::json!(["ALL"]));
     assert_eq!(
         host["CapAdd"],
-        serde_json::json!(["SETUID", "SETGID", "CHOWN", "DAC_OVERRIDE", "FOWNER"])
+        serde_json::json!([
+            "SETUID",
+            "SETGID",
+            "SETPCAP",
+            "CHOWN",
+            "DAC_OVERRIDE",
+            "FOWNER"
+        ])
     );
     assert_eq!(
         host["SecurityOpt"],

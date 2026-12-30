@@ -32,9 +32,16 @@ const ENGINE_STOP_GRACE_SECS: i32 = 30;
 pub(crate) const CONTAINER_USER: &str = "0:0";
 
 /// The capabilities the root entry step needs: SETUID/SETGID for the engine and its children,
-/// CHOWN/DAC_OVERRIDE/FOWNER to create and migrate node-owned dirs on the volume. The engine keeps
-/// only the first two.
-pub(crate) const CAP_ADD: [&str; 5] = ["SETUID", "SETGID", "CHOWN", "DAC_OVERRIDE", "FOWNER"];
+/// SETPCAP to trim the bounding set (`PR_CAPBSET_DROP` is EPERM without it), CHOWN/DAC_OVERRIDE/FOWNER
+/// to create and migrate node-owned dirs on the volume. The engine keeps only the first two.
+pub(crate) const CAP_ADD: [&str; 6] = [
+    "SETUID",
+    "SETGID",
+    "SETPCAP",
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "FOWNER",
+];
 
 /// Every docker project's block. Each container has its own mount and pid namespaces, and the
 /// pre-split engine ran as 10001, so an existing volume keeps its engine owner.
