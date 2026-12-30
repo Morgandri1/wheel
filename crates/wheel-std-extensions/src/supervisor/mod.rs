@@ -1233,7 +1233,7 @@ impl Supervisor {
             resume,
             config_dir,
             cwd,
-            run_as: Some(run_as),
+            run_as,
             prompt: Some(prompt),
             mcp_servers: Some(mcp_servers),
         };

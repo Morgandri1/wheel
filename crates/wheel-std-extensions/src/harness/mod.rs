@@ -11,7 +11,6 @@
 use std::{ffi::OsString, path::PathBuf, sync::Arc};
 
 use uuid::Uuid;
-use wheel_kernel::spawn::NodeUid;
 
 #[cfg(feature = "harness-acp")]
 pub mod acp;
@@ -120,14 +119,12 @@ pub struct SpawnSpec {
     /// Per-node config/credential directory, so two agents can be two accounts.
     pub config_dir: PathBuf,
     pub cwd: PathBuf,
-    /// Who the child runs as, and so who has to signal it: the engine cannot
-    /// signal another uid's process, and `kill_on_drop` fails silently.
-    /// `None` for a child the engine runs as itself.
-    pub run_as: Option<NodeUid>,
-    /// What is in `prompt_file`. A driver that needs the text takes it from
-    /// here: under a split the engine never reads a node's files back.
+    /// The uid the child runs as. Stopping it has to be done as that uid.
+    pub run_as: wheel_kernel::spawn::NodeUid,
+    /// The system prompt's text, for a driver that sends it in a request: the
+    /// engine cannot read `prompt_file` back.
     pub prompt: Option<String>,
-    /// The text of `mcp_config`, for the same reason.
+    /// The contents of `mcp_config`, for the same reason.
     pub mcp_servers: Option<String>,
 }
 

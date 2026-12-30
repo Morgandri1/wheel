@@ -553,9 +553,6 @@ mod tests {
 
     fn spec() -> SpawnSpec {
         SpawnSpec {
-            run_as: Some(wheel_kernel::spawn::NodeUid::for_slot(0).unwrap()),
-            prompt: None,
-            mcp_servers: None,
             node_id: uuid::Uuid::nil(),
             node_name: "worker".into(),
             model: None,
@@ -924,9 +921,6 @@ mod driver_tests {
         let prompt_file = dir.join("prompt.txt");
         std::fs::write(&prompt_file, "test").unwrap();
         SpawnSpec {
-            run_as: Some(wheel_kernel::spawn::NodeUid::for_slot(0).unwrap()),
-            prompt: None,
-            mcp_servers: None,
             node_id: uuid::Uuid::nil(),
             node_name: "worker".into(),
             model: None,
