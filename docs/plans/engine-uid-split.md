@@ -34,7 +34,7 @@ migration (U1e), and a test enumerates a real data dir against it.
 | `ws/`, `repos/` | engine : agent group | 1730 (sticky) |
 | `ws/<workspace>` used by ONE node (the default), `repos/<node>` (that node's own git object store and common git dir: config, hooks)| node uid : agent group | 0700 (V1: private) |
 | `sock/` | engine : agent group | 0750 (`cli.sock` 0660 inside) |
-| `mirror/` (optional engine-fetched git mirrors, borrowed read-only through git alternates) | engine : agent group | 0750 dirs, 0640 files |
+| `mirror/` (the git mirror, borrowed read-only through git alternates; `hooks/` empty) | fetch uid `base + 61` : agent group | 0755 dirs, 0644 files (read-only to nodes) |
 | scratch root `S = /tmp/wheel-scratch/<P>` (off `/data`, on the container's large ephemeral disk) | engine : agent group | 1730 (sticky) |
 | `S/<node>/` holding `cargo/` (`CARGO_HOME`: small mutable state only, under 1 MiB: `config.toml`, cargo's lock files), `target/` (`CARGO_TARGET_DIR`) and `tmp/` (`TMPDIR`) | node uid : agent group | 0700 (V1: private) |
 | `S/crates/` (the shared crate store: one copy of every crate source the project's lockfiles name) | fetch uid `base + 61` : agent group | 0755 dirs, 0644 files (read-only to nodes) |
@@ -43,9 +43,16 @@ migration (U1e), and a test enumerates a real data dir against it.
 Toolchains: `RUSTUP_HOME` and the cargo/rustc proxies stay in the image's root-owned, read-only
 locations (`/opt/rust`), never under a node-writable `CARGO_HOME/bin`. Git: each node's clone keeps its
 own config, hooks and refs, and the objects it creates itself. It borrows every other object read-only from
-the engine-owned `mirror/` through `objects/info/alternates`, which is mandatory: objects are never
-copied per node. Only the engine fetches into the mirror (as `base`; a fetch
-runs no repository hooks), and no group-writable git config or hooks exist anywhere. Crates (PM disk ruling, mandatory): one shared, read-only crate store `S/crates/`, written only by
+the fetcher-owned `mirror/` through `objects/info/alternates`, which is mandatory: objects are never
+copied per node. Each node's new objects go into its own `repos/<node>`. The mirror (adversary D1, D4):
+- It is written only by the fetch uid `base + 61`: not the engine uid (which holds the database and
+  keys), never a node uid, never root.
+- Its `hooks/` is empty and its config is fetcher-owned. It fetches only from a fixed remote URL in
+  engine config, never from a URL a node supplies, with `env_clear`, no global or system git config
+  (`GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL=/dev/null`), and no credential in the URL.
+- It is never pruned: an object referenced only by a node's clone would vanish.
+- No group-writable git config or hooks exist anywhere.
+Crates (PM disk ruling, mandatory): one shared, read-only crate store `S/crates/`, written only by
 the dedicated fetch uid `base + 61`. Each node's `S/<node>/cargo/config.toml` replaces crates.io with that
 store (`[source.crates-io] replace-with`, a `directory` source), so its `CARGO_HOME` holds no registry or
 git cache. The store is filled by the engine, never by a node:
@@ -56,7 +63,11 @@ git cache. The store is filled by the engine, never by a node:
   versions matched against cargo's own grammar, and only the source
   `registry+https://github.com/rust-lang/crates.io-index` with a `checksum`. Any other source (git, path,
   another registry) is refused with a named error. Wheel's own lockfile has none today.
-- The fetch runs `<engine binary> __fetch-crates` through `child_command(run_as = fetch uid)`. It holds no
+- Adversary D2 asks that cargo run with no agent-influenced config. This design is stricter: the fetch runs
+  no cargo and no git at all, so no cargo config, credential provider, runner or ancestor
+  `.cargo/config.toml` is ever read. The fetch runs `<engine binary> __fetch-crates` through
+  `child_command(run_as = fetch uid)` with `env_clear`, in a fresh fetcher-owned temp dir, holding
+  only the parsed lockfile entries. It holds no
   secrets and has no project access. It downloads each missing `.crate` only from the fixed host
   `static.crates.io` over https, and checks sha256 against the lock's checksum before unpacking.
 - It unpacks into a staging dir: regular files and dirs only, no absolute paths, no `..`, no links, at
@@ -103,9 +114,11 @@ mirror replaces `repos/` (about 50 MiB, the same); minus 624 MiB because `.cargo
 about 570–600 MiB freed.
 
 **Pre-migration free-space check.** Before quiescing, the host computes what the migration needs on
-`/data`: the mirror (the current `repos/` size), plus 8 MiB per node, plus a 256 MiB margin. If free space
-on `/data` is below that, it refuses with `migration_disk_low`, naming the bytes needed and free, and
-changes nothing. Gate test: on a data dir with less free space than needed, migration refuses with that
+`/data`: the mirror (the current `repos/` size), plus 8 MiB per node, plus a 256 MiB margin. On `S` it
+needs the size of the old `.cargo/` and `repos/`, which are copied there for quarantine and then deleted
+from `/data` once each copy is verified (file count and byte total). If either disk is short, it refuses
+with `migration_disk_low`, naming the disk and the bytes needed and free, and changes nothing. The
+quarantine is deleted after 7 days or on operator command. Gate test: on a data dir with less free space than needed, migration refuses with that
 reason and leaves the tree untouched.
 
 `/data` guard. Before a spawn, a clone or a workspace materialisation, the engine checks the free space
