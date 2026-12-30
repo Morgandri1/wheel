@@ -261,7 +261,9 @@ sudo wheeld extension remove <id>@<sha256>
   extension code.
 
 You enable an installed extension with the command above, at every milestone;
-the config file's name and keys are open. On a hosted deployment the host passes
+the config file's name and keys are open.
+`enable` and `disable` tell you to restart `wheeld`; it does not restart
+anything itself. On a hosted deployment the host passes
 the enabled list to the engine. A change applies when the project's engine next
 starts.
 
@@ -379,13 +381,13 @@ address, so your `wheel_alloc` must remember what it handed out.
 A response is never truncated.
 
 **The request.** It has only `method` (`GET` or `POST`), `path` and `body`;
-there are no headers, and the runner adds the token. The path must be ASCII,
-contain no `%`, `.` or `..` segment, empty segment, backslash, query or
-fragment, and start with `/v1/cli/`. A request body over 256 KiB is refused. A
-pointer or length outside your module's memory traps the module.
+there are no headers, and the runner adds the token. Before `?`, the path must
+start with `/v1/cli/` and be ASCII with no `%`, no `.` or `..` segment, no empty
+segment and no backslash. A fragment is refused. The query may hold
+percent-encoded values: `/v1/cli/read?addr=notes%2Frow`.
 
-Because queries are refused, board reads that the `wheel` command makes with a
-query string (`read`, `ls`, `secret`) are not available from a module in v1.
+A request body over 256 KiB is refused. A
+pointer or length outside your module's memory traps the module.
 
 ## 7. What an extension can and cannot reach (M2)
 
