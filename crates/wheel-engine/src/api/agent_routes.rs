@@ -113,17 +113,21 @@ pub async fn stop(
 /// cancels it, but takes the ability to resume with it; this is the smaller,
 /// explicit action for "stop talking, something more important arrived",
 /// distinct from `send`, which never interrupts a turn in progress.
+///
+/// `interrupted` is true only if this call killed a turn.
 pub async fn interrupt(
     State(s): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_agent(&s, id)?;
-    let status = s
+    let (status, interrupted) = s
         .supervisor
         .interrupt(id)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    Ok(Json(status_body(&s, id, status)))
+    let mut body = status_body(&s, id, status);
+    body["interrupted"] = interrupted.into();
+    Ok(Json(body))
 }
 
 /// `POST /v1/agents/:id/restart`
@@ -2692,6 +2696,53 @@ mod lifecycle_route_tests {
         let id = agent(&state);
         let (status, json) = call(&state, "POST", &format!("/v1/agents/{id}/interrupt")).await;
         assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["interrupted"], false, "{json}");
+    }
+
+    #[tokio::test]
+    async fn interrupting_a_turn_in_flight_says_it_was_interrupted() {
+        let (state, dir) = crate::api::cli_routes::await_tests::fake_state("interrupt-route");
+        let id = agent(&state);
+        state.supervisor.start(id).await.unwrap();
+        let sent = {
+            let conn = state.db.lock().unwrap();
+            crate::db::messages::enqueue(
+                &conn,
+                wheel_board::MessageSender::User,
+                id,
+                "<<FAKE:SLEEP=3600>>".to_string(),
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        state.supervisor.deliver(id).await.unwrap();
+        let delivered = || {
+            let conn = state.db.lock().unwrap();
+            crate::db::messages::get(&conn, sent.id)
+                .unwrap()
+                .unwrap()
+                .state
+                == wheel_board::MessageState::Delivered
+        };
+        for _ in 0..500 {
+            if delivered() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(delivered(), "the turn never started");
+
+        let (status, json) = call(&state, "POST", &format!("/v1/agents/{id}/interrupt")).await;
+
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["interrupted"], true, "{json}");
+        state
+            .supervisor
+            .stop(id, wheel_std_extensions::supervisor::StopReason::User)
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The route refuses a node that is not an agent, and says what it

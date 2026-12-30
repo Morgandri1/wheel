@@ -1817,14 +1817,18 @@ impl Supervisor {
     /// is kept (`Parked`, not `Stopped`) and whatever is queued behind it -- typically the message
     /// the caller wanted to steer the agent with -- is delivered immediately after, resuming on the
     /// SAME session rather than starting a fresh one.
-    pub async fn interrupt(self: &Arc<Self>, agent: Uuid) -> Result<AgentStatus> {
+    ///
+    /// The flag says whether this call killed a turn: a process left alone keeps the environment
+    /// it started with until it parks, and the caller has to be able to tell.
+    pub async fn interrupt(self: &Arc<Self>, agent: Uuid) -> Result<(AgentStatus, bool)> {
         let in_flight = {
             let slot = self.slot(agent).await;
             let mut guard = slot.lock().await;
             if !guard.as_ref().is_some_and(|r| r.in_flight.is_some()) {
                 drop(guard);
                 let conn = self.db.lock().unwrap();
-                return Ok(board::agent_state(&conn, agent).unwrap_or_default().status);
+                let status = board::agent_state(&conn, agent).unwrap_or_default().status;
+                return Ok((status, false));
             }
             let mut running = guard.take().expect("checked Some above");
             let in_flight = running.in_flight;
@@ -1849,7 +1853,8 @@ impl Supervisor {
 
         self.deliver(agent).await?;
         let conn = self.db.lock().unwrap();
-        Ok(board::agent_state(&conn, agent).unwrap_or_default().status)
+        let status = board::agent_state(&conn, agent).unwrap_or_default().status;
+        Ok((status, true))
     }
 
     /// Stop every agent before the engine exits, without losing a turn or running one twice.
@@ -7309,7 +7314,7 @@ done
             match cut {
                 "stop" => sup.stop(id, StopReason::User).await.unwrap(),
                 "restart" => sup.stop(id, StopReason::Restart).await.unwrap(),
-                _ => sup.interrupt(id).await.unwrap(),
+                _ => sup.interrupt(id).await.unwrap().0,
             };
             sup.start(id).await.unwrap();
             until("the next child to start", || count(&dir.join("args")) == 2).await;
@@ -7710,8 +7715,9 @@ exit 1
             "the fake harness always inits as s1"
         );
 
-        let status = sup.interrupt(id).await.unwrap();
+        let (status, interrupted) = sup.interrupt(id).await.unwrap();
 
+        assert!(interrupted, "a turn was in flight and this call killed it");
         assert_eq!(
             status,
             AgentStatus::Parked,
@@ -7780,8 +7786,9 @@ exit 1
         .await;
         let before = status_of(&sup, id);
 
-        let status = sup.interrupt(id).await.unwrap();
+        let (status, interrupted) = sup.interrupt(id).await.unwrap();
 
+        assert!(!interrupted, "an idle process is not killed");
         assert_eq!(
             status, before,
             "nothing was in flight, so interrupt must not change the status"
@@ -7798,7 +7805,8 @@ exit 1
     #[tokio::test]
     async fn interrupt_on_a_stopped_agent_reports_its_status_without_panicking() {
         let (sup, id, _dir) = shim_supervisor("interrupt-stopped", ECHO_HARNESS);
-        let status = sup.interrupt(id).await.unwrap();
+        let (status, interrupted) = sup.interrupt(id).await.unwrap();
+        assert!(!interrupted, "nothing was in flight");
         assert_eq!(status, AgentStatus::default());
     }
 
