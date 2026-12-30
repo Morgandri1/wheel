@@ -73,7 +73,7 @@ fn each_node_is_given_its_own_uid_over_its_own_directories() {
         serde_json::from_slice(&std::fs::read(written(&data)).unwrap()).unwrap();
     let mut fields: Vec<_> = json.as_object().unwrap().keys().collect();
     fields.sort();
-    assert_eq!(fields, ["base", "nodes", "retired", "version"]);
+    assert_eq!(fields, ["base", "nodes", "version"]);
     assert_eq!(migrate_uids(&data.0, block()).unwrap(), nodes);
 }
 
@@ -94,6 +94,22 @@ fn nodes_whose_scratch_keys_collide_are_refused_and_named() {
     assert!(why.contains("scratch_key_collision"), "{why}");
     assert!(why.contains("one") && why.contains("two"), "{why}");
     assert!(!written(&data).exists());
+}
+
+#[test]
+fn a_second_name_for_the_database_is_left_behind() {
+    let data = data();
+    let one = agent(&data, "one");
+    let (db_path, planted) = (data.0.join("wheel.db"), data.0.join("planted"));
+    std::fs::hard_link(&db_path, &planted).unwrap();
+
+    migrate_uids(&data.0, block()).unwrap();
+
+    let kept = std::fs::metadata(&db_path).unwrap();
+    assert_eq!((kept.nlink(), kept.mode() & 0o777), (1, 0o600));
+    assert_ne!(kept.ino(), std::fs::metadata(&planted).unwrap().ino());
+    let conn = db::open(&db_path).unwrap();
+    assert!(board::get(&conn, one).unwrap().is_some());
 }
 
 #[test]

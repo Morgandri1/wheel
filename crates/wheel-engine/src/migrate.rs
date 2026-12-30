@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -51,6 +51,7 @@ struct Manifest {
     base: u32,
     nodes: Vec<NodeEntry>,
     /// Uids of deleted nodes, not to be given out until the host has cleaned up after them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     retired: Vec<u32>,
 }
 
@@ -120,6 +121,8 @@ pub fn check_uids(data_dir: &Path, block: UidBlock) -> Result<()> {
 pub fn migrate_uids(data_dir: &Path, block: UidBlock) -> Result<Vec<NodeEntry>> {
     // Git records real paths, and the workspaces' pointers are matched against them.
     let data_dir = &std::fs::canonicalize(data_dir)?;
+    // Before anything writes to it.
+    unlink_database_copies(data_dir)?;
     let conn = db::open(&data_dir.join("wheel.db"))?;
     let mut entries = Vec::new();
     let mut nodes = board::list(&conn)?;
@@ -153,7 +156,11 @@ pub fn migrate_uids(data_dir: &Path, block: UidBlock) -> Result<Vec<NodeEntry>> 
     // Before the split any agent could read another's token.
     conn.execute("DELETE FROM node_tokens", [])?;
     // The host checks the database file itself; leave nothing beside it.
-    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    anyhow::ensure!(
+        busy == 0,
+        "wheel.db is still in use, so its log could not be emptied"
+    );
     let manifest = Manifest {
         version: 1,
         base: block.base(),
@@ -169,6 +176,64 @@ pub fn migrate_uids(data_dir: &Path, block: UidBlock) -> Result<Vec<NodeEntry>> 
         &serde_json::to_vec(&manifest)?,
     )?;
     Ok(manifest.nodes)
+}
+
+/// An agent could give `wheel.db` a second name before the split, and keep reading and writing
+/// the board through it. SQLite writes a fresh file, which takes the database's name; the old
+/// one is left to whoever holds the other name.
+fn unlink_database_copies(data_dir: &Path) -> Result<()> {
+    let db = data_dir.join("wheel.db");
+    let old = match std::fs::symlink_metadata(&db) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        other => other.context("inspecting wheel.db")?,
+    };
+    if !old.is_file() || old.nlink() == 1 {
+        return Ok(());
+    }
+    let fresh = data_dir.join(format!("wheel.db.migrate-{}", Uuid::new_v4().simple()));
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    Connection::open_with_flags(&db, flags)?
+        .execute(
+            "VACUUM INTO ?1",
+            [fresh.to_str().context("a utf-8 data dir")?],
+        )
+        .context("copying wheel.db away from its other names")?;
+    for sidecar in ["wheel.db-wal", "wheel.db-shm", "wheel.db-journal"] {
+        match std::fs::remove_file(data_dir.join(sidecar)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("removing {sidecar}"))
+            }
+            _ => {}
+        }
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&fresh)?;
+    let made = file.metadata()?;
+    // SAFETY: takes no arguments and cannot fail.
+    let engine = unsafe { libc::geteuid() };
+    anyhow::ensure!(
+        made.is_file() && made.nlink() == 1 && made.uid() == engine,
+        "the copy of wheel.db is not the engine's own file"
+    );
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    let sound: String = Connection::open_with_flags(
+        &fresh,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?
+    .query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    anyhow::ensure!(sound == "ok", "the copy of wheel.db is damaged: {sound}");
+    file.sync_all()?;
+    std::fs::rename(&fresh, &db).context("putting the fresh wheel.db in place")?;
+    std::fs::File::open(data_dir)?.sync_all()?;
+    tracing::warn!(
+        event = "database_replaced",
+        old_inode = old.ino(),
+        links = old.nlink(),
+        "wheel.db had another name; the board now lives in a fresh file"
+    );
+    Ok(())
 }
 
 /// A new file of the engine's own, renamed into place: whatever was at `path`
