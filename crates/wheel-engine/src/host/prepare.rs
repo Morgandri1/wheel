@@ -45,6 +45,24 @@ impl Block<'_> {
         }
     }
 
+    /// After a refused or timed-out `--migrate-uids`, before the hold is recorded: a grandchild
+    /// that left the killed process group with `setsid` would otherwise go on writing the data
+    /// dir while the project is held (adversary ST-1). Ended by uid, as at a start. One that
+    /// survives is logged; the next start's own end of the block refuses beside it.
+    fn end_after_refusal(&self) {
+        #[cfg(target_os = "linux")]
+        if let Err(e) = crate::host::blocking(|| {
+            crate::host::as_uid::end_block(
+                self.proc_root,
+                self.base,
+                self.stride,
+                std::time::Duration::from_secs(2),
+            )
+        }) {
+            tracing::error!(project = %self.label, error = %format!("{e:#}"), "a process of the block outlived the refused migration");
+        }
+    }
+
     /// Brings a dir from before the uid split to its layout, once (plan Mechanism 11). The engine
     /// says which node owns what (`run_migrate_uids` runs `wheel-engine --migrate-uids` as the
     /// block's engine); root checks that answer, and the tree, while nothing of the block is
@@ -135,6 +153,7 @@ impl Block<'_> {
         self.ensure_quiet()?;
         if has_db {
             if let Err(e) = run_migrate_uids(true).await {
+                self.end_after_refusal();
                 return Err(refused(e).await);
             }
         }
@@ -147,6 +166,7 @@ impl Block<'_> {
         if has_db {
             layout::ensure_dir(&self.engine_tmp(), self.base, self.base, 0o700)?;
             if let Err(e) = run_migrate_uids(false).await {
+                self.end_after_refusal();
                 return Err(refused(e).await);
             }
             self.ensure_quiet()?;
@@ -197,6 +217,10 @@ impl Block<'_> {
             OldScratch::Removed => {
                 tracing::info!(project = %self.label, "removed the old scratch as the engine uid")
             }
+            OldScratch::Held(hold) => tracing::warn!(
+                project = %self.label, held = %hold.display(),
+                "the old scratch is set aside but not yet deleted; the next host boot finishes it"
+            ),
             OldScratch::Quarantined(aside) => tracing::warn!(
                 project = %self.label, quarantine = %aside.display(),
                 "quarantined an old scratch the engine uid does not own"
@@ -538,6 +562,8 @@ fn outcome_message(status: std::process::ExitStatus, stderr: &str, check: bool) 
 enum OldScratch {
     Absent,
     Removed,
+    /// Moved into its holding dir, but `rm` failed there: out of the project's way, not gone.
+    Held(PathBuf),
     Quarantined(PathBuf),
 }
 
@@ -595,7 +621,7 @@ fn retire_old_scratch(scratch: &Path, engine: (u32, u32)) -> Result<OldScratch> 
     // dir is out of every project's way until the next boot finishes it.
     if let Err(e) = migrate::rm_at(hold_fd.as_fd(), &name, Some(engine)) {
         tracing::error!(error = ?e, held = %hold, "could not remove the old scratch; the next boot finishes it");
-        return Ok(OldScratch::Removed);
+        return Ok(OldScratch::Held(parent.join(&hold)));
     }
     // SAFETY: valid fd and name; rmdir removes only an empty dir.
     unsafe { libc::unlinkat(parent_fd.as_raw_fd(), hold_c.as_ptr(), libc::AT_REMOVEDIR) };
@@ -755,6 +781,28 @@ mod quarantine_tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// A delete that fails is reported as held, not removed (adversary nit on 233463c5).
+    #[test]
+    fn an_old_scratch_whose_delete_fails_is_reported_held_not_removed() {
+        if me().0 == 0 {
+            return; // root's rm ignores the mode that makes it fail here
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("wheel-prep-{}", uuid::Uuid::new_v4()));
+        let s = root.join("20000");
+        std::fs::create_dir_all(s.join("locked")).unwrap();
+        std::fs::write(s.join("locked/f"), "x").unwrap();
+        std::fs::set_permissions(s.join("locked"), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let OldScratch::Held(hold) = retire_old_scratch(&s, me()).unwrap() else {
+            panic!("not reported as held");
+        };
+        assert!(!s.exists(), "moved out of the project's way");
+        let locked = hold.join("20000/locked");
+        assert!(locked.join("f").exists());
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn an_old_scratch_the_engine_uid_does_not_own_is_moved_aside_whole_and_never_walked() {
         let root = std::env::temp_dir().join(format!("wheel-prep-{}", uuid::Uuid::new_v4()));
@@ -826,6 +874,54 @@ mod quarantine_tests {
         assert!(
             !data.join(layout::ENGINE_TMP).exists(),
             "nothing was changed"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A process of the block that outlives a refused migration (one that left the killed group
+    /// with setsid) is ended before the refusal returns (adversary ST-1).
+    #[test]
+    fn as_root_a_process_left_by_a_refused_migration_is_ended() {
+        if crate::host::skip_unless_root() {
+            return;
+        }
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        let root = std::env::temp_dir().join(format!("wheel-prep-{}", uuid::Uuid::new_v4()));
+        let (data, scratch) = (root.join("p"), root.join("s"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("wheel.db"), "db").unwrap();
+        let base = 61_376;
+        let block = Block {
+            data: &data,
+            scratch: &scratch,
+            proc_root: Path::new("/proc"),
+            base,
+            stride: 64,
+            label: "t",
+        };
+        let straggler = std::cell::RefCell::new(None);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let refused = rt.block_on(block.migrate_if_needed(false, false, |_| {
+            let child = std::process::Command::new("sleep")
+                .arg("30")
+                .uid(base)
+                .gid(base)
+                .spawn()
+                .expect("spawn as the block's engine uid");
+            *straggler.borrow_mut() = Some(child);
+            async {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                anyhow::bail!("timed out")
+            }
+        }));
+        assert!(refused.is_err());
+        let mut child = straggler.into_inner().expect("the check ran");
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
+        assert_eq!(
+            migrate::block_process(Path::new("/proc"), base, 64).unwrap(),
+            None
         );
         std::fs::remove_dir_all(&root).unwrap();
     }

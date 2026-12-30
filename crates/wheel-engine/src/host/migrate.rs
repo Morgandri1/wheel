@@ -1010,20 +1010,31 @@ pub(crate) fn walk(
     what: &str,
     visit: impl FnMut(BorrowedFd, &CStr, &libc::stat, usize) -> Result<bool>,
 ) -> Result<()> {
-    walk_counting(top, what, |_| true, visit)
+    walk_counting(top, what, |_| true, u64::MAX, visit).map(|_| ())
+}
+
+/// How a [`walk_counting`] ended.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum Walked {
+    Whole,
+    /// It stopped, without error, after visiting `uncounted_cap` entries it does not count.
+    StoppedAtUncounted,
 }
 
 /// [`walk`], where only entries `counts` accepts count toward [`REMOVE_MAX_ENTRIES`]: a sweep of a
 /// shared dir counts only what the uid it sweeps owns, so another tenant's files can never trip
-/// the cap for it (adversary 6 on ef07aaa7).
+/// the cap for it (adversary 6 on ef07aaa7). The others are bounded apart: past `uncounted_cap`
+/// of them the walk stops early and says so, rather than failing, so another tenant's files
+/// can cost a sweep only bounded time (adversary WC-1).
 pub(crate) fn walk_counting(
     top: OwnedFd,
     what: &str,
     counts: impl Fn(&libc::stat) -> bool,
+    uncounted_cap: u64,
     mut visit: impl FnMut(BorrowedFd, &CStr, &libc::stat, usize) -> Result<bool>,
-) -> Result<()> {
+) -> Result<Walked> {
     use std::rc::Rc;
-    let mut seen = 0u64;
+    let (mut seen, mut others) = (0u64, 0u64);
     type Pending = (
         Rc<OwnedFd>,
         Option<(CString, libc::dev_t, libc::ino_t)>,
@@ -1056,6 +1067,11 @@ pub(crate) fn walk_counting(
             };
             if counts(&st) {
                 seen += 1;
+            } else {
+                others += 1;
+                if others > uncounted_cap {
+                    return Ok(Walked::StoppedAtUncounted);
+                }
             }
             anyhow::ensure!(
                 seen <= REMOVE_MAX_ENTRIES,
@@ -1070,7 +1086,7 @@ pub(crate) fn walk_counting(
             }
         }
     }
-    Ok(())
+    Ok(Walked::Whole)
 }
 
 /// Deletes `name` in `dir`, whatever it is, with `rm -rf --one-file-system` in a child process
@@ -2761,6 +2777,7 @@ pub(crate) mod tests {
             open_dir(&root).unwrap(),
             "root",
             |_| false,
+            u64::MAX,
             |_, _, st, _| {
                 seen += 1;
                 Ok(kind(st) == libc::S_IFDIR)
@@ -2768,6 +2785,19 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(seen, 2);
+        seen = 0;
+        let stopped = walk_counting(
+            open_dir(&root).unwrap(),
+            "root",
+            |_| false,
+            1,
+            |_, _, st, _| {
+                seen += 1;
+                Ok(kind(st) == libc::S_IFDIR)
+            },
+        )
+        .unwrap();
+        assert_eq!((stopped, seen), (Walked::StoppedAtUncounted, 1));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
