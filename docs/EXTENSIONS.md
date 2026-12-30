@@ -25,7 +25,8 @@ projects that enable it. Nothing is loaded into a running engine: changing a pro
 
 **An extension is trusted like the engine.** It runs inside the engine process and can read the vault key, every vault
 value, the database and the agents' messages. Wheel does not contain it. Its `build.rs` and proc
-macros also run on the host while it builds.
+macros also run on the host while it builds. The operator is told this again by `install`'s confirmation text and by the
+web enable dialog.
 
 ## 2. The crate
 
@@ -39,7 +40,8 @@ macros also run on the host while it builds.
 wheel-core = { git = "https://github.com/Morgandri1/wheel", version = "0.1" }
 ```
 
-When Wheel builds your crate, it substitutes its own `wheel-core`. If your version requirement does not accept it, the
+Depend on it by git URL as above: Wheel substitutes its local copy and does not fetch the repository. When Wheel builds
+your crate, it uses that copy. If your version requirement does not accept it, the
 build fails with `wheel_core_mismatch` and names both versions. While `wheel-core` is 0.x, a change to its traits raises
 the minor version.
 
@@ -194,7 +196,7 @@ what happens when a wired node uses it.
 ```rust
 ext.register_node_type(NodeTypeDecl {
     name: "acme.queue",                 // <your extension id>.<kind>
-    config_schema,                      // JSON Schema, the subset tool nodes use
+    config_schema,                      // JSON Schema, allowed keywords below
     wires: vec![WireDecl::from_builtin("agent", WireType::Write)],
     handler: Arc::new(Queue),
 })?;
@@ -231,8 +233,14 @@ with `send`, an ordinary wire, and the message arrives as `type="extension"` wit
 read, no `secret_get`, no vault handle and no secret store of your own. That is what the API offers, not a sandbox: your code
 runs in the engine process.
 
-**Credentials in settings** are vault references, never values. Mark the field in your schema; the engine resolves it only
-over your node's own `inject` wire. Schemas that fetch or execute, such as a `$ref` to a URL, are refused. A message your node
+**Credentials in settings** are vault references, never values. Mark the field with `x-wheel-vault-ref: true`; the engine
+resolves it only over your node's own `inject` wire.
+
+**Schema keywords are an allowlist**, from JSON Schema 2020-12: `type`, `properties`, `required`, `items`, `prefixItems`,
+`enum`, `const`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `minLength`, `maxLength`, `pattern`,
+`minItems`, `maxItems`, `uniqueItems`, `additionalProperties`, `format` (not enforced), `title`, `description`, `default`,
+`examples`, `oneOf`, `anyOf`, `allOf`, `not`, a `$ref` to a local `#/...` pointer, and `x-wheel-vault-ref`. A schema with
+anything else is refused at registration; check what a schema generator emits (`$schema`, `$defs`). A message your node
 sends reaches the agent as `type="extension"` with your node type; you cannot set either.
 
 ### 6.2 The handler
@@ -264,10 +272,14 @@ A reply can hand an agent whatever your node can reach through its other wires. 
 should see, and treat every input as written by a hostile agent. A panic fails that call; your code shares the engine's
 process.
 
+**Limits.** A call times out after 30 s unless your type asks for longer, up to 300 s. Stored values are at most 1 MiB,
+blobs 50 MiB, and 512 MiB per node in total. `node.state` is at most 64 KiB serialized (`state_too_large`).
+
 ### 6.3 When your extension is disabled
 
 The node, its wires, settings and stored data stay, but its wires grant nothing. It shows `extension_disabled` and calls answer
-`409 node_type_unavailable`. Enabling you again restores it, if the stored settings still pass your schema; otherwise it
+`409 node_type_unavailable`. Messages it had queued are marked consumed with the error
+`sender_disabled` and are not sent later. Enabling you again restores it, if the stored settings still pass your schema; otherwise it
 shows `config_invalid`. So keep new versions accepting old settings. If a new version drops a wire cell, existing wires of
 that kind stop working but are not deleted.
 
@@ -340,7 +352,8 @@ with `sudo`.
 
 **What happens then.** Install fetches the commit and vendors what your `Cargo.lock` lists; it runs no code. Enable builds the
 engine for the project's set, without network access, as a user with no secrets. The project shows `building`, finishes the
-running turn and restarts once. Projects with the same set share one binary. When Wheel updates, each set is rebuilt.
+running turn and restarts once. Projects with the same set share one binary. When Wheel updates, each set is rebuilt. A
+build over 30 minutes, 8 GiB of memory or 20 GiB of disk is killed (the host's defaults, four jobs), and the old engine stays.
 
 ## 10. When something fails
 
