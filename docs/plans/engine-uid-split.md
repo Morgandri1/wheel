@@ -22,6 +22,10 @@ migration (U1e), and a test enumerates a real data dir against it.
 |---|---|---|
 | `<data>` (`/data/projects/<P>`) | engine : engine | 0711 |
 | `wheel.db` | engine : engine | 0600 (`-wal`/`-shm` likewise; db dir 0700) |
+| `builder/` (replaces `creds/builder` and `run/builder`) | engine : engine | 0711 |
+| `builder/token` | engine : engine | 0600 |
+| `builder/run/` | engine : engine | 0711 |
+| `builder/run/<uuid>` (one Builder turn: HOME, CLAUDE_CONFIG_DIR, `system.md`) | system uid `base + 63` : agent group | 0700 |
 | `chest/`, `oauth-refresh/`, `scripts/` (and run dirs) | engine : engine | 0700, except `scripts/`: run dirs 0755, files 0644, set explicitly |
 | `creds/`, `run/`, `oauth-staging/`, `tmp/` (per-node scratch) | engine : agent group | 1730 (sticky, group may create, nobody lists) |
 | `creds/<node>`, `run/<node>`, `oauth-staging/<node>`, `tmp/<node>` | node uid : agent group | 0700 |
@@ -74,6 +78,29 @@ numbers. It never deletes `cargo/` caches of a running node.
 on `/data`. Below 256 MiB (env) it refuses with `data_disk_low`, naming the free bytes, instead of
 failing with ENOSPC partway through a write. Nothing on `/data` is auto-deleted: `creds/` transcript
 growth is reported in the UI as disk use per node, and its retention is a separate task (outside 070).
+
+### The Builder (sdk-extensions' review of `builder.rs`)
+
+Today the Builder's token sits in `creds/builder` and its per-turn scratch in `run/builder/<uuid>`. Both
+parents become agent-writable (1730) under the split, so an agent could pre-create `builder`, plant a
+token, or swap a turn directory between creation and use. The Builder therefore moves to `builder/`,
+which only the engine can write:
+- The engine reads `builder/token` itself and passes the credential to the Builder child in its env,
+  as today. `store_token` and `clear` write it directly with `O_NOFOLLOW|O_EXCL` to a temp file, then
+  rename.
+- The Builder CLI runs as the system uid `base + 63`, never as the engine uid (which can read
+  `wheel.db`) and never as a node uid.
+- The engine creates `builder/run/<uuid>` with as_node `mkdir` as the system uid, writes `system.md`
+  with as_node `write` as the same uid, and removes the directory with as_node `remove_tree`. The path is
+  visible in the child's argv, but only the system uid can open it.
+- Borrowing an agent's credential (`from_agent`: `read_token`, `oauth_token_from_store`) reads
+  `creds/<X>` with as_node `read(run_as = X, max_bytes)`. The result is untrusted (AN2): it is used for
+  that one Builder turn on X's behalf and never stored.
+- as_node therefore takes `run_as: NodeUid`, where `NodeUid::system()` is the one non-slot value.
+- Migration: `creds/builder` moves to `builder/token` only if it is engine-owned, a regular file, not a
+  link and `nlink == 1`. Anything else goes to quarantine. `run/builder` is wiped.
+- Gate test: with `creds/builder` and `run/builder` pre-created by an agent, the Builder neither reads
+  nor writes them. A Builder child reports uid `base + 63` and cannot open `wheel.db`.
 
 The host-level `host.db`, `master.key`, `sandbox-kind` and `update/` are outside every project's
 `<data>`, are root-owned, and are unchanged.
