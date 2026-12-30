@@ -242,6 +242,33 @@ async fn a_creation_from_hours_ago_still_counts_against_the_day() {
     );
 }
 
+/// Retry-After is when the creation that filled the window leaves it, not the window's length.
+#[tokio::test]
+async fn retry_after_is_when_the_oldest_counted_creation_leaves_the_hour() {
+    let url = store();
+    let app = app(cfg(&url, limits(2, 50, 100), 20, None)).await;
+    let (token, id) = signup(&app, "forty").await;
+    let db = Db::connect(&url).await.expect("connect");
+    let forty_minutes_ago = chrono::Utc::now().timestamp_millis() - 40 * 60 * 1000;
+    wheel_api::db_execute!(
+        &db,
+        "INSERT INTO project_creations (owner_id, created_ms) VALUES ($1, $2)",
+        id.as_str(),
+        forty_minutes_ago
+    )
+    .expect("seed an earlier creation");
+
+    let r = create(&app, &token, "now").await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    let r = create(&app, &token, "refused").await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    let wait = r.retry_after.expect("a Retry-After header");
+    assert!(
+        (1195..=1205).contains(&wait),
+        "retry after {wait}s, want about 1200"
+    );
+}
+
 #[tokio::test]
 async fn the_live_project_cap_still_answers_409() {
     let app = app(cfg(&store(), CreateLimits::DEFAULT, 1, None)).await;

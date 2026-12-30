@@ -648,3 +648,82 @@ async fn garbage_and_missing_tickets_are_refused() {
         );
     }
 }
+
+/// The create path's Postgres arm: the check and the insert share one transaction under an
+/// advisory lock, so concurrent creates cannot pass the live cap (3 here).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_creates_cannot_pass_the_live_cap_on_postgres() {
+    let (app, _db) = app_or_skip!();
+    let alice = token(&user("racer"));
+    let tasks: Vec<_> = (0..12)
+        .map(|i| {
+            let app = app.clone();
+            let alice = alice.clone();
+            tokio::spawn(async move {
+                send(
+                    &app,
+                    "POST",
+                    "/v1/projects",
+                    Some(&alice),
+                    Some(json!({"name": format!("race-{i}")})),
+                )
+                .await
+                .0
+            })
+        })
+        .collect();
+    let mut statuses = Vec::new();
+    for t in tasks {
+        statuses.push(t.await.unwrap());
+    }
+    let created = statuses
+        .iter()
+        .filter(|s| **s == StatusCode::CREATED)
+        .count();
+    let capped = statuses
+        .iter()
+        .filter(|s| **s == StatusCode::CONFLICT)
+        .count();
+    assert_eq!((created, capped), (3, 9), "{statuses:?}");
+}
+
+/// The creation ledger on Postgres: creations made earlier in the hour count, and Retry-After is
+/// when the oldest of them leaves the hour.
+#[tokio::test]
+async fn the_hourly_creation_limit_holds_on_postgres() {
+    let (app, db) = app_or_skip!();
+    let sub = user("busy");
+    let forty_minutes_ago = chrono::Utc::now().timestamp_millis() - 40 * 60 * 1000;
+    for _ in 0..wheel_api::config::CreateLimits::DEFAULT.per_account_hour {
+        wheel_api::db_execute!(
+            &db,
+            "INSERT INTO project_creations (owner_id, created_ms) VALUES ($1, $2)",
+            sub.as_str(),
+            forty_minutes_ago
+        )
+        .expect("seed a creation");
+    }
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/projects")
+                .header("x-auth-token", token(&sub))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"name": "one more"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    let wait: u64 = resp.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        (1195..=1205).contains(&wait),
+        "retry after {wait}s, want about 1200"
+    );
+}
