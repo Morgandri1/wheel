@@ -78,7 +78,7 @@ services:
       # on this deployment path — only by hand-editing the running container directly.
       - WHEEL_LOG_MODE
       # Bare, same reason. Operator-only. 1 opts in; the engine still refuses every Script run
-      # until per-node uid isolation (finding 070) is proven for the child. See docs/PROTOCOL.md.
+      # until per-node uid isolation is proven for the child. See docs/PROTOCOL.md.
       # Set it in .env, never in this file.
       - WHEEL_SCRIPT_EXEC
     ports:
