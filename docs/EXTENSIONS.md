@@ -31,7 +31,7 @@ macros also run on the host while it builds.
 
 - One package with a library target, at the root of the repository.
 - The package name is the extension's id: `^[a-z][a-z0-9-]{0,62}$`, and not `wheel-core`, `wheel-engine`, `wheeld`,
-  `resolve`, `claude` or `codex`.
+  `resolve`, `claude`, `codex` or a built-in node type name.
 - It depends on `wheel-core` like this:
 
 ```toml
@@ -170,10 +170,16 @@ your own type or a built-in. Each is `read`, `write` or `send`. A cell that brea
 - between two built-in types, or involving another extension's type;
 - writing to a vault, wiring to an endpoint, or a `vault`, `table`, `chest` or `mcp` node as the source.
 
-The engine checks the wire. **Your handler never decides whether a caller is allowed**, and never sees a call that is not.
+Cells are fixed data. The engine checks the wire. **Your handler never decides whether a wire or a caller is allowed**, and
+never sees a call that is not; the engine tells you who called and over which wire.
 
-A user cannot give one of your nodes both a vault wire and a wire from an agent. Wires from your node to a vault, or that
-manage an agent, ask the user for confirmation. Agents cannot create or grant your node types.
+Wires from your node to a vault, or that manage an agent, are made only by a user or the operator, with confirmation (board
+apply needs `allow_wire`). An agent can place your node only if you declare it placeable and it has no such cell. Proposed:
+one node cannot have both a vault wire and a wire from an agent.
+
+**Credentials in settings** are vault references, never values. Mark the field in your schema; the engine resolves it only
+over your node's own vault wire. Schemas that fetch or execute, such as a `$ref` to a URL, are refused. A message your node
+sends reaches the agent as `type="extension"` with your node type; you cannot set either.
 
 ### 6.2 The handler
 
@@ -201,7 +207,7 @@ process.
 
 ### 6.3 When your extension is disabled
 
-The node, its wires, settings and stored data stay. It shows `extension_unavailable` and calls answer
+The node, its wires, settings and stored data stay, but its wires grant nothing. It shows `extension_disabled` and calls answer
 `409 node_type_unavailable`. Enabling you again restores it, if the stored settings still pass your schema; otherwise it
 shows `config_invalid`. So keep new versions accepting old settings. If a new version drops a wire cell, existing wires of
 that kind stop working but are not deleted.
