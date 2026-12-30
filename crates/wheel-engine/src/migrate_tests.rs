@@ -20,7 +20,7 @@ impl Drop for Data {
 
 fn data() -> Data {
     let dir = std::env::temp_dir().join(format!("wheel-migrate-{}", Uuid::new_v4()));
-    std::fs::create_dir(&dir).unwrap();
+    std::fs::create_dir_all(dir.join("engine-tmp")).unwrap();
     Data(dir)
 }
 
@@ -35,6 +35,10 @@ fn agent(data: &Data, name: &str) -> Uuid {
     board::create(&conn, &node).unwrap();
     db::tokens::mint(&conn, node.id).unwrap();
     node.id
+}
+
+fn written(data: &Data) -> PathBuf {
+    data.0.join("engine-tmp").join(MANIFEST)
 }
 
 fn block() -> UidBlock {
@@ -55,22 +59,24 @@ fn each_node_is_given_its_own_uid_over_its_own_directories() {
     // Planted before the split: never handed to anyone.
     symlink(&data.0, data.0.join("ws/two")).unwrap();
 
-    let entries = migrate_uids(&data.0, block()).unwrap();
-    let uid_of = |path: String| {
-        entries
-            .iter()
-            .find(|entry| entry.path == path)
-            .map(|entry| entry.uid)
-    };
-    assert_eq!(entries.len(), 3, "{entries:?}");
-    let first = uid_of(format!("creds/{one}")).unwrap();
-    assert_eq!(uid_of("ws/one".into()), Some(first));
-    assert_ne!(uid_of(format!("run/{two}")).unwrap(), first);
-    assert!(entries.iter().all(|e| (20002..20061).contains(&e.uid)));
+    let nodes = migrate_uids(&data.0, block()).unwrap();
+    let of = |id: Uuid| nodes.iter().find(|n| n.node == id).unwrap();
+    assert_eq!(of(one).paths, [format!("creds/{one}"), "ws/one".into()]);
+    assert_eq!(of(two).paths, [format!("run/{two}")]);
+    assert_ne!(of(one).uid, of(two).uid);
+    assert!(nodes.iter().all(|n| (20002..20061).contains(&n.uid)));
+    assert_eq!(of(one).key, one.to_string());
 
-    let written = std::fs::metadata(data.0.join(MANIFEST)).unwrap();
-    assert_eq!(written.mode() & 0o777, 0o600);
-    assert_eq!(migrate_uids(&data.0, block()).unwrap(), entries);
+    let file = std::fs::metadata(written(&data)).unwrap();
+    assert_eq!(file.mode() & 0o777, 0o600);
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(written(&data)).unwrap()).unwrap();
+    let fields: Vec<_> = json.as_object().unwrap().keys().collect();
+    assert_eq!(
+        fields,
+        ["base", "nodes", "retired", "shared_workspaces", "version"]
+    );
+    assert_eq!(migrate_uids(&data.0, block()).unwrap(), nodes);
 }
 
 #[test]
@@ -94,5 +100,5 @@ fn a_board_with_more_nodes_than_uids_writes_no_manifest() {
     let refused = migrate_uids(&data.0, UidBlock::new(20000, 6).unwrap());
     let why = format!("{:#}", refused.unwrap_err());
     assert!(why.contains("uid_slots_exhausted"), "{why}");
-    assert!(!data.0.join(MANIFEST).exists());
+    assert!(!written(&data).exists());
 }

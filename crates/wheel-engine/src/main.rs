@@ -67,8 +67,9 @@ fn migrate(cfg: &Config) -> ExitCode {
         return ExitCode::from(2);
     };
     match wheel_engine::migrate_uids(&cfg.data_dir, block) {
-        Ok(entries) => {
-            println!("wheel-engine: {} directories to re-own", entries.len());
+        Ok(nodes) => {
+            let paths: usize = nodes.iter().map(|node| node.paths.len()).sum();
+            println!("wheel-engine: {paths} directories to re-own");
             ExitCode::SUCCESS
         }
         Err(e) => {

@@ -15,8 +15,10 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use serde::Serialize;
+use uuid::Uuid;
 use wheel_board::NodeType;
 use wheel_kernel::db::{self, board, slots};
+use wheel_kernel::layout;
 use wheel_kernel::spawn::UidBlock;
 
 pub const MANIFEST: &str = "uid-manifest.json";
@@ -24,18 +26,26 @@ pub const MANIFEST: &str = "uid-manifest.json";
 /// The parents that hold one directory per node, named by its id.
 const PER_NODE: [&str; 5] = ["creds", "run", "oauth-staging", "tmp", "repos"];
 
+// The host parses this strictly (`host::migrate`): a field added here and not there refuses the
+// migration.
 #[derive(Debug, Serialize, PartialEq, Eq)]
-pub struct Entry {
-    /// Relative to the data directory.
-    pub path: String,
+pub struct NodeEntry {
+    pub node: Uuid,
+    /// The node's directory name under each per-node parent.
+    pub key: String,
     pub uid: u32,
+    /// `<parent>/<name>`, relative to the data directory.
+    pub paths: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
 struct Manifest {
     version: u32,
     base: u32,
-    entries: Vec<Entry>,
+    nodes: Vec<NodeEntry>,
+    shared_workspaces: [(); 0],
+    /// Uids of deleted nodes, not yet free to give out.
+    retired: Vec<u32>,
 }
 
 /// A real directory, not a link to one.
@@ -44,8 +54,9 @@ fn is_dir(path: &Path) -> bool {
 }
 
 /// Gives every node that runs children a slot, ends every node token, and
-/// writes the manifest. Safe to repeat: a node keeps the slot it has.
-pub fn migrate_uids(data_dir: &Path, block: UidBlock) -> Result<Vec<Entry>> {
+/// writes the manifest into `engine-tmp/`, which the host has made. Safe to repeat: a node keeps
+/// the slot it has.
+pub fn migrate_uids(data_dir: &Path, block: UidBlock) -> Result<Vec<NodeEntry>> {
     let conn = db::open(&data_dir.join("wheel.db"))?;
     let mut entries = Vec::new();
     let mut nodes = board::list(&conn)?;
@@ -61,13 +72,22 @@ pub fn migrate_uids(data_dir: &Path, block: UidBlock) -> Result<Vec<Entry>> {
         let id = node.id.to_string();
         let per_node = PER_NODE.iter().map(|parent| format!("{parent}/{id}"));
         let workspace = (node.node_type() == NodeType::Agent).then(|| format!("ws/{}", node.name));
-        entries.extend(
-            per_node
-                .chain(workspace)
-                .filter(|path| is_dir(&data_dir.join(path)))
-                .map(|path| Entry { path, uid }),
-        );
+        let paths = per_node
+            .chain(workspace)
+            .filter(|path| is_dir(&data_dir.join(path)))
+            .collect();
+        entries.push(NodeEntry {
+            node: node.id,
+            key: id.clone(),
+            uid,
+            paths,
+        });
     }
+    let retired = slots::all(&conn)?
+        .iter()
+        .filter(|slot| slot.retired)
+        .map(|slot| block.base() + 2 + slot.slot)
+        .collect();
     // Before the split any agent could read another's token.
     conn.execute("DELETE FROM node_tokens", [])?;
     // The host checks the database file itself; leave nothing beside it.
@@ -75,10 +95,15 @@ pub fn migrate_uids(data_dir: &Path, block: UidBlock) -> Result<Vec<Entry>> {
     let manifest = Manifest {
         version: 1,
         base: block.base(),
-        entries,
+        nodes: entries,
+        shared_workspaces: [],
+        retired,
     };
-    write_private(&data_dir.join(MANIFEST), &serde_json::to_vec(&manifest)?)?;
-    Ok(manifest.entries)
+    write_private(
+        &data_dir.join(layout::ENGINE_TMP.name).join(MANIFEST),
+        &serde_json::to_vec(&manifest)?,
+    )?;
+    Ok(manifest.nodes)
 }
 
 /// A new file of the engine's own, renamed into place: whatever was at `path`
