@@ -353,3 +353,38 @@ async fn each_change_to_a_running_agents_vault_environment_parks_it() {
     assert!(parked(&state, worker), "a removed wire");
     state.supervisor.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_skipped_entry_names_the_vault_key_and_never_its_value() {
+    let state = running_state();
+    let worker = agent(&state);
+    // Stored while nothing read it; the board refuses the wire, so write the
+    // row an older engine would have left.
+    let store = vault(&state, "store", &["LD_LIBRARY_PATH"]);
+    state
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "INSERT INTO wires (from_id, to_id, type, created_at) VALUES (?1, ?2, 'read', 0)",
+            [worker.to_string(), store.to_string()],
+        )
+        .unwrap();
+    state.supervisor.start(worker).await.unwrap();
+
+    let (status, board) = operator(&state, "GET", "/v1/board", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{board}");
+    let listed = board["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == "worker")
+        .unwrap()["state"]["skipped_env"]
+        .clone();
+    assert_eq!(
+        listed,
+        json!([{ "vault": "store", "key": "LD_LIBRARY_PATH", "reason": "reserved" }])
+    );
+    assert!(!board.to_string().contains("the-value"), "{board}");
+    state.supervisor.shutdown().await;
+}
