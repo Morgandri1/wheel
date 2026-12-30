@@ -15,7 +15,7 @@ its ID here.
 **Areas:** `NODE` data model · `WM` wire matrix · `TOOL` tool nodes (§3d) · `MSG` message delivery · `INJ` injection &
 ephemeral context · `ENG` engine control plane · `CLI` the `wheel` binary · `API` public API ·
 `ING` ingress · `SEC` isolation & secrets · `COMMS` §3c comms hardening · `E2E` browser ·
-`PERF` soak · `BACK` sandbox backends.
+`PERF` soak · `BACK` sandbox backends · `EXT` extension providers and languages (task 32).
 
 **Severity** (used in `BUG:` reports): **S1** data loss / security / privilege escalation ·
 **S2** spec violation · **S3** wrong but has a workaround · **S4** polish.
@@ -884,6 +884,101 @@ the calling agent must never see (fill precedence).
 | `SEC-mcp-scope` | An MCP node is attached only to agents wired to it; MCP env/config never leaks to other agents. | **S1** |
 | `SEC-engine-secret` | `WHEEL_ENGINE_SECRET` is never present in any agent's env, any log, or any API response. | **S1** |
 | `SEC-ports-closed` | The container publishes no ports; the engine is reachable only on the docker network. | **S1** |
+
+---
+
+## 9c. EXT — extension-loaded model providers and languages (task 32)
+
+Source: `docs/plans/model-providers.md` (sdk-extensions, c128305). Status `todo`. Milestone column = plan §10.
+Provider tests run against `qa/harness/fake-acp` (extended with per-capability switches, plan §6.2) and, where a row
+says so, against the real pinned built-ins. Every "absent"/"refused" row has a positive control in the same test: the
+same check passes for the case that must work.
+
+### M0 — built-ins through the registry, zero behaviour change (plan §6.1, §4.1, §9)
+
+| ID | Criterion | Sev | M |
+|---|---|---|---|
+| `EXT-golden-argv-env` | For each built-in (claude ACP, claude stream-json, codex ACP) and each build (full; `harness-claude` only), a golden snapshot of program, argv, env NAMES and the ACP `initialize`/`session/new`/`session/load` params, taken on the commit BEFORE the refactor, is byte-identical after it. The snapshot is committed before the registry change, and a test fails if it is regenerated in the same commit as the code. | **S1** | M0 |
+| `EXT-golden-board-bytes` | Stored boards and `wheel.toml` exports with `harness: "claude"`/`"codex"` round-trip byte-identical through the new `ProviderId`. | S2 | M0 |
+| `EXT-acp-override-explicit` | In the full build, claude runs over ACP; in `harness-claude` only, over stream-json; the builder runs on the direct Claude driver in every build. The choice is from the build, not map insert order (a test that reorders registration still gets the same driver). | S2 | M0 |
+| `EXT-unknown-provider-tolerated` | A board holding an agent with an unregistered provider id loads: the node is visible on `/v1/board` (never hidden), refuses start, write and send with `409 provider_unavailable` naming the id, and its session is kept. | **S1** | M0 |
+| `EXT-rollback-floor` | Rollback below the M0 release is refused while any agent has a non-built-in provider, by the same mechanism as `VAULT-rollback-floor` (one implementation, two callers: a test drives both conditions through the one driver); explicit override only; unreadable db fails closed. | **S1** | M0 (C6) |
+
+### M1a — script languages and the callback token (plan §3.4)
+
+| ID | Criterion | Sev | M |
+|---|---|---|---|
+| `EXT-script-token-file` | A script run receives its token as a 0600 file owned by the run, never in argv or env (checked in `/proc/<pid>/cmdline` and `environ`), and the engine URL. For WASM the token file is outside the preopened dir. | **S1** | M1a (L1) |
+| `EXT-script-token-scope` | The run token can do exactly what the script node's wires allow: a call through a wire it lacks exits 3. | **S1** | M1a (L1) |
+| `EXT-script-token-revoked` | The token is refused after the run ends normally, after a timeout kill, and after the process group is killed; a token from run A is refused in run B. | **S1** | M1a (L1) |
+| `EXT-script-depth-cap` | A script that `wheel run`s itself, and A → B → A, stop at the call-depth limit (default 4) with a named refusal; reachable from an endpoint → script wire, and the same cap holds there. | **S1** | M1a (L2) |
+| `EXT-script-concurrency-cap` | Concurrent script runs in one project beyond the cap are refused with a named reason; runs in another project are unaffected. | S2 | M1a (L2) |
+| `EXT-language-validate` | `ScriptConfig.language` is a validated string: an unknown language is refused at node create/PATCH, `/v1/board/validate` and apply, with the engine's list in the error; web lists exactly what the engine reports. | S2 | M1a |
+
+### M1b — providers in the engine (plan §6.2, §6.3)
+
+| ID | Criterion | Sev | M |
+|---|---|---|---|
+| `EXT-capability-systemprompt` | A provider (fake-acp) that does not advertise protocol v1 or `systemPrompt` fails the start as a configuration error: no turn runs without the preamble/ctx, the message stays queued, no retry loop. | **S1** | M1b |
+| `EXT-capability-loadsession` | A provider without `loadSession` starts a fresh session and says so on the agent (state/log); one without a model option warns. Both built-ins pass at their pins. | S2 | M1b |
+| `EXT-session-provider-bound` | The session records its provider id (and manifest hash); before every stdin write the engine compares it; a mismatch never writes to the child. A resume across a provider version change is attempted, and a failure is surfaced on the agent; context is never discarded silently. | **S1** | M1b |
+| `EXT-providers-advertised` | `GET /v1/engine` lists exactly the registered providers; a build without `harness-acp` refuses an ACP provider entry with a named reason and does not advertise it. | S2 | M1b |
+| `EXT-driver-conformance` | Every driver, built-in or generic ACP with any provider entry, passes the one-line stdin framing test (a4313f1d) and both F008 event-integrity assertions in `harness/driver.rs`. | **S1** | M1b |
+| `EXT-self-reports-bounded` | A provider reporting absurd cost, usage, limits or model lists (negative, huge, 1 MiB strings, control chars) cannot crash or stall the engine; strings are bounded and escaped where shown; `max_turns` stops it (engine-counted) even when it reports no cost. | S2 | M1b |
+
+### M2 — operator declaration, verifying loader, languages, C1/C3/C4/L3/L4 (plan §3.4, §4.5, §5, §8)
+
+| ID | Criterion | Sev | M |
+|---|---|---|---|
+| `EXT-manifest-reject` | A manifest is refused at load (named reason, nothing registered) for: unknown field (`deny_unknown_fields`); a `probe` key; an id not matching `^[a-z][a-z0-9-]{0,62}$`; an id equal to a built-in or another extension's (provider or language); a credential name that is invalid or reserved; `CLAUDE_OAUTH_SESSION` / `CLAUDE_CODE_OAUTH_TOKEN`; an `engine_env` name equal to any provider's credential name. One sub-case each. | **S1** | M2 |
+| `EXT-digest-list` | `WHEEL_EXTENSIONS` carries `id@manifest_sha256@digest_list_sha256`; the engine verifies the list against that hash and every file against the list at every load. A changed file, an added file, a removed file and a changed list each refuse that extension with a named reason, and the other extensions still load. | **S1** | M2 (C1) |
+| `EXT-load-mode-full` | A root-owned, engine-unwritable store (every file and ancestor) loads in full-protection mode. | **S1** | M2 (C1) |
+| `EXT-load-mode-detect` | A user-owned store with `WHEEL_EXTENSIONS_UNSEPARATED=detect` loads in detect-only mode; the startup log, `/v1/engine`, `extension ls` and the consent text carry exactly "tampering is not prevented and may not be detected"; a modified file alone stops the next spawn. | **S1** | M2 (C1, L4) |
+| `EXT-load-mode-refused` | Refused with a named reason: a user-owned store without the opt-in; a MIXED tree (root-owned store, one user-writable file or ancestor) with the opt-in set and with it unset; group- or other-writable; another owner; a user-owned store where uids are separated. | **S1** | M2 (C1) |
+| `EXT-detect-optin-sources` | The detect opt-in is read only from the daemon's environment: no UI, API route, project setting, board apply or flag can set it (each tried). | **S1** | M2 (C1) |
+| `EXT-docker-store-ro` | Docker mode: a writable store mount (no `ST_RDONLY`), or an engine whose effective or bounding set holds `CAP_SYS_ADMIN`, refuses the extension with a named reason; the read-only mount without it loads. | **S1** | M2 (C1) |
+| `EXT-reserved-per-provider` | A provider's `engine_env` / `config_dir_env` names are reserved for ITS agents only: a manifest declaring `GITHUB_TOKEN` as `engine_env` does not remove `GITHUB_TOKEN` from a built-in agent's vault env; a vault PUT/wire is judged against the providers of the agents that read that vault; a stored key that becomes reserved is skipped at spawn with `skipped_env` reason `reserved`. | **S1** | M2 (C3) |
+| `EXT-claude-sub-withheld-key` | No vault value under `CLAUDE_OAUTH_SESSION` or `CLAUDE_CODE_OAUTH_TOKEN` reaches an agent of a non-built-in provider — by env, `secret get`, fallback or a tool fill on its call — over a `read` wire as well as `inject`, including renamed by inject (`CLAUDE_CODE_OAUTH_TOKEN` as `ACME_API_KEY`). The same vault still serves a built-in agent (positive control). | **S1** | M2 (C4) |
+| `EXT-claude-sub-withheld-shape` | A value of OAuth shape (`sk-ant-oat…`, per `classify_token`) stored under any key (`MY_TOKEN`) is withheld from a non-built-in agent on all four paths; an `sk-ant-api…` value under the same key is delivered. Script-output masking treats such a caller as unable to read the value. | **S1** | M2 (C4) |
+| `EXT-provider-child-env` | An installed provider's child env has the same shape as a built-in child's: `env_clear` plus the allowlist, its config dir, the node's token file; no engine secret, vault key, host socket path or other project's data; nothing from the manifest beyond its declared fixed names. | **S1** | M2 |
+| `EXT-no-install-script` | Nothing in a manifest or archive is executed at fetch, unpack, load or enable; only the declared entrypoint runs, and only at an agent spawn or script run. | **S1** | M2 |
+| `EXT-api-key-only` | `ApiKeyOnly` refuses a non-built-in provider before any token-shape check; an installed provider authenticates only by a wired vault key (no OAuth/device flow, no `fallback_vault`). | S2 | M2 |
+| `EXT-lang-shapes-run` | The `greet-cli` (shape a) and `greet-wasm` (shape b) examples are built, packed, installed, loaded and run in CI from `examples/extensions/`; each prints its greeting and sends one `wheel msg` that arrives. | S2 | M2 |
+| `EXT-lang-r1-r7` | Task 30's R1–R7 tests run against an installed language of EACH shape (not only python). | **S1** | M2 |
+| `EXT-lang-argv-fixed` | Caller args after the fixed argv lists can never become interpreter options (an arg `--eval …` / `-e` reaches the program as data). | **S1** | M2 |
+| `EXT-wasm-confined` | A WASM module cannot open a file outside its read-only run dir, write inside it, open a socket, read any env var, read the token, or exceed fuel/epoch and memory limits (looping, allocating and oversized modules each end the run with one stderr line, not the engine). | **S1** | M2 |
+| `EXT-wasm-call-wired` | `wheel.call` serves only the `/v1/cli/*` surface with the script node's token: a call through a wire the node lacks is refused; the module never sees the token. | **S1** | M2 |
+| `EXT-wasm-no-precompiled` | The runner refuses a `.cwasm` (precompiled) module from anywhere, and compiles from `.wasm` on every run (no cache in v1). | **S1** | M2 (L3) |
+| `EXT-wasm-gate-q14` | A WASM script runs before task 26's Landlock ONLY when all five §3.4 conditions hold. Each condition removed alone keeps it refused: V1 absent (engine dumpable); runner without `no_new_privs`/seccomp (`ptrace`, `process_vm_readv`/`writev`, `execve` each tried from inside a module or the runner and denied); a module granted env, sockets or a writable preopen; `WHEEL_SCRIPT_EXEC` unset; a language that merely names itself `wasm` but is not run by the engine's runner. | **S1** | M2 (Q14) |
+| `EXT-swap-1` | (plan `EXT-SWAP-1`) Start with fake provider X; restart the same binary on the same data dir with Y instead: Y usable; X's agent kept and refuses with `409 provider_unavailable` naming X; board byte-identical; a built-in agent resumes its session id. Swapping back restores X. | S2 | M2 |
+| `EXT-flag-off-identical` | With `installed_extensions` off: the §7 routes are absent (404), `WHEEL_EXTENSIONS` is ignored, the registry equals the built-ins, and child argv/env equal `EXT-golden-argv-env`. `WHEEL_FLAGS=-installed_extensions` is a kill switch. Integrity checks, reserved names and authorization still apply with the flag on and cannot be flagged off. | **S1** | M2 |
+
+### M3 — host store, API, CLI, web (plan §7, §8.1)
+
+| ID | Criterion | Sev | M |
+|---|---|---|---|
+| `EXT-fetch-hash` | A wrong manifest SHA-256, a wrong artifact SHA-256, or a wrong size stores nothing (store and temp dirs checked empty); nothing is parsed before the manifest hash matches; fetch is https-only through the SSRF policy (private, loopback, metadata and rebinding targets refused). | **S1** | M3 |
+| `EXT-unpack-refusals` | Unpack runs in an unprivileged, secret-free child (its uid and env checked) and refuses, storing nothing: a symlink, a hardlink, a device, an absolute path, a `..` path, setuid/setgid bits, a duplicate entry, a zip/tar bomb over the size or file-count cap (apparent and sparse size). One sub-case each. Stored modes are root-owned 0755/0644, nothing world-writable. | **S1** | M3 (C2) |
+| `EXT-store-location` | The store is outside the directory holding `host.db` and host secrets; where only one volume exists it is a subdirectory, and a project uid traversing it gains nothing: `host.db` stays 0600 and no secret file is readable. | **S1** | M3 (C8) |
+| `EXT-authz` | fetch/remove/revoke: operator only (404 to everyone else, including project owners and admins). enable/disable: project admin tier only, among host-installed hashes (404 below admin; a non-installed hash refused). Every extension route returns 404 to a node token and every `wheel extension` verb exits 3 with one; board apply, import and templates cannot install or enable (each tried). | **S1** | M3 |
+| `EXT-no-tenant-url` | No board, tenant, agent or node-token input can name a URL that is fetched or cause a fetch or enable (adversary §8.6): every route and file format that accepts URLs is enumerated and tried. | **S1** | M3 |
+| `EXT-cli-sha-required` | `wheel extension fetch` without `--sha256` refuses; it never trusts a hash served beside the download; it prints what was stored. `extension` uses `--api-url`/`--token-file`, never the node token file. | S2 | M3 |
+| `EXT-consent-text` | `extension show` and the web enable dialog contain exactly "trusts this provider with every credential and file of the project"; wiring a vault holding `ANTHROPIC_API_KEY` to an installed provider's agent is shown at enable and in the inspector. | S2 | M3 (C5) |
+| `EXT-enable-restart` | Enable/disable saves at once, then the host restarts that project's engine exactly once after drain; the response lists affected agents and whether the restart has happened; other projects are not restarted; an audit row `{actor, project, id, manifest_sha256, action, ts}` exists. | S2 | M3 |
+| `EXT-rm-refused-enabled` | `rm` of a hash enabled in any project is 409; disabling deletes nothing. | S2 | M3 |
+| `EXT-revoke` | Revoke by hash: the host refuses it from the next spawn, force-disables it in every project (audited), restarts affected engines, and running children of that provider are stopped, not drained (pids gone within the bound). | **S1** | M3 (C7) |
+| `EXT-host-authoritative` | The host refuses an enabled entry it does not hold; the API never supplies the digest-list hash (a crafted PUT carrying one is refused or ignored and has no effect). | **S1** | M3 (C1) |
+| `EXT-wheeld-install` | `wheeld extension install` from a root-owned binary unpacks in the unprivileged child; the API/CLI fetch routes on a single-uid wheeld answer with the named "use sudo wheeld extension install" error. | S2 | M3 |
+| `EXT-swap-2` | (plan `EXT-SWAP-2`) Disable X and enable Y through the API and CLI: the host restarts that project's engine exactly once, the engine binary's hash is unchanged, other projects are not restarted, and an idle built-in agent resumes the same session id. | S2 | M3 |
+
+### M4 / M5 — codecs, dialers, listeners (plan §3.3)
+
+| ID | Criterion | Sev | M |
+|---|---|---|---|
+| `EXT-codec-after-auth` | Auth and limits run on the raw request before any codec; a codec module never sees `Authorization` (a module that echoes its whole input is used to prove it). | **S1** | M4 (C9) |
+| `EXT-codec-empty-imports` | A codec module is instantiated with an empty import set; a module importing anything is refused; looping, allocating and oversized modules are stopped by the limits. | **S1** | M4 |
+| `EXT-dialer-fills` | An extension dialer receives resolved fills only as stated: built-in dialer by default; an extension dialer only where an admin chose it per tool node; the choice is visible. | **S1** | M5 (C10) |
+| `EXT-connector-frames` | Connector frames are bounded and carry no sender or wire fields the engine trusts (forged fields ignored). | S2 | M5 |
 
 ---
 
