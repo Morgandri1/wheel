@@ -183,8 +183,10 @@ that uid, 0700):
   Builder).
 - The spawn path builds every `setgroups` list itself, since seccomp cannot inspect the list: `[]` for
   each system uid, and `[base + 1]` plus the node's own `g_ws` gids for each node (adversary B2).
-- Migration: `creds/builder` moves to `builder/wheel-token` only if it is engine-owned, a regular file, not a
-  link and `nlink == 1`. Anything else goes to quarantine. `run/builder` is wiped. Both old paths are on the U1 allowlist with
+- Migration: the old store is the directory `creds/builder/` holding the file `wheel-token`. That FILE
+  moves to `builder/wheel-token` only if it is engine-owned, a regular file, not a link and `nlink == 1`
+  (and `creds/builder/` itself is an engine-owned directory, not a link). Anything else in or at
+  `creds/builder` goes to quarantine. `run/builder` is wiped. Both old paths are on the U1 allowlist with
   these mappings.
 - Each reserved system uid has exactly ONE purpose and is never reused for another job: the fetcher reads
   hostile input, refresh holds a vault refresh token, and the Builder holds the operator's credential. On a
