@@ -157,6 +157,20 @@ fn isolation_unproven() -> ApiError {
     )
 }
 
+/// [`uids_prove_isolation`] of `uid`, against the slots as they are now: there is a split, and
+/// `uid` is the one of `node`'s own live slot.
+fn require_own_uid(s: &AppState, node: Uuid, uid: Option<u32>) -> ApiResult<()> {
+    let slots = {
+        let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
+        wheel_kernel::db::slots::all(&conn).map_err(|e| ApiError::internal(e.to_string()))?
+    };
+    let block = wheel_kernel::spawn::uid_block();
+    match uids_prove_isolation(own_real_uid(), uid, block, node, &slots) {
+        true => Ok(()),
+        false => Err(isolation_unproven()),
+    }
+}
+
 /// `enforce_isolation` exists ONLY so the tests below can exercise the spawn/capture/timeout
 /// mechanics on their own -- every real caller is [`run`], which always passes `true`, hardcoded
 /// at its one call site above. There is no HTTP-reachable, wire-reachable, or CLI-reachable path
@@ -173,10 +187,10 @@ async fn execute(
         let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
         crate::supervisor::node_uid(&conn, id).map_err(|e| ApiError::internal(e.to_string()))?
     };
-    // Without a uid of its own the script would run as the engine until the check on the spawned
-    // child killed it, so nothing is spawned at all. That check stays as the second gate.
-    if enforce_isolation && (wheel_kernel::spawn::uid_block().is_none() || run_as.uid().is_none()) {
-        return Err(isolation_unproven());
+    // Nothing is spawned, or done as `run_as`, unless that is the script's own uid. The check on
+    // the spawned child stays as the second gate.
+    if enforce_isolation {
+        require_own_uid(s, id, run_as.uid())?;
     }
     // Declared before the child's guard, so an early return kills the group
     // before this sweeps.
@@ -189,6 +203,9 @@ async fn execute(
         })?;
     // The node may have been deleted while this waited for its turn.
     require_script(s, id)?;
+    if enforce_isolation {
+        require_own_uid(s, id, run_as.uid())?;
+    }
     let RunDirs { dir, home, tmp } = run_dirs(s, id, run_as).await?;
     live.remove_at_end(tmp.clone());
     let file = dir.join(cfg.language.main_file());
