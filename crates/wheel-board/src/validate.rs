@@ -199,14 +199,7 @@ pub fn validate_config_with(cfg: &NodeConfig, allow_hosts: &[String]) -> Result<
                     max: MAX_SYSTEM_PROMPT,
                 });
             }
-            let mut paths = std::collections::HashSet::new();
-            for ws in &a.workspaces {
-                let path = validate_workspace(ws)?;
-                if !paths.insert(path.clone()) {
-                    return Err(ConfigError::DuplicateWorkspacePath(path));
-                }
-            }
-            Ok(())
+            validate_workspaces(&a.workspaces)
         }
         NodeConfig::Ctx(c) => {
             // `wheel write <ctx>` (POST /v1/cli/write) already caps this at
@@ -481,6 +474,19 @@ pub fn validate_workspace(ws: &crate::node::Workspace) -> Result<String, ConfigE
         return Err(ConfigError::BadWorkspaceUrl);
     }
     Ok(path)
+}
+
+/// Every rule an agent's workspaces must meet, each alone and together. A stored
+/// config is not re-validated on load, so whatever acts on one calls this.
+pub fn validate_workspaces(workspaces: &[crate::node::Workspace]) -> Result<(), ConfigError> {
+    let mut paths = std::collections::HashSet::new();
+    for ws in workspaces {
+        let path = validate_workspace(ws)?;
+        if !paths.insert(path.clone()) {
+            return Err(ConfigError::DuplicateWorkspacePath(path));
+        }
+    }
+    Ok(())
 }
 
 /// Normalise and validate a chest blob key: relative, no `..`, no absolute

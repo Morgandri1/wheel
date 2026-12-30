@@ -83,7 +83,7 @@ pub use tool::{
 pub use update::{BlockReason, Component, Sha, UpdateNotice, UpdateState, UPDATE_HEADER};
 pub use validate::{
     normalize_chest_key, url_host, url_host_port, validate_config, validate_config_with,
-    validate_endpoint_path, ConfigError,
+    validate_endpoint_path, validate_workspaces, ConfigError,
 };
 pub use wire::{allowed_wires, check_wire, wire_allowed, Wire, WireError, WireSpec, WireType};
 

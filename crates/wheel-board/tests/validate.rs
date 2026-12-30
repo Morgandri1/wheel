@@ -17,9 +17,9 @@ use wheel_board::{
         normalize_chest_key, url_host, validate_config, validate_endpoint_path, ConfigError,
         MAX_ENDPOINT_PATH, MAX_SCRIPT_TIMEOUT_SECS, MAX_SYSTEM_PROMPT, MAX_TABLE_COLUMNS,
     },
-    AgentConfig, ChestConfig, Column, ColumnType, CtxConfig, EndpointConfig, HttpMethod, McpConfig,
-    NodeConfig, ResponseMode, ScriptConfig, ScriptLanguage, TableConfig, VaultConfig,
-    MAX_VALUE_BYTES,
+    validate_workspaces, AgentConfig, ChestConfig, Column, ColumnType, CtxConfig, EndpointConfig,
+    HttpMethod, McpConfig, NodeConfig, ResponseMode, ScriptConfig, ScriptLanguage, TableConfig,
+    VaultConfig, Workspace, MAX_VALUE_BYTES,
 };
 
 fn col(name: &str) -> Column {
@@ -797,5 +797,28 @@ fn a_workspace_may_not_go_through_a_git_directory() {
     assert_eq!(
         validate_config(&agent_with_workspaces(&[".github", "repo.git", "a/git"])),
         Ok(())
+    );
+}
+
+#[test]
+fn stored_workspaces_can_be_checked_on_their_own() {
+    let workspaces = |paths: &[&str]| -> Vec<Workspace> {
+        paths
+            .iter()
+            .map(|p| Workspace {
+                path: (*p).into(),
+                git: None,
+            })
+            .collect()
+    };
+    assert_eq!(validate_workspaces(&[]), Ok(()));
+    assert_eq!(validate_workspaces(&workspaces(&["a", "b"])), Ok(()));
+    assert_eq!(
+        validate_workspaces(&workspaces(&["a", "./a"])),
+        Err(ConfigError::DuplicateWorkspacePath("a".into()))
+    );
+    assert_eq!(
+        validate_workspaces(&workspaces(&["b", "a/.git"])),
+        Err(ConfigError::GitDirWorkspacePath("a/.git".into()))
     );
 }
