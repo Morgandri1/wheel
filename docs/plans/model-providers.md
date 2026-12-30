@@ -472,6 +472,11 @@ wheel extension rm <id>@<commit>            refused while any project enables it
 
 ### 7.4 API and host (api's text, adapted; api to confirm)
 
+**E1, bounded age (adversary; M3).** The Session that hosted install, remove, enable and disable accept (they fetch or
+build) must have authenticated within the last hour: if `auth_time` is older than 1 h the user logs in again, so a Session
+pasted into a vault ages out. A token refresh does not move `auth_time`, and a Session without the claim is refused. Test: a
+Session older than 1 h gets 404 or 401 on each of those routes.
+
 Unchanged from api's design: the `Operator` and `ProjectAdmin` extractors with 404 on refusal; E1; the dedicated
 per-project route under F4's push protocol (`extensions:<project>` layer, generation counter, echo, restore/`resolve`); the
 host restarts, the API never calls `/restart`; one `extension_audit` table written in the same transaction as the change; no
@@ -572,7 +577,7 @@ by any path; an API token cannot install or remove on hosted.
 | C6 | Rollback floor, including stale extension binaries | M0, M2 |
 | C8 | Store location does not loosen the host data dir | M3 |
 | W1, A1, X2 | wheeld: root-owned config, toolchain and command copy | M2 |
-| E1 | Hosted install and remove take an interactive Session only | M3 |
+| E1 | Hosted install, remove, enable and disable take an interactive Session only, authenticated within the last hour | M3 |
 | B2 | Build uid isolation: cleared env, no network by kernel rule, no survivors, nothing shared that a build can poison | M2 |
 | S1, X1 | Only where a crate spawns a child holding secrets that are not the agent's | with that crate |
 
