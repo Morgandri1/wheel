@@ -66,7 +66,7 @@ const agentActions = {
   authBegin: vi.fn(),
   authComplete: vi.fn(),
   start: vi.fn(), stop: vi.fn(), restart: vi.fn(), clear: vi.fn(),
-  interrupt: vi.fn().mockResolvedValue(undefined),
+  interrupt: vi.fn().mockResolvedValue({ status: "parked" }),
   log: vi.fn().mockResolvedValue({ lines: [] }),
 };
 

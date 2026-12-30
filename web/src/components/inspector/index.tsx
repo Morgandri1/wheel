@@ -469,8 +469,7 @@ function AgentPanel({
         onStop={() =>
           void stopCurrentTurn(agent).then(
             (outcome) => {
-              const message = stopOutcomeMessage(outcome);
-              if (message) toast(message);
+              toast(stopOutcomeMessage(outcome));
               onChanged();
             },
             (e: unknown) => toastError(e, "Couldn't stop the current turn."),

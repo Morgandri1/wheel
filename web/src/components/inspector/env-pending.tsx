@@ -5,19 +5,21 @@
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
 import { Button } from "@/components/ui";
-import { ALREADY_PARKED, APPLIES_AFTER_TURN, NARROWED_NOT_CONTAINMENT, STOP_NOW_HINT, envPending, envPendingNarrows } from "@/lib/vault-wire";
+import { ALREADY_PARKED, APPLIES_AFTER_TURN, NARROWS_UNKNOWN, PARKING_SHORTLY, STOPPED_PARKED, NARROWED_NOT_CONTAINMENT, STOP_NOW_HINT, envPending, envPendingNarrows } from "@/lib/vault-wire";
 import type { WheelNode } from "@/lib/schema";
 import { ApiError } from "@/lib/auth";
 
 /**
  * End the in-flight turn with one `POST /interrupt`: the engine parks the agent keeping its session,
- * and the next spawn recomputes the env. Never `/stop`, which would drop the session. With nothing
- * in flight the engine answers 200 and changes nothing; a 409 is read the same way, defensively.
+ * and the next spawn recomputes the env. Never `/stop`, which would drop the session. The 200 body
+ * says whether it parked now or will shortly (the slot was locked); a 409 is a defensive fallback.
  */
-export async function stopCurrentTurn(agent: { interrupt: () => Promise<void> }): Promise<"parked" | "already_parked"> {
+export type StopOutcome = "parked" | "parking" | "already_parked";
+
+export async function stopCurrentTurn(agent: { interrupt: () => Promise<{ status: string }> }): Promise<StopOutcome> {
   try {
-    await agent.interrupt();
-    return "parked";
+    const { status } = await agent.interrupt();
+    return status === "parked" ? "parked" : "parking";
   } catch (e) {
     if (e instanceof ApiError && e.status === 409) return "already_parked";
     throw e;
@@ -25,8 +27,15 @@ export async function stopCurrentTurn(agent: { interrupt: () => Promise<void> })
 }
 
 /** What to tell the operator once Stop now has run. */
-export function stopOutcomeMessage(outcome: "parked" | "already_parked"): string | null {
-  return outcome === "already_parked" ? ALREADY_PARKED : null;
+export function stopOutcomeMessage(outcome: StopOutcome): string {
+  switch (outcome) {
+    case "parked":
+      return STOPPED_PARKED;
+    case "parking":
+      return PARKING_SHORTLY;
+    case "already_parked":
+      return ALREADY_PARKED;
+  }
 }
 
 /**
@@ -46,7 +55,8 @@ export function EnvPending({
   stopTestId?: string;
 }) {
   if (!envPending(node)) return null;
-  const narrows = envPendingNarrows(node);
+  const narrowing = envPendingNarrows(node);
+  const narrows = narrowing === "yes";
   return (
     <div
       className={`flex flex-col gap-2 border px-2.5 py-2 ${narrows ? "border-[var(--danger)]" : "border-rule"}`}
@@ -56,6 +66,11 @@ export function EnvPending({
       {narrows ? (
         <p className="text-micro text-[var(--danger)]" data-testid={`${testId}-narrows`}>
           {NARROWED_NOT_CONTAINMENT}
+        </p>
+      ) : null}
+      {narrowing === "unknown" ? (
+        <p className="text-micro text-ink-dim" data-testid={`${testId}-narrows-unknown`}>
+          {NARROWS_UNKNOWN}
         </p>
       ) : null}
       <div className="flex items-center justify-between gap-2">

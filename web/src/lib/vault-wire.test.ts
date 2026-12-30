@@ -201,12 +201,14 @@ describe("an agent whose env is waiting for the park", () => {
     expect(envPending(withState(undefined))).toBe(false);
   });
 
-  it("narrows only when the engine says the pending change takes something away", () => {
+  it("knows a pending change narrows only when the engine says so, and treats silence as unknown", () => {
     const withState = (state: unknown) => ({ id: "a", name: "a", type: "agent", state }) as unknown as WheelNode;
-    expect(envPendingNarrows(withState({ kind: "agent", status: "running", env_pending: true, env_pending_narrows: true }))).toBe(true);
-    expect(envPendingNarrows(withState({ kind: "agent", status: "running", env_pending: true }))).toBe(false);
-    expect(envPendingNarrows(withState({ kind: "agent", status: "parked", env_pending_narrows: true }))).toBe(false);
-    expect(envPendingNarrows(withState(null))).toBe(false);
+    const pending = { kind: "agent", status: "running", env_pending: true };
+    expect(envPendingNarrows(withState({ ...pending, env_pending_narrows: true }))).toBe("yes");
+    expect(envPendingNarrows(withState({ ...pending, env_pending_narrows: false }))).toBe("no");
+    expect(envPendingNarrows(withState(pending))).toBe("unknown");
+    expect(envPendingNarrows(withState({ kind: "agent", status: "parked", env_pending_narrows: true }))).toBe("no");
+    expect(envPendingNarrows(withState(null))).toBe("no");
   });
 });
 

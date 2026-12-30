@@ -173,6 +173,9 @@ export function vaultWireBadge(source: VaultWireSource | null, wire: Wire): stri
 export const APPLIES_AFTER_TURN = "Applies after the current turn: the agent keeps its old environment until the engine parks it.";
 export const STOP_NOW_HINT = "Stop now ends the current turn and parks the agent; it resumes with the new environment.";
 export const ALREADY_PARKED = "Already parked; it will use the new environment.";
+export const STOPPED_PARKED = "Stopped; it resumes with the new environment.";
+export const PARKING_SHORTLY = "Parking shortly; it will use the new environment.";
+export const NARROWS_UNKNOWN = "If a key was removed, this agent keeps the old value until it parks.";
 export const NARROWED_NOT_CONTAINMENT =
   "A key was removed or a wire narrowed, but this agent keeps the old values until its current turn ends, which can take hours. That is not containment: it may already have copied them.";
 
@@ -185,7 +188,14 @@ export function envPending(node: WheelNode): boolean {
   return node.state?.env_pending === true;
 }
 
-/** The pending change takes something away: a key removed or a wire narrowed (`state.env_pending_narrows`). */
-export function envPendingNarrows(node: WheelNode): boolean {
-  return envPending(node) && (node.state as { env_pending_narrows?: boolean } | null | undefined)?.env_pending_narrows === true;
+/**
+ * Whether the pending change takes something away (`state.env_pending_narrows`). An absent field is
+ * unknown, not false, until every engine sends it: claiming "nothing was removed" would be the
+ * dangerous direction.
+ */
+export function envPendingNarrows(node: WheelNode): "yes" | "no" | "unknown" {
+  if (!envPending(node)) return "no";
+  const narrows = (node.state as { env_pending_narrows?: boolean } | null | undefined)?.env_pending_narrows;
+  if (narrows === true) return "yes";
+  return narrows === false ? "no" : "unknown";
 }

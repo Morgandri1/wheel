@@ -560,8 +560,7 @@ function CanvasInner({ nodes, api, onChanged, projectId, boardProjectId, nodeKin
               onStopAgent={() => {
                 stopCurrentTurn(api.agent(inspected.from.id)).then(
                   (outcome) => {
-                    const message = stopOutcomeMessage(outcome);
-                    if (message) toast(message);
+                    toast(stopOutcomeMessage(outcome));
                     onChanged();
                   },
                   (e: unknown) => toastError(e, "Couldn't stop the current turn."),
