@@ -459,20 +459,37 @@ fn refused(rc: libc::c_long, want: i32) -> (bool, String) {
     )
 }
 
+/// How a forked probe child ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Ended {
+    Exited(i32),
+    Killed(i32),
+    /// fork or waitpid failed with this errno; no other child of the host was reaped.
+    NotRun(i32),
+}
+
 /// Runs in a forked child; reports how it ended.
-fn in_child(f: impl FnOnce() -> i32) -> Result<i32, i32> {
+fn in_child(f: impl FnOnce() -> i32) -> Ended {
     // SAFETY: the child makes raw syscalls only and leaves with `_exit`.
     let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Ended::NotRun(errno());
+    }
     if pid == 0 {
         unsafe { libc::_exit(f()) };
     }
     let mut status = 0;
-    // SAFETY: waits for the child just forked.
-    unsafe { libc::waitpid(pid, &mut status, 0) };
+    // SAFETY: waits for the child just forked, by its own pid (never -1, which reaps any child).
+    while unsafe { libc::waitpid(pid, &mut status, 0) } < 0 {
+        let e = errno();
+        if e != libc::EINTR {
+            return Ended::NotRun(e);
+        }
+    }
     if libc::WIFEXITED(status) {
-        Ok(libc::WEXITSTATUS(status))
+        Ended::Exited(libc::WEXITSTATUS(status))
     } else {
-        Err(libc::WTERMSIG(status))
+        Ended::Killed(libc::WTERMSIG(status))
     }
 }
 
@@ -558,8 +575,10 @@ fn inside_engine(base: u32) -> Vec<Line> {
             }
             0
         }) {
-            Err(libc::SIGSYS) => line(true, "i386 setuid32", "killed by seccomp"),
-            Err(libc::SIGSEGV) => line(true, "i386 setuid32", "no ia32 entry point on this kernel"),
+            Ended::Killed(libc::SIGSYS) => line(true, "i386 setuid32", "killed by seccomp"),
+            Ended::Killed(libc::SIGSEGV) => {
+                line(true, "i386 setuid32", "no ia32 entry point on this kernel")
+            }
             other => line(false, "i386 setuid32", format!("{other:?}")),
         },
     );
@@ -575,7 +594,7 @@ fn inside_engine(base: u32) -> Vec<Line> {
             }
             0
         }) {
-            Ok(0) => line(true, "setresuid(slot)", format!("now {slot}")),
+            Ended::Exited(0) => line(true, "setresuid(slot)", format!("now {slot}")),
             other => line(false, "setresuid(slot)", format!("{other:?}")),
         },
     );
@@ -770,15 +789,20 @@ fn private_mount() -> Line {
     info(NAME, mount_verdict(ended, leaked))
 }
 
-fn mount_verdict(ended: Result<i32, i32>, leaked: bool) -> String {
+fn mount_verdict(ended: Ended, leaked: bool) -> String {
     match (ended, leaked) {
-        (Ok(0), false) => "available: a private tmpfs stays out of the host's view".into(),
-        (Ok(0), true) => "unexpected: the private mount's file is visible outside".into(),
-        (Ok(10), _) => "unavailable: unshare(CLONE_NEWNS) refused".into(),
-        (Ok(11), _) => "unavailable: cannot make / private".into(),
-        (Ok(12), _) => "unavailable: cannot mount tmpfs".into(),
-        (Ok(code), _) => format!("unexpected: child exit {code}"),
-        (Err(sig), _) => format!("unexpected: child killed by signal {sig}"),
+        (Ended::Exited(0), false) => {
+            "available: a private tmpfs stays out of the host's view".into()
+        }
+        (Ended::Exited(0), true) => {
+            "unexpected: the private mount's file is visible outside".into()
+        }
+        (Ended::Exited(10), _) => "unavailable: unshare(CLONE_NEWNS) refused".into(),
+        (Ended::Exited(11), _) => "unavailable: cannot make / private".into(),
+        (Ended::Exited(12), _) => "unavailable: cannot mount tmpfs".into(),
+        (Ended::Exited(code), _) => format!("unexpected: child exit {code}"),
+        (Ended::Killed(sig), _) => format!("unexpected: child killed by signal {sig}"),
+        (Ended::NotRun(errno), _) => format!("not tested: no probe child (errno {errno})"),
     }
 }
 
@@ -833,18 +857,25 @@ mod tests {
 
     #[test]
     fn the_mount_line_names_each_outcome() {
-        assert!(mount_verdict(Ok(0), false).starts_with("available"));
-        assert!(mount_verdict(Ok(0), true).starts_with("unexpected"));
+        assert!(mount_verdict(Ended::Exited(0), false).starts_with("available"));
+        assert!(mount_verdict(Ended::Exited(0), true).starts_with("unexpected"));
         for code in [10, 11, 12] {
             assert!(
-                mount_verdict(Ok(code), false).starts_with("unavailable"),
+                mount_verdict(Ended::Exited(code), false).starts_with("unavailable"),
                 "{code}"
             );
         }
-        assert_eq!(mount_verdict(Ok(13), false), "unexpected: child exit 13");
         assert_eq!(
-            mount_verdict(Err(9), false),
+            mount_verdict(Ended::Exited(13), false),
+            "unexpected: child exit 13"
+        );
+        assert_eq!(
+            mount_verdict(Ended::Killed(9), false),
             "unexpected: child killed by signal 9"
+        );
+        assert_eq!(
+            mount_verdict(Ended::NotRun(libc::EAGAIN), false),
+            format!("not tested: no probe child (errno {})", libc::EAGAIN)
         );
     }
 
