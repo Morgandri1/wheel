@@ -342,7 +342,7 @@ wheel read notes
 
 A call with no wire for it exits 3. Calls that start more runs are limited:
 call depth (default 4, `script_depth_exceeded`) and concurrent runs per project
-(default 8, `script_concurrency_exceeded`).
+(default 4, `script_concurrency_exceeded`).
 
 ## 6. WASM modules (M2)
 
@@ -356,7 +356,7 @@ Build a WASI preview 1 **command** module (`wasm32-wasip1`, entry `_start`).
 | files | the run's directory is at `/work`; the file argument is `/work/<main_file>`. Do not write to it |
 | environment | not part of the v1 contract; do not rely on any |
 | board access | `wheel.call` |
-| limits | 256 MiB of memory; CPU bounded by the script's time limit (`timeout_secs`, default 60, at most 300) |
+| limits | 256 MiB of memory (operator-configurable); CPU bounded by the script's time limit (`timeout_secs`, default 60, at most 300) |
 | exit | your `proc_exit` code; a trap is a failed run with one line on stderr |
 
 The module is compiled from your `.wasm` on every run; keep it small.
