@@ -43,7 +43,6 @@ wheel — talk to your Wheel board
   wheel ctx clear                   discard my context and start a fresh session
   wheel usage                       my own turn/spend total, and proximity to my budget
   wheel update [--status]           apply the pending runtime update at a safe point
-  wheel crates fetch                have the engine download the crates my Cargo.lock names
 
 Values: prefer --file or --stdin. A body passed as an argument goes through
 your shell first, where backticks and $(...) are substituted before wheel ever
@@ -323,18 +322,6 @@ fn run(args: &[String], json_out: bool) -> Result<u8> {
                     "wheel: `wheel update` takes no arguments: it asks this deployment to apply its \
                      pending runtime update. Editing an agent (`wheel update <agent>`) is not in this build."
                 );
-                Ok(1)
-            }
-        },
-
-        "crates" => match rest {
-            [sub] if sub == "fetch" => show(
-                engine.post("/v1/cli/crates/fetch", serde_json::json!({}))?,
-                json_out,
-                render_crates_fetch,
-            ),
-            _ => {
-                eprintln!("wheel: usage: wheel crates fetch");
                 Ok(1)
             }
         },
@@ -753,15 +740,6 @@ fn render_ok(v: &serde_json::Value) {
     println!("ok — wrote {}", v["node"].as_str().unwrap_or("?"));
 }
 
-fn render_crates_fetch(v: &serde_json::Value) {
-    println!(
-        "ok — {}",
-        v["message"]
-            .as_str()
-            .unwrap_or("the crate store holds what your Cargo.lock names")
-    );
-}
-
 /// §3c#3: the sender is told exactly what was accepted, so "did what I sent
 /// arrive intact" is answerable rather than a guess.
 fn render_receipt(v: &serde_json::Value) {
@@ -1039,7 +1017,6 @@ mod tests {
             ("usage", render_usage),
             ("update_request", render_update_request),
             ("update_status", render_update_status),
-            ("crates_fetch", render_crates_fetch),
         ];
         // Empty, wrong-typed, null-valued, and deeply wrong. None of these is
         // hypothetical: an older engine, a proxy that rewrote the body, or a
