@@ -454,6 +454,9 @@ script run dir.
   `setuid(<another project's base>)`, a `setgid` outside `{base, base + 1, base + 61, base + 62, base + 63}`,
   and a `setgroups` with a gid outside `[base + 1, base + 61)`. It allows `setuid(base + 2)` as the control. A node child (no caps)
   cannot `setuid` to a sibling slot.
+- End to end under the split (adversary M1): a Builder turn, a vault OAuth refresh, a `save_to_vault`
+  login, a crate fetch and a mirror fetch each actually run and complete. Each system uid creates its
+  per-run dir inside its host-created parent, and nothing fails with EACCES.
 - System children: a Builder, vault-credential or fetch child reports its own uid and gid (`base + 61`
   to `base + 63`), an empty `Groups:` line and `CapEff == 0`, and gets EACCES creating anything in
   `creds/`, `run/`, `tmp/`, `oauth-staging/` or a shared workspace. An agent child's `setgid(base + 63)`
