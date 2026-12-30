@@ -199,6 +199,9 @@ that uid, 0700):
   a vault credential. A login WITHOUT `save_to_vault` still runs as the node, and its result stays in
   that node's own `creds/<node>`. Gate test: a token planted in `oauth-staging/<X>` by node X's agent
   never reaches a vault.
+- A `save_to_vault` login's begin and complete routes accept only an interactive Session (api). An
+  ApiToken or node token gets 403, so an agent holding a user's API token cannot write its own account
+  into a shared vault (adversary, E1 class). Gate test: an ApiToken gets 403 on both routes.
 - Gate test: with `creds/builder` and `run/builder` pre-created by an agent, the Builder neither reads
   nor writes them, and migration quarantines them. A Builder child reports uid `base + 63` and cannot open `wheel.db`.
 
