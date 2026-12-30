@@ -440,10 +440,11 @@ async function engine(
     if (!body.value) throw new EngineRefusal(400, "value is required");
     const key = decodeURIComponent(vaultMatch[2]!);
     const keys = record.vaults.get(node.id) ?? new Set<string>();
+    const rotated = keys.has(key);
     keys.add(key);
     record.vaults.set(node.id, keys);
     node.config = { keys: [...keys] };
-    parkReadersOf(record, node);
+    parkReadersOf(record, node, rotated);
     boardChanged(record);
     noContent(res); // The value is never echoed back. Not even here.
     return true;
