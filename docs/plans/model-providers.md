@@ -1061,13 +1061,46 @@ which the engine implements on its transaction, with no `rusqlite` types. `msg`,
 `BoxFuture` and take the same `NodeHost` as a session (§3.4), so they can await a child. The other handler methods are
 synchronous. No async method holds the database lock across an await.
 
-**Agent loop hooks.** The trait also carries `action`, `turn_settled` and `may_deliver`; what a handler asks to have
-delivered comes back as `Effects { deliver }`, which the engine performs after commit, checking each send as above.
-`wheel.std/loop` needs them. `turn_settled` and `may_deliver` are synchronous and run **inside the engine's
-transaction**, so they do no I/O and start no process, and a panic rolls the transaction back. `action` is async, so it
-cannot be one transaction across its awaits: each group of store calls between awaits is atomic on its own. How it is
-given those transactions, and the exact signatures, are sdk-core's. A timeout cannot stop a synchronous method, only
-abandon its result.
+**The store and its transactions** (sdk-core's shape, accepted by sdk; plan text, no code yet; sdk-core edits the
+`wheel-core` traits when code starts). A generic `with_txn<R>` is not object-safe, so:
+
+```rust
+trait Store: Send + Sync {
+    fn run(&self, f: &mut dyn FnMut(&mut dyn Txn) -> Result<(), StoreError>) -> Result<(), StoreError>;
+}
+impl dyn Store {
+    fn with_txn<R>(&self, f: impl FnOnce(&mut dyn Txn) -> Result<R, StoreError>) -> Result<R, StoreError>;
+}
+trait Txn {
+    // reads: get(key), list(prefix, limit)
+    // writes: put(key, Value), delete(key), send(to, body), publish_state(Value)
+}
+```
+
+`action` holds an `Arc<dyn Store>` bound to its own node: no method takes a node id.
+
+1. The closure runs **exactly once** (no retry), under `BEGIN IMMEDIATE`. An error or a panic rolls back everything.
+2. `send` and `publish_state` are **in** the transaction: the message row commits with the state change, and events go out
+   only after commit. Otherwise a crash between a counter update and its send would lose or double a loop step.
+3. Each transaction checks again that the node exists and is enabled (`NodeGone`), and `send` checks the wire again. State
+   read before an `.await` is stale: read it again.
+4. `with_txn` from inside the closure, or from `turn_settled` or `may_deliver`, returns `StoreError::Nested`. The engine
+   must detect it: its database mutex is not reentrant and would deadlock.
+5. Inside the engine's transaction, `turn_settled` gets `&mut dyn Txn` and `may_deliver` gets `&dyn Txn`. `may_deliver`
+   stays read-only by type (ruled): a loop records something in `turn_settled` or in an action, never at the delivery
+   decision.
+6. An action can be dropped at any `.await` (timeout, shutdown, delete). Groups already committed stay, so an action must be
+   safe to run again from what is stored.
+7. Blobs are files and are **not** in `Txn`: write the blob through `Store`, then record its key in a transaction. Orphans go
+   with the node.
+
+The synchronous closure keeps an `.await` out of a transaction. It cannot stop blocking work there: the rule is store calls
+only.
+
+**Agent loop hooks.** The trait also carries `action`, `turn_settled` and `may_deliver`, which `wheel.std/loop` needs. A
+handler asks for a delivery with `Txn::send`, checked as above; this replaces the returned `Effects { deliver }`.
+`turn_settled` and `may_deliver` are synchronous, do no I/O and start no process. A timeout cannot stop a synchronous
+method, only abandon its result. Exact signatures are sdk-core's.
 
 **Events (N8).** State and events go through the engine's event path with the same redaction. `board.changed` is the
 engine's. A handler publishes `node.state` for its own node only, at most 64 KiB serialized (a larger update is refused,
@@ -1147,6 +1180,10 @@ no fetch, and a remote or relative-file `$ref` is refused. Build and store (§5)
 the committed one is not replaced; the store evicts least-recently-used to the cap, never the binary in use, and a binary
 over the cap is refused with the old one kept. A lock differing outside `wheel-core`'s transitive set is refused (§5.1).
 A `pattern` over 1,024 bytes, a self-referencing `$ref` and nesting past 32 each end in a refusal, not a hang.
+
+Transactions (§12.3): `with_txn` inside `with_txn`, and from `turn_settled` and `may_deliver`, returns `StoreError::Nested`
+with no deadlock. A crash injected between an action's state write and its `send` leaves neither; one injected after commit
+keeps both; in neither case is a step lost or doubled when the action runs again.
 
 Milestone **M1c**, after M1a: sdk-core (types, matrix, floor), sdk-runtime (verbs, store, events), sdk-extensions (decl,
 `wheel.std` as the first user), web later.
