@@ -149,6 +149,10 @@ token, or swap a turn directory between creation and use. The Builder's state th
 - Migration: `creds/builder` moves to `builder/token` only if it is engine-owned, a regular file, not a
   link and `nlink == 1`. Anything else goes to quarantine. `run/builder` is wiped. Both old paths are on the U1 allowlist with
   these mappings.
+- Each reserved system uid has exactly ONE purpose and is never reused for another job: the fetcher reads
+  hostile input, refresh holds a vault refresh token, and the Builder holds the operator's credential. On a
+  shared uid, a compromised one could read another's `/proc/<pid>/environ`. A new system job gets a new
+  reserved uid, which lowers the node cap.
 - The system uids `base + 61` (crate fetch), `base + 62` (vault OAuth refresh, below) and `base + 63` (Builder) are excluded from
   slot allocation, from slot recycling and from the migration manifest, and cli.sock refuses them by
   name. They stay inside the seccomp `set*uid` range only so the engine can drop to them. Node cap: 59
