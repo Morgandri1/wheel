@@ -42,7 +42,8 @@ impl ScriptRun {
         let scratch = self.scratch.take();
         Some(tokio::spawn(async move {
             let _turn = turn;
-            supervisor.sweep(node, run_as, Sweep::Everything).await;
+            // A failure is kept against the node, and refuses its next run.
+            let _ = supervisor.sweep(node, run_as, Sweep::Everything).await;
             // After the sweep, which would kill a removal running as the node.
             let Some(scratch) = scratch else { return };
             if let Err(e) = wheel_kernel::as_node::remove_tree(run_as, &scratch).await {
@@ -61,7 +62,11 @@ impl Drop for ScriptRun {
 impl Supervisor {
     /// Waits for the node's earlier run to have ended and been swept, so call
     /// it before anything runs as the node.
-    pub async fn begin_script_run(self: &Arc<Self>, node: Uuid, run_as: NodeUid) -> ScriptRun {
+    pub async fn begin_script_run(
+        self: &Arc<Self>,
+        node: Uuid,
+        run_as: NodeUid,
+    ) -> std::io::Result<ScriptRun> {
         let turns = self
             .script_runs
             .lock()
@@ -69,13 +74,17 @@ impl Supervisor {
             .entry(node)
             .or_default()
             .clone();
-        ScriptRun {
+        let turn = turns.lock_owned().await;
+        if self.unswept.lock().unwrap().contains_key(&node) {
+            self.sweep(node, run_as, Sweep::Everything).await?;
+        }
+        Ok(ScriptRun {
             supervisor: self.clone(),
             node,
             run_as,
-            turn: Some(turns.lock_owned().await),
+            turn: Some(turn),
             scratch: None,
-        }
+        })
     }
 }
 
@@ -114,6 +123,7 @@ mod tests {
             Box::pin(async move {
                 seen.fetch_add(1, Ordering::SeqCst);
                 gate.acquire().await.unwrap().forget();
+                Ok(())
             })
         });
         (supervisor, swept, permits)
@@ -128,16 +138,19 @@ mod tests {
         let (supervisor, swept, permits) = rig();
         let node = Uuid::new_v4();
         // Dropped, as an abandoned request's run is.
-        drop(supervisor.begin_script_run(node, me()).await);
+        drop(supervisor.begin_script_run(node, me()).await.unwrap());
         while swept.load(Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
         }
 
         let next = tokio::spawn({
             let supervisor = supervisor.clone();
-            async move { supervisor.begin_script_run(node, me()).await }
+            async move { supervisor.begin_script_run(node, me()).await.unwrap() }
         });
-        let other = supervisor.begin_script_run(Uuid::new_v4(), me()).await;
+        let other = supervisor
+            .begin_script_run(Uuid::new_v4(), me())
+            .await
+            .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(!next.is_finished(), "a run started during the sweep");
 
@@ -169,14 +182,15 @@ mod tests {
                 let mut victim = victim.lock().unwrap();
                 victim.kill().ok();
                 victim.wait().ok();
+                Ok(())
             })
         });
         let node = Uuid::new_v4();
-        let first = supervisor.begin_script_run(node, me()).await;
+        let first = supervisor.begin_script_run(node, me()).await.unwrap();
         let second = tokio::spawn({
             let (supervisor, left) = (supervisor.clone(), left.clone());
             async move {
-                let run = supervisor.begin_script_run(node, me()).await;
+                let run = supervisor.begin_script_run(node, me()).await.unwrap();
                 let gone = left.lock().unwrap().try_wait().unwrap().is_some();
                 run.end().await;
                 gone

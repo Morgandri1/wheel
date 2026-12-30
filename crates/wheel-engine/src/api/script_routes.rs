@@ -180,7 +180,15 @@ async fn execute(
     }
     // Declared before the child's guard, so an early return kills the group
     // before this sweeps.
-    let mut live = s.supervisor.begin_script_run(id, run_as).await;
+    let mut live = s
+        .supervisor
+        .begin_script_run(id, run_as)
+        .await
+        .map_err(|e| {
+            ApiError::internal(format!("kill_failed: an earlier run is still running: {e}"))
+        })?;
+    // The node may have been deleted while this waited for its turn.
+    require_script(s, id)?;
     let RunDirs { dir, home, tmp } = run_dirs(s, id, run_as).await?;
     live.remove_at_end(tmp.clone());
     let file = dir.join(cfg.language.main_file());

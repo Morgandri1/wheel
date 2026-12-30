@@ -436,6 +436,30 @@ pub async fn delete_node(State(s): State<AppState>, Path(id): Path<Uuid>) -> Api
         .supervisor
         .store_uid(id)
         .map_err(|e| ApiError::internal(e.to_string()))?;
+    // Dead before the delete, which retires the uid: nothing may be writing
+    // what is about to go, and nothing may outlive its claim on the uid.
+    let is_agent = {
+        let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
+        board::get(&conn, id)
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .is_some_and(|node| node.node_type() == NodeType::Agent)
+    };
+    if is_agent {
+        s.supervisor
+            .stop(id, crate::supervisor::StopReason::User)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+    }
+    // Held until the node is gone, so no run of it starts in between.
+    let turn = match run_as {
+        Some(run_as) => Some(s.supervisor.begin_script_run(id, run_as).await),
+        None => None,
+    };
+    let turn = turn.transpose().map_err(still_running)?;
+    s.supervisor
+        .kill_all_of(id, run_as)
+        .await
+        .map_err(still_running)?;
     let (existed, retired) = {
         let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
         let node = board::get(&conn, id).map_err(|e| ApiError::internal(e.to_string()))?;
@@ -446,8 +470,10 @@ pub async fn delete_node(State(s): State<AppState>, Path(id): Path<Uuid>) -> Api
         (existed, retired)
     };
     if existed {
-        // Dead first: nothing may be writing what is about to go.
-        s.supervisor.kill_all_of(id, run_as).await;
+        // Ended before anything below runs as the node: ending a run sweeps.
+        if let Some(turn) = turn {
+            turn.end().await;
+        }
         if let (Some(run_as), Some((retired, workspaces))) = (store_uid, retired) {
             s.supervisor
                 .reconnect_checkouts(run_as, id, &retired, &workspaces)
@@ -470,6 +496,13 @@ pub async fn delete_node(State(s): State<AppState>, Path(id): Path<Uuid>) -> Api
     } else {
         Err(ApiError::not_found(id.to_string()))
     }
+}
+
+/// The node is kept, so that its uid is not given to another.
+fn still_running(e: std::io::Error) -> ApiError {
+    ApiError::internal(format!(
+        "kill_failed: not deleted, as its processes may still be running: {e}"
+    ))
 }
 
 /// `POST /v1/wires` — validated against the §3 matrix. Idempotent.

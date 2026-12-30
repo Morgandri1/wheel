@@ -360,20 +360,21 @@ impl LoginSessions {
 
     /// Run `sweep`, which kills everything under `run_as`, unless a sign-in of
     /// `node`'s is running under that uid.
-    pub async fn sweep_unless_signing_in(
+    pub async fn sweep_unless_signing_in<T>(
         &self,
         node: Uuid,
         run_as: NodeUid,
-        sweep: impl std::future::Future<Output = ()>,
-    ) {
+        sweep: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
         let _no_new_sign_in = self.sweeping.write().await;
         let signing_in = {
             let sessions = self.inner.lock().await;
             sessions.get(&node).is_some_and(|p| p.run_as == run_as)
                 || self.busy.lock().unwrap().marks.contains(&(node, run_as))
         };
-        if !signing_in {
-            sweep.await;
+        match signing_in {
+            true => None,
+            false => Some(sweep.await),
         }
     }
 
