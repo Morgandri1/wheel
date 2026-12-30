@@ -1255,3 +1255,41 @@ async fn a_previous_build_that_knows_inject_is_restored_over_any_wires() {
         RollBack::Done
     );
 }
+
+#[tokio::test]
+async fn a_locked_project_database_fails_closed_and_is_named() {
+    let f = fixture(Mode::Prompt);
+    f.driver.previous_is_old.store(true, Ordering::SeqCst);
+    let (conn, agent, mcp, vault) = project_with_inject_wires(&f);
+    for from in [agent, mcp] {
+        wheel_engine::db::board::remove_wire(&conn, from, vault, wheel_board::WireType::Read)
+            .unwrap();
+    }
+    // Nothing is inject now, so only the lock can be what refuses.
+    conn.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;")
+        .unwrap();
+
+    let why = floor::refusal(&f.dir, "old").expect("a locked database is not a clean one");
+    assert!(
+        why.contains("unreadable") && why.contains("locked"),
+        "{why}"
+    );
+}
+
+#[tokio::test]
+async fn a_database_from_before_inject_has_none_and_is_left_alone() {
+    let f = fixture(Mode::Prompt);
+    let project = f.dir.join("projects").join("older");
+    std::fs::create_dir_all(&project).unwrap();
+    let db = project.join("wheel.db");
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("CREATE TABLE wires (from_id TEXT, to_id TEXT, type TEXT);")
+        .unwrap();
+    let before = std::fs::read(&db).unwrap();
+    std::fs::create_dir_all(f.dir.join("projects").join("never-started")).unwrap();
+
+    assert_eq!(floor::refusal(&f.dir, "old"), None);
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+    assert!(!f.dir.join("projects/never-started/wheel.db").exists());
+}
