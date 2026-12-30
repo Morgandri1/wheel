@@ -683,7 +683,7 @@ wheel extension rm <id>@<sha256>
 - `--sha256` is required. The CLI never trusts a hash served next to the download, and prints what was stored.
 - These are **operator commands** and must never use the node token. Today `Engine::from_env` always reads
   `WHEEL_TOKEN_FILE`; `extension` takes its own path: `--api-url` (or `WHEEL_API_URL`) and `--token-file` (or
-  `WHEEL_API_TOKEN_FILE`), an existing API token (`fetch` and `rm` on hosted need more: E1, §7.4). No token on argv. `wheeld`'s operator-token file works directly.
+  `WHEEL_API_TOKEN_FILE`), an existing API token (on hosted, `fetch` and `rm` refuse it and need an interactive Session: E1, §7.4). No token on argv. `wheeld`'s operator-token file works directly.
 - If `WHEEL_TOKEN_FILE` is set and no operator token file is given, the command refuses (exit 3) before any request.
 - Exit codes follow the CLI: 3 denied, 4 not found, 1 other.
 
@@ -695,13 +695,13 @@ wheel extension rm <id>@<sha256>
 
 Host operator: the F4 `Operator` extractor. `WHEEL_OPERATOR_USER_ID` exact match, or the token-only owner via ApiToken/local Session. Every rejection, auth included, is **404 before the body is read**, and other methods get 404 too, as on the flags routes.
 
-**E1 (adversary): fetch and remove refuse an ordinary ApiToken on hosted.** `POST` and `DELETE /v1/admin/extensions`
-install code that runs in every tenant's engine, and operator API tokens are what ends up in a board's vault, so an
-agent with a read wire to one could otherwise install an extension host-wide. They accept an interactive Session, or a
-separately scoped token kind (`extensions:admin`) that is never the default, never minted implicitly and shown once.
-This narrows the extractor above for those two routes only; per-project enable and disable stay token-capable, since
-they only choose among installed hashes. **Open (api, sdk):** Session only, or also the scoped token. Recommended: the
-scoped token, so `wheel extension fetch` and `rm` keep working. Test: an operator ApiToken gets 404 on both.
+**E1 (adversary; sdk ruling): on hosted, fetch and remove take an interactive Session only.** `POST` and `DELETE
+/v1/admin/extensions` install code that runs in every tenant's engine, and operator API tokens end up in board vaults
+(wheel-on-wheel, bootstrap), so a token-capable install route would let an agent install host-wide code. They refuse
+ApiToken authentication; there is no new scoped token kind in v1. This narrows the extractor above for those two routes
+only. Per-project enable and disable via `ProjectAdmin` stay token-capable, since they only choose among installed
+hashes. **Consequence:** `wheel extension fetch` and `rm` with an API token do not work against a hosted deployment.
+Test: an operator ApiToken gets 404 on `POST` and `DELETE /v1/admin/extensions`.
 
 | Route | Does |
 |---|---|
@@ -1011,7 +1011,8 @@ too, including renamed by `inject` and an OAuth token stored under another key.
 ### 8.6 What the review turns on
 
 Either of these breaks (a) or (b): any path where board data, an agent or a node token can name a URL, fetch, enable or
-write to the store or the root config; any load from a store that fails the precondition.
+write to the store or the root config; any load from a store that fails the precondition. An ApiToken that can fetch or
+remove on hosted is the first of these (E1).
 
 ### 8.7 Conditions
 
@@ -1030,7 +1031,7 @@ write to the store or the root config; any load from a store that fails the prec
 | W4 | `wheel.call` pointers bounds-checked; request body cap | M2 | §3.4 |
 | X1 | A secret-holding process without a separate uid is non-dumpable from `execve`, untraced, else gets no secret | M2 (runner), M5 | §8.2 |
 | X2 | Root extension commands run from an installer-placed root-owned copy and refuse any binary that fails the C1 test; versioned store and config | M2 | §8.1 |
-| E1 | Hosted fetch and remove refuse an ordinary ApiToken | M3 | §7.4 |
+| E1 | Hosted fetch and remove accept an interactive Session only | M3 | §7.4 |
 | L1 | Script callback token: per run, revoked at end, file only | M1a | §3.4 |
 | L2 | Script call depth and concurrent-run caps (robustness) | M1a | §3.4 |
 | L3 | Compile cache only root-owned, keyed by module sha256 | M2 | §3.4 |
