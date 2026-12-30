@@ -7,8 +7,8 @@ use std::os::unix::fs::MetadataExt;
 use uuid::Uuid;
 use wheel_kernel::{
     as_node::{self, Usage},
-    db,
-    spawn::NodeUid,
+    db, layout,
+    spawn::{self, NodeUid},
 };
 
 use super::Supervisor;
@@ -49,6 +49,21 @@ impl Supervisor {
         self.scratch_root().join(&node.simple().to_string()[..12])
     }
 
+    /// Checked before every use: another project's uid, or a redeploy, can change what is there.
+    fn check_scratch_roots(&self) -> Result<(), String> {
+        let Some(block) = spawn::uid_block() else {
+            return Ok(());
+        };
+        let project = self.scratch_root();
+        let root = project.parent().unwrap_or(&project);
+        let (uid, gid) = layout::PROJECT_SCRATCH.owner.ids(block);
+        layout::verify_chain(&[
+            (root, 0, 0, layout::SCRATCH_ROOT_MODE),
+            (&project, uid, gid, layout::PROJECT_SCRATCH.mode),
+        ])
+        .map_err(|e| format!("scratch_root_untrusted: {e}"))
+    }
+
     /// `Err` with the reason when this agent may not start for want of disk.
     pub(super) async fn make_room(&self, run_as: NodeUid, agent: Uuid) -> Result<(), String> {
         self.disk.check_data_free(&self.cfg.data_dir)?;
@@ -56,6 +71,7 @@ impl Supervisor {
         let Some(uid) = run_as.uid() else {
             return Ok(());
         };
+        self.check_scratch_roots()?;
         if let Some(squatter) = set_aside(&self.node_scratch(agent), uid)? {
             tracing::warn!(
                 event = "scratch_quarantined",
@@ -116,6 +132,10 @@ impl Supervisor {
     /// Empty the parked node's temporary files and trim it if it is over its cap.
     pub(super) async fn tidy_parked(&self, run_as: NodeUid, agent: Uuid) {
         if run_as.uid().is_none() {
+            return;
+        }
+        if let Err(reason) = self.check_scratch_roots() {
+            tracing::error!(%agent, %reason, "not tidying a parked agent's scratch");
             return;
         }
         let tmp = self.node_scratch(agent).join("tmp");
