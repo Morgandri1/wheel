@@ -310,8 +310,11 @@ script run dir.
      per-project user namespace available.** This range ships NO auto-enable path for option 1 (an
      untested-on-prod path must not switch on during the batched restart); option 1 is its own later
      range, built and reviewed after the prod probe result is read. Healthz and the host log state the
-     residual. The boot probe only ever uses an unused uid block at the top of the 31-bit range and
-     refuses one in use; it never touches a live project's block. The options, in order of strength:
+     residual. The boot probe only ever uses a RESERVED uid block at the top of the 31-bit range and
+     refuses one in use; it never touches a live project's block. The block is excluded from allocation
+     structurally (adversary P1): config validation refuses a `UID_RANGE_END` that reaches it, and the
+     allocator never hands it out, whatever the config says. Gate test: a config with `UID_RANGE_END` up to
+     `i32::MAX` refuses at host boot. The options, in order of strength:
      1. The host starts each engine inside a per-project user namespace whose `uid_map` and `gid_map`
         contain only that project's block. The kernel then refuses any id outside it, groups included.
         The engine stays unable to create a user namespace (U2a). S0 probes whether the platform allows
