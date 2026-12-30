@@ -1858,3 +1858,50 @@ async fn the_events_socket_tells_the_engine_the_callers_real_tier() {
         assert_eq!(headers.get_all("x-wheel-actor-tier").iter().count(), 1);
     }
 }
+
+// --------------------------------------------------------------------------- credential kind
+
+/// A login saved into a vault must come from an interactive Session (uid split plan,
+/// `save_to_vault`; adversary E1 class): an agent holding the user's API token must not be able to
+/// write its own account into a shared vault. The API never authorises on a body, so the engine
+/// makes that refusal, from `x-wheel-actor-credential`. This pins the API's half: on both login
+/// routes an API token arrives marked as one, whatever the client claims, and a session as a
+/// session.
+#[tokio::test]
+async fn the_login_routes_tell_the_engine_whether_a_session_or_an_api_token_called() {
+    let h = harness().await;
+    let (status, minted) = call(
+        &h.app,
+        "POST",
+        "/v1/auth/tokens",
+        Some(&h.creator),
+        Some(json!({"name": "automation"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "mint: {minted}");
+    let api_token = minted["token"].as_str().unwrap().to_string();
+    let forged = [("x-wheel-actor-credential", "session")];
+
+    for route in ["auth/begin", "auth/complete"] {
+        let uri = format!(
+            "/v1/projects/{}/engine/v1/agents/{AGENT}/{route}",
+            h.project
+        );
+        let body = json!({"save_to_vault": "anthropic-team", "api_key": "sk-ant-api03-x"});
+        for (token, want) in [(&api_token, "api_token"), (&h.creator, "session")] {
+            let (status, _) = call_with(
+                &h.app,
+                "POST",
+                &uri,
+                Some(token),
+                Some(body.clone()),
+                &forged,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{route} as {want}");
+            let (_, headers) = h.engine.only();
+            let sent: Vec<_> = headers.get_all("x-wheel-actor-credential").iter().collect();
+            assert_eq!(sent, [want], "{route}: the engine was told {sent:?}");
+        }
+    }
+}
