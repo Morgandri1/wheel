@@ -77,6 +77,10 @@ services:
       # #109 added the flag but never added it here, so it could not be turned on via .env at all
       # on this deployment path — only by hand-editing the running container directly.
       - WHEEL_LOG_MODE
+      # Bare, same reason. Operator-only. `trusted` is refused until the engine runs each node
+      # under its own uid (finding 070); after that it runs Script nodes with the conditions in
+      # docs/PROTOCOL.md. Set it in .env, never in this file.
+      - WHEEL_SCRIPT_EXEC
     ports:
       # Loopback only, in every mode. Reachable from this machine (an SSH tunnel, or the operator
       # themselves) and never from the network, whether or not Caddy is also running.
