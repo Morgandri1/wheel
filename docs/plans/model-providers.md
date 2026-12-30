@@ -617,9 +617,8 @@ The two properties kept are about agents:
 
 - **Precondition (K6):** the 070 split and per-node uids. Until both hold, the engine gives **no agent credential** to an
   extension's provider and refuses to start its agents with a named reason.
-- Children an extension spawns go through `child_command(run_as)`: cleared environment, the agent's uid, only that node's
-  wires and vault values. An extension starts them through the engine handle (§3.4); it takes no `wheel-kernel`
-  dependency.
+- Children an extension spawns are started through the engine handle (§3.4): cleared environment, the node's uid, only that
+  node's wires and vault values. It takes no `wheel-kernel` dependency.
 - A crate that spawns a child holding secrets that are not the agent's own follows S1: a separate uid, or non-dumpable from
   `execve` (root-owned, exec-only) with the secret sent over an inherited descriptor (X1). Before sending, it checks all
   of: the executable is root-owned and not readable by its uid; `/proc/<pid>/environ` has `st_uid == 0`; `TracerPid` in
@@ -730,7 +729,7 @@ Open, with recommendations:
 | O3 | wheeld per-project sets (§5.4)? | Child engine process per project with a set |
 | O6 | A Rust toolchain on a user's machine is a new requirement for wheeld extensions | State it at install; root-owned toolchain only |
 | O7 | Store a node type as `type: "extension"` with `{extension, kind}`, not a new type string (§12.1)? | **Ruled yes** (sdk): already on main, no migration, older engines that know `extension` keep loading it |
-| O8 | `NodeTypeHandler` in `wheel-core`, replacing the proposal's `NodeKind` in `wheel-kernel`? | **Ruled yes** (sdk), so a crate has one dependency; sdk-core to confirm |
+| O8 | `NodeTypeHandler` in `wheel-core`, replacing the proposal's `NodeKind` in `wheel-kernel`? | **Ruled yes** (sdk), confirmed by sdk-core (§12.1) |
 | O9 | The strict lock rule means frequent `lock_conflict` and stale sets after Wheel dependency updates. Accept? | Ruled; if it hurts, relax to "Wheel's version wins within a compatible range, listed in the audit" after adversary review |
 | Q4, Q9 | Custom base URLs: built into the crate. Resume after a version change: try, surface a failure | |
 
@@ -753,7 +752,7 @@ came from is sdk-core's proposal (`sdk-core/extension-nodes`), which `wheel.std/
 ext.register_node_type(NodeTypeDecl {
     name: "acme.queue",                 // <extension id>.<kind>
     config_schema,                      // the JSON Schema subset the tool node uses
-    wires: vec![WireDecl::from_builtin("agent", WireKind::Write)],
+    wires: vec![WireDecl::from_builtin("agent", WireType::Write)],
     handler: Arc::new(Queue),           // Arc<dyn NodeTypeHandler>
 })?;
 ```
@@ -764,9 +763,11 @@ ext.register_node_type(NodeTypeDecl {
   the load by name: the build's self-check fails (N1).
 - **Stored as today:** `type: "extension"`, `config: {extension: "acme", kind: "queue", version, settings}`. The name
   `acme.queue` is how people and the schema refer to it (O7: the ruling says a type string).
-- `NodeTypeDecl` and `NodeTypeHandler` live in `wheel-core`, so a crate still depends on that alone. They therefore use no
-  board or database types: peers and wire kinds are names the engine checks, and storage is a trait the engine implements.
-  The proposal put its `NodeKind` trait in `wheel-kernel`; sdk-core to confirm the move (O8).
+- `NodeTypeDecl` and `NodeTypeHandler` live in `wheel-core` (O8, confirmed by sdk-core), so a crate still depends on that
+  alone. `WireType`, `ExtensionId`, `KindId` and `Settings` **move to `wheel-core` and are re-exported from `wheel-board`**;
+  there is no second wire-kind enum. Peer node types are strings, and an unknown one fails registration. `wire_allowed` stays
+  in `wheel-board`. No board or database types appear: storage is a `wheel-core` trait the engine implements. Nothing on main
+  implements the proposal's `NodeKind` yet, so nothing migrates.
 
 ### 12.2 Wire cells
 
@@ -855,14 +856,24 @@ sees only requests that passed, and gets the caller's identity and wire type fro
   its own `send` wire, through the one delivery queue, with the engine's limits (one queued message per node and agent,
   budget, size). Envelope escaping is unchanged.
 - §3c size limits apply to inputs and replies. Calls have a timeout, a panic is caught and returns an error, and no handler
-  runs under the database lock across an await. **Open:** synchronous or async methods.
+  runs under the database lock across an await.
+
+**Handler methods are synchronous** (ruled), over a `wheel-core` store trait that the engine implements on its transaction,
+with no `rusqlite` types.
+
+**Agent loop hooks.** The trait also carries `action`, `turn_settled` and `may_deliver`; what a handler asks to have
+delivered comes back as `Effects { deliver }`, which the engine performs after commit, checking each send as above.
+`wheel.std/loop` needs them. They run **inside the engine's transaction**, so they do no I/O and start no process, and a
+panic rolls the transaction back. A timeout cannot stop a synchronous method, only abandon its result. Exact signatures are
+sdk-core's.
 
 **Events (N8).** State and events go through the engine's event path with the same redaction. `board.changed` is the
 engine's. A handler publishes `node.state` for its own node only, bounded in size; it cannot emit `node.state` or message
 events for a node of another type. Every verb call and wire change on an extension node is logged with the caller, the type and the
 outcome.
 
-Handler code is trusted and runs in the engine. Children it spawns go through `child_command(run_as)` (§8.2). N2, N6 and N8
+Handler code is trusted and runs in the engine. A verb method that needs a child starts it through the engine handle of
+§3.4, the same one as in the session contract (how a synchronous method drives it is sdk-core's to define). N2, N6 and N8
 are rules of the engine's API, not boundaries against in-process code (K4).
 
 ### 12.4 Disabled, missing or changed
