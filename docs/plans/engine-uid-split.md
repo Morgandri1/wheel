@@ -1,6 +1,6 @@
 # Engine uid split (finding 070)
 
-Status: plan rev 4 (code starts only after adversary clears it; PM). Folds adversary 946bdde2 (U1–U6) and dbde65e8 (V1, the manifest, squatting, recycling, seccomp tests). approved by PM including per-node uids in the same batch. Adversary's 54f1999e review (U1–U6) is folded in. Owner: sdk (integration). Top priority for sdk-runtime and api.
+Status: plan rev 5 (code starts only after adversary clears it; PM). Folds adversary 946bdde2 (U1–U6) dbde65e8 (V1, the manifest, squatting, recycling, seccomp tests) and aae8c202 (as_node AN1–AN6). approved by PM including per-node uids in the same batch. Adversary's 54f1999e review (U1–U6) is folded in. Owner: sdk (integration). Top priority for sdk-runtime and api.
 
 ## Problem
 
@@ -123,13 +123,34 @@ script run dir.
    reaches other tenants. So every such operation goes through one kernel helper. It runs a short child
    via `child_command(<engine binary>, run_as)` with a hidden subcommand, and the binaries dispatch it to
    `wheel_kernel::as_node::serve`. The operations are:
-   - `signal_group(pgid, sig)`;
+   - `signal_group(pgid, sig)` and `signal_group_blocking` (for Drop paths);
+   - `signal_all(sig)` = `kill(-1, sig)` as the node uid. It catches processes that left the group with
+     `setsid`, and is used on delete, slot retire and before recycle (AN3);
+   - `list(dir) -> [{name, kind, mtime}]`, non-recursive, capped at 10k entries;
    - `read(path) -> bytes`, `O_NOFOLLOW` on every component;
    - `write(path, mode, bytes)`, with the content on stdin and `O_NOFOLLOW|O_EXCL` to a temp file, then a
      rename;
    - `mkdir(path, mode)`;
    - `remove_tree(path)`;
    - `stat(path)`.
+
+   Conditions on the helper (adversary AN1–AN5):
+   - **AN1, no secrets in it.** `__as-node` dispatches FIRST in `main()`, before any config, env,
+     tracing-to-file, sqlite or socket code. It refuses to run if any `WHEEL_*` secret variable is
+     present. argv carries only the op and the path; content always travels on stdin. Gate: the
+     helper's `/proc/self/environ` and cmdline hold no secret, and it opens nothing outside the op's
+     path.
+   - **AN2, results are untrusted.** Node X's own agents can ptrace the helper or swap the files it
+     reads, so everything it returns is treated like harness stdout (F008): size-capped, strictly
+     parsed, and able to influence ONLY node X's own state. No `as_node::read` result is ever written
+     into a vault, another node's files or shared engine state. `refresh.rs` and the auth probe are
+     read-only consumers; in particular a child's `.credentials.json` is never synced back into a shared
+     credential vault.
+   - **AN4, the walk.** Every path op walks with `openat` and `O_NOFOLLOW` and never crosses devices.
+     `remove_tree` relies on std's symlink-safe `remove_dir_all` (≥ 1.58.1, pinned by the toolchain) or
+     an equivalent openat walk.
+   - **AN5, the cwd.** If the cwd is missing or not a directory, the spawn is refused with a named
+     reason. There is never a fallback cwd.
 
    This is also adversary's U4: every engine read or write inside a node-owned tree (OAuth refresh,
    auth status, prompt and MCP files, token files, workspace clone and materialise) goes through this
@@ -266,12 +287,12 @@ choice that merges the sharers' trust domains.
   the lowest free slot on a node's first spawn. When slots run out, the spawn is refused with
   `uid_slots_exhausted`, naming the cap. It never falls back to sharing.
 - **Creation (squatting).** At node creation, BEFORE the id is visible on any route, the engine
-  creates `creds/<node>`, `run/<node>`, `tmp/<node>`, `repos/<node>`, `cargo/<node>` and the node's
+  creates `creds/<node>`, `run/<node>`, `oauth-staging/<node>`, `tmp/<node>`, `repos/<node>`, `cargo/<node>` and the node's
   private workspaces through a child dropped to that node's uid. Any later spawn that finds one of them
   not owned by the expected uid refuses with a named reason and never adopts it. A configured workspace
   path that already exists with an unexpected owner is refused, not cloned into.
 - **Delete and slot reuse.** Deleting a node RETIRES its slot:
-  1. A child dropped to uid X runs `kill(-1, SIGKILL)`. That kills every process of X without
+  1. `as_node::signal_all(SIGKILL)` as uid X, i.e. `kill(-1, SIGKILL)`. That kills every process of X without
      `CAP_KILL`, including backgrounded and `nohup` ones.
   2. Retired slots are recycled only by the host's root step at the next start of the project. Root
      verifies in `/proc` that no process of X exists. It removes the node's dirs, `lchown`s anything
