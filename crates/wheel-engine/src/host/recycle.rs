@@ -378,7 +378,8 @@ fn sweep(root: &Path, slot: (u32, u32), notes: &mut Vec<String>) -> Result<()> {
 /// How many entries of other uids one sweep visits before it stops that root with a note
 /// (adversary WC-1): a tenant with millions of files in a shared dir costs each recycle bounded
 /// time. Whatever the swept uid left past that point is the same named residual as below the
-/// depth cap.
+/// depth cap: the sweep still succeeds, the slot is freed, and the project's next node with that
+/// uid inherits the leftovers (never another project's: blocks are not reissued across projects).
 const SWEEP_MAX_UNCOUNTED: u64 = 4 * super::migrate::REMOVE_MAX_ENTRIES;
 
 /// Every entry under `root` that `uid` owns is removed, at any depth, without following a link or

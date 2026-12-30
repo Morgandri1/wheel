@@ -52,6 +52,13 @@ wheeld (`WHEEL_ISOLATION=shared_uid`) does not migrate.
    - retired slots are recycled;
    - then the engine starts.
 
+   Named residual of recycling: a retired uid's files are swept from the shared temp dirs
+   only down to a depth cap, and past a cap on how many other uids' entries one sweep visits.
+   Anything it left beyond those caps survives, and the slot is freed anyway, so the project's next
+   node given that uid inherits it. A slot is never kept retired for this, since then other tenants'
+   files could pin it. Blocks are never reissued to another project, so this stays inside one
+   project. A log line `stopped sweeping … after … entries of other uids` marks the second case.
+
 ## Release steps
 
 0. **Preflight: `wheel-host migrate-check`, and any FAIL blocks the release.** It runs

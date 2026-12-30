@@ -1148,8 +1148,9 @@ pub(crate) fn rm_at(dir: BorrowedFd, name: &CStr, owner: Option<(u32, u32)>) -> 
 /// One line that names paths agents chose (the engine's report, a refusal, rm's error), made safe
 /// for a log line, the API status and a terminal: every control character (escapes, CR, NUL, …)
 /// and every invisible format character that can reorder or hide text (bidi overrides and
-/// isolates, zero-width marks, BOM; adversary IN-1) is shown escaped, never passed through. The
-/// one sanitiser for d5b3fcd0, U4-L2 and RM-L2.
+/// isolates, zero-width marks, BOM; adversary IN-1), as well as the line and paragraph separators
+/// some viewers break on, is shown escaped, never passed through. The one sanitiser for d5b3fcd0,
+/// U4-L2 and RM-L2.
 pub(crate) fn inert(line: &str) -> String {
     line.chars()
         .flat_map(|c| -> Box<dyn Iterator<Item = char>> {
@@ -1169,7 +1170,7 @@ fn is_invisible_format(c: char) -> bool {
     matches!(c,
         '\u{ad}' | '\u{61c}' | '\u{180e}'
         | '\u{200b}'..='\u{200f}'
-        | '\u{202a}'..='\u{202e}'
+        | '\u{2028}'..='\u{202e}'
         | '\u{2060}'..='\u{206f}'
         | '\u{feff}'
         | '\u{fff9}'..='\u{fffb}'
