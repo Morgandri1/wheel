@@ -296,23 +296,31 @@ jobs:
           set -o pipefail
           # package, test target, exact pass count, and whether the target is #[ignore]d.
           # uid_drop is not ignored: unprivileged it takes its refusal arm, so it only proves the
-          # real drop when it runs here as root.
+          # real drop when it runs here as root. uid_split_stop has its own main (no libtest), so
+          # it prints no "test result" line; the step instead needs its one "test <name> ... ok".
           for target in "wheel-engine uid_split_forge 1 ignored" \
                         "wheel-engine uid_split_scratch 1 ignored" \
                         "wheel-engine uid_split_isolation 1 ignored" \
                         "wheel-std-extensions uid_split_builder 8 ignored" \
                         "wheel-std-extensions uid_split_program 1 ignored" \
-                        "wheel-kernel uid_drop 1 plain"; do
+                        "wheel-kernel uid_drop 1 plain" \
+                        "wheel-engine uid_split_stop 1 main"; do
             read -r package name expected kind <<< "$target"
             filter=()
-            [ "$kind" = ignored ] && filter=(--ignored)
+            [ "$kind" != plain ] && filter=(--ignored)
             sudo env "PATH=$PATH" \
               "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=$RUNNER_TEMP/cargo-home-root" \
               WHEEL_CI_HAS_ROOT=1 CARGO_TARGET_DIR=target-root \
               "$(command -v cargo)" test --locked -p "$package" --test "$name" -- "${filter[@]}" \
               | tee "$RUNNER_TEMP/$name-root.log"
-            grep -Eq "test result: ok\. $expected passed; 0 failed" "$RUNNER_TEMP/$name-root.log" \
-              || { echo "::error::$name: expected $expected root test(s) to pass, 0 failed"; exit 1; }
+            if [ "$kind" = main ]; then
+              passed=$(grep -cE '^test [a-z0-9_]+ \.\.\. ok$' "$RUNNER_TEMP/$name-root.log" || true)
+              [ "$passed" = "$expected" ] \
+                || { echo "::error::$name: expected $expected root test(s) to print ok, got $passed"; exit 1; }
+            else
+              grep -Eq "test result: ok\. $expected passed; 0 failed" "$RUNNER_TEMP/$name-root.log" \
+                || { echo "::error::$name: expected $expected root test(s) to pass, 0 failed"; exit 1; }
+            fi
           done
 
   integration:
