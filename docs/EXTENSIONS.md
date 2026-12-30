@@ -238,16 +238,18 @@ write, and your agents run as that user. So install extensions as root, like a
 system package:
 
 ```sh
-sudo wheeld extension install <manifest url> --sha256 <hex>
-sudo wheeld extension enable <id>@<sha256> --project <id>
-sudo wheeld extension disable <id> --project <id>
-sudo wheeld extension remove <id>@<sha256>
+sudo /usr/local/libexec/wheel/wheeld extension install <manifest url> --sha256 <hex>
+sudo /usr/local/libexec/wheel/wheeld extension enable <id>@<sha256> --project <id>
+sudo /usr/local/libexec/wheel/wheeld extension disable <id> --project <id>
+sudo /usr/local/libexec/wheel/wheeld extension remove <id>@<sha256>
 ```
 
-- These commands refuse to run as root unless the binary and every directory
+- Use the root-owned copy of `wheeld` that the installer places (the path above
+  is an example), not the copy that updates itself. To refresh it, run the
+  installer again as root.
+- As root, these commands refuse to run unless the binary and every directory
   above it are root-owned and not writable by others: `sudo` on a binary an
-  agent can write would run the agent's code as root. How such a binary is
-  updated is open.
+  agent can write would run the agent's code as root.
 - It ignores your user config, `$HOME`, proxy variables and other inherited
   environment, and writes only to the store or the root config.
 - The store is then root-owned. Fetch and `rm` through the API or CLI answer
