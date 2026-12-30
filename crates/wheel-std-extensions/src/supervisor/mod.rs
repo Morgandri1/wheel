@@ -178,6 +178,12 @@ struct Running {
     /// Its turn has ended and the ephemeral clear is about to discard it: it is written nothing
     /// more. A message written now would be killed with it.
     retiring: bool,
+    /// The vault variables this child was spawned with, to tell a change to a
+    /// wire or a vault apart from one that leaves its environment as it was.
+    vault_env: Vec<(String, String)>,
+    /// The vaults would now give it something else: park it once it is between
+    /// turns, so the next message resumes the session on the new environment.
+    env_changed: bool,
 }
 
 /// What the supervisor asks a running session to do.
@@ -1085,9 +1091,10 @@ impl Supervisor {
             None => Vec::new(),
         };
         let secrets: Vec<String> = vault_env.iter().map(|(_, v)| v.clone()).collect();
-        for (k, v) in vault_env {
+        for (k, v) in &vault_env {
             cmd.env(k, v);
         }
+        board::set_env_pending(&self.db.lock().unwrap(), agent, false);
 
         // How the child reaches its board. WHEEL_TOKEN is deliberately NOT set:
         // the CLI errors loudly if it finds one, so a future regression that
@@ -1191,6 +1198,8 @@ impl Supervisor {
             limit_seen: None,
             on_fallback: use_fallback,
             retiring: false,
+            vault_env,
+            env_changed: false,
         });
         drop(guard);
 
@@ -1436,11 +1445,19 @@ impl Supervisor {
             return Some(left);
         }
 
-        let Some(mut r) = guard.take() else {
+        let Some(r) = guard.take() else {
             // No process to stop: nothing to park, and marking it Parked would
             // claim a saving that was never made.
             return None;
         };
+        self.park_process(agent, r).await;
+        tracing::info!(%agent, "parked after idle timeout");
+        None
+    }
+
+    /// Stop a running child and keep its session, so the next message resumes
+    /// it. The caller holds the agent's slot and has taken it.
+    async fn park_process(&self, agent: Uuid, mut r: Running) {
         {
             // NOT `let _ =`. A kill that fails leaves a live process while the
             // board says Parked — the saving is claimed and not made, and it is
@@ -1463,8 +1480,90 @@ impl Supervisor {
             let _ = wheel_kernel::db::tokens::revoke(&conn, agent);
         }
         self.set_status(agent, AgentStatus::Parked, None);
-        tracing::info!(%agent, "parked after idle timeout");
-        None
+    }
+
+    /// A vault wire or a vault value changed. Each running agent whose
+    /// environment that changes is parked: now if it is between turns, else
+    /// after the turn in flight. The engine's own gates read the wire on every
+    /// call and need nothing from here.
+    pub async fn vault_env_changed(self: &Arc<Self>) {
+        let slots: Vec<(Uuid, Arc<AsyncMutex<Option<Running>>>)> = {
+            let agents = self.agents.lock().await;
+            agents
+                .iter()
+                .map(|(id, slot)| (*id, slot.clone()))
+                .collect()
+        };
+        for (agent, slot) in slots {
+            // A slot held through a slow start must not hold up the operator's
+            // request.
+            match slot.try_lock() {
+                Ok(guard) => {
+                    let marked = self.mark_env_changed(agent, guard);
+                    if marked {
+                        self.park_for_env(agent).await;
+                    }
+                }
+                Err(_) => {
+                    let (me, slot) = (Arc::clone(self), slot.clone());
+                    tokio::spawn(async move {
+                        let marked = me.mark_env_changed(agent, slot.lock().await);
+                        if marked {
+                            me.park_for_env(agent).await;
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    /// Record whether this child's environment is out of date. True if it is
+    /// and no turn is in flight, so it can be parked at once.
+    fn mark_env_changed(
+        &self,
+        agent: Uuid,
+        mut guard: tokio::sync::MutexGuard<'_, Option<Running>>,
+    ) -> bool {
+        let Some(r) = guard.as_mut() else {
+            return false;
+        };
+        let Some(vk) = self.vault_key.as_ref() else {
+            return false;
+        };
+        let conn = self.db.lock().unwrap();
+        let fallback = wheel_kernel::vault::fallback_vault(&conn, agent)
+            .ok()
+            .flatten()
+            .map(|(id, _)| id);
+        // An environment that can no longer be computed (two vaults now offer
+        // one name) is a change too: the next start says why.
+        let changed = wheel_kernel::vault::spawn_env(&conn, vk, agent, fallback, r.on_fallback)
+            .map_or(true, |env| env.vars != r.vault_env);
+        if changed != r.env_changed {
+            r.env_changed = changed;
+            board::set_env_pending(&conn, agent, changed);
+            publish_state(&self.events, &conn, agent);
+        }
+        changed && r.in_flight.is_none()
+    }
+
+    /// Park an agent marked by `vault_env_changed`, unless a turn is in flight,
+    /// and wake it again if a message is waiting.
+    async fn park_for_env(self: &Arc<Self>, agent: Uuid) {
+        {
+            let slot = self.slot(agent).await;
+            let mut guard = slot.lock().await;
+            if !guard
+                .as_ref()
+                .is_some_and(|r| r.env_changed && r.in_flight.is_none())
+            {
+                return;
+            }
+            let Some(r) = guard.take() else { return };
+            self.park_process(agent, r).await;
+        }
+        tracing::info!(%agent, "parked to pick up a changed vault environment");
+        self.deliver_soon(agent);
     }
 
     /// The agent's configured idle timeout, or the default.
@@ -2023,8 +2122,9 @@ impl Supervisor {
                         }
                         let finished = g.as_mut().and_then(|r| r.in_flight.take());
                         // Under the same lock that frees the child, so nothing slips in between.
+                        let env_changed = g.as_ref().is_some_and(|r| r.env_changed);
                         if let Some(r) = g.as_mut() {
-                            r.retiring = ephemeral;
+                            r.retiring = ephemeral || env_changed;
                         }
                         // Forgotten now, not at the clear: a restart or a budget stop can get
                         // in first, and the next child would resume this context.
@@ -2165,6 +2265,8 @@ impl Supervisor {
                             {
                                 tracing::warn!(agent = %agent, error = %e, "ephemeral restart failed");
                             }
+                        } else if env_changed {
+                            self.park_for_env(agent).await;
                         } else if !is_error && self.credential_stale(gen.as_ref()) {
                             // Between turns is the one moment a child can be
                             // swapped without losing work: the vault's login
@@ -3078,6 +3180,13 @@ fn set_status_db(
     status: AgentStatus,
     err: Option<String>,
 ) {
+    // No process, so none is waiting to be replaced.
+    if matches!(
+        status,
+        AgentStatus::Stopped | AgentStatus::Parked | AgentStatus::BudgetExhausted
+    ) {
+        board::set_env_pending(conn, agent, false);
+    }
     // A credential warning outlives the next status change. It says something
     // about the login rather than about this transition, and it has to still be
     // there when the operator looks -- otherwise the one warning they get
@@ -5710,6 +5819,120 @@ done
                 ("picked", "NOT_STORED", SkipReason::Missing),
             ]
         );
+    }
+
+    /// Dumps each spawn's environment, and holds a turn open while `hold` exists.
+    const HELD_TURN_HARNESS: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+n=$(ls "$dir" | grep -c '^env-')
+env > "$dir/env.tmp"
+mv "$dir/env.tmp" "$dir/env-$((n + 1))"
+resumed=no
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--resume" ]; then resumed=yes; fi
+  shift
+done
+echo "$resumed" >> "$dir/resumes"
+echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\"}"
+while IFS= read -r line; do
+  # One turn per envelope, however many lines it arrives as.
+  case "$line" in *"</AgentPrompt>"*) ;; *) continue ;; esac
+  echo turn >> "$dir/turns"
+  while [ -f "$dir/hold" ]; do sleep 0.05; done
+  echo "{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"s1\",\"is_error\":false,\"result\":\"ok\"}"
+done
+"#;
+
+    /// An agent on a `read` wire to a vault, and that vault.
+    fn agent_reading_a_vault(sup: &Supervisor, id: Uuid) -> Uuid {
+        let conn = sup.db.lock().unwrap();
+        let vault = wheel_board::Node::new(
+            Uuid::new_v4(),
+            "store".parse().unwrap(),
+            wheel_board::Position::default(),
+            wheel_board::NodeConfig::Vault(wheel_board::VaultConfig { keys: vec![] }),
+        );
+        board::create(&conn, &vault).unwrap();
+        let vk = sup.vault_key().unwrap();
+        wheel_kernel::vault::put(&conn, vk, vault.id, "SERVICE_TOKEN", "narrowed-away").unwrap();
+        board::add_wire(&conn, id, vault.id, wheel_board::WireType::Read, None).unwrap();
+        vault.id
+    }
+
+    fn narrow_to_nothing(sup: &Supervisor, id: Uuid, vault: Uuid) {
+        let conn = sup.db.lock().unwrap();
+        let read = wheel_board::WireType::Read;
+        board::set_wire_inject(&conn, id, vault, read, Some(Some(vec![]))).unwrap();
+    }
+
+    #[tokio::test]
+    async fn narrowing_a_wire_mid_turn_parks_after_the_turn_and_resumes_without_the_key() {
+        let (sup, id, dir) = shim_supervisor("narrow-busy", HELD_TURN_HARNESS);
+        let vault = agent_reading_a_vault(&sup, id);
+        std::fs::write(dir.join("hold"), "").unwrap();
+        enqueue(&sup, id, "first");
+        sup.start(id).await.unwrap();
+        until("the first turn to be in flight", || {
+            dir.join("turns").exists()
+        })
+        .await;
+
+        narrow_to_nothing(&sup, id, vault);
+        sup.vault_env_changed().await;
+        enqueue(&sup, id, "second");
+        sup.deliver(id).await.unwrap();
+
+        let during = state_of(&sup, id);
+        assert!(during.env_pending, "shown until the park");
+        assert_eq!(during.status, AgentStatus::Running, "no mid-turn kill");
+        assert_eq!(count(&dir.join("turns")), 1, "nothing more is written");
+
+        std::fs::remove_file(dir.join("hold")).unwrap();
+        until("the second turn on a new child", || {
+            count(&dir.join("turns")) == 2 && state_of(&sup, id).status == AgentStatus::Idle
+        })
+        .await;
+
+        let env = |n: u32| std::fs::read_to_string(dir.join(format!("env-{n}"))).unwrap();
+        assert!(env(1).contains("SERVICE_TOKEN=narrowed-away"));
+        assert!(!env(2).contains("narrowed-away"), "{}", env(2));
+        let resumes = std::fs::read_to_string(dir.join("resumes")).unwrap();
+        assert_eq!(resumes, "no\nyes\n", "the session is kept");
+        assert!(!state_of(&sup, id).env_pending);
+        sup.stop(id, StopReason::User).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stopped_agent_has_no_change_pending() {
+        let (sup, id, dir) = shim_supervisor("narrow-stop", HELD_TURN_HARNESS);
+        let vault = agent_reading_a_vault(&sup, id);
+        std::fs::write(dir.join("hold"), "").unwrap();
+        enqueue(&sup, id, "first");
+        sup.start(id).await.unwrap();
+        until("the turn to be in flight", || dir.join("turns").exists()).await;
+        narrow_to_nothing(&sup, id, vault);
+        sup.vault_env_changed().await;
+        assert!(state_of(&sup, id).env_pending);
+
+        sup.stop(id, StopReason::User).await.unwrap();
+        assert!(!state_of(&sup, id).env_pending);
+    }
+
+    #[tokio::test]
+    async fn a_change_parks_an_idle_agent_at_once_and_only_if_its_environment_changes() {
+        let (sup, id, dir) = shim_supervisor("narrow-idle", HELD_TURN_HARNESS);
+        let vault = agent_reading_a_vault(&sup, id);
+        sup.start(id).await.unwrap();
+        until("the child", || dir.join("env-1").exists()).await;
+
+        sup.vault_env_changed().await;
+        assert_ne!(state_of(&sup, id).status, AgentStatus::Parked);
+
+        narrow_to_nothing(&sup, id, vault);
+        sup.vault_env_changed().await;
+        let after = state_of(&sup, id);
+        assert_eq!(after.status, AgentStatus::Parked);
+        assert!(!after.env_pending);
     }
 
     const ENV_DUMP_HARNESS: &str = r#"#!/bin/sh

@@ -381,9 +381,12 @@ fn rename_is_refused(node_type: NodeType, status: wheel_board::AgentStatus) -> b
 /// `DELETE /v1/nodes/:id` — cascades wires in both directions, plus the node's
 /// rows, blobs and queued messages.
 pub async fn delete_node(State(s): State<AppState>, Path(id): Path<Uuid>) -> ApiResult<StatusCode> {
-    let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
-    let existed = board::delete(&conn, id).map_err(|e| ApiError::internal(e.to_string()))?;
+    let existed = {
+        let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
+        board::delete(&conn, id).map_err(|e| ApiError::internal(e.to_string()))?
+    };
     if existed {
+        s.supervisor.vault_env_changed().await;
         s.events.publish(Event::BoardChanged {
             at: Timestamp::now(),
         });
@@ -406,6 +409,7 @@ pub async fn add_wire(
         let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
         board::create_wire(&conn, w.from, w.to, w.wire_type, w.inject.flatten())?
     };
+    s.supervisor.vault_env_changed().await;
     Ok(wire_written(&s, warning))
 }
 
@@ -418,6 +422,7 @@ pub async fn change_wire(
         let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
         board::set_wire_inject(&conn, w.from, w.to, w.wire_type, w.inject)?
     };
+    s.supervisor.vault_env_changed().await;
     Ok(wire_written(&s, warning))
 }
 
@@ -436,10 +441,13 @@ pub async fn remove_wire(
     State(s): State<AppState>,
     Json(w): Json<WireSpec>,
 ) -> ApiResult<StatusCode> {
-    let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
-    let existed = board::remove_wire(&conn, w.from, w.to, w.wire_type)
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let existed = {
+        let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
+        board::remove_wire(&conn, w.from, w.to, w.wire_type)
+            .map_err(|e| ApiError::internal(e.to_string()))?
+    };
     if existed {
+        s.supervisor.vault_env_changed().await;
         s.events.publish(Event::BoardChanged {
             at: Timestamp::now(),
         });

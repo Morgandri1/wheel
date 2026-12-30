@@ -207,6 +207,12 @@ async fn an_inject_wire_gives_no_value_and_lists_only_its_keys() {
         let (status, body) = call(&state, "GET", uri, &node, Value::Null).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["value"], "the-value");
+
+        let narrow =
+            json!({ "from": from, "to": to, "type": "read", "inject": [{ "key": "PICKED" }] });
+        operator(&state, "PATCH", "/v1/wires", narrow).await;
+        let (status, body) = call(&state, "GET", uri, &node, Value::Null).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "refused at once: {body}");
     }
 }
 

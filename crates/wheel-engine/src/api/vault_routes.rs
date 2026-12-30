@@ -77,6 +77,7 @@ pub async fn put_value(
         let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
         store_in_vault(&s, &conn, id, &key, &body.value)?
     };
+    s.supervisor.vault_env_changed().await;
 
     s.events.publish(wheel_board::Event::BoardChanged {
         at: wheel_board::Timestamp::now(),
@@ -243,6 +244,7 @@ pub async fn delete_value(
         let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
         remove_from_vault(&conn, id, &key)?;
     }
+    s.supervisor.vault_env_changed().await;
     s.events.publish(wheel_board::Event::BoardChanged {
         at: wheel_board::Timestamp::now(),
     });
