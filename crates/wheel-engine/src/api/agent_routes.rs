@@ -983,6 +983,26 @@ fn node_is_gone(s: &AppState, id: Uuid) -> ApiResult<bool> {
     Ok(held.is_none())
 }
 
+/// A login that was stopped may have had its credentials written already. Left alone where a
+/// newer sign-in is using the directory.
+async fn remove_abandoned_logins(s: &AppState, id: Uuid) {
+    let mut dirs = vec![(vault_uid(), vault_staging(s, id))];
+    match s.supervisor.store_uid(id) {
+        Ok(Some(uid)) => dirs.push((uid, login_staging(s, id))),
+        Ok(None) => {}
+        Err(e) => tracing::warn!(node = %id, error = %e, "cannot tell whose login to remove"),
+    }
+    for (uid, dir) in dirs {
+        let removed = s
+            .logins
+            .sweep_unless_signing_in(id, uid, remove_as(uid, &dir))
+            .await;
+        if let Some(Err(e)) = removed {
+            tracing::warn!(node = %id, error = %e.2, "could not remove an abandoned login");
+        }
+    }
+}
+
 async fn finish_paste_code(
     s: &AppState,
     id: Uuid,
@@ -996,11 +1016,15 @@ async fn finish_paste_code(
         return Err(ApiError::invalid("the code is empty"));
     }
     // Held while the helpers below run as the login's uid: it keeps a sweep from killing them.
-    let signing_in = s
-        .logins
-        .complete(id, session, code)
-        .await
-        .map_err(login_error)?;
+    let signing_in = match s.logins.complete(id, session, code).await {
+        Ok(signing_in) => signing_in,
+        Err(e) => {
+            if matches!(e, crate::oauth::LoginError::Expired) {
+                remove_abandoned_logins(s, id).await;
+            }
+            return Err(login_error(e));
+        }
+    };
 
     let harness = agent_harness(s, id)?;
     let split = wheel_kernel::spawn::uid_block().is_some();
@@ -2622,6 +2646,50 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    /// A stop while the CLI is deciding saves nothing and leaves nothing on disk.
+    #[tokio::test]
+    async fn a_sign_in_stopped_before_its_verdict_leaves_the_vault_unchanged() {
+        let rig = Signin::new("stopped", crate::config::HarnessAuthPolicy::OauthToken);
+        std::fs::write(
+            rig.dir.join("claude.sh"),
+            "#!/bin/sh\n\
+             echo 'visit: https://claude.com/cai/oauth/authorize?code=true&state=abc123'\n\
+             read code\n\
+             : > \"$CLAUDE_CONFIG_DIR/.credentials.json\"\n\
+             : > \"$CLAUDE_CONFIG_DIR/asked\"\n\
+             while [ ! -e \"$CLAUDE_CONFIG_DIR/answer\" ]; do sleep 0.05; done\n",
+        )
+        .unwrap();
+        let begun = auth_begin(
+            State(rig.state.clone()),
+            Path(rig.agent),
+            session_headers(),
+            Some(Json(BeginLogin {
+                save_to_vault: Some("anthropic".into()),
+            })),
+        )
+        .await
+        .unwrap();
+        let staging = vault_staging(&rig.state, rig.agent);
+
+        let (done, ()) = tokio::join!(
+            rig.complete(serde_json::json!({
+                "code": "c", "session": begun.0.session, "save_to_vault": "anthropic",
+            })),
+            async {
+                while !staging.join("asked").exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                rig.state.logins.cancel(rig.agent).await;
+                std::fs::write(staging.join("answer"), "").unwrap();
+            }
+        );
+
+        assert_eq!(done.unwrap_err().1, "expired");
+        assert!(rig.session().is_none());
+        assert!(!staging.exists(), "the stopped login stayed on disk");
     }
 
     /// A node deleted while its CLI is still starting is left no login child.
