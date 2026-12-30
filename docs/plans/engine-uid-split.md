@@ -1,6 +1,6 @@
 # Engine uid split (finding 070)
 
-Status: plan rev 3 (code starts only after adversary clears it; PM), approved by PM including per-node uids in the same batch. Adversary's 54f1999e review (U1–U6) is folded in. Owner: sdk (integration). Top priority for sdk-runtime and api.
+Status: plan rev 4 (code starts only after adversary clears it; PM). Folds adversary 946bdde2 (U1–U6) and dbde65e8 (V1, the manifest, squatting, recycling, seccomp tests). approved by PM including per-node uids in the same batch. Adversary's 54f1999e review (U1–U6) is folded in. Owner: sdk (integration). Top priority for sdk-runtime and api.
 
 ## Problem
 
@@ -25,8 +25,14 @@ migration (U1e), and a test enumerates a real data dir against it.
 | `chest/`, `oauth-refresh/`, `scripts/` (and run dirs) | engine : engine | 0700, except `scripts/`: run dirs 0755, files 0644, set explicitly |
 | `creds/`, `run/`, `oauth-staging/`, `tmp/` (per-node scratch) | engine : agent group | 1730 (sticky, group may create, nobody lists) |
 | `creds/<node>`, `run/<node>`, `oauth-staging/<node>`, `tmp/<node>` | node uid : agent group | 0700 |
-| `ws/` | engine : agent group | 1770 (sticky) |
-| `ws/<workspace>`, `repos/` (shared git object store), `.cargo/` (`CARGO_HOME`) | creating uid, or engine for `repos/` and `.cargo/` : agent group | 2770 (setgid, shared through the group) |
+| `ws/`, `repos/`, `cargo/` | engine : agent group | 1730 (sticky) |
+| `ws/<workspace>` used by ONE node (the default), `repos/<node>` (git object store), `cargo/<node>` (`CARGO_HOME`) | node uid : agent group | 0700 (V1: private) |
+| `ws/<workspace>` the operator configured on SEVERAL nodes | first user's uid : that workspace's gid `g_ws` | 2770 (setgid; only the sharing nodes hold `g_ws`) |
+
+The old shared `.cargo/` and the old contents of `repos/` go to quarantine; they are NOT copied, because
+they may already be poisoned. Per-node caches start empty and refill on the next fetch or build (a one-time
+cost). Workspace paths (`ws/<workspace>`) do not change, so resume keeps working. A shared `CARGO_HOME` or object store would let one node plant a `config.toml` runner or a
+rewritten object that another node then executes as itself.
 
 The host-level `host.db`, `master.key`, `sandbox-kind` and `update/` are outside every project's
 `<data>`, are root-owned, and are unchanged.
@@ -37,7 +43,9 @@ script run dir.
 ## Mechanism
 
 1. **Uids.** Each project already owns a block of `UID_STRIDE` (64) uids from `base`. The engine runs as
-   `base`. The agent group is gid `base + 1`. Node `n`'s slot gives uid `base + 2 + slot`. The host
+   `base`. The agent group is gid `base + 1`. Node `n`'s slot gives uid `base + 2 + slot`. A shared
+   workspace `k` gets gid `g_ws = base + 2 + k` from the same block. gids and uids are separate id spaces;
+   only the sharing nodes hold it. The host
    passes `WHEEL_UID_BASE` and `WHEEL_UID_STRIDE` to the engine. The engine refuses to start if they are
    inconsistent with its own uid. It also refuses if they are missing, unless `WHEEL_ISOLATION=shared_uid`
    is set explicitly, which only single-uid wheeld does. A host that forgets the block therefore fails
@@ -49,7 +57,7 @@ script run dir.
      - `set*uid` (all variants, -1 allowed where the call permits it) is allowed only for `base` and
        `[base + 2, base + 64)`;
      - `set*gid` is allowed only for `base` and `base + 1`;
-     - `setgroups` is allowed only with size 0, or with size 1 holding `base + 1`;
+     - `setgroups` is allowed only with size 0, or with every listed gid in `[base + 1, base + 64)`;
      - anything else returns EPERM.
      - **U2a, user namespaces:** with `CAP_SETUID` in the parent namespace, a `uid_map` write can map any
        uid, and seccomp cannot filter that write. So `clone`, `unshare` and `setns` carrying
@@ -72,7 +80,7 @@ script run dir.
    - `wheel_kernel::spawn::child_command(program, run_as)` is already the only way a child is built, and
      a test enforces that. It takes the target node's uid, and there is no default.
    - Its `pre_exec` drop:
-     1. `setgroups([agent gid])`;
+     1. `setgroups([base + 1, <g_ws of each shared workspace this node is configured on>])`;
      2. `setresgid(g, g, g)`, then `setresuid(u, u, u)` (all three ids, so there is no saved way back to
         `base`);
      3. verify `getresuid` and `getresgid` are all the node's ids;
@@ -153,11 +161,20 @@ script run dir.
     2. **Slots.** The host starts the engine once with `--migrate-uids`. The engine checkpoints the
        database (`PRAGMA wal_checkpoint(TRUNCATE)`), allocates slots for existing nodes, writes a 0600
        manifest `{path → uid}`, and exits.
+       Root treats the manifest as attacker-influenced (its inputs come from a database agents could
+       forge before the split):
+       - it is read only while no process of ANY uid in the block is alive (`/proc`);
+       - it is opened `O_NOFOLLOW` and must be a regular file with `nlink == 1`, under a size cap, and
+         parsed with a strict schema;
+       - every target uid is in `[base + 2, base + 64)`, the node → uid mapping is injective, and every
+         per-node path (`creds/<X>`, `run/<X>`, `tmp/<X>`, `repos/<X>`, `cargo/<X>`, private `ws/`) maps to
+         node X's own uid;
+       - a manifest that breaks any rule refuses the migration, changes nothing, and is reported.
     3. **Allowlist (U1e/f).** The host checks each top-level entry against the layout table. Unknown
        entries move to `<data>/.quarantine-<ts>` (engine : engine, 0700) and are logged. `scripts/` is
        wiped and recreated. `wheel.db-wal` and `-shm` are removed after the checkpoint, never chowned.
     4. **Agent trees (U1b/c).** Each manifest path must lie under `creds/`, `run/`, `oauth-staging/`,
-       `tmp/`, `ws/`, `repos/` or `.cargo/`. The host walks it with
+       `tmp/`, `ws/`, `repos/` or `cargo/`. The host walks it with
        `openat(O_NOFOLLOW|O_DIRECTORY)` and `fchownat(AT_SYMLINK_NOFOLLOW)`, and never descends through a
        symlink. Any regular file with `st_nlink > 1` is moved to quarantine, not chowned, because it may be
        a hardlink to engine state.
@@ -166,6 +183,11 @@ script run dir.
        them to `base` and 0600 through an fd, sets the dir modes, and re-verifies everything. Any mismatch
        refuses the start.
     6. The host starts the engine normally.
+
+    7. **Rotation advisory (U1e).** Before the split every agent could read every other agent's
+       credentials and forge wires. The engine rotates every node token at migration. The operator is
+       told, on `/v1/engine` and in the host log, to re-issue the OAuth/API credentials held in creds dirs
+       and to rotate vault values.
 
     The step is idempotent and logged. Any failure refuses the start with a named reason and leaves the
     tree as it was. The rollback floor (task 31 D1) covers downgrade: an older binary would run children
@@ -193,8 +215,12 @@ script run dir.
   EACCES, and `secret_get` stays refused. The test is `#[ignore]` until this lands, then mandatory.
 - Every spawn site still goes through `child_command` (the existing guard test), and a spawned child
   reports its own node's uid (`base + 2 + slot`), gid `base + 1` and `CapEff == 0`; two agents get different uids, and neither can open the other's `/proc/<pid>/environ`, token file or `creds/<node>`.
-- The seccomp filter refuses `setuid(0)`, `setuid(base+2)` and `setuid(<another project's base>)`
-  from the engine.
+- The seccomp filter, from the engine, refuses `setuid(0)`, `setuid(base + 1)`, `setuid(base + 64)`,
+  `setuid(<another project's base>)`, a `setgid` outside `{base, base + 1}`, and a `setgroups` with a gid
+  outside `[base + 1, base + 64)`. It allows `setuid(base + 2)` as the control. A node child (no caps)
+  cannot `setuid` to a sibling slot.
+- V1: agent A cannot create, modify or read anything in agent B's private workspace, `repos/<B>`,
+  `cargo/<B>` or `tmp/<B>`. A third node not configured on a shared workspace cannot enter it.
 - Script runs: a planted `usercustomize.py` or `.pth`, `~/.node_modules/x` or ancestor
   `node_modules/x` is not loaded.
 - Migration: a pre-split data dir starts, is converted, and the board, agents and workspaces still
@@ -226,7 +252,8 @@ forged token or wire resolves.
 
 One shared agent uid would let agent A read agent B's `/proc/<pid>/environ` (injected vault values), token
 file and credential dirs, and so use B's wires. Morgan's rule that agents read secrets only through their
-own wires needs per-node uids. Everything else (workspaces) stays shared through the project group.
+own wires needs per-node uids. Workspaces are private by default (V1). Sharing one is an explicit operator
+choice that merges the sharers' trust domains.
 
 | Id | Who |
 |---|---|
@@ -237,19 +264,33 @@ own wires needs per-node uids. Everything else (workspaces) stays shared through
 - **Slot allocation.** The engine keeps an engine-owned `node_slots (node_id, slot)` table and allocates
   the lowest free slot on a node's first spawn. When slots run out, the spawn is refused with
   `uid_slots_exhausted`, naming the cap. It never falls back to sharing.
-- **Slot reuse.** Deleting a node RETIRES its slot. Retired slots are recycled only by the host's
-  root step at the next start of the project:
-  1. remove `creds/<node>`;
-  2. `lchown` anything else under `<data>` still owned by that uid to `base`, without following links;
-  3. mark the slot free in the engine's `node_slots` through the same manifest exchange as migration.
+- **Creation (squatting).** At node creation, BEFORE the id is visible on any route, the engine
+  creates `creds/<node>`, `run/<node>`, `tmp/<node>`, `repos/<node>`, `cargo/<node>` and the node's
+  private workspaces through a child dropped to that node's uid. Any later spawn that finds one of them
+  not owned by the expected uid refuses with a named reason and never adopts it. A configured workspace
+  path that already exists with an unexpected owner is refused, not cloned into.
+- **Delete and slot reuse.** Deleting a node RETIRES its slot:
+  1. A child dropped to uid X runs `kill(-1, SIGKILL)`. That kills every process of X without
+     `CAP_KILL`, including backgrounded and `nohup` ones.
+  2. Retired slots are recycled only by the host's root step at the next start of the project. Root
+     verifies in `/proc` that no process of X exists. It removes the node's dirs, `lchown`s anything
+     else under `<data>` still owned by X to `base` (no link following; `nlink > 1` → quarantine), and
+     sweeps `/tmp`, `/var/tmp` and `/dev/shm` for X-owned entries (lstat, no follow) and SysV IPC
+     objects owned by X. Then it marks the slot free through the manifest exchange.
+  3. The same sweep runs for every uid of a block when the whole block goes to another project
+     (cf. 069).
 
-  A new node therefore never inherits an old node's files. Retired slots count toward the cap until they
-  are recycled.
-- **Dirs.**
-  - `creds/<node>` (HOME, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, token file) is 0700 and owned by the node's
-    uid.
-  - Shared workspaces are owned by the creating uid, group `base + 1`, mode 2770 (setgid). Children get
-    umask 007 so group members can write.
+  A new node therefore never inherits an old node's files, processes or IPC. Retired slots count
+  toward the cap until they are recycled.
+- **Shared workspaces (V1).** A workspace is private unless the operator configures the same path on
+  several agents. Then it gets its own gid `g_ws`, held only by those agents.
+  - The UI and the docs state plainly that agents sharing a workspace share ONE trust domain for
+    secrets: code one of them leaves there (git hooks, `build.rs`, Makefiles, `.cargo/config.toml`,
+    `node_modules/.bin`) runs with the other's env and credentials.
+  - git's `safe.directory` is set for exactly those paths in each sharing node's own git config,
+    written via `as_node`.
+  - Children get umask 007. Everything else a node writes sits under 0700 parents, so the umask only
+    widens access inside a shared workspace.
 - **Seccomp and `child_command`:** see Mechanism 2 and 3.
 - **The script gate.** Runs now execute under the script node's own uid, so `uids_prove_isolation` can
   pass for real (child uid differs from the engine's and from every agent's). `WHEEL_SCRIPT_EXEC=1`
