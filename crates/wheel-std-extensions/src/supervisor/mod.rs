@@ -1286,6 +1286,13 @@ impl Supervisor {
             .await
             .with_context(|| format!("creating the workspace for {}", node.name))?;
 
+        // A stored config is not re-validated on load, and may predate a rule.
+        if let Err(e) = wheel_board::validate_workspaces(&agent_cfg.workspaces) {
+            let reason = e.to_string();
+            self.set_status(agent, AgentStatus::Error, Some(reason.clone()));
+            anyhow::bail!(reason);
+        }
+
         // §3e `workspaces`, tickets A9/A8. Until this ran, agents improvised
         // their own clones — which is how a live PAT reached `.git/config`, and
         // how three agents' full copies of one repository filled a 4.6 GB
@@ -4703,6 +4710,38 @@ done
 
         sup.stop(other.id, StopReason::User).await.ok();
         std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A config stored before a rule existed is judged again at the start.
+    #[tokio::test]
+    async fn stored_workspaces_are_validated_before_a_start() {
+        let (sup, id, dir) = fake_supervisor("stored-ws", serde_json::Value::Null, |_| {});
+        let store = |workspaces: &str| {
+            let changed = sup
+                .db
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE nodes SET config = json_set(config, '$.workspaces', json(?1))
+                     WHERE id = ?2",
+                    [workspaces, &id.to_string()],
+                )
+                .unwrap();
+            assert_eq!(changed, 1);
+        };
+
+        store(r#"[{"path":"a"},{"path":"a"}]"#);
+        let why = sup.start(id).await.unwrap_err().to_string();
+        let expected = wheel_board::ConfigError::DuplicateWorkspacePath("a".into()).to_string();
+        assert_eq!(why, expected);
+        assert_eq!(status_of(&sup, id), AgentStatus::Error);
+        assert_eq!(state_of(&sup, id).last_error, Some(expected));
+
+        store(r#"[{"path":"a"}]"#);
+        sup.start(id).await.unwrap();
+
+        sup.stop(id, StopReason::User).await.ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 
