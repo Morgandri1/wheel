@@ -305,6 +305,8 @@ async fn a_secret_store_write_marks_a_busy_agent_and_parks_it_after_its_turn() {
     let wire = json!({ "from": worker, "to": store, "type": "read" });
     operator(&state, "POST", "/v1/wires", wire).await;
     let secrets = state.components.secrets.for_operator(store).unwrap();
+    let start = format!("/v1/agents/{worker}/start");
+    operator(&state, "POST", &start, json!({})).await;
 
     let busy = || async {
         let turn = json!({ "body": "<<FAKE:SLEEP=3>>" });
