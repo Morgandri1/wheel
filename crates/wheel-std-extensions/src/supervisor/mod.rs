@@ -4698,7 +4698,7 @@ done
         board::create(&sup.db.lock().unwrap(), &other).unwrap();
         let shut = sup.cfg.workspace_dir("scrub-a").join("shut");
         std::fs::create_dir_all(&shut).unwrap();
-        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o0)).unwrap();
 
         let why = sup.start(blocked).await.unwrap_err().to_string();
         assert!(why.starts_with("scrub_failed: "), "{why}");

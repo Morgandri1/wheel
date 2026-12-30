@@ -58,16 +58,19 @@ const ROUTES: &[(&str, &str, &str, &str)] = &[
 /// cannot list them.
 fn served() -> BTreeSet<String> {
     let source = include_str!("mod.rs");
-    let start = source
-        .find("let cli = Router::new()")
-        .expect("the cli router");
+    let start = source.find("fn cli_router(").expect("the cli router");
     let block = &source[start..];
-    let block = &block[..block.find(".route_layer(").expect("its layer")];
+    let block = &block[..block.find("\n}\n").expect("its end")];
     assert!(
         !block.contains(".nest") && !block.contains(".merge") && !block.contains(".fallback"),
         "routes added this way are not checked here"
     );
-    assert_eq!(source.matches("\"/v1/cli\"").count(), 1, "one cli router");
+    // The control plane and the nodes' socket both mount that one router.
+    let mounts = source.matches("\"/v1/cli\"").count();
+    let built = source
+        .matches("let cli = cli_router(state.clone())")
+        .count();
+    assert_eq!((mounts, built), (2, 2), "every cli mount is cli_router's");
     block
         .split(".route(")
         .skip(1)

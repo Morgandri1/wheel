@@ -22,6 +22,7 @@ fn engine(dir: &Path, script_exec: &str) -> Command {
             format!("unix://{}", dir.join("s").display()),
         )
         .env("WHEEL_SCRIPT_EXEC", script_exec)
+        .env("WHEEL_ISOLATION", "shared_uid")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     cmd

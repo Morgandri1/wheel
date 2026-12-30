@@ -732,8 +732,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let s = test_state();
-        let id = Uuid::new_v4();
-        let cfg = script_cfg(ScriptLanguage::Python, "import time\ntime.sleep(2)\n", 10);
+        let source = "import time\ntime.sleep(2)\n";
+        let id = script_node(&s, ScriptLanguage::Python, source, 10);
+        let cfg = script_cfg(ScriptLanguage::Python, source, 10);
         let handle = tokio::spawn({
             let s = s.clone();
             async move { execute(&s, id, &cfg, &[], false).await }
