@@ -1699,6 +1699,7 @@ impl Supervisor {
         // still reaps `r` when it drops, so the process does die either way;
         // what matters is that a failure here is heard.
         self.abandon_turn(&r, INTERRUPTED_BY_POLICY);
+        board::set_env_pending(&self.db.lock().unwrap(), agent, false);
         if let Err(e) = r.kill().await {
             tracing::warn!(
                 %agent,
@@ -2403,6 +2404,7 @@ impl Supervisor {
         };
         let in_flight = running.in_flight;
         drop(guard);
+        board::set_env_pending(&self.db.lock().unwrap(), agent, false);
 
         let settled = {
             let conn = self.db.lock().unwrap();
@@ -3186,7 +3188,11 @@ fn set_status_db(
     // No process, so none is waiting to be replaced.
     if matches!(
         status,
-        AgentStatus::Stopped | AgentStatus::Parked | AgentStatus::BudgetExhausted
+        AgentStatus::Stopped
+            | AgentStatus::Parked
+            | AgentStatus::BudgetExhausted
+            | AgentStatus::NeedsAuth
+            | AgentStatus::RateLimited
     ) {
         board::set_env_pending(conn, agent, false);
     }
@@ -5936,6 +5942,31 @@ done
 
         sup.stop(id, StopReason::User).await.unwrap();
         assert!(!state_of(&sup, id).env_pending);
+    }
+
+    #[tokio::test]
+    async fn a_child_that_dies_mid_turn_leaves_no_change_pending() {
+        let (sup, id, dir) = shim_supervisor("narrow-crash", HELD_TURN_HARNESS);
+        let vault = agent_reading_a_vault(&sup, id);
+        std::fs::write(dir.join("hold"), "").unwrap();
+        enqueue(&sup, id, "first");
+        sup.start(id).await.unwrap();
+        until("the turn to be in flight", || dir.join("turns").exists()).await;
+        narrow_to_nothing(&sup, id, vault);
+        sup.vault_env_changed().await;
+        assert!(state_of(&sup, id).env_pending);
+
+        let pgid = {
+            let slot = sup.slot(id).await;
+            let guard = slot.lock().await;
+            guard.as_ref().and_then(|r| r.pgid).expect("a child")
+        };
+        // SAFETY: killpg only delivers a signal, to this test's own child group.
+        unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        until("the dead child to be noticed", || {
+            !state_of(&sup, id).env_pending
+        })
+        .await;
     }
 
     #[tokio::test]
