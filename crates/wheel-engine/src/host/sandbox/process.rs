@@ -171,10 +171,6 @@ impl ProcessSandbox {
                 self.scratch_dir(uid).display().to_string(),
             ),
             ("WHEEL_LOG", "json".to_string()),
-            (
-                wheel_kernel::config::ENV_SANDBOX_BACKEND,
-                "process".to_string(),
-            ),
             (wheel_kernel::config::ENV_UID_BASE, uid.to_string()),
             (
                 wheel_kernel::config::ENV_UID_STRIDE,
@@ -1234,7 +1230,6 @@ mod tests {
                 "WHEEL_LOG",
                 "WHEEL_PROJECT_ID",
                 "WHEEL_ROLE",
-                wheel_kernel::config::ENV_SANDBOX_BACKEND,
                 "WHEEL_SCRATCH_DIR",
                 wheel_kernel::config::ENV_UID_BASE,
                 wheel_kernel::config::ENV_UID_STRIDE,
@@ -1262,7 +1257,7 @@ mod tests {
             )
             .into_iter()
             .collect();
-        assert_eq!(env[wheel_kernel::config::ENV_SANDBOX_BACKEND], "process");
+        assert!(!env.contains_key("WHEEL_SANDBOX_BACKEND"));
         assert_eq!(env[wheel_kernel::config::ENV_UID_BASE], "20128");
         assert_eq!(env[wheel_kernel::config::ENV_UID_STRIDE], "64");
         assert!(!env.contains_key("WHEEL_ISOLATION"));
