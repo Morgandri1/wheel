@@ -58,8 +58,8 @@ git add Cargo.lock
   Another extension in the same project must agree with you too. When a Wheel update moves a shared dependency, do this
   again and publish a new commit.
 - **Every other dependency comes from crates.io.** A git dependency is refused (`source_refused`).
-- **Do not commit `.cargo/config`, `.cargo/config.toml`, `rust-toolchain` or `rust-toolchain.toml`**, anywhere in the
-  repository. A crate holding one is refused (`source_refused`), and so is a dependency that ships one.
+- **Do not commit `.cargo/config`, `.cargo/config.toml`, `rust-toolchain` or `rust-toolchain.toml`**, anywhere in your
+  repository. A crate holding one is refused (`source_refused`). Such files in your dependencies are ignored.
 
 ## 3. The entry point (M0)
 
