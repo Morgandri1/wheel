@@ -115,6 +115,9 @@ const MAX_SCRATCH_ROOT_LEN: usize = 107 - 29 - 40;
 /// Uids are never reissued, so the range has to outlast every project the host will ever have.
 const DEFAULT_UID_RANGE_END: u32 = 1 << 30;
 
+/// Uids per project block (finding 070 layout).
+pub const UID_BLOCK: u32 = 64;
+
 /// Past this a uid reads as negative to anything that holds it signed.
 const MAX_UID_RANGE_END: u32 = i32::MAX as u32;
 
@@ -195,6 +198,13 @@ impl Config {
         let uid_range_start = parse_or("UID_RANGE_START", 20_000u32)?;
         let uid_stride = parse_or("UID_STRIDE", 64u32)?;
         let uid_range_end = parse_or("UID_RANGE_END", DEFAULT_UID_RANGE_END)?;
+        if backend == Backend::Process && uid_stride != UID_BLOCK {
+            bail!(
+                "UID_STRIDE ({uid_stride}) must be {UID_BLOCK}: the engine, the agent group, the \
+                 node slots and the system uid are laid out in a block of that size, and the \
+                 seccomp filter confines the engine to it"
+            );
+        }
         if backend == Backend::Process
             && uid_range_start
                 .checked_add(uid_stride)

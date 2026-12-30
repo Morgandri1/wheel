@@ -87,6 +87,16 @@ fn config_validation() {
     std::env::remove_var("UID_RANGE_END");
     assert_eq!(Config::from_env().unwrap().uid_range_end, 1 << 30);
 
+    // The block layout and the engine's seccomp filter are both 64 uids (finding 070).
+    base();
+    std::env::set_var("SANDBOX_BACKEND", "process");
+    std::env::set_var("UID_STRIDE", "128");
+    let refusal = Config::from_env().err().unwrap().to_string();
+    assert!(refusal.contains("UID_STRIDE (128) must be 64"), "{refusal}");
+    std::env::set_var("UID_STRIDE", "64");
+    assert_eq!(Config::from_env().unwrap().uid_stride, 64);
+    std::env::remove_var("UID_STRIDE");
+
     base();
     std::env::set_var("SANDBOX_BACKEND", "nonsense");
     assert!(

@@ -25,7 +25,7 @@
 use std::io;
 
 /// Uids per project block. The slot layout (engine, agent group, node slots, system uid) assumes it.
-pub const BLOCK: u32 = 64;
+pub const BLOCK: u32 = crate::host::config::UID_BLOCK;
 
 const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;

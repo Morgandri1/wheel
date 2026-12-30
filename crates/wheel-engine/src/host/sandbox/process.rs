@@ -171,6 +171,15 @@ impl ProcessSandbox {
                 self.scratch_dir(uid).display().to_string(),
             ),
             ("WHEEL_LOG", "json".to_string()),
+            (
+                wheel_kernel::config::ENV_SANDBOX_BACKEND,
+                "process".to_string(),
+            ),
+            (wheel_kernel::config::ENV_UID_BASE, uid.to_string()),
+            (
+                wheel_kernel::config::ENV_UID_STRIDE,
+                self.cfg.uid_stride.to_string(),
+            ),
             ("TMPDIR", self.tmp_dir(id).display().to_string()),
             ("HOME", self.project_dir(id).display().to_string()),
             ("PATH", "/usr/local/bin:/usr/bin:/bin".to_string()),
@@ -328,7 +337,33 @@ fn prepare_scratch_dir(path: &std::path::Path, uid: u32, gid: u32) -> Result<()>
 ///      the host's group memberships into the tenant.
 ///   3. `no_new_privs` so no setuid binary or file capability can raise privilege again.
 ///   4. rlimits last, after the drop, so the tenant cannot raise what it did not set.
+/// The engine for the block at `base`: the uid drop that keeps ambient SETUID/SETGID
+/// ([`crate::host::engine_drop`]), then rlimits, then the seccomp filter that confines those two
+/// capabilities to the block (finding 070). The filter goes last so nothing after it needs a
+/// syscall it refuses.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn become_engine(base: u32, limits: &Rlimits, filter: &[libc::sock_filter]) -> std::io::Result<()> {
+    crate::host::engine_drop::become_engine(base)?;
+    set_rlimits(limits)?;
+    crate::host::seccomp::install(filter)
+}
+
 #[cfg(unix)]
+fn set_rlimits(limits: &Rlimits) -> std::io::Result<()> {
+    for (resource, value) in limits.as_pairs() {
+        let lim = libc::rlimit {
+            rlim_cur: value,
+            rlim_max: value,
+        };
+        // SAFETY: a plain syscall on a stack value.
+        if unsafe { libc::setrlimit(resource as _, &lim) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(all(target_os = "linux", target_arch = "x86_64"))))]
 fn drop_privileges(uid: u32, gid: u32, limits: &Rlimits) -> std::io::Result<()> {
     // SAFETY: called in the child between fork and exec. Only async-signal-safe syscalls here —
     // no allocation, no locks.
@@ -355,18 +390,8 @@ fn drop_privileges(uid: u32, gid: u32, limits: &Rlimits) -> std::io::Result<()> 
                 return Err(std::io::Error::last_os_error());
             }
         }
-
-        for (resource, value) in limits.as_pairs() {
-            let lim = libc::rlimit {
-                rlim_cur: value,
-                rlim_max: value,
-            };
-            if libc::setrlimit(resource as _, &lim) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-        }
     }
-    Ok(())
+    set_rlimits(limits)
 }
 
 /// Per-child resource ceilings, tuned for sandboxes that compile code.
@@ -497,6 +522,8 @@ impl Sandbox for ProcessSandbox {
         let _ = std::fs::remove_file(&socket);
 
         let limits = Rlimits::from(&self.cfg);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let filter = crate::host::seccomp::block_filter(uid).map_err(anyhow::Error::msg)?;
         let mut cmd = tokio::process::Command::new("wheel-engine");
         cmd.env_clear().kill_on_drop(false);
         for (k, v) in self.engine_env(id, secrets, &socket, uid) {
@@ -510,6 +537,9 @@ impl Sandbox for ProcessSandbox {
             // SAFETY: the closure runs in the child after fork and before exec, and calls only
             // async-signal-safe syscalls.
             unsafe {
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                cmd.pre_exec(move || become_engine(uid, &limits, &filter));
+                #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
                 cmd.pre_exec(move || drop_privileges(uid, gid, &limits));
             }
         }
@@ -1107,10 +1137,38 @@ mod tests {
                 "WHEEL_LOG",
                 "WHEEL_PROJECT_ID",
                 "WHEEL_ROLE",
+                "WHEEL_SANDBOX_BACKEND",
                 "WHEEL_SCRATCH_DIR",
+                "WHEEL_UID_BASE",
+                "WHEEL_UID_STRIDE",
                 "WHEEL_VAULT_KEY",
             ]
         );
+    }
+
+    /// The engine learns its uid block from the host and refuses to start without one on this
+    /// backend (finding 070). `WHEEL_ISOLATION` is wheeld's alone, so the host never sets it.
+    #[test]
+    fn the_engine_is_told_its_uid_block_and_never_that_it_may_share_a_uid() {
+        let dir = tempdir();
+        let sb = sandbox_in(&dir);
+        let secrets = Secrets {
+            engine_secret: "s".into(),
+            vault_key: "k".into(),
+        };
+        let env: std::collections::HashMap<_, _> = sb
+            .engine_env(
+                &Uuid::new_v4(),
+                &secrets,
+                std::path::Path::new("/run/x.sock"),
+                20_128,
+            )
+            .into_iter()
+            .collect();
+        assert_eq!(env["WHEEL_SANDBOX_BACKEND"], "process");
+        assert_eq!(env["WHEEL_UID_BASE"], "20128");
+        assert_eq!(env["WHEEL_UID_STRIDE"], "64");
+        assert!(!env.contains_key("WHEEL_ISOLATION"));
     }
 
     /// `WHEEL_HARNESS_AUTH_OAUTH_PROJECTS` (wow-agent-brief task 4): the value that actually reaches

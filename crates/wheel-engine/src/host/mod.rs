@@ -16,6 +16,8 @@ pub mod auth_limit;
 pub mod config;
 pub mod disk;
 pub mod docker_proxy;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod engine_drop;
 pub mod proxy;
 pub mod sandbox;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
