@@ -137,6 +137,7 @@ pub struct Found {
 /// Regular files named exactly `name`, at most `max_depth` (1 to
 /// [`MAX_FIND_DEPTH`]) levels below `dir`. No symlink is followed and no device
 /// crossed. A walk that runs past its bounds is an error, not a partial answer.
+/// An error below `dir` names where it happened, relative to `dir`.
 pub async fn find(
     run_as: NodeUid,
     dir: &Path,
@@ -854,12 +855,13 @@ struct Walk<'a> {
 impl Walk<'_> {
     fn directory(&mut self, at: &OwnedFd, level: u64) -> io::Result<()> {
         let gave_up = |why| Err(io::Error::new(io::ErrorKind::InvalidData, why));
-        for entry in entries(at)? {
+        for entry in entries(at).map_err(|e| self.located(b"", e))? {
             if self.left == 0 || Instant::now() >= self.deadline {
                 return gave_up("too large a tree to search");
             }
             self.left -= 1;
-            let Some(stat) = still_there(at, &entry)? else {
+            let found = still_there(at, &entry).map_err(|e| self.located(entry.to_bytes(), e))?;
+            let Some(stat) = found else {
                 continue;
             };
             if stat.kind == Kind::File && entry.to_bytes() == self.wanted {
@@ -883,7 +885,7 @@ impl Walk<'_> {
                 // cannot open is an error, not an empty result.
                 let inner = match open_below(at, &entry) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                    other => other?,
+                    other => other.map_err(|e| self.located(entry.to_bytes(), e))?,
                 };
                 if let Some(inner) = inner {
                     let above = self.path.len();
@@ -895,6 +897,26 @@ impl Walk<'_> {
             }
         }
         Ok(())
+    }
+
+    /// `e`, naming the entry `name` of the directory being read. Left as it is
+    /// for the top itself, which the caller can name.
+    fn located(&self, name: &[u8], e: io::Error) -> io::Error {
+        let mut place = self.path.clone();
+        place.extend_from_slice(name);
+        if place.last() == Some(&b'/') {
+            place.pop();
+        }
+        if place.is_empty() {
+            return e;
+        }
+        // Callers read `NotFound` as "there is no tree to search".
+        let kind = match e.kind() {
+            io::ErrorKind::NotFound => io::ErrorKind::Other,
+            kind => kind,
+        };
+        // Quoted and escaped: a node chose these names.
+        io::Error::new(kind, format!("{:?}: {e}", OsStr::from_bytes(&place)))
     }
 }
 
@@ -1047,6 +1069,36 @@ mod tests {
             search(3, Duration::ZERO),
         ] {
             assert_eq!(gave_up.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_search_that_cannot_read_a_directory_names_it_below_the_top() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: root reads any directory");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("as-node-locked-{}", uuid::Uuid::new_v4()));
+        let locked = root.join("a/locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        let root = root.canonicalize().unwrap();
+        let mode =
+            |m| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o000);
+        let refused = here("find", &root, 8, b"f").unwrap_err();
+        mode(0o700);
+
+        // The helper's answer, as the engine reads it.
+        let answer = format!("{ERR}{} {refused}", code(&refused));
+        let relayed = decode_answer(answer.into_bytes()).unwrap_err();
+        for e in [refused, relayed] {
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+            let said = e.to_string();
+            assert!(said.starts_with("\"a/locked\": "), "{said}");
+            assert!(!said.contains(root.to_str().unwrap()), "{said}");
         }
         std::fs::remove_dir_all(&root).ok();
     }
