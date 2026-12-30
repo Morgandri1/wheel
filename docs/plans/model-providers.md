@@ -30,6 +30,8 @@ Non-goals (v1):
 - A marketplace, search, automatic updates, or signature infrastructure.
 - Long-running extension services. A provider runs only as an agent's child.
 
+5. **Extensions contribute Script-node languages, ahead of the other seams** (Morgan, Q13, §3.4).
+
 **Acceptance criterion: hot-swappable.** The host can swap a project's set of installed extensions with **one restart of
 that project's engine and no change to engine code** (the same binary). Nothing is loaded into or unloaded from a
 running engine. It holds for providers at M2 and M3, and for codecs, dialers and listeners as M4 and M5 make them
@@ -67,7 +69,7 @@ selection per Cargo feature set.
 | Form | Rust crate linked into an engine binary | Manifest plus artifacts, each pinned by SHA-256 |
 | Arrives by | Reviewed image build | Fetched by the host operator at any time; **loaded only at engine start** |
 | Trust | Engine code | **Untrusted**: the same as agent-run code |
-| May register | Agents, programs, codecs, listeners, dialers, providers | Providers (M2), codecs (M4), dialers and listeners (M5) |
+| May register | Agents, programs, codecs, listeners, dialers, providers | Languages and providers (M2), codecs (M4), dialers and listeners (M5) |
 | Runs | In process, natively | Child process, or (codecs only) a WASM sandbox inside the engine |
 
 **Task 30 M0's "no runtime loading" stands** (PM ruling on Q1): extensions are loaded at engine start and at no other
@@ -144,7 +146,7 @@ runtime-loaded dylib adds ABI breakage and removes the review, for no capability
 | Codec | **(b) WASM** | `PacketCodec` is a synchronous pure transform. A module with **no imports** (no WASI, clock, files or network) cannot leak or reach anything. IPC per packet and a process per codec would buy nothing. |
 | Dialer | **(a) component** | It needs sockets, TLS and usually a vendor library. In a child these exist already under one sandbox model. |
 | Listener | **(a) component** | Same, and it is long-lived with its own state and reconnect logic. |
-| Program (script language) | Already (a) | Task 30's data-only registration, expressible in a manifest (`languages`), R1 to R5 applying (Q2). |
+| Program (script language) | **(a) or (b)**, author's choice (§3.4) | Task 30's data-only registration, expressed in a manifest (`languages`), R1 to R7 applying. |
 
 **Why not WASM for dialers and listeners.** It would be tighter: the host could grant only named destinations, and the
 engine's SSRF policy could apply to every connect. Against it: the useful connectors (chat, queue, vendor SDKs) are
@@ -159,7 +161,7 @@ manifest entry gains `"runtime": "wasm"` for them; the frame protocol below does
 | Codec | M4, WASM | At the M4 start: if the measured wasmtime cost is unacceptable (Q12), use an out-of-process component on the M5 protocol instead, and move codecs to M5. If a codec needs network, files or a native library, it is not a pure transform and becomes a component. |
 | Dialer | M5, component | At the M5 spike: if WASM components can do TLS clients with per-destination grants and the wanted connectors build to them, use WASM, which would bring connects under engine SSRF policy. |
 | Listener | M5, component | The same spike for long-lived connections. If it passes for dialers only, listeners stay components. If a use case needs the component to own a public port, that is a change to the ingress contract and a new plan. |
-| Program | After M2, manifest `languages` | When a language is wanted without an image build. Needs its interpreter delivered as an artifact and task 30's R1 satisfied by the root-owned store. |
+| Program | M2, manifest `languages` (§3.4); call sites in M1a | Settled by Q13: programs come first. |
 | Native (any seam) | Never at runtime | Only if a measured need cannot be met by (a) or (b) **and** cannot wait for an image build. It would need its own plan and adversary review. |
 
 M4 and M5 start when M3 has shipped **and** a use case names the seam (Q13). If PM wants them without a use case, the
@@ -194,6 +196,89 @@ already requires. Output is untrusted and goes through the normal envelope escap
   by the engine.
 - Credentials: an extension node may not wire to a vault today. Adding `extension → vault (read, inject only)` is a
   matrix change that needs its own adversary review when it is proposed (Q11).
+
+### 3.4 Programs: Script-node languages (first seam after providers' registry)
+
+Morgan (Q13): "I'd like to (personally) build an extension that implements the wheel interpreter, which can either run
+within the extension code or be built as a CLI tool like python3 and node."
+
+**Seam: task 30, generalised, not forked.** Call sites are task 30's M1 to M3, unchanged: `LanguageCommand` is data, the
+engine pins the program and owns the spawn, `ScriptConfig.language` becomes a validated string, the web lists what the
+engine reports, and `/v1/board/validate` checks it. A manifest language is one more registration into that registry,
+made by the loader at engine start. A duplicate id (built-in or another extension) refuses that extension and reports it.
+
+**Two dependencies that decide when a language can run at all:**
+- **No Script node runs on main today.** The gate in `script_routes.rs` refuses a child that shares the engine's uid,
+  even with `WHEEL_SCRIPT_EXEC=1`. Task 26 replaces that predicate with a Landlock check. This plan does not open or
+  widen the gate, so an extension language runs exactly when python does (but see Q14).
+- **A script cannot call `wheel` back today.** The runner passes no token and no engine URL, and stdin is closed,
+  although the contract says a script runs with a token scoped to its own wires. An orchestration language needs this
+  (our reading of "wheel interpreter"; Morgan to correct). M1a implements it for **every** language: a per-run token
+  file for the script node, and the engine URL. It is not in task 30's plan, so it is added here and reviewed there.
+
+**Manifest.** `languages` leaves the forward keys and becomes real in M2 (this amends the §4.3 text; sdk-core owns the
+type). `runtime` gains `"wasm"`, with `platform: "any"`.
+
+```json
+{
+  "manifest_version": 1,
+  "id": "wheel-lang",
+  "version": "0.1.0",
+  "artifacts": [{ "platform": "linux-x86_64", "url": "https://…/wheel-lang.tar.gz", "sha256": "<hex>",
+                  "size": 1048576, "runtime": "binary", "entrypoint": "bin/wheel-lang" }],
+  "languages": [{
+    "id": "wheel",
+    "label": "Wheel",
+    "main_file": "main.wheel",
+    "argv_before_file": ["run", "--"],
+    "argv_after_file": []
+  }]
+}
+```
+
+`id`, `main_file` (R5) and both argv lists are fixed data; no env (R4), no templating. The argv must end the
+interpreter's option parsing at or before the file, so caller args cannot become interpreter options (R2).
+
+**Shape (a): interpreter CLI.** `runtime: binary` or `node`. The pinned path is the artifact's entrypoint inside the
+store (for `node`, the engine's pinned node, with the entrypoint as its first argument). R1 holds because the store is
+root-owned and unwritable (C1); R3 and R6 apply unchanged, and R7 is the `installed_extensions` flag gating
+registration.
+
+**Shape (b): interpreter inside the extension = a WASI module.** An interpreter written in Rust compiles to
+`wasm32-wasip1`; the extension ships only the `.wasm`. The engine image gains one runner, `wheel-wasm-run` (wasmtime,
+pinned, Cargo feature), which the engine starts as a **child** like any interpreter. That is engine code once, not per
+extension. So wasmtime arrives in M2, not M4.
+
+| | WASM in a runner child (chosen) | WASM inside the engine | Out-of-process component on a socket |
+|---|---|---|---|
+| Isolation | Module sandbox, plus the child's script profile | One layer, in the process holding the vault key, running agent-written scripts | Child profile only |
+| Startup | Process start plus module compile per run; measure in M2 | Cheapest | Long-lived, so no per-run cost |
+| Fit with one-run-per-call | Same path as (a) | A second execution path | Adds a protocol and state between runs; nothing (a) lacks |
+
+How a run maps, the same for both shapes:
+
+| | (a) CLI | (b) WASM |
+|---|---|---|
+| stdin | closed, as today | closed |
+| args | argv after the fixed lists | the module's WASI argv |
+| env | cleared allowlist; `HOME` a per-run unwritable dir (R3b); no manifest env | only what the runner grants: none from the host by default |
+| files | the per-run script dir, under the script profile | that dir preopened **read-only**; nothing else |
+| network | as the script profile allows | none |
+| exit code | returned as is | `proc_exit` code; a trap is a failed run with one line on stderr |
+| output | stdout and stderr, 1,000,000-byte cap each | the same |
+| timeout | `timeout_secs` (default 60, max 300), process group killed | the same, plus a memory limit in the runner |
+| calling `wheel` back | the `wheel` CLI or HTTP, with the script node's token | a host import, `wheel.call`, served by the runner with that token; the module never sees the token |
+
+`wheel.call` exposes only the `/v1/cli/*` surface, so wire checks are the node's. Never load a precompiled (`.cwasm`)
+module from anywhere a project can write: wasmtime treats it as trusted native code. v1 compiles from the `.wasm`.
+
+**Deliverables.**
+- `docs/EXTENSIONS.md` (task 30's authoring note, extended, not a second document): the manifest, both shapes, the run
+  mapping above, `wheel.call`, how to pack and compute hashes, how to install and swap, and the limits. Written for an
+  outside author who has not read this repository.
+- `examples/extensions/greet-cli/` (shape a) and `examples/extensions/greet-wasm/` (shape b): a toy language that prints
+  a greeting and sends one `wheel msg`. CI builds, packs, loads and runs both, so the guide cannot rot.
+- Owner: sdk-extensions; `examples/` is a new top-level directory (sdk to confirm).
 
 ## 4. Provider identity, registry, manifest, schema, credential names (sdk-core)
 
@@ -258,7 +343,8 @@ already requires. Output is untrusted and goes through the normal envelope escap
   interpreter.
 
 **Forward keys (§3.3)**
-- ExtensionManifest gains `languages`, `codecs`, `dialers`, `listeners`: arrays, default empty. v1 refuses a non-empty
+- ExtensionManifest gains `languages`, `codecs`, `dialers`, `listeners`: arrays, default empty. (Editor: `languages` is
+  implemented in M2 per Q13, §3.4.) v1 refuses a non-empty
   one, naming the key and saying it needs a newer engine. `probe` on a provider is out of v1 (sdk ruling) and is a
   forward key too: present, it is refused the same way. A provider is authenticated only when an accepted credential
   key is wired. Their element types are defined when each milestone lands.
@@ -555,8 +641,15 @@ wheel extension revoke <id>@<sha256>           emergency: disable everywhere and
   writable by the engine uid or any project uid (in docker mode, where the engine is container root, a read-only mount
   provides this). Otherwise the engine refuses the extension with a named reason. That is what makes "verify at load,
   exec at spawn" safe.
-- **No uid separation, no installed extensions** (C1): a single-uid wheeld refuses them. (The alternative, verifying
-  everything on every spawn, only detects tampering and is not taken in v1.)
+- **Single-uid wheeld (C1). Open with Morgan; exactly one branch is kept:**
+  - **Branch A, detect-only opt-in (PM recommends):** the host operator sets `WHEEL_EXTENSIONS_UNSEPARATED=detect` in the
+    daemon's environment. It is not settable by UI, API, project or flag (no flag weakens a security control). The
+    engine then verifies the entrypoint and **every file on every spawn**, waiving the root-owned precondition. The
+    startup log, `/v1/engine`, `extension ls` and the consent text all say: "tampering is detected, not prevented: an
+    agent on this host can modify installed extensions". Without the variable, Branch B applies. Tests: a modified file
+    stops the next spawn; the variable has no effect where uids are separated.
+  - **Branch B, refuse:** a single-uid wheeld loads no installed extension and says why. Test: the refusal is named in
+    `/v1/engine`. Under B, an author cannot try an installed extension on their own single-uid machine.
 - No signatures in v1 (Q8): the operator choosing the hash is the trust decision.
 
 ### 8.2 What an installed extension can reach
@@ -660,8 +753,9 @@ M0 to M2 follow sdk-harness's delivery order (§6.4).
 | | Content | Owners |
 |---|---|---|
 | M0 | Needs task 30 M0 merged. Snapshot tests taken first; then the provider registry and `ProviderId` (unknown ids load and refuse to run) with Claude and Codex as built-ins; `DriverRegistry` keyed by it, the ACP override explicit. Auth still matched by built-in id (§4.6 e). No argv, env or stored-value change. **Release boundary: the rollback floor, enforced as in task 31 D1 (C6).** | sdk-core, sdk-harness, sdk-runtime |
-| M1 | Capability enforcement (§6.2); session ownership by provider id; registry-derived name sets; schema string; `providers` in engine info; web reads the list; validate route (task 30 M3). | sdk-core, sdk-harness, sdk-runtime, web, api |
-| M2 | The operator's declaration (file, then manifest), verifying loader, generic ACP provider, `WHEEL_EXTENSIONS`, behind the flag, with the digest list, load precondition and single-uid refusal (C1), per-provider reserved names (C3). Kernel withholding of Claude subscription credentials, by key and by shape (§8.3, C4, sdk-core). Tested with `qa/harness/fake-acp`. Options to API and web. `EXT-SWAP-1`. | sdk-core, sdk-extensions, sdk-harness, sdk-runtime |
+| M1a | **Programs first:** task 30 M1 to M3 as task 30 defines them (language hook, engine-owned spawn, string config, web list, validate route), plus the script callback token (§3.4). Running a script still needs task 26's gate. | sdk-core, sdk-runtime, sdk-extensions, web, api |
+| M1b | Providers: capability enforcement (§6.2); session ownership by provider id; registry-derived name sets; schema string; `providers` in engine info; web reads the list. | sdk-core, sdk-harness, sdk-runtime, web, api |
+| M2 | The operator's declaration (file, then manifest), verifying loader, generic ACP provider, `WHEEL_EXTENSIONS`, behind the flag. **`languages` first** (both shapes, `wheel-wasm-run`, the two examples, `docs/EXTENSIONS.md`), then providers. Includes the digest list, load precondition and single-uid refusal (C1), per-provider reserved names (C3). Kernel withholding of Claude subscription credentials, by key and by shape (§8.3, C4, sdk-core). Tested with `qa/harness/fake-acp`. Options to API and web. `EXT-SWAP-1`. | sdk-core, sdk-extensions, sdk-harness, sdk-runtime |
 | M3 | Host store and fetch, API routes, CLI, web; unprivileged unpack (C2), consent text (C5), revocation (C7), store location (C8); restart on enable and disable, `EXT-SWAP-2`. | sdk-runtime, api, sdk-extensions, web |
 | M4 | Engine call sites resolve codecs by name; WASM codec host with the §3.3 limits and ordering (C9). | sdk-core, sdk-runtime, sdk-extensions |
 | M5 | WASM-socket spike; call sites for dialers and listeners; component supervisor and frame protocol; per-node dialer choice (C10). | sdk-runtime, sdk-extensions, sdk-core |
@@ -673,15 +767,19 @@ Every milestone: adversary and QA review, coverage at least 90 % per touched cra
 | | Question | Recommendation |
 |---|---|---|
 | Q1 | May extensions be loaded while the engine runs? | **Answered (Morgan, ruled by PM): no; load at engine start, and swap by restart.** "The task doesn't need to be loaded at runtime so long as whatever process manages the project is able to restart it as well, otherwise it'll need to load at runtime. Whichever is easier, though I'd imagine it's the former. The whole point of this abstraction rabbit hole has been one thing: make anything hot-swappable" |
-| Q2 | Script languages from manifests? | Later; reserve the key. |
+| Q2 | Script languages from manifests? | **Answered by Q13:** yes, in M2, ahead of codecs, dialers and listeners. |
 | Q3 | wheel-core holds provider data only (§4.2). Where do drivers live, and how does a compiled extension supply one? | A driver table in the harness crates, built once from the same frozen registry. (sdk-harness, sdk-runtime) |
 | Q4 | Providers that need a custom base URL? | Built into the extension's own files or args, visible in `show`. No routing variables from vaults or manifests (§4.6 d). |
 | Q5 | Auth probe? | Out of v1 (ruled): an installed provider is authenticated only when an accepted credential key is wired; an ACP auth error maps to `needs_auth`. |
 | Q6 | A listed extension fails verification: stop the engine or skip it? | Skip and report. |
-| Q7 | Per-node choice of a provider's agent? (goal 1) | Not in v1: `default_agent` runs. Add the AgentConfig field when a provider ships two (§4.3). (Morgan) |
+| Q7 | Per-node choice of a provider's agent? | **Answered (Morgan): no in v1;** the provider's `default_agent` runs. |
 | Q8 | Signatures? | Not in v1; hash pinning by the operator. |
 | Q9 | Resume after the provider's version changes? | Try, and surface a failure. |
 | Q10 | Wait for task 26 V3 before shipping installed providers on a shared host? | Do not block: only the deployment operator can install, and the flag is off. State the limit, with C5's text (adversary's agreement depends on it). Morgan may prefer to wait. |
-| Q11 | May an extension node read a vault (`inject` only), so a listener or dialer can authenticate? | Yes, after its own security review; without it M5 connectors are of little use. (PM owns the matrix) |
-| Q12 | Accept wasmtime as an engine dependency? | Yes, behind a Cargo feature, decided with a measured build cost before M4. |
-| Q13 | Which engine paths should go through these seams first? | Endpoint payload codec, then an extension node's listener. Morgan's use case should pick; none is named yet. |
+| Q11 | May an extension node read a vault (`inject` only)? | **Answered (Morgan): yes,** with its own adversary review; PM writes the contract row when it is proposed. |
+| Q12 | Accept wasmtime as an engine dependency? | **Answered (Morgan): yes,** behind a Cargo feature, pinned (with a CVE watch). |
+| Q13 | Which seam gets call sites first? | **Answered (Morgan): programs** (§3.4). "I'd like to (personally) build an extension that implements the wheel interpreter, which can either run within the extension code or be built as a CLI tool like python3 and node." |
+| Q14 | A WASM language has no files or network of its own. May it pass task 26's script gate without Landlock, so it can run before task 26 lands? | Not assumed here. Ask task 26's owner and adversary; it would let Morgan's interpreter run sooner. |
+| Q15 | Single-uid wheeld: detect-only opt-in? | Yes (PM). Both branches are written in §8.1. (Morgan) |
+
+The narrowing of task 31's `read` mode for Claude subscription credentials (§8.3, keyed per C4) is **approved by Morgan**.
