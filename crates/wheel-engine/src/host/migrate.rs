@@ -1010,20 +1010,31 @@ pub(crate) fn walk(
     what: &str,
     visit: impl FnMut(BorrowedFd, &CStr, &libc::stat, usize) -> Result<bool>,
 ) -> Result<()> {
-    walk_counting(top, what, |_| true, visit)
+    walk_counting(top, what, |_| true, u64::MAX, visit).map(|_| ())
+}
+
+/// How a [`walk_counting`] ended.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum Walked {
+    Whole,
+    /// It stopped, without error, after visiting `uncounted_cap` entries it does not count.
+    StoppedAtUncounted,
 }
 
 /// [`walk`], where only entries `counts` accepts count toward [`REMOVE_MAX_ENTRIES`]: a sweep of a
 /// shared dir counts only what the uid it sweeps owns, so another tenant's files can never trip
-/// the cap for it (adversary 6 on ef07aaa7).
+/// the cap for it (adversary 6 on ef07aaa7). The others are bounded apart: past `uncounted_cap`
+/// of them the walk stops early and says so, rather than failing, so another tenant's files
+/// can cost a sweep only bounded time (adversary WC-1).
 pub(crate) fn walk_counting(
     top: OwnedFd,
     what: &str,
     counts: impl Fn(&libc::stat) -> bool,
+    uncounted_cap: u64,
     mut visit: impl FnMut(BorrowedFd, &CStr, &libc::stat, usize) -> Result<bool>,
-) -> Result<()> {
+) -> Result<Walked> {
     use std::rc::Rc;
-    let mut seen = 0u64;
+    let (mut seen, mut others) = (0u64, 0u64);
     type Pending = (
         Rc<OwnedFd>,
         Option<(CString, libc::dev_t, libc::ino_t)>,
@@ -1056,6 +1067,11 @@ pub(crate) fn walk_counting(
             };
             if counts(&st) {
                 seen += 1;
+            } else {
+                others += 1;
+                if others > uncounted_cap {
+                    return Ok(Walked::StoppedAtUncounted);
+                }
             }
             anyhow::ensure!(
                 seen <= REMOVE_MAX_ENTRIES,
@@ -1070,7 +1086,7 @@ pub(crate) fn walk_counting(
             }
         }
     }
-    Ok(())
+    Ok(Walked::Whole)
 }
 
 /// Deletes `name` in `dir`, whatever it is, with `rm -rf --one-file-system` in a child process
@@ -1131,17 +1147,33 @@ pub(crate) fn rm_at(dir: BorrowedFd, name: &CStr, owner: Option<(u32, u32)>) -> 
 
 /// One line that names paths agents chose (the engine's report, a refusal, rm's error), made safe
 /// for a log line, the API status and a terminal: every control character (escapes, CR, NUL, …)
-/// is shown escaped, never passed through. The one sanitiser for d5b3fcd0, U4-L2 and RM-L2.
+/// and every invisible format character that can reorder or hide text (bidi overrides and
+/// isolates, zero-width marks, BOM; adversary IN-1) is shown escaped, never passed through. The
+/// one sanitiser for d5b3fcd0, U4-L2 and RM-L2.
 pub(crate) fn inert(line: &str) -> String {
     line.chars()
         .flat_map(|c| -> Box<dyn Iterator<Item = char>> {
-            if c.is_control() {
+            if c.is_control() || is_invisible_format(c) {
                 Box::new(c.escape_default())
             } else {
                 Box::new(std::iter::once(c))
             }
         })
         .collect()
+}
+
+/// The Unicode format characters a line can use to look like something else: soft hyphen,
+/// Arabic and Mongolian marks, zero-width chars and directional marks, bidi embeddings, overrides
+/// and isolates, invisible operators, BOM, interlinear annotations and tags.
+fn is_invisible_format(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{61c}' | '\u{180e}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}'
+        | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}'
+        | '\u{e0000}'..='\u{e007f}')
 }
 
 /// How long one [`rm_at`] may run before its process group is killed (adversary L14).
@@ -2761,6 +2793,7 @@ pub(crate) mod tests {
             open_dir(&root).unwrap(),
             "root",
             |_| false,
+            u64::MAX,
             |_, _, st, _| {
                 seen += 1;
                 Ok(kind(st) == libc::S_IFDIR)
@@ -2768,6 +2801,19 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(seen, 2);
+        seen = 0;
+        let stopped = walk_counting(
+            open_dir(&root).unwrap(),
+            "root",
+            |_| false,
+            1,
+            |_, _, st, _| {
+                seen += 1;
+                Ok(kind(st) == libc::S_IFDIR)
+            },
+        )
+        .unwrap();
+        assert_eq!((stopped, seen), (Walked::StoppedAtUncounted, 1));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
