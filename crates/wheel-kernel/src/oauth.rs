@@ -19,6 +19,7 @@
 //! is the only real complexity here: `auth/begin` must keep a process alive
 //! until `auth/complete` feeds it, and must not leak one if that never comes.
 
+use crate::spawn::NodeUid;
 use std::{collections::HashMap, path::Path, process::Stdio, time::Duration};
 
 use anyhow::Result;
@@ -78,6 +79,8 @@ struct Pending {
     session: Uuid,
     started: Instant,
     child: Child,
+    /// Who the child runs as, so it can be signalled.
+    run_as: NodeUid,
     stdin: ChildStdin,
     /// Everything the child has said, for diagnosing a rejected code.
     output: std::sync::Arc<std::sync::Mutex<String>>,
@@ -146,11 +149,12 @@ impl LoginSessions {
         node: Uuid,
         program: &str,
         config_dir: &Path,
+        run_as: NodeUid,
     ) -> Result<(Uuid, String), LoginError> {
         self.cancel(node).await;
 
         std::fs::create_dir_all(config_dir).ok();
-        let mut cmd = crate::spawn::child_command(program);
+        let mut cmd = crate::spawn::child_command(program, run_as);
         cmd.args(["auth", "login", "--claudeai"])
             // The node's own config dir, so this login belongs to this agent
             // and not to every agent in the sandbox.
@@ -187,7 +191,7 @@ impl LoginSessions {
         let url = match wait_for_url(&output, &mut child, &mut pumps, self.url_timeout).await {
             Ok(url) => url,
             Err(e) => {
-                let _ = crate::spawn::kill(&mut child).await;
+                let _ = crate::spawn::kill(&mut child, run_as).await;
                 return Err(e);
             }
         };
@@ -199,6 +203,7 @@ impl LoginSessions {
                 session,
                 started: Instant::now(),
                 child,
+                run_as,
                 stdin,
                 output,
                 pumps,
@@ -221,14 +226,14 @@ impl LoginSessions {
         };
 
         if pending.started.elapsed() > self.ttl {
-            let _ = crate::spawn::kill(&mut pending.child).await;
+            let _ = crate::spawn::kill(&mut pending.child, pending.run_as).await;
             return Err(LoginError::Expired);
         }
         // A stale tab finishing an old login would otherwise complete a session
         // the user has already restarted.
         if let Some(s) = session {
             if s != pending.session {
-                let _ = crate::spawn::kill(&mut pending.child).await;
+                let _ = crate::spawn::kill(&mut pending.child, pending.run_as).await;
                 return Err(LoginError::Expired);
             }
         }
@@ -242,7 +247,7 @@ impl LoginSessions {
             // The child is already gone, which means it has already said why.
             // Reporting "the login process had already exited" would replace
             // the CLI's own reason with a description of our plumbing.
-            let _ = crate::spawn::kill(&mut pending.child).await;
+            let _ = crate::spawn::kill(&mut pending.child, pending.run_as).await;
             drain(pending.pumps).await;
             return Err(LoginError::Rejected(tail(&pending.output)));
         }
@@ -277,7 +282,7 @@ impl LoginSessions {
     /// Kill any login in flight for a node. Safe to call when there is none.
     pub async fn cancel(&self, node: Uuid) {
         if let Some(mut p) = self.inner.lock().await.remove(&node) {
-            let _ = crate::spawn::kill(&mut p.child).await;
+            let _ = crate::spawn::kill(&mut p.child, p.run_as).await;
         }
     }
 
@@ -294,7 +299,7 @@ impl LoginSessions {
             .collect();
         for id in stale {
             if let Some(mut p) = guard.remove(&id) {
-                let _ = crate::spawn::kill(&mut p.child).await;
+                let _ = crate::spawn::kill(&mut p.child, p.run_as).await;
             }
         }
     }
@@ -400,13 +405,14 @@ pub async fn refresh_via_cli(
     refresh_token: &str,
     scopes: &[String],
     timeout: Duration,
+    run_as: NodeUid,
 ) -> Result<(), RefreshFailure> {
     let transient = |reason: String| RefreshFailure {
         reason,
         permanent: false,
         ambiguous: true,
     };
-    let mut cmd = crate::spawn::child_command(program);
+    let mut cmd = crate::spawn::child_command(program, run_as);
     cmd.args(["auth", "login"])
         .env("CLAUDE_CONFIG_DIR", dir)
         .env("HOME", dir)
@@ -478,12 +484,12 @@ async fn verdict(pending: &mut Pending, before: usize) -> Result<(), LoginError>
         if let Some(reason) = rejection_since(&pending.output, before) {
             // It is still running and waiting for another code. We are not
             // going to give it one, so it must not outlive this answer.
-            let _ = crate::spawn::kill(&mut pending.child).await;
+            let _ = crate::spawn::kill(&mut pending.child, pending.run_as).await;
             return Err(LoginError::Rejected(reason));
         }
 
         if Instant::now() >= deadline {
-            let _ = crate::spawn::kill(&mut pending.child).await;
+            let _ = crate::spawn::kill(&mut pending.child, pending.run_as).await;
             return Err(LoginError::NoResponse);
         }
         tokio::time::sleep(VERDICT_POLL).await;
@@ -663,6 +669,10 @@ async fn wait_for_url(
 
 #[cfg(test)]
 mod tests {
+    fn node_uid() -> NodeUid {
+        NodeUid::for_slot(0).expect("no uid block in this test binary")
+    }
+
     use super::*;
 
     /// The exact bytes `claude 2.1.261` prints, captured from a real run.
@@ -728,6 +738,7 @@ mod tests {
                 Uuid::new_v4(),
                 &program.display().to_string(),
                 &dir.join("creds"),
+                node_uid(),
             )
             .await
             .unwrap();
@@ -770,6 +781,7 @@ mod tests {
                 Uuid::new_v4(),
                 &program.display().to_string(),
                 &dir.join("creds"),
+                node_uid(),
             )
             .await
             .unwrap_err();
@@ -814,7 +826,7 @@ mod tests {
 
         // `true` prints no URL, so begin fails — but the important part is
         // that a failed begin leaves nothing behind to leak.
-        let _ = s.begin(node, "true", &dir).await;
+        let _ = s.begin(node, "true", &dir, node_uid()).await;
         assert_eq!(s.len().await, 0, "a failed login must not be retained");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -824,7 +836,12 @@ mod tests {
         let s = LoginSessions::default();
         let dir = std::env::temp_dir().join("wheel-oauth-missing");
         let err = s
-            .begin(Uuid::new_v4(), "definitely-not-a-real-binary", &dir)
+            .begin(
+                Uuid::new_v4(),
+                "definitely-not-a-real-binary",
+                &dir,
+                node_uid(),
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, LoginError::Spawn(_)), "{err}");
@@ -870,7 +887,7 @@ mod tests {
         let s = LoginSessions::default();
         let node = Uuid::new_v4();
 
-        let (session, url) = s.begin(node, &program, &creds).await.unwrap();
+        let (session, url) = s.begin(node, &program, &creds, node_uid()).await.unwrap();
         assert!(url.starts_with("https://claude.com/cai/oauth/authorize?"));
         assert_eq!(
             s.len().await,
@@ -896,7 +913,7 @@ mod tests {
         let s = LoginSessions::default();
         let node = Uuid::new_v4();
 
-        let (session, _) = s.begin(node, &program, &creds).await.unwrap();
+        let (session, _) = s.begin(node, &program, &creds, node_uid()).await.unwrap();
         let err = s
             .complete(node, Some(session), "wrong#abc123")
             .await
@@ -946,7 +963,12 @@ mod tests {
         let s = LoginSessions::default();
         let node = Uuid::new_v4();
         let (session, _) = s
-            .begin(node, &program.display().to_string(), &dir.join("creds"))
+            .begin(
+                node,
+                &program.display().to_string(),
+                &dir.join("creds"),
+                node_uid(),
+            )
             .await
             .unwrap();
 
@@ -994,7 +1016,12 @@ mod tests {
         let s = LoginSessions::default();
         let node = Uuid::new_v4();
         let (session, _) = s
-            .begin(node, &program.display().to_string(), &dir.join("creds"))
+            .begin(
+                node,
+                &program.display().to_string(),
+                &dir.join("creds"),
+                node_uid(),
+            )
             .await
             .unwrap();
 
@@ -1097,8 +1124,8 @@ mod tests {
         let s = LoginSessions::default();
         let node = Uuid::new_v4();
 
-        let (first, _) = s.begin(node, &program, &creds).await.unwrap();
-        let (second, _) = s.begin(node, &program, &creds).await.unwrap();
+        let (first, _) = s.begin(node, &program, &creds, node_uid()).await.unwrap();
+        let (second, _) = s.begin(node, &program, &creds, node_uid()).await.unwrap();
         assert_ne!(first, second);
         assert_eq!(s.len().await, 1, "the first login must have been killed");
 
@@ -1121,7 +1148,7 @@ mod tests {
         let s = LoginSessions::with_ttl(Duration::from_millis(150));
         let node = Uuid::new_v4();
 
-        let (session, _) = s.begin(node, &program, &creds).await.unwrap();
+        let (session, _) = s.begin(node, &program, &creds, node_uid()).await.unwrap();
         assert_eq!(s.len().await, 1);
 
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1149,10 +1176,10 @@ mod tests {
         let s = LoginSessions::with_ttl(Duration::from_millis(300));
         let node = Uuid::new_v4();
 
-        s.begin(node, &program, &creds).await.unwrap();
+        s.begin(node, &program, &creds, node_uid()).await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
         // Retry: the first login's timer is still pending and fires at ~300ms.
-        let (second, _) = s.begin(node, &program, &creds).await.unwrap();
+        let (second, _) = s.begin(node, &program, &creds, node_uid()).await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
 
         assert_eq!(
@@ -1171,7 +1198,7 @@ mod tests {
         let s = LoginSessions::default();
         let node = Uuid::new_v4();
 
-        s.begin(node, &program, &creds).await.unwrap();
+        s.begin(node, &program, &creds, node_uid()).await.unwrap();
         s.cancel(node).await;
         assert_eq!(s.len().await, 0);
         s.cancel(node).await;

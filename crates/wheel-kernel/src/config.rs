@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use wheel_board::{spawn::*, ListenAddr};
 
-use crate::spawn::AgentIdentity;
+use crate::spawn::UidBlock;
 
 /// Matches QA's `WHEEL_PROGRESS_RESOLVE_SECS` default so the CI gate and the
 /// runtime backstop watch the same signal rather than inventing two
@@ -115,16 +115,12 @@ pub const ENV_SCRIPT_EXEC: &str = "WHEEL_SCRIPT_EXEC";
 /// See [`Config::ingress_diagnostic_logging`].
 pub const ENV_LOG_MODE: &str = "WHEEL_LOG_MODE";
 
-/// The uid and gid children run as. See [`agent_identity`].
-pub const ENV_AGENT_UID: &str = "WHEEL_AGENT_UID";
-pub const ENV_AGENT_GID: &str = "WHEEL_AGENT_GID";
+/// The project's uid block. See [`uid_block`].
+pub const ENV_UID_BASE: &str = "WHEEL_UID_BASE";
+pub const ENV_UID_STRIDE: &str = "WHEEL_UID_STRIDE";
 
-/// Set by the host: `process` or `docker` make an agent identity mandatory.
+/// Set by the host: `process` or `docker` make a uid block mandatory.
 pub const ENV_SANDBOX_BACKEND: &str = "WHEEL_SANDBOX_BACKEND";
-
-/// How many uids one project owns, so the agent uid must sit within this far
-/// above the engine's.
-const UID_BLOCK: u32 = 64;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -153,62 +149,54 @@ pub enum ConfigError {
     BadHarnessAuth(String),
     #[error("{ENV_SANDBOX_BACKEND}={0:?} is not \"process\", \"docker\" or \"external\"")]
     BadBackend(String),
-    #[error("{0}={1:?} is not a usable id for agents (a number, not 0)")]
-    BadAgentId(&'static str, String),
-    #[error("{0} is the engine's own id: agents would be able to write its state")]
-    AgentIsEngine(&'static str),
-    #[error("{ENV_AGENT_UID}={agent} is outside the engine's uid block ({engine} + {UID_BLOCK})")]
-    AgentOutsideBlock { agent: u32, engine: u32 },
+    #[error("{0}={1:?} is not a number")]
+    BadUidNumber(&'static str, String),
+    #[error("{ENV_UID_BASE}={base} with {ENV_UID_STRIDE}={stride} is not a usable uid block")]
+    BadUidBlock { base: u32, stride: u32 },
+    #[error("{ENV_UID_BASE}={base} but the engine runs as uid {uid}")]
+    EngineNotBase { base: u32, uid: u32 },
+    #[error("the engine runs in gid {0}, the agents' group: they could write its state")]
+    EngineInAgentGroup(u32),
+}
+
+/// The uid block, from the host's three variables. `None` only where no backend
+/// demands one: the single-uid `wheeld`.
+fn uid_block(
+    backend: Option<&str>,
+    base: Option<&str>,
+    stride: Option<&str>,
+    (uid, gid): (u32, u32),
+) -> Result<Option<UidBlock>, ConfigError> {
+    let required = match backend.map(str::trim).unwrap_or_default() {
+        "process" | "docker" => true,
+        "" | "external" => false,
+        other => return Err(ConfigError::BadBackend(other.to_string())),
+    };
+    let (base, stride) = (non_blank(base), non_blank(stride));
+    if base.is_none() && stride.is_none() && !required {
+        return Ok(None);
+    }
+    let base = number(ENV_UID_BASE, base)?;
+    let stride = number(ENV_UID_STRIDE, stride)?;
+    let block = UidBlock::new(base, stride).ok_or(ConfigError::BadUidBlock { base, stride })?;
+    if uid != base {
+        return Err(ConfigError::EngineNotBase { base, uid });
+    }
+    if gid == block.agent_gid() {
+        return Err(ConfigError::EngineInAgentGroup(gid));
+    }
+    Ok(Some(block))
 }
 
 fn non_blank(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|v| !v.is_empty())
 }
 
-fn agent_id(name: &'static str, value: Option<&str>) -> Result<u32, ConfigError> {
+fn number(name: &'static str, value: Option<&str>) -> Result<u32, ConfigError> {
     let value = value.ok_or(ConfigError::Missing(name))?;
-    match value.parse::<u32>() {
-        // `u32::MAX` is -1, which the set*id calls read as "unchanged".
-        Ok(n) if n != 0 && n != u32::MAX => Ok(n),
-        _ => Err(ConfigError::BadAgentId(name, value.to_string())),
-    }
-}
-
-/// Who children run as, from the host's three variables. `None` only where no
-/// backend demands one: the single-uid `wheeld`.
-fn agent_identity(
-    backend: Option<&str>,
-    uid: Option<&str>,
-    gid: Option<&str>,
-    engine: AgentIdentity,
-) -> Result<Option<AgentIdentity>, ConfigError> {
-    let required = match backend.map(str::trim).unwrap_or_default() {
-        "process" | "docker" => true,
-        "" | "external" => false,
-        other => return Err(ConfigError::BadBackend(other.to_string())),
-    };
-    let (uid, gid) = (non_blank(uid), non_blank(gid));
-    if uid.is_none() && gid.is_none() && !required {
-        return Ok(None);
-    }
-    let agent = AgentIdentity {
-        uid: agent_id(ENV_AGENT_UID, uid)?,
-        gid: agent_id(ENV_AGENT_GID, gid)?,
-    };
-    if agent.uid == engine.uid {
-        return Err(ConfigError::AgentIsEngine(ENV_AGENT_UID));
-    }
-    if agent.gid == engine.gid {
-        return Err(ConfigError::AgentIsEngine(ENV_AGENT_GID));
-    }
-    let block = engine.uid.saturating_add(1)..engine.uid.saturating_add(UID_BLOCK);
-    if !block.contains(&agent.uid) {
-        return Err(ConfigError::AgentOutsideBlock {
-            agent: agent.uid,
-            engine: engine.uid,
-        });
-    }
-    Ok(Some(agent))
+    value
+        .parse()
+        .map_err(|_| ConfigError::BadUidNumber(name, value.to_string()))
 }
 
 impl Config {
@@ -240,19 +228,14 @@ impl Config {
 
         let optional = |k: &str| std::env::var(k).ok();
         // SAFETY: neither call takes arguments or can fail.
-        let engine = unsafe {
-            AgentIdentity {
-                uid: libc::geteuid(),
-                gid: libc::getegid(),
-            }
-        };
-        if let Some(agent) = agent_identity(
+        let engine = unsafe { (libc::geteuid(), libc::getegid()) };
+        if let Some(block) = uid_block(
             optional(ENV_SANDBOX_BACKEND).as_deref(),
-            optional(ENV_AGENT_UID).as_deref(),
-            optional(ENV_AGENT_GID).as_deref(),
+            optional(ENV_UID_BASE).as_deref(),
+            optional(ENV_UID_STRIDE).as_deref(),
             engine,
         )? {
-            crate::spawn::run_children_as(agent).expect("boot sets the agent identity once");
+            crate::spawn::run_children_in(block).expect("boot sets the uid block once");
         }
 
         // ADVERSARY 036/037: until per-node uids land (§3e, M2/M3), every
@@ -378,44 +361,36 @@ fn harness_auth() -> Result<HarnessAuthPolicy, ConfigError> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_backend_refuses_to_start_without_a_distinct_agent_identity() {
-        let engine = AgentIdentity {
-            uid: 20000,
-            gid: 20000,
-        };
-        let parse = |backend, uid, gid| agent_identity(backend, uid, gid, engine);
-        let why = |backend, uid, gid| parse(backend, uid, gid).unwrap_err().to_string();
+    fn a_backend_refuses_to_start_without_a_consistent_uid_block() {
+        let parse = |backend, base, stride| uid_block(backend, base, stride, (20000, 20000));
+        let why = |backend, base, stride| parse(backend, base, stride).unwrap_err().to_string();
 
         for backend in [Some("process"), Some("docker")] {
-            assert!(why(backend, None, None).contains(ENV_AGENT_UID));
-            assert!(why(backend, Some("20001"), None).contains(ENV_AGENT_GID));
-            assert!(why(backend, None, Some("20001")).contains(ENV_AGENT_UID));
-            assert!(why(backend, Some(" "), Some("")).contains(ENV_AGENT_UID));
+            assert!(why(backend, None, None).contains(ENV_UID_BASE));
+            assert!(why(backend, Some("20000"), None).contains(ENV_UID_STRIDE));
+            assert!(why(backend, None, Some("64")).contains(ENV_UID_BASE));
+            assert!(why(backend, Some(" "), Some("")).contains(ENV_UID_BASE));
             assert_eq!(
-                parse(backend, Some("20001"), Some("20001")).unwrap(),
-                Some(AgentIdentity {
-                    uid: 20001,
-                    gid: 20001
-                })
+                parse(backend, Some("20000"), Some("64")).unwrap(),
+                UidBlock::new(20000, 64)
             );
         }
         for backend in [None, Some(""), Some("external")] {
             assert_eq!(parse(backend, None, None).unwrap(), None);
-            // Half an identity is a mistake wherever it happens.
-            assert!(parse(backend, Some("20001"), None).is_err());
+            // Half a block is a mistake wherever it happens.
+            assert!(parse(backend, Some("20000"), None).is_err());
         }
         assert!(why(Some("vm"), None, None).contains(ENV_SANDBOX_BACKEND));
 
-        for bad in ["0", "-1", "4294967295", "agent", "1.5"] {
-            assert!(why(None, Some(bad), Some("20001")).contains(ENV_AGENT_UID));
-            assert!(why(None, Some("20001"), Some(bad)).contains(ENV_AGENT_GID));
+        for bad in ["-1", "agent", "1.5", "4294967296"] {
+            assert!(why(None, Some(bad), Some("64")).contains(ENV_UID_BASE));
+            assert!(why(None, Some("20000"), Some(bad)).contains(ENV_UID_STRIDE));
         }
-        assert!(why(None, Some("20000"), Some("20001")).contains("engine's own"));
-        assert!(why(None, Some("20001"), Some("20000")).contains("engine's own"));
-        for outside in ["19999", "20064", "21088"] {
-            assert!(why(None, Some(outside), Some("20001")).contains("block"));
-        }
-        assert!(parse(None, Some("20063"), Some("20001")).is_ok());
+        assert!(why(None, Some("20000"), Some("2")).contains("usable"));
+        assert!(why(None, Some("0"), Some("64")).contains("usable"));
+        assert!(why(None, Some("19999"), Some("64")).contains("runs as uid 20000"));
+        let in_group = uid_block(None, Some("20000"), Some("64"), (20000, 20001));
+        assert!(in_group.unwrap_err().to_string().contains("group"));
     }
 
     /// The `unsafe remove_var` in `from_env` is sound for ONE reason: it runs

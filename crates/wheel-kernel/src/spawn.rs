@@ -20,13 +20,78 @@ use std::sync::OnceLock;
 
 use tokio::process::{Child, Command};
 
-/// The uid and gid every child runs as, when the engine has its own
-/// (docs/plans/engine-uid-split.md). The engine's state is then not writable
-/// by anything it spawns, which is what every wire check rests on.
+/// The uids one project owns (docs/plans/engine-uid-split.md). The engine runs
+/// as `base` and no child ever does, so the engine's state, which every wire
+/// check rests on, is not writable by what it spawns. `base + 1` is only the
+/// agents' shared group; each node's children run as their own uid above it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AgentIdentity {
-    pub uid: u32,
-    pub gid: u32,
+pub struct UidBlock {
+    base: u32,
+    stride: u32,
+}
+
+impl UidBlock {
+    /// `None` for a block with root in it, no room for a node, or an id that
+    /// would reach `u32::MAX`, which the set*id calls read as "unchanged".
+    pub fn new(base: u32, stride: u32) -> Option<Self> {
+        (base != 0 && stride > 2 && base.checked_add(stride).is_some())
+            .then_some(Self { base, stride })
+    }
+
+    pub fn base(self) -> u32 {
+        self.base
+    }
+
+    pub fn agent_gid(self) -> u32 {
+        self.base + 1
+    }
+
+    /// How many nodes can hold a uid at once.
+    pub fn slots(self) -> u32 {
+        self.stride - 2
+    }
+
+    fn node_uid(self, slot: u32) -> Option<u32> {
+        (slot < self.slots()).then(|| self.base + 2 + slot)
+    }
+}
+
+/// Who one node's children run as. There is no default, and
+/// [`NodeUid::for_slot`] is the only way to get one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeUid(Option<u32>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("uid slot {slot} is outside the project's {slots}")]
+pub struct SlotOutOfRange {
+    pub slot: u32,
+    pub slots: u32,
+}
+
+impl NodeUid {
+    /// The uid of the node holding `slot`. With no uid block, which is single-uid
+    /// `wheeld`, every slot means the engine's own uid.
+    pub fn for_slot(slot: u32) -> Result<Self, SlotOutOfRange> {
+        match BLOCK.get() {
+            None => Ok(Self(None)),
+            Some(block) => Self::within(*block, slot),
+        }
+    }
+
+    fn within(block: UidBlock, slot: u32) -> Result<Self, SlotOutOfRange> {
+        match block.node_uid(slot) {
+            Some(uid) => Ok(Self(Some(uid))),
+            None => Err(SlotOutOfRange {
+                slot,
+                slots: block.slots(),
+            }),
+        }
+    }
+
+    /// `None` when children share the engine's uid.
+    pub fn uid(self) -> Option<u32> {
+        self.0
+    }
 }
 
 /// Whether children can reach the engine's state.
@@ -34,7 +99,7 @@ pub struct AgentIdentity {
 pub enum Isolation {
     /// Children run as the engine's own uid. Single-uid `wheeld` only.
     SharedUid,
-    /// Children run as a uid the engine never runs as.
+    /// Children run as uids the engine never runs as.
     EngineSplit,
 }
 
@@ -47,20 +112,26 @@ impl Isolation {
     }
 }
 
-static AGENT: OnceLock<AgentIdentity> = OnceLock::new();
+static BLOCK: OnceLock<UidBlock> = OnceLock::new();
 
-/// Set once, at boot, for the life of the process. A second, different
-/// identity is refused: nothing may move children back.
-pub fn run_children_as(identity: AgentIdentity) -> io::Result<()> {
-    if *AGENT.get_or_init(|| identity) == identity {
+/// Set once, at boot, for the life of the process. A second, different block
+/// is refused: nothing may move children back.
+pub fn run_children_in(block: UidBlock) -> io::Result<()> {
+    if *BLOCK.get_or_init(|| block) == block {
         Ok(())
     } else {
-        Err(io::Error::other("children already run as another identity"))
+        Err(io::Error::other(
+            "children already run in another uid block",
+        ))
     }
 }
 
+pub fn uid_block() -> Option<UidBlock> {
+    BLOCK.get().copied()
+}
+
 pub fn isolation() -> Isolation {
-    match AGENT.get() {
+    match BLOCK.get() {
         Some(_) => Isolation::EngineSplit,
         None => Isolation::SharedUid,
     }
@@ -107,14 +178,14 @@ pub const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 ///
 /// Under a split the engine has another uid and no `CAP_KILL`, so `kill(2)`
 /// from it is refused, and `Child::kill` and `kill_on_drop` with it. This
-/// signals from a short fork that has dropped to the agent uid first. It never
-/// execs, so an agent at its process limit cannot stop itself being killed.
-pub fn signal_child(target: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
+/// signals from a short fork that has dropped to the node's uid first. It never
+/// execs, so a node at its process limit cannot stop itself being killed.
+pub fn signal_child(target: libc::pid_t, signal: libc::c_int, run_as: NodeUid) -> io::Result<()> {
     // 0 and -1 mean "my group" and "everything I may signal".
     if target == 0 || target == -1 {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
-    let Some(&identity) = AGENT.get() else {
+    let Some(&block) = BLOCK.get() else {
         // SAFETY: kill takes two integers.
         return match unsafe { libc::kill(target, signal) } {
             0 => Ok(()),
@@ -129,7 +200,7 @@ pub fn signal_child(target: libc::pid_t, signal: libc::c_int) -> io::Result<()> 
     if pid == 0 {
         // SAFETY: as above; `_exit` runs no destructors.
         unsafe {
-            let sent = drop_to(identity).and_then(|()| check(libc::kill(target, signal)));
+            let sent = drop_to(block, run_as).and_then(|()| check(libc::kill(target, signal)));
             libc::_exit(
                 sent.err()
                     .map_or(0, |e| e.raw_os_error().unwrap_or(libc::EPERM)),
@@ -152,10 +223,10 @@ pub fn signal_child(target: libc::pid_t, signal: libc::c_int) -> io::Result<()> 
 }
 
 /// `Child::kill`, working under a split.
-pub async fn kill(child: &mut Child) -> io::Result<()> {
-    match (AGENT.get(), child.id()) {
+pub async fn kill(child: &mut Child, run_as: NodeUid) -> io::Result<()> {
+    match (BLOCK.get(), child.id()) {
         (Some(_), Some(pid)) => {
-            signal_child(pid as libc::pid_t, libc::SIGKILL)?;
+            signal_child(pid as libc::pid_t, libc::SIGKILL, run_as)?;
             child.wait().await.map(drop)
         }
         _ => child.kill().await,
@@ -169,7 +240,8 @@ fn check(result: libc::c_int) -> io::Result<()> {
     }
 }
 
-/// Become `identity` for good, keeping no capability that could undo it.
+/// Become the node's uid for good, in the agents' group, keeping no
+/// capability that could undo it.
 ///
 /// Runs between fork and exec: async-signal-safe calls only, no allocation.
 /// The order matters, as in the host's `drop_privileges`: groups and gid need
@@ -177,9 +249,13 @@ fn check(result: libc::c_int) -> io::Result<()> {
 ///
 /// # Safety
 /// Only in a freshly forked, single-threaded child.
-unsafe fn drop_to(identity: AgentIdentity) -> io::Result<()> {
-    let AgentIdentity { uid, gid } = identity;
-    check(libc::setgroups(0, std::ptr::null()))?;
+unsafe fn drop_to(block: UidBlock, run_as: NodeUid) -> io::Result<()> {
+    // A `NodeUid` made before the block was set would mean the engine's uid.
+    let Some(uid) = run_as.0 else {
+        return Err(io::Error::from_raw_os_error(libc::EPERM));
+    };
+    let gid = block.agent_gid();
+    check(libc::setgroups(1, &gid))?;
     check(libc::setgid(gid))?;
     check(libc::setuid(uid))?;
     if libc::getuid() != uid
@@ -189,7 +265,10 @@ unsafe fn drop_to(identity: AgentIdentity) -> io::Result<()> {
     {
         return Err(io::Error::from_raw_os_error(libc::EPERM));
     }
-    drop_capabilities()
+    drop_capabilities()?;
+    // Group-writable, so nodes can share a workspace.
+    libc::umask(0o007);
+    Ok(())
 }
 
 /// Going from one non-zero uid to another keeps every capability, so the
@@ -242,13 +321,13 @@ unsafe fn drop_capabilities() -> io::Result<()> {
 /// `env_clear` first, then the platform allowlist. Every spawn site goes
 /// through here, so no caller can accidentally inherit the engine's own
 /// environment — which holds the engine secret and the vault key.
-pub fn child_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+pub fn child_command(program: impl AsRef<std::ffi::OsStr>, run_as: NodeUid) -> Command {
     let mut cmd = Command::new(program);
     cmd.env_clear();
     inherit_platform_env(&mut cmd);
-    if let Some(&identity) = AGENT.get() {
+    if let Some(&block) = BLOCK.get() {
         // SAFETY: `drop_to` is written for exactly this window.
-        unsafe { cmd.pre_exec(move || drop_to(identity)) };
+        unsafe { cmd.pre_exec(move || drop_to(block, run_as)) };
     }
     cmd
 }
@@ -268,6 +347,23 @@ fn inherit_platform_env(cmd: &mut Command) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_node_uid_only_exists_inside_the_block() {
+        for (base, stride) in [(0, 64), (20000, 2), (u32::MAX - 63, 64)] {
+            assert_eq!(UidBlock::new(base, stride), None, "{base}+{stride}");
+        }
+        assert!(UidBlock::new(u32::MAX - 64, 64).is_some());
+
+        let block = UidBlock::new(20000, 64).unwrap();
+        assert_eq!((block.agent_gid(), block.slots()), (20001, 62));
+        let uid = |slot| NodeUid::within(block, slot).map(NodeUid::uid);
+        assert_eq!(uid(0), Ok(Some(20002)));
+        assert_eq!(uid(61), Ok(Some(20063)));
+        for slot in [62, u32::MAX] {
+            assert_eq!(uid(slot), Err(SlotOutOfRange { slot, slots: 62 }));
+        }
+    }
+
     /// A child built here has no inherited environment beyond the allowlist.
     /// The assertion is on the constructed command's own env overrides, which
     /// is what `env_clear` plus `env` produces.
@@ -275,7 +371,7 @@ mod tests {
     async fn a_child_does_not_inherit_the_engines_environment() {
         // A variable that is NOT on the allowlist must not survive.
         std::env::set_var("WHEEL_TEST_NOT_INHERITED", "secret");
-        let cmd = child_command("true");
+        let cmd = child_command("true", NodeUid::for_slot(0).unwrap());
         let envs: Vec<String> = cmd
             .as_std()
             .get_envs()
@@ -292,7 +388,7 @@ mod tests {
     /// it can.
     #[tokio::test]
     async fn a_child_always_has_a_path() {
-        let cmd = child_command("true");
+        let cmd = child_command("true", NodeUid::for_slot(0).unwrap());
         let envs: Vec<String> = cmd
             .as_std()
             .get_envs()
