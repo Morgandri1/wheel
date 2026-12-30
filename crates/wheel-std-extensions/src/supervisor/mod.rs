@@ -28,7 +28,7 @@ use anyhow::{Context, Result};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
-use wheel_board::{AgentStatus, MessageState, NodeType};
+use wheel_board::{AgentStatus, MessageState, NodeType, SkipReason, SkippedEnv};
 
 use crate::harness::driver::{DriverEvent, DriverSession, HarnessDriver};
 #[cfg(test)]
@@ -1079,6 +1079,7 @@ impl Supervisor {
                         &skipped_line(&conn, skipped),
                     );
                 }
+                board::set_skipped_env(&conn, agent, &skipped_env(&conn, agent, &env.skipped)?);
                 env.vars
             }
             None => Vec::new(),
@@ -3118,6 +3119,40 @@ fn set_session(conn: &rusqlite::Connection, agent: Uuid, session: &str) {
         "UPDATE agent_state SET session_id = ?2 WHERE node_id = ?1",
         rusqlite::params![agent.to_string(), session],
     );
+}
+
+/// The inspector's list: names a spawn refused, and keys an `inject` wire
+/// selects that its vault does not hold.
+fn skipped_env(
+    conn: &rusqlite::Connection,
+    agent: Uuid,
+    refused: &[wheel_kernel::vault::Skipped],
+) -> Result<Vec<SkippedEnv>> {
+    let name = |vault: Uuid| -> Result<String> {
+        Ok(board::get(conn, vault)?.map_or_else(|| vault.to_string(), |n| n.name.to_string()))
+    };
+    let mut out = Vec::new();
+    for skipped in refused {
+        out.push(SkippedEnv {
+            vault: name(skipped.vault)?,
+            key: skipped.key.clone(),
+            reason: SkipReason::Reserved,
+        });
+    }
+    for wire in board::wires_from(conn, agent)? {
+        let Some(selected) = wire.inject else {
+            continue;
+        };
+        let held = wheel_kernel::vault::list_keys(conn, wire.to)?;
+        for missing in selected.iter().filter(|s| !held.contains(&s.key)) {
+            out.push(SkippedEnv {
+                vault: name(wire.to)?,
+                key: missing.key.clone(),
+                reason: SkipReason::Missing,
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// What the operator is told about a vault value left out of an environment.
@@ -5622,15 +5657,19 @@ done
             let picked = vault("picked", &["PICKED", "LEFT_OUT"]);
             // Stored while nothing read it, then wired whole.
             let old = vault("old", &["LD_LIBRARY_PATH"]);
+            let key = |key: &str, env: Option<&str>| wheel_board::InjectKey {
+                key: key.into(),
+                env: env.map(Into::into),
+            };
             board::create_wire(
                 &conn,
                 id,
                 picked,
                 wheel_board::WireType::Read,
-                Some(vec![wheel_board::InjectKey {
-                    key: "PICKED".into(),
-                    env: Some("SERVICE_TOKEN".into()),
-                }]),
+                Some(vec![
+                    key("PICKED", Some("SERVICE_TOKEN")),
+                    key("NOT_STORED", None),
+                ]),
             )
             .unwrap();
             // The board refuses this wire, so write the row an older one left.
@@ -5658,6 +5697,19 @@ done
             assert!(!line.contains("value-of-"), "names only: {line}");
         }
         assert!(reported, "the skipped key is named on the agent's log");
+        let state = board::agent_state(&sup.db.lock().unwrap(), id).unwrap();
+        let listed: Vec<_> = state
+            .skipped_env
+            .iter()
+            .map(|s| (s.vault.as_str(), s.key.as_str(), s.reason))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("old", "LD_LIBRARY_PATH", SkipReason::Reserved),
+                ("picked", "NOT_STORED", SkipReason::Missing),
+            ]
+        );
     }
 
     const ENV_DUMP_HARNESS: &str = r#"#!/bin/sh
