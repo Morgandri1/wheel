@@ -192,8 +192,20 @@ async fn execute(
     };
     argv.extend(args.iter().map(std::ffi::OsString::from));
 
+    // A HOME of the run's own: without one python and node fall back to the engine user's, which
+    // agents write, and load `usercustomize.py` and `~/.node_modules` from it.
+    let home = dir.join("home");
+    if let Err(e) = std::fs::create_dir(&home) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(ApiError::internal(format!(
+            "creating the script's HOME: {e}"
+        )));
+    }
+
     let mut cmd = crate::supervisor::child_command(program);
     cmd.args(&argv)
+        .env("HOME", &home)
+        .env("PYTHONNOUSERSITE", "1")
         .current_dir(&dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -437,6 +449,34 @@ mod tests {
         assert_eq!(out["stderr"], "err\n");
         assert_eq!(out["exit_code"], 3);
         assert_eq!(out["timed_out"], false);
+    }
+
+    #[tokio::test]
+    async fn a_run_has_its_own_home_and_loads_nothing_from_the_users() {
+        let s = test_state();
+        for (language, source) in [
+            (
+                ScriptLanguage::Python,
+                "import os, site\nhome = os.path.expanduser('~')\n\
+                 print(home.startswith(os.getcwd()), site.ENABLE_USER_SITE, 'NODE_PATH' in os.environ)\n",
+            ),
+            (
+                ScriptLanguage::Js,
+                "const home = require('os').homedir();\n\
+                 const lookup = require('module').globalPaths;\n\
+                 console.log(home.startsWith(process.cwd()) ? 'True' : 'False',\n\
+                   lookup.filter((p) => p.includes('/.node_')).every((p) => p.startsWith(home))\n\
+                     ? 'False' : 'True',\n\
+                   'NODE_PATH' in process.env ? 'True' : 'False');\n",
+            ),
+        ] {
+            let cfg = script_cfg(language, source, 10);
+            let out = execute(&s, Uuid::new_v4(), &cfg, &[], false)
+                .await
+                .unwrap()
+                .0;
+            assert_eq!(out["stdout"], "True False False\n", "{out}");
+        }
     }
 
     #[tokio::test]
