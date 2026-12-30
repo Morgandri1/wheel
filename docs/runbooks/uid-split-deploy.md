@@ -94,6 +94,13 @@ wheeld (`WHEEL_ISOLATION=shared_uid`) does not migrate.
    - The host log line "could not remove old project scratch" for a `.reset-*` dir under `/tmp/wheel-scratch` means a
      holding dir from a scratch reset was not fully deleted. It is root's 0700, so no project can
      reach it and it only costs disk. The next boot tries again; delete it by hand if it stays.
+   - `.remove-*` dirs (root's 0700) beside a project's data, run or scratch dir: a destroy or a new
+     block's clear found a process of the block still alive and left the tree set aside. Stop
+     that process, then delete the dir by hand.
+   - The scratch root is now pinned to `/tmp/wheel-scratch`; the old host defaulted to
+     `/var/lib/wheel/s`. The boot reset only covers the new root. On Railway the old one was
+     container filesystem and is gone after the redeploy. On a host where it sat on a persistent
+     volume, delete `/var/lib/wheel/s` by hand after the deploy.
 4. **Rollback.** Redeploy the previous image. Projects whose start was refused were not changed,
    so the old host runs them as before. Projects that did migrate do NOT run on a pre-split host:
    their data dir is 0711 and their files belong to slot uids. Roll back only before any project
