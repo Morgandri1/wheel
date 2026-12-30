@@ -642,15 +642,31 @@ wheel extension revoke <id>@<sha256>           emergency: disable everywhere and
   mount, and the engine **checks it** at load: `statvfs` of the store reports `ST_RDONLY`, and neither its effective nor
   its bounding capability set holds `CAP_SYS_ADMIN` (with it, root could remount the store or mount over it). Otherwise the engine refuses the extension with a named reason. That is what makes "verify at load,
   exec at spawn" safe.
-- **Single-uid wheeld (C1). Open with Morgan; exactly one branch is kept:**
-  - **Branch A, detect-only opt-in (PM recommends):** the host operator sets `WHEEL_EXTENSIONS_UNSEPARATED=detect` in the
-    daemon's environment. It is not settable by UI, API, project or flag (no flag weakens a security control). The
-    engine then verifies the entrypoint and **every file on every spawn**, waiving the root-owned precondition. The
-    startup log, `/v1/engine`, `extension ls` and the consent text all say: "tampering is detected, not prevented: an
-    agent on this host can modify installed extensions". Without the variable, Branch B applies. Tests: a modified file
-    stops the next spawn; the variable has no effect where uids are separated.
-  - **Branch B, refuse:** a single-uid wheeld loads no installed extension and says why. Test: the refusal is named in
-    `/v1/engine`. Under B, an author cannot try an installed extension on their own single-uid machine.
+- **The loader picks the mode (C1, Q15).** At load it checks the owner and mode of the store and of every ancestor, and
+  whether the engine uid or a project uid can write them:
+
+  | What it finds | Opt-in set | Result |
+  |---|---|---|
+  | Root-owned and not writable (the precondition above) | either | **Full protection** |
+  | Owned by the user wheeld runs as, on a single-uid host | yes | **Detect-only**, with a warning naming the reason |
+  | The same | no | Refused, with a named reason |
+  | Anything else: another owner, group- or other-writable, or a user-owned store where uids are separated | either | Refused, with a named reason |
+
+  Tests: one for each of the first three rows, and one for the last.
+- **Recommended for wheeld: a root-owned store, installed with sudo like a system package.** It meets the precondition,
+  so a single-uid wheeld gets full protection for extension files. wheeld, running as the user, cannot write that store,
+  so fetch and `rm` are `sudo wheeld extension install <manifest url> --sha256 <hex>` and `… remove`; the API and CLI
+  fetch routes answer with a named error that says so. Enable, disable and revoke work as usual. The install command
+  unpacks in the unprivileged child (C2), and must be run from a root-owned `wheeld` binary: sudo on a binary that an
+  agent can write would run the agent's code as root. A wheeld that itself runs as root needs the read-only mount, as
+  docker does.
+- **What "full" does not mean.** It protects the installed files. On a single-uid host an agent can still reach whatever
+  the daemon's user can, including the daemon's own data and settings; it is not isolation between agents and wheeld.
+- **Detect-only, the explicit fallback for a user-owned store.** The host operator sets
+  `WHEEL_EXTENSIONS_UNSEPARATED=detect` in the daemon's environment. It is not settable by UI, API, project or flag (no
+  flag weakens a security control). The engine verifies the entrypoint and **every file on every spawn**. The startup
+  log, `/v1/engine`, `extension ls` and the consent text all say: "tampering is detected, not prevented: an agent on
+  this host can modify installed extensions". Test: a modified file stops the next spawn.
 - No signatures in v1 (Q8): the operator choosing the hash is the trust decision.
 
 ### 8.2 What an installed extension can reach
@@ -665,8 +681,8 @@ It gets exactly what an agent of a built-in provider gets, and no more:
 Honest limits, to state in the UI and docs:
 - **The sandbox boundary today is the project.** There is no per-node uid: until task 26 V3, a child can read what the project uid
   can read, including sibling nodes' credential dirs. An installed provider is as exposed, and as dangerous, as a
-  prompt-injected agent. On wheeld without uid separation it can reach the operator's files, and could modify installed
-  files between loads (the load-time digest check detects this; it does not prevent it).
+  prompt-injected agent. On wheeld without uid separation it can reach the operator's files. It can modify installed
+  extensions only if their store is user-owned (detect-only mode, §8.1), where the change is detected, not prevented.
 - It receives the credentials and conversation of every agent that uses it, and can read sibling agents' credential
   dirs. Enabling **"trusts this provider with every credential and file of the project"** until task 26 V3, and the UI says exactly that (C5).
 - The engine believes its ACP events, so it can **misreport cost and turn completion**. `budget.max_usd` cannot be
@@ -725,7 +741,7 @@ Either of these would turn "no objection" into an objection:
 
 | Id | Condition | Milestone | Section |
 |---|---|---|---|
-| C1 | Digest-list hash in `WHEEL_EXTENSIONS`; root-owned, unwritable store or refuse (docker: `ST_RDONLY` and no `CAP_SYS_ADMIN`, checked); no installed extensions without uid separation (unless Q15's branch A is chosen) | M2, M3 | §5, §7.2, §8.1 |
+| C1 | Digest-list hash in `WHEEL_EXTENSIONS`; root-owned, unwritable store or refuse (docker: `ST_RDONLY` and no `CAP_SYS_ADMIN`, checked); loader picks full, detect-only (opt-in) or refuse (Q15) | M2, M3 | §5, §7.2, §8.1 |
 | C2 | Unpack in an unprivileged, secret-free child | M3 | §8.1 |
 | C3 | `engine_env` and `config_dir_env` reserved for that provider's agents only | M2 | §4.3, §4.5 |
 | C4 | Claude subscription credentials withheld by vault key and by token shape | M2 | §8.3, §8.5 |
@@ -759,7 +775,7 @@ M0 to M2 follow sdk-harness's delivery order (§6.4).
 | M0 | Needs task 30 M0 merged. Snapshot tests taken first; then the provider registry and `ProviderId` (unknown ids load and refuse to run) with Claude and Codex as built-ins; `DriverRegistry` keyed by it, the ACP override explicit. Auth still matched by built-in id (§4.6 e). No argv, env or stored-value change. **Release boundary: the rollback floor, enforced as in task 31 D1 (C6).** | sdk-core, sdk-harness, sdk-runtime |
 | M1a | **Programs first:** task 30 M1 to M3 as task 30 defines them (language hook, engine-owned spawn, string config, web list, validate route), plus the script callback token (§3.4). Running a script still needs task 26's gate. | sdk-core, sdk-runtime, sdk-extensions, web, api |
 | M1b | Providers: capability enforcement (§6.2); session ownership by provider id; registry-derived name sets; schema string; `providers` in engine info; web reads the list. | sdk-core, sdk-harness, sdk-runtime, web, api |
-| M2 | The operator's declaration (file, then manifest), verifying loader, generic ACP provider, `WHEEL_EXTENSIONS`, behind the flag. **`languages` first** (both shapes, `wheel-wasm-run`, the two examples, `docs/EXTENSIONS.md`), then providers. Includes the digest list, load precondition and single-uid handling (C1, Q15), per-provider reserved names (C3). Kernel withholding of Claude subscription credentials, by key and by shape (§8.3, C4, sdk-core). Tested with `qa/harness/fake-acp`. Options to API and web. `EXT-SWAP-1`. | sdk-core, sdk-extensions, sdk-harness, sdk-runtime |
+| M2 | The operator's declaration (file, then manifest), verifying loader, generic ACP provider, `WHEEL_EXTENSIONS`, behind the flag. **`languages` first** (both shapes, `wheel-wasm-run`, the two examples, `docs/EXTENSIONS.md`), then providers. Includes the digest list, load precondition and the three load modes and `wheeld extension install` (C1, Q15), per-provider reserved names (C3). Kernel withholding of Claude subscription credentials, by key and by shape (§8.3, C4, sdk-core). Tested with `qa/harness/fake-acp`. Options to API and web. `EXT-SWAP-1`. | sdk-core, sdk-extensions, sdk-harness, sdk-runtime |
 | M3 | Host store and fetch, API routes, CLI, web; unprivileged unpack (C2), consent text (C5), revocation (C7), store location (C8); restart on enable and disable, `EXT-SWAP-2`. | sdk-runtime, api, sdk-extensions, web |
 | M4 | Engine call sites resolve codecs by name; WASM codec host with the §3.3 limits and ordering (C9). | sdk-core, sdk-runtime, sdk-extensions |
 | M5 | WASM-socket spike; call sites for dialers and listeners; component supervisor and frame protocol; per-node dialer choice (C10). | sdk-runtime, sdk-extensions, sdk-core |
@@ -784,6 +800,6 @@ Every milestone: adversary and QA review, coverage at least 90 % per touched cra
 | Q12 | Accept wasmtime as an engine dependency? | **Answered (Morgan): yes,** behind a Cargo feature, pinned (with a CVE watch). |
 | Q13 | Which seam gets call sites first? | **Answered (Morgan): programs** (§3.4). "I'd like to (personally) build an extension that implements the wheel interpreter, which can either run within the extension code or be built as a CLI tool like python3 and node." |
 | Q14 | A WASM language has no files or network of its own. May it pass task 26's script gate without Landlock, so it can run before task 26 lands? | Not assumed here. Ask task 26's owner and adversary; it would let Morgan's interpreter run sooner. |
-| Q15 | Single-uid wheeld: detect-only opt-in? | Yes (PM). Both branches are written in §8.1. (Morgan) |
+| Q15 | Single-uid wheeld: detect-only opt-in? | **Answered (Morgan): yes.** "That's fine". PM adds the root-owned store as the recommended setup; detect-only is the fallback (§8.1). |
 
 The narrowing of task 31's `read` mode for Claude subscription credentials (§8.3, keyed per C4) is **approved by Morgan**.
