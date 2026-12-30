@@ -139,18 +139,38 @@ pub struct LoginSessions {
     ttl: Duration,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Busy {
     marks: Vec<(Uuid, NodeUid)>,
     cancels: HashMap<Uuid, u64>,
+    all_cancels: u64,
 }
 
-struct Mark {
+impl Busy {
+    /// Changes whenever a cancel reaches `node`'s sign-in.
+    fn stamp(&self, node: Uuid) -> (u64, u64) {
+        let own = self.cancels.get(&node).copied().unwrap_or(0);
+        (self.all_cancels, own)
+    }
+}
+
+/// A sign-in under way. While this lives, [`LoginSessions::sweep_unless_signing_in`]
+/// spares its uid, so hold it until whatever the login left has been read.
+#[derive(Debug)]
+pub struct SignInGuard {
     busy: std::sync::Arc<std::sync::Mutex<Busy>>,
     entry: (Uuid, NodeUid),
+    stamp: (u64, u64),
 }
 
-impl Drop for Mark {
+impl SignInGuard {
+    /// A cancel has arrived since this was made: save nothing from the login.
+    pub fn cancelled(&self) -> bool {
+        self.busy.lock().unwrap().stamp(self.entry.0) != self.stamp
+    }
+}
+
+impl Drop for SignInGuard {
     fn drop(&mut self) {
         let mut busy = self.busy.lock().unwrap();
         if let Some(at) = busy.marks.iter().position(|m| *m == self.entry) {
@@ -190,11 +210,17 @@ impl LoginSessions {
         config_dir: &Path,
         run_as: NodeUid,
     ) -> Result<(Uuid, String), LoginError> {
+        // Read before anything is awaited: a `cancel_all` cannot name a
+        // sign-in that is not marked yet.
+        let all_cancels = self.busy.lock().unwrap().all_cancels;
         self.cancel(node).await;
-        let (_mark, cancels) = {
+        let mark = {
             let _no_sweep = self.sweeping.read().await;
-            (self.mark(node, run_as), self.cancels(node))
+            self.mark(node, run_as)
         };
+        if mark.stamp.0 != all_cancels {
+            return Err(LoginError::Expired);
+        }
 
         let unmade = |e| LoginError::Spawn(format!("could not make the login directory: {e}"));
         crate::as_node::mkdir(run_as, config_dir, 0o700)
@@ -262,7 +288,7 @@ impl LoginSessions {
         };
         {
             let mut sessions = self.inner.lock().await;
-            if self.cancels(node) != cancels {
+            if mark.cancelled() {
                 drop(sessions);
                 let _ = crate::as_node::kill(&mut pending.child, run_as).await;
                 return Err(LoginError::Expired);
@@ -274,13 +300,16 @@ impl LoginSessions {
     }
 
     /// Feed the pasted code to the waiting child and report what it made of it.
+    ///
+    /// A cancel that arrives while the child is deciding wins: the answer is
+    /// [`LoginError::Expired`], whatever the child said.
     pub async fn complete(
         &self,
         node: Uuid,
         session: Option<Uuid>,
         code: &str,
-    ) -> Result<(), LoginError> {
-        let (mut pending, _mark) = {
+    ) -> Result<SignInGuard, LoginError> {
+        let (mut pending, mark) = {
             let mut guard = self.inner.lock().await;
             let pending = guard.remove(&node).ok_or(LoginError::NoSession)?;
             let mark = self.mark(node, pending.run_as);
@@ -315,7 +344,12 @@ impl LoginSessions {
         }
         let _ = pending.stdin.flush().await;
 
-        verdict(&mut pending, before).await
+        let outcome = verdict(&mut pending, before).await;
+        if mark.cancelled() {
+            let _ = crate::as_node::kill(&mut pending.child, pending.run_as).await;
+            return Err(LoginError::Expired);
+        }
+        outcome.map(|()| mark)
     }
 
     /// Collect this login once its TTL is up, so `SESSION_TTL` is a fact
@@ -343,18 +377,22 @@ impl LoginSessions {
 
     /// Kill any login in flight for a node. Safe to call when there is none.
     pub async fn cancel(&self, node: Uuid) {
+        // Counted under `inner`, so that `complete` either finds no entry or
+        // sees the count move.
+        let mut sessions = self.inner.lock().await;
         *self.busy.lock().unwrap().cancels.entry(node).or_insert(0) += 1;
-        if let Some(mut p) = self.inner.lock().await.remove(&node) {
+        if let Some(mut p) = sessions.remove(&node) {
             let _ = crate::as_node::kill(&mut p.child, p.run_as).await;
         }
     }
 
-    /// [`Self::cancel`] for every node.
+    /// [`Self::cancel`] for every node, including a `begin` already called
+    /// that has not marked itself yet.
     pub async fn cancel_all(&self) {
-        let mut nodes: Vec<Uuid> = self.inner.lock().await.keys().copied().collect();
-        nodes.extend(self.busy.lock().unwrap().marks.iter().map(|m| m.0));
-        for node in nodes {
-            self.cancel(node).await;
+        let mut sessions = self.inner.lock().await;
+        self.busy.lock().unwrap().all_cancels += 1;
+        for (_, mut p) in sessions.drain() {
+            let _ = crate::as_node::kill(&mut p.child, p.run_as).await;
         }
     }
 
@@ -377,18 +415,15 @@ impl LoginSessions {
         }
     }
 
-    fn mark(&self, node: Uuid, run_as: NodeUid) -> Mark {
+    fn mark(&self, node: Uuid, run_as: NodeUid) -> SignInGuard {
         let entry = (node, run_as);
-        self.busy.lock().unwrap().marks.push(entry);
-        Mark {
+        let mut busy = self.busy.lock().unwrap();
+        busy.marks.push(entry);
+        SignInGuard {
             busy: self.busy.clone(),
             entry,
+            stamp: busy.stamp(node),
         }
-    }
-
-    fn cancels(&self, node: Uuid) -> u64 {
-        let busy = self.busy.lock().unwrap();
-        busy.cancels.get(&node).copied().unwrap_or(0)
     }
 
     /// Drop logins that have outlived their TTL, killing their children.
@@ -1366,6 +1401,102 @@ mod tests {
             s.complete(node, None, "good#abc123").await.unwrap_err(),
             LoginError::NoSession
         ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Accepts any code, but only once told to, so a test can act while
+    /// `complete` waits.
+    fn slow_cli() -> (String, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("wheel-oauth-slow-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("claude-stub");
+        write_stub(
+            &path,
+            "#!/bin/sh\n\
+             echo 'visit: https://claude.com/cai/oauth/authorize?code=true&state=abc123'\n\
+             read code\n\
+             : > \"$CLAUDE_CONFIG_DIR/asked\"\n\
+             while [ ! -e \"$CLAUDE_CONFIG_DIR/answer\" ]; do sleep 0.05; done\n",
+        );
+        (path.display().to_string(), dir)
+    }
+
+    async fn completed_under(
+        stop: impl for<'a> FnOnce(
+            &'a LoginSessions,
+            Uuid,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>>,
+    ) -> Result<(), LoginError> {
+        let (program, dir) = slow_cli();
+        let creds = dir.join("creds");
+        let s = LoginSessions::default();
+        let node = Uuid::new_v4();
+        let vault = NodeUid::system(crate::spawn::SystemUid::VaultCredential);
+        let (session, _) = s.begin(node, &program, &creds, vault).await.unwrap();
+
+        let (outcome, ()) = tokio::join!(s.complete(node, Some(session), "code"), async {
+            while !creds.join("asked").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            stop(&s, node).await;
+            std::fs::write(creds.join("answer"), "").unwrap();
+        });
+        std::fs::remove_dir_all(&dir).ok();
+        outcome.map(drop)
+    }
+
+    #[tokio::test]
+    async fn a_cancel_while_the_child_decides_wins_over_its_yes() {
+        assert!(completed_under(|_, _| Box::pin(async {})).await.is_ok());
+        let stopped = completed_under(|s, node| Box::pin(s.cancel(node))).await;
+        assert!(matches!(stopped, Err(LoginError::Expired)), "{stopped:?}");
+        let shut_down = completed_under(|s, _| Box::pin(s.cancel_all())).await;
+        assert!(
+            matches!(shut_down, Err(LoginError::Expired)),
+            "{shut_down:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_all_reaches_a_begin_that_is_not_marked_yet() {
+        let (program, dir) = stub_cli("unmarked", true);
+        let creds = dir.join("creds");
+        let s = LoginSessions::default();
+        let sweep = s.sweeping.write().await;
+        let begin = s.begin(Uuid::new_v4(), &program, &creds, node_uid());
+        tokio::pin!(begin);
+        let waiting = tokio::time::timeout(Duration::from_millis(100), &mut begin).await;
+        assert!(waiting.is_err(), "begin should be held by the sweep");
+        s.cancel_all().await;
+        drop(sweep);
+        assert!(matches!(begin.await, Err(LoginError::Expired)));
+        assert!(!creds.exists(), "nothing may be started after cancel_all");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn the_guard_complete_returns_holds_off_a_sparing_sweep() {
+        let (program, dir) = stub_cli("guard", true);
+        let creds = dir.join("creds");
+        let s = LoginSessions::default();
+        let node = Uuid::new_v4();
+        let (session, _) = s.begin(node, &program, &creds, node_uid()).await.unwrap();
+        let guard = s
+            .complete(node, Some(session), "good#abc123")
+            .await
+            .unwrap();
+
+        let swept = std::sync::atomic::AtomicBool::new(false);
+        let sweep = || async { swept.store(true, std::sync::atomic::Ordering::SeqCst) };
+        s.sweep_unless_signing_in(node, node_uid(), sweep()).await;
+        assert!(!swept.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!guard.cancelled());
+        s.cancel(node).await;
+        assert!(guard.cancelled());
+        drop(guard);
+        s.sweep_unless_signing_in(node, node_uid(), sweep()).await;
+        assert!(swept.load(std::sync::atomic::Ordering::SeqCst));
         std::fs::remove_dir_all(&dir).ok();
     }
 }
