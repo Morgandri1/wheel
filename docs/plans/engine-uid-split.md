@@ -549,6 +549,16 @@ script run dir.
        material and requires each to be a regular file with `nlink == 1`. It then `fchown`s and `fchmod`s
        them to `base` and 0600 through an fd, sets the dir modes, and re-verifies everything. Any mismatch
        refuses the start.
+       **A hard-linked `wheel.db` is replaced, not refused (adversary ruling).** `--migrate-uids` (engine uid,
+       engine otherwise stopped, block quiet), when `wheel.db` has nlink > 1: C1 `VACUUM INTO
+       '<data>/wheel.db.migrate-<uuid>'` (sqlite itself, so the WAL is checkpointed; never a byte copy; the
+       target is created fresh, nothing pre-created); C2 unlink `wheel.db-wal`/`-shm`/`-journal` by name before
+       the swap (a sidecar with nlink > 1 is quarantined the same way); C3 fstat the new file (regular, nlink 1,
+       engine-owned, 0600), `PRAGMA integrity_check`, fsync, `renameat` over `wheel.db`, fsync `<data>`, and an
+       event naming the old link's path and inode; C4 the host's check above and every start's check then see
+       nlink 1; C5 the old inode is left alone (it becomes a stale copy owned by whichever node holds its name).
+       A planted hard link to any OTHER engine file (vault material) still quarantines and refuses; the
+       Builder token is recreated fresh.
     6. The host starts the engine normally.
 
     7. **Rotation advisory (U1e).** Before the split every agent could read every other agent's
