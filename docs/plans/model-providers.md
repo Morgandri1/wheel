@@ -209,6 +209,10 @@ made by the loader at engine start. A duplicate id (built-in or another extensio
   `WHEEL_SCRIPT_EXEC=trusted`, and only agents with `may_write_scripts` (per agent, default false, set by the operator
   only) may create or edit script source. sdk-runtime ships both in one change; this plan does not. An extension language
   of either shape runs exactly when python does.
+- **Precondition for `WHEEL_SCRIPT_EXEC=trusted` (finding 070; sdk-runtime's change).** The engine refuses to start in
+  that mode, with a named reason, unless `wheel.db` (with `-wal` and `-shm`), the scripts directory and every ancestor
+  of the run directory are unwritable by agent uids, and python runs with `-I` and a fixed `HOME`. Otherwise any agent
+  can change script source or wires with no API call, and `may_write_scripts` restricts nothing.
 - **Script runs are trusted (Q16, Morgan).** This plan puts no containment on a run. **A script can read the project's
   secrets, and so can any agent allowed to write scripts.**
 - **A script cannot call `wheel` back today.** The runner passes no token and no engine URL, and stdin is closed,
@@ -291,6 +295,8 @@ How a run maps, the same for both shapes:
   writes it there and returns the HTTP status, with the length in `*resp_len_ptr`. The module learns the address from
   its own `wheel_alloc`. There is no truncation. A negative result is `-1` refused before sending, `-3` runner error,
   or `-4` response over the cap. **After `-4` the call is not re-sent**; it may have taken effect.
+- **Re-entry (W2a).** `wheel_alloc` is guest code running during a host call: a `wheel.call` made from inside it is
+  refused with `-1`, and the run's epoch deadline still applies there.
 - **Request shape (W3).** Only `{method, path, body}`: no headers, scheme or host. The runner adds the run token itself
   and builds the URL from the engine base plus that exact path. Methods come from an allowlist, the ones the CLI uses
   (`GET`, `POST`).
@@ -312,7 +318,8 @@ How a run maps, the same for both shapes:
 - Tests: `/v1/cli/../agents/x/start`, `/v1/cli/%2e%2e/x` and `/v1//cli/` each give `-1`; a bad pointer traps; an
   oversize request gives `-1`; an oversize response gives `-4` and the call happened once; `/v1/cli/read?addr=notes%2Frow`
   passes and `/v1/cli/%2e%2e/x?y` is refused. Also `-1`: `/v1/cli/%2E%2E/x`, `/v1/cli/x%3F`, `/v1/cli/x%252e`, CR or LF
-  in the path, query or method, and `#` in the query.
+  in the path, query or method, a space in the path or query, `#` in the query, and a `wheel.call` from inside
+  `wheel_alloc`.
 
 Never load a precompiled (`.cwasm`)
 module from anywhere a project can write: wasmtime treats it as trusted native code. **There is no compile cache in v1**: it compiles from the `.wasm`
@@ -763,6 +770,8 @@ pipe, or attaches with ptrace, and those handles keep working after the mark (ad
   exception to §8.1's 0755 normalisation, for these files only. An interpreter-based component (node, python) cannot use
   this route, and neither can any binary in a directory agents can write. The WASM runner is our binary and is
   installed this way; where that is not possible it stays in the project-boundary-only row.
+- **Precondition, asserted:** the component is spawned from a non-dumpable engine (task 26 V1). That is what closes the
+  window between fork and exec; if the engine is dumpable, no secret is sent.
 - After start and before sending anything, the engine checks that the executable is root-owned and not readable by the
   runtime uid, and that `TracerPid` in `/proc/<pid>/status` is 0.
 - The secret then goes over an inherited pipe, never env or argv. This assumes the engine itself is non-dumpable
