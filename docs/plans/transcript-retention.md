@@ -39,27 +39,32 @@ measure every node by category before choosing caps.
 Today `agent_state.session_id` holds one id and `clear_session` nulls it, so a superseded session is
 forgotten. Needed:
 
-    agent_sessions(node_id, harness, session_id, first_seen, superseded_at NULL, reason NULL)
+    agent_sessions(node_id, harness, session_id, first_seen, superseded_at NULL, reason NULL, replaced_by NULL)
 
 - Written in the same transaction as every `set_session` and `clear_session`.
 - `set_session` **upserts** and sets `superseded_at = NULL`, `reason = NULL`: a superseded id can become
   current again.
+- **Clearing an id that has no row inserts one**: the session that was current at upgrade.
 - **`agent_state.session_id` wins over this table.** The sweep never removes it, whatever the row says:
   after a rollback and roll-forward the table is stale.
 - `superseded_at IS NULL` is the current session, live or parked. Both are protected alike.
 - `reason`, one per writer: `ephemeral` (the clears at start and at turn end), `ctx_clear`
-  (`clear_context`), `resume_failed` (the never-initialised clear) and `replaced` (the harness reported a
-  new id).
+  (`clear_context`), `resume_failed` (the never-initialised clear), `replaced` (the harness reported a
+  new id, recorded in `replaced_by`) and `harness_changed`.
+- **Dependency, sdk-runtime:** changing a node's harness does not clear `session_id` today. sdk-runtime
+  adds that write, with reason `harness_changed`, and the test that the old id never reaches the new
+  harness.
 - The row's `harness` decides which layout the sweep uses, not the node's current one.
 - **`resume_failed` is often wrong about the transcript**: the clear fires whenever a child never
-  initialised, including an auth error, a crash or a full disk. The cap and disk-low rules never take
-  these early, and the newest one per node is never removed.
-- **`replaced`**: the current transcript may point into the old id's sidecar (tool results), and it is
-  not verified that the new file holds the old history. Nothing of a `replaced` id is removed until the
-  resume test in §9 passes on the pinned CLI.
+  initialised, including an auth error, a crash or a full disk. Age and disk low never take these early,
+  and never take a node's newest one. The cap can, last of all (§5).
+- **`replaced`**: the current transcript may point into the old id's files (file history, tool results).
+  Nothing of a replaced id is removed while any id later in its `replaced_by` chain is current, until S0
+  (§10) shows that Claude's new transcript is self-contained.
 - **All removal, caches included,** runs under the node's supervisor slot lock. `list` and `usage` run
   outside it (the walk spawns a helper per directory and would stall delivery); then take the lock,
-  re-read the current id, and remove. **What the unlocked pass returned is only a list of candidates:**
+  re-read the current id, and remove. **The lock is held until the removal has finished**, so no message
+  can start a process in the middle of a `remove_tree`. **What the unlocked pass returned is only a list of candidates:**
   under the lock every path is walked again by `as_node`'s descriptor-relative `O_NOFOLLOW` walk (§4),
   and nothing is removed without passing it. Park already holds the lock around `tidy_parked`; a disk-low
   sweep takes it, and removes caches only from a node with no live process.
@@ -135,10 +140,13 @@ Checking first and sweeping afterwards would let a run start in between and lose
    nothing can swap a path mid-walk or refill the cache: `remove_tree` of the cache rows above. Also set `features.plugins=false` for
    codex agents if nothing needs plugins (separate decision: it changes behaviour).
 2. **Superseded sessions**, after `WHEEL_TRANSCRIPT_KEEP_DAYS` (default 14; 30 for `resume_failed` and
-   `replaced`), counted from `superseded_at`, subject to the two exceptions in §3. `ephemeral` sessions have their own
+   `replaced`), counted from `superseded_at`, subject to the exceptions in §3. `ephemeral` sessions have their own
    keep, `WHEEL_TRANSCRIPT_KEEP_EPHEMERAL_DAYS` (default 2).
-3. **Over the per-node cap** (`WHEEL_CREDS_NODE_CAP`, default 512 MiB): that node's superseded
-   sessions, oldest first, ignoring the keep period except for the newest one. If nothing is eligible,
+3. **Over the per-node cap** (`WHEEL_CREDS_NODE_CAP`, default 512 MiB): **the cap wins over keep periods**,
+   because the disk bound is hard. Superseded sessions go oldest first, `resume_failed` ones last (oldest
+   first among them). Every session dropped inside its keep period is named in a
+   `session_evicted_early` event. The 256-row limit uses the same order and event. The current session and
+   the replaced ids it depends on are never eligible. If nothing is eligible,
    warn `creds_over_cap` with used and cap (rate-limited per node). Never refuse a spawn and never touch the current session.
 4. **Disk low** (`statvfs` on `/data` by the engine, warn below 15 % or 512 MiB free): warn
    `data_disk_low` with free bytes (one per engine, rate-limited), then apply rule 2 early to the oldest
@@ -178,8 +186,12 @@ the agent's own account. The numbers are `u64` and are never summed into a proje
 - An installed plugin survives every rule and loads after a resume.
 - A superseded id that becomes current again is not removed; neither is `agent_state.session_id` when
   the table says it is superseded.
-- With a `replaced` id's files removed, the session resumes **and reads an earlier tool result**.
-- The newest `resume_failed` session survives the cap, disk low and its keep period.
+- A replaced id's files survive every rule while its successor is current. S0: with them removed, the
+  session resumes **and reads an earlier tool result**.
+- The newest `resume_failed` session survives age and disk low. Over the cap it goes last, with a
+  `session_evicted_early` event naming it.
+- Changing a node's harness never passes the old id to the new one (sdk-runtime).
+- A message arriving during cache removal starts its process only after the removal ends.
 - A current session survives every rule, with the agent live and parked, including over cap and disk
   low, and then resumes.
 - A clear racing a sweep: the id that becomes current is kept.
@@ -205,7 +217,9 @@ the agent's own account. The numbers are `u64` and are never summed into a proje
 
 0. **S0, Codex verification** (sdk-harness): run a real session of the pinned codex and codex-acp, record
    every file it creates, remove a superseded rollout, then confirm that startup and resume of the current
-   session still work. Correct §4 from what is seen. Gates every Codex removal and cap.
+   session still work. Correct §4 from what is seen. Gates every Codex removal and cap. S0 also checks
+   Claude: whether a replaced id's successor is self-contained. `plugins/` stays unremoved: installed
+   plugins live there.
 1. Disk measurement by category, and `cleanupPeriodDays` = 365 (sdk-harness for the driver, api for the image).
 2. `agent_sessions` (sdk-core schema, sdk-runtime writes).
 3. Sweep for caches and superseded sessions (sdk-runtime), with the layout table (sdk-harness).
