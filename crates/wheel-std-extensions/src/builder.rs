@@ -70,6 +70,7 @@ pub const RUN_DIR: &str = "builder-run";
 
 const TOKEN_FILE: &str = "token";
 const MAX_TOKEN_BYTES: u64 = 64 * 1024;
+const MAX_BORROWED_TOKEN_BYTES: usize = 4 * 1024;
 
 const CLAUDE_CREDENTIAL_KEYS: [&str; 2] = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"];
 
@@ -608,14 +609,14 @@ async fn from_agent_store(
         .await
         .map_err(|e| CredentialError::Internal(e.to_string()))?
     {
-        return Ok(from_token(value));
+        return Ok(from_token(checked_borrowed(value, name)?));
     }
     match wheel_kernel::auth::oauth_token_from_store(run_as, &dir, None).await {
         // A login store holds an OAuth credential by construction, whatever the value looks like,
         // so the kind is not inferred from a prefix here.
         Ok(stored) if !lapsed(stored.expires_at) => Ok(ResolvedCredential {
             var: "CLAUDE_CODE_OAUTH_TOKEN",
-            value: stored.token,
+            value: checked_borrowed(stored.token, name)?,
             kind: CredentialKind::OauthToken,
         }),
         Ok(_) => Err(CredentialError::NeedsAuth(format!(
@@ -623,6 +624,20 @@ async fn from_agent_store(
         ))),
         Err(_) => Err(unusable()),
     }
+}
+
+/// An agent writes its own store, so what is borrowed from it must look like a token before it
+/// reaches the Builder's environment. The value never appears in the refusal.
+fn checked_borrowed(value: String, name: &str) -> Result<String, CredentialError> {
+    let token_byte = |b: u8| b.is_ascii_graphic() && b != b'=';
+    if !value.is_empty() && value.len() <= MAX_BORROWED_TOKEN_BYTES && value.bytes().all(token_byte)
+    {
+        return Ok(value);
+    }
+    Err(CredentialError::Invalid(format!(
+        "borrowed_token_refused: what {name:?} has stored is not a token (at most \
+         {MAX_BORROWED_TOKEN_BYTES} bytes of printable ASCII, no spaces or `=`)"
+    )))
 }
 
 fn lapsed(expires_at: Option<i64>) -> bool {
@@ -1780,6 +1795,43 @@ mod tests {
             std::fs::write(old.join(name), "sk-ant-api03-planted").unwrap();
         }
         assert_eq!(credential_kind(&cfg).unwrap(), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_borrowed_value_that_is_not_a_token_never_reaches_the_builder() {
+        let dir = scratch("borrowed");
+        let cfg = cfg_in(&dir, HarnessAuthPolicy::default());
+        let conn = wheel_kernel::db::open_memory().unwrap();
+        let agent = node(
+            "worker",
+            NodeConfig::Agent(wheel_board::AgentConfig {
+                harness: HarnessKind::Claude,
+                system_prompt: "w".into(),
+                ..Default::default()
+            }),
+        );
+        board::create(&conn, &agent).unwrap();
+
+        let long = "a".repeat(MAX_BORROWED_TOKEN_BYTES + 1);
+        for planted in [
+            "two words",
+            "a=b",
+            "line\nbreak",
+            "bell\u{7}",
+            "caf\u{e9}",
+            &long,
+        ] {
+            store_for_agent(&cfg, agent.id, planted).await;
+            let choice = CredentialChoice::Agent { node: agent.id };
+            match credential(&conn, &cfg, None, choice).await {
+                Err(CredentialError::Invalid(m)) => {
+                    assert!(m.starts_with("borrowed_token_refused"), "{m}");
+                    assert!(!m.contains(planted), "the value leaked: {m}");
+                }
+                other => panic!("{planted:?}: {other:?}"),
+            }
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
