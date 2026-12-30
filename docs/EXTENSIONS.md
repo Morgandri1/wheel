@@ -185,26 +185,32 @@ The kind is `^[a-z0-9][a-z0-9-]{0,31}$`. You can declare types only under your o
 ### 6.1 Wires
 
 Everything is denied unless a cell allows it. You may add cells with at least one end on your own types; the other end is
-your own type or a built-in. Each is `read`, `write` or `send`. A cell that breaks one of these fails the build:
+your own type or a built-in. Each is `read`, `write` or `send`, except that the only cell to a vault is `inject`. A cell
+that breaks one of these fails the build:
 
 - between two built-in types, or involving another extension's type;
-- writing to a vault, wiring to an endpoint, or a `vault`, `table`, `chest` or `mcp` node as the source.
+- reading or writing a vault, wiring to an endpoint, or a `vault`, `table`, `chest` or `mcp` node as the source.
 
 Cells are fixed data. The engine checks the wire. **Your handler never decides whether a wire or a caller is allowed**, and
 never sees a call that is not; the engine tells you who called and over which wire.
 
-Wires from your node to a vault, or that manage an agent, are made only by a user or the operator, with confirmation (board
-apply needs `allow_wire`, and refuses them with `wire_needs_user` without it). `grant` never makes them. An agent can place
-your node only if you declare it placeable and it has no such cell. On a hosted deployment, making such a wire (including
-by apply), and giving the consent below, take a `wheel login` or UI session signed in within the last hour: an API token is
-refused. A node with a
-vault wire is closed to agents: nothing it sends or writes may reach one, directly or through other nodes, and no agent may
-wire into it or into what feeds it, unless a user consents on that wire, naming the vault. Design your node so it is
-useful that way. A node an agent created takes no vault wire, and the engine redacts your node's vault values from what it
-outputs.
+Wires from your node to a vault, or that manage an agent, are made only by a user, in the UI or API, with confirmation.
+Board apply refuses them (`wire_needs_user`), whether or not `allow_wire` is set, and so does `grant`. An agent can place
+your node only if you declare it placeable and it has no such cell. On a hosted deployment, making such a wire takes a
+`wheel login` or UI session signed in within the last hour: an API token is refused.
+
+A node with an `inject` wire is closed to agents: nothing it sends or writes may reach one, directly or through other nodes,
+and no agent may wire into it or into what feeds it, except over the paths the user consented to. The consent on the
+`inject` wire names the vault, the keys and the agents reachable at that moment. A path completed later needs the user
+again. Design your node so it is useful that way. A node an agent created takes no vault wire, and the engine redacts your
+node's vault values from what it outputs.
+
+**Secrets come by `inject` only.** Your handler gets the keys the user selected on the wire, at call time. There is no vault
+read, no `secret_get`, no vault handle and no secret store of your own. That is what the API offers, not a sandbox: your code
+runs in the engine process.
 
 **Credentials in settings** are vault references, never values. Mark the field in your schema; the engine resolves it only
-over your node's own vault wire. Schemas that fetch or execute, such as a `$ref` to a URL, are refused. A message your node
+over your node's own `inject` wire. Schemas that fetch or execute, such as a `$ref` to a URL, are refused. A message your node
 sends reaches the agent as `type="extension"` with your node type; you cannot set either.
 
 ### 6.2 The handler
