@@ -60,7 +60,8 @@ forgotten. Needed:
   and never take a node's newest one. The cap can, last of all (§5).
 - **`replaced`**: the current transcript may point into the old id's files (file history, tool results).
   Nothing of a replaced id is removed while any id later in its `replaced_by` chain is current, until S0
-  (§10) shows that Claude's new transcript is self-contained.
+  (§10) settles whether Claude's new transcript is self-contained; its exit criterion decides what
+  replaces this rule.
 - **All removal, caches included,** runs under the node's supervisor slot lock. `list` and `usage` run
   outside it (the walk spawns a helper per directory and would stall delivery); then take the lock,
   re-read the current id, and remove. **The lock is held until the removal has finished**, so no message
@@ -215,11 +216,18 @@ the agent's own account. The numbers are `u64` and are never summed into a proje
 
 ## 10. Order and owners
 
-0. **S0, Codex verification** (sdk-harness): run a real session of the pinned codex and codex-acp, record
+0. **S0, verification** (sdk-harness): run a real session of the pinned codex and codex-acp, record
    every file it creates, remove a superseded rollout, then confirm that startup and resume of the current
    session still work. Correct §4 from what is seen. Gates every Codex removal and cap. S0 also checks
    Claude: whether a replaced id's successor is self-contained. `plugins/` stays unremoved: installed
    plugins live there.
+
+   **S0 exit criterion, required before t33 ships:** a recorded answer to whether a new Claude transcript
+   needs its predecessor's side files, from the resume-and-read-an-earlier-tool-result test on the
+   pinned CLI.
+   - Self-contained: the replaced-chain exemption is removed, and replaced ids are cap-eligible.
+   - Not self-contained: the exemption stays with a hard bound of **8 predecessors** per current session.
+     Older ones are cap-eligible, each with a `session_evicted_early` event.
 1. Disk measurement by category, and `cleanupPeriodDays` = 365 (sdk-harness for the driver, api for the image).
 2. `agent_sessions` (sdk-core schema, sdk-runtime writes).
 3. Sweep for caches and superseded sessions (sdk-runtime), with the layout table (sdk-harness).
