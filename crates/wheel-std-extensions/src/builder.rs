@@ -14,7 +14,7 @@
 use std::{
     collections::HashMap,
     ffi::OsString,
-    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -35,7 +35,8 @@ use wheel_kernel::{
     as_node,
     config::{Config, HarnessAuthPolicy},
     db::board,
-    spawn::{NodeUid, SystemUid},
+    layout::{LayoutError, BUILDER_RUN, DATA_DIR},
+    spawn::{uid_block, NodeUid, SystemUid, UidBlock},
     vault::VaultKey,
 };
 
@@ -65,7 +66,7 @@ pub const REDACTED: &str = "<redacted>";
 pub const BUILDER_DIR: &str = "builder";
 
 /// Where each turn's scratch directory is made.
-pub const RUN_DIR: &str = "builder-run";
+pub const RUN_DIR: &str = BUILDER_RUN.name;
 
 /// The kernel's name for a stored token.
 const TOKEN_FILE: &str = "wheel-token";
@@ -790,10 +791,10 @@ struct Scratch {
 impl Scratch {
     async fn create(cfg: &Config, run_as: NodeUid) -> Result<Self> {
         let runs = cfg.data_dir.join(RUN_DIR);
-        match run_as.uid() {
+        match uid_block() {
             // The host's root step makes it under a split. The engine could only make one the
             // Builder cannot write, so it checks and never creates.
-            Some(uid) => check_run_dir(&runs, uid)?,
+            Some(block) => check_run_dir(&cfg.data_dir, block)?,
             None => std::fs::create_dir_all(&runs)
                 .with_context(|| format!("creating {}", runs.display()))?,
         }
@@ -831,16 +832,10 @@ impl Drop for Scratch {
     }
 }
 
-/// A real directory, the Builder's own and closed to everyone else.
-fn check_run_dir(dir: &Path, owner: u32) -> Result<()> {
-    let found =
-        std::fs::symlink_metadata(dir).with_context(|| format!("checking {}", dir.display()))?;
-    anyhow::ensure!(
-        found.is_dir() && found.uid() == owner && found.mode() & 0o777 == 0o700,
-        "{} is not a 0700 directory owned by uid {owner}",
-        dir.display()
-    );
-    Ok(())
+/// The data dir and `builder-run/` in it, each as the host's layout table has them.
+fn check_run_dir(data_dir: &Path, block: UidBlock) -> Result<(), LayoutError> {
+    DATA_DIR.verify(data_dir, block)?;
+    BUILDER_RUN.verify(data_dir, block)
 }
 
 /// Start a turn under the Builder's own system uid. The frames arrive on the receiver; the
@@ -1038,6 +1033,8 @@ async fn pump(stdout: tokio::process::ChildStdout, tx: &mpsc::Sender<String>) ->
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
     use super::*;
 
     fn turn(role: Role, text: &str) -> Turn {
@@ -1798,25 +1795,20 @@ mod tests {
     }
 
     #[test]
-    fn the_run_directory_must_be_the_builders_own_and_private() {
+    fn the_run_directory_check_covers_the_data_dir_and_names_the_fault() {
         let dir = scratch("runs");
-        let runs = dir.join(RUN_DIR);
         let mine = std::fs::metadata(&dir).unwrap().uid();
-        let set_mode =
-            |mode| std::fs::set_permissions(&runs, std::fs::Permissions::from_mode(mode)).unwrap();
+        let another_project = UidBlock::new(mine + 1000, 64).unwrap();
+        let check = |data_dir: &Path| check_run_dir(data_dir, another_project);
 
-        assert!(check_run_dir(&runs, mine).is_err(), "it does not exist");
-        std::fs::create_dir(&runs).unwrap();
-        set_mode(0o700);
-        check_run_dir(&runs, mine).unwrap();
-        assert!(check_run_dir(&runs, mine.wrapping_add(1)).is_err());
-        set_mode(0o711);
-        assert!(check_run_dir(&runs, mine).is_err());
-
-        set_mode(0o700);
+        assert!(matches!(check(&dir), Err(LayoutError::WrongOwner { .. })));
         let link = dir.join("link");
-        std::os::unix::fs::symlink(&runs, &link).unwrap();
-        assert!(check_run_dir(&link, mine).is_err());
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(matches!(check(&link), Err(LayoutError::Symlink { .. })));
+        assert!(matches!(
+            check(&dir.join("absent")),
+            Err(LayoutError::Unreadable { .. })
+        ));
         std::fs::remove_dir_all(&dir).ok();
     }
 
