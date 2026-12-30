@@ -10,7 +10,6 @@ import { toast } from "@/components/ui/toast";
 import { ApiError } from "@/lib/auth";
 import { tierAtLeast } from "@/lib/tiers";
 import {
-  APPLIES_AFTER_TURN,
   INFERENCE_KEYS,
   MCP_INJECT_NOTE,
   NOT_FOR_AGENT_HINT,
@@ -24,6 +23,7 @@ import {
   type VaultWireSource,
 } from "@/lib/vault-wire";
 import type { InjectKey, WheelNode, Wire } from "@/lib/schema";
+import { EnvPending } from "@/components/inspector/env-pending";
 
 /**
  * One picked wire: what it is and, for a vault wire, its mode (task 31): `read` gives every value,
@@ -36,7 +36,7 @@ export function WireInspector({
   tier,
   onSetInject,
   onWireGone,
-  appliesAfterTurn = false,
+  onStopAgent,
 }: {
   from: WheelNode;
   to: WheelNode;
@@ -47,8 +47,8 @@ export function WireInspector({
   onSetInject: (inject: InjectKey[] | null) => Promise<void>;
   /** The engine no longer has this wire; the caller refreshes the board and closes this. */
   onWireGone: () => void;
-  /** The mode changed while the agent runs: its env catches up when the engine parks it. */
-  appliesAfterTurn?: boolean;
+  /** Stop the wire's agent now, so a pending env change (`state.env_pending`) applies at once. */
+  onStopAgent: () => void;
 }) {
   const source = vaultWireSource(from.type, to.type, wire.type);
   return (
@@ -69,10 +69,8 @@ export function WireInspector({
           onWireGone={onWireGone}
         />
       ) : null}
-      {source && appliesAfterTurn ? (
-        <p className="text-micro text-[var(--accent)]" role="status" data-testid="wire-env-pending">
-          {APPLIES_AFTER_TURN}
-        </p>
+      {source ? (
+        <EnvPending node={from} onStop={onStopAgent} testId="wire-env-pending" stopTestId="btn-wire-env-pending-stop" />
       ) : null}
     </div>
   );

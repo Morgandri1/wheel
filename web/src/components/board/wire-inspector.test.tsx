@@ -28,7 +28,7 @@ function show({
   tier = "admin",
   onSetInject = vi.fn().mockResolvedValue(undefined),
   onWireGone = vi.fn(),
-  appliesAfterTurn = false,
+  onStopAgent = vi.fn(),
 }: {
   from?: WheelNode;
   to?: WheelNode;
@@ -36,7 +36,7 @@ function show({
   tier?: string;
   onSetInject?: ReturnType<typeof vi.fn>;
   onWireGone?: ReturnType<typeof vi.fn>;
-  appliesAfterTurn?: boolean;
+  onStopAgent?: ReturnType<typeof vi.fn>;
 } = {}) {
   render(
     <WireInspector
@@ -46,10 +46,10 @@ function show({
       tier={tier}
       onSetInject={onSetInject}
       onWireGone={onWireGone}
-      appliesAfterTurn={appliesAfterTurn}
+      onStopAgent={onStopAgent}
     />,
   );
-  return { onSetInject, onWireGone };
+  return { onSetInject, onWireGone, onStopAgent };
 }
 
 const wording = () => screen.getByTestId("wire-mode-wording").textContent;
@@ -176,11 +176,14 @@ it("says nothing about modes on a wire that is not a vault wire", () => {
 });
 
 describe("a change made while the agent runs", () => {
-  it("says it applies after the current turn", () => {
-    show({ wire: injecting([]), appliesAfterTurn: true });
-    expect(screen.getByTestId("wire-env-pending").textContent).toBe(
+  it("says it applies after the current turn, with Stop beside it, while the engine reports env_pending", () => {
+    const pending = { ...node("agent", "builder"), state: { kind: "agent", status: "running", env_pending: true } } as unknown as WheelNode;
+    const { onStopAgent } = show({ from: pending, wire: injecting([]) });
+    expect(screen.getByTestId("wire-env-pending").textContent).toContain(
       "Applies after the current turn: the agent keeps its old environment until the engine parks it.",
     );
+    fireEvent.click(screen.getByTestId("btn-wire-env-pending-stop"));
+    expect(onStopAgent).toHaveBeenCalledOnce();
   });
 
   it("says nothing once it has applied", () => {

@@ -39,7 +39,7 @@ import {
   type RegisteredKinds,
 } from "@/lib/wire-matrix";
 import { clampPosition, suggestName } from "@/lib/validate";
-import { drawnWireInject, envPending, vaultWireBadge, vaultWireSource } from "@/lib/vault-wire";
+import { drawnWireInject, vaultWireBadge, vaultWireSource } from "@/lib/vault-wire";
 import { dropOverride, settleOverrides, storedPosition } from "@/lib/drag-overrides";
 import { newNodeInput } from "@/lib/node-defaults";
 import { useBoardStore } from "@/store/board";
@@ -556,7 +556,12 @@ function CanvasInner({ nodes, api, onChanged, projectId, boardProjectId, nodeKin
               wire={inspected.wire}
               tier={tier}
               onSetInject={setInject}
-              appliesAfterTurn={envPending(inspected.from)}
+              onStopAgent={() => {
+                api
+                  .agent(inspected.from.id)
+                  .stop()
+                  .then(onChanged, (e: unknown) => toastError(e, "Couldn't stop that agent."));
+              }}
               onWireGone={() => {
                 setPickedWires([]);
                 onChanged();

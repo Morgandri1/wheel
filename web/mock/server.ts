@@ -535,6 +535,7 @@ function parkAfterTurn(record: ProjectRecord, node: WheelNode) {
   if (status !== "running" && status !== "idle" && status !== "starting") return;
   setAgentState(record, node as AgentNode, { env_pending: true } as Partial<NodeState>);
   setTimeout(() => {
+    if (!(node.state as { env_pending?: boolean } | null)?.env_pending) return; // Stopped meanwhile.
     setAgentState(record, node as AgentNode, { status: "parked", env_pending: false } as Partial<NodeState>);
     boardChanged(record);
   }, PARK_AFTER_TURN_MS);
