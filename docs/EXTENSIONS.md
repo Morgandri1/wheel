@@ -216,9 +216,8 @@ They use an operator or admin API token, given as `--api-url` /
 command line. Exit codes: 3 denied, 4 not found, 1 other. Inside a node, without
 an operator token file, the command refuses with exit 3.
 
-On a hosted deployment, `fetch` and `rm` do not accept an ordinary API token.
-They need an interactive session or a separate extension-admin token (which of
-these is open).
+On a hosted deployment, `fetch` and `rm` do not accept API tokens at all: the
+operator does them from an interactive session.
 
 | API route | Purpose |
 |---|---|
