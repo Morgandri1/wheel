@@ -14,7 +14,7 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use wheel_kernel::layout::{self, verify_dir, LayoutError, Owner};
+use wheel_kernel::layout::{self, verify_chain, LayoutError, Owner};
 use wheel_kernel::spawn::UidBlock;
 
 const CAP_SETGID: u64 = 1 << 6;
@@ -89,20 +89,38 @@ pub(crate) fn check_data_dir_is_no_link(data_dir: &Path) -> Result<(), BootRefus
 /// trust. What the host's root step made is only checked: the engine is not in
 /// the agents' group and cannot create for a system uid. Run before any child
 /// exists, since the first to need a parent would own it.
-fn prepare_layout(data_dir: &Path, scratch: &Path, ids: Ids) -> Result<(), BootRefusal> {
-    let verify = |path: &Path, owner, mode| {
+///
+/// Each is checked as a chain, so none is trusted under a parent that is not.
+/// `root_ids` is who must own the directory every project's scratch sits in.
+fn prepare_layout(
+    data_dir: &Path,
+    scratch: &Path,
+    ids: Ids,
+    root_ids: (u32, u32),
+) -> Result<(), BootRefusal> {
+    let data = data_dir.join(layout::DATA_DIR.name);
+    let (data_uid, data_gid) = ids(layout::DATA_DIR.owner);
+    let under_data = |path: &Path, owner, mode| {
         let (uid, gid) = ids(owner);
-        verify_dir(path, uid, gid, mode)
+        verify_chain(&[
+            (&data, data_uid, data_gid, layout::DATA_DIR.mode),
+            (path, uid, gid, mode),
+        ])
     };
     for dir in layout::HOST_DIRS {
-        verify(&data_dir.join(dir.name), dir.owner, dir.mode)?;
+        under_data(&data_dir.join(dir.name), dir.owner, dir.mode)?;
     }
     let project = layout::PROJECT_SCRATCH;
-    verify(scratch, project.owner, project.mode)?;
+    let (uid, gid) = ids(project.owner);
+    let root = scratch.parent().unwrap_or(scratch);
+    verify_chain(&[
+        (root, root_ids.0, root_ids.1, layout::SCRATCH_ROOT_MODE),
+        (scratch, uid, gid, project.mode),
+    ])?;
     for (rel, mode) in OWN_DIRS {
         let path = data_dir.join(rel);
         create_if_missing(&path, mode)?;
-        verify(&path, Owner::Engine, mode)?;
+        under_data(&path, Owner::Engine, mode)?;
     }
     private_database(data_dir, ids)
 }
@@ -222,10 +240,7 @@ pub fn prepare(block: UidBlock, data_dir: &Path, scratch: &Path) -> Result<(), B
     // SAFETY: takes an integer and cannot fail. Children set their own.
     unsafe { libc::umask(0o077) };
     check_scratch_name(block, scratch)?;
-    prepare_layout(data_dir, scratch, &|owner| owner.ids(block))?;
-    // `verify_dir` follows links in parents, and every project's scratch shares this one.
-    let root = scratch.parent().unwrap_or(scratch);
-    Ok(verify_dir(root, 0, 0, layout::SCRATCH_ROOT_MODE)?)
+    prepare_layout(data_dir, scratch, &|owner| owner.ids(block), (0, 0))
 }
 
 #[cfg(test)]

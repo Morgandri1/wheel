@@ -46,6 +46,7 @@ struct Project {
 fn project() -> Project {
     let root = Temp(std::env::temp_dir().join(format!("wheel-split-{}", uuid::Uuid::new_v4())));
     std::fs::create_dir(&root.0).unwrap();
+    set_mode(&root.0, layout::SCRATCH_ROOT_MODE);
     let data = root.0.join("data");
     let scratch = root.0.join("scratch");
     // Root-most first, so each child's parent is already there.
@@ -62,7 +63,7 @@ fn project() -> Project {
 
 impl Project {
     fn prepare(&self) -> Result<(), BootRefusal> {
-        prepare_layout(&self.data, &self.scratch, &mine)
+        prepare_layout(&self.data, &self.scratch, &mine, own_ids())
     }
 
     fn refused_path(&self) -> PathBuf {
@@ -148,12 +149,27 @@ fn a_directory_owned_by_another_uid_refuses() {
             _ => (uid, gid),
         }
     };
-    let refused = prepare_layout(&project.data, &project.scratch, &other_builder);
+    let refused = prepare_layout(&project.data, &project.scratch, &other_builder, own_ids());
     assert!(
         matches!(
             &refused,
             Err(BootRefusal::Directory(LayoutError::WrongOwner { path, .. }))
                 if path.ends_with("builder-run")
+        ),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn a_well_formed_directory_under_a_parent_of_the_wrong_owner_refuses() {
+    let project = project();
+    let (uid, gid) = own_ids();
+    let refused = prepare_layout(&project.data, &project.scratch, &mine, (uid + 1, gid));
+    assert!(
+        matches!(
+            &refused,
+            Err(BootRefusal::Directory(LayoutError::WrongOwner { path, .. }))
+                if Some(path.as_path()) == project.scratch.parent()
         ),
         "{refused:?}"
     );
