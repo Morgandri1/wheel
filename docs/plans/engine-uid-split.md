@@ -229,11 +229,14 @@ that uid, 0700):
   nor writes them, and migration quarantines them. A Builder child reports uid `base + 63` and cannot open `wheel.db`.
 
 **Boot order (sdk-core's S1 review).** The engine canonicalises `WHEEL_DATA_DIR` at boot (as_node
-refuses any symlinked component), then creates every engine-owned parent in the layout table (`creds/`, `run/`,
-`oauth-staging/`, `tmp/`, `ws/`, `repos/`, `sock/`, `builder/`) with the modes above, BEFORE spawning
-any child. The parents owned by a system uid or by root (`builder-run/`, `oauth-refresh/`, `mirror/`,
-`/tmp/wheel-scratch`, `S`) are created by the host's root step at each project start, because
-the engine cannot create a directory owned by another uid. The engine verifies them with `lstat`. A parent that exists with the wrong
+refuses any symlinked component), then creates only the engine:engine dirs (`chest/`, `scripts/`,
+`builder/`) with the modes above, BEFORE spawning any child. Every other parent is created by the
+host's root step at each project start, because the engine is not in the agent group and has no
+`CAP_CHOWN`, so it cannot create a group-owned or other-uid directory: the agent-group parents
+(`creds/`, `run/`, `oauth-staging/`, `tmp/`, `ws/`, `repos/`, `sock/`), `engine-tmp/`, the system-uid
+dirs (`builder-run/`, `oauth-refresh/`, `fetch-run/`, `mirror/`), `/tmp/wheel-scratch` and `S`. The
+host passes `S` (= `/tmp/wheel-scratch/<project id>`) to the engine as `WHEEL_SCRATCH_DIR`. The engine
+verifies all of them with `lstat` (wheel-kernel `layout::verify_chain`). A parent that exists with the wrong
 owner or mode refuses boot. Without this order, the first child to need a parent would own it.
 
 **General rule (adversary B1).** No path the engine consumes may sit under a 1730 parent unless the
