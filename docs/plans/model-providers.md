@@ -211,7 +211,7 @@ made by the loader at engine start. A duplicate id (built-in or another extensio
 - **No Script node runs on main today.** The gate in `script_routes.rs` refuses a child that shares the engine's uid,
   even with `WHEEL_SCRIPT_EXEC=1`. Task 26 replaces that predicate with a Landlock check. This plan does not open or
   widen the gate, so an extension language runs exactly when python does, with one proposed exception:
-- **WASM before task 26's Landlock (Q14: adversary conditionally yes; task 26's owner must agree).** The gate exists
+- **WASM before task 26's Landlock (Q14: conditionally yes; adversary, accepted by sdk as task 26's plan owner).** The gate exists
   because a same-uid native child can read engine state. Here the native process is the engine's own runner and the
   untrusted code is inside wasmtime. **All** of these are required:
   1. task 26 V1 has landed (engine non-dumpable, so the same uid cannot read its `environ` or memory);
@@ -232,7 +232,7 @@ made by the loader at engine start. A duplicate id (built-in or another extensio
   timeout and when the process group is killed, and is not reusable by another run. It reaches the run as a 0600 file,
   never on argv or in env; for WASM the file is never inside the preopened dir.
 - **Recursion and fan-out (adversary L2).** With a callback a script can `wheel run` itself, or A → B → A, and an
-  endpoint → script wire makes that reachable from public ingress. The run token carries a call depth (limit 4), and a
+  endpoint → script wire makes that reachable from public ingress. The run token carries a call depth (default limit 4), and a
   project has a cap on concurrent script runs. Both refuse with a named reason. Test both.
 
 **Manifest.** `languages` leaves the forward keys and becomes real in M2 (this amends the §4.3 text; sdk-core owns the
@@ -289,7 +289,7 @@ How a run maps, the same for both shapes:
 | calling `wheel` back | the `wheel` CLI or HTTP, with the script node's token | a host import, `wheel.call`, served by the runner with that token; the module never sees the token |
 
 `wheel.call` exposes only the `/v1/cli/*` surface, so wire checks are the node's. Never load a precompiled (`.cwasm`)
-module from anywhere a project can write: wasmtime treats it as trusted native code. v1 compiles from the `.wasm`
+module from anywhere a project can write: wasmtime treats it as trusted native code. **There is no compile cache in v1**: it compiles from the `.wasm`
 on every run. **Any later compile cache (adversary L3)** lives in a root-owned, project-unwritable dir keyed by the
 module's sha256, never in the run or project dir.
 
@@ -827,7 +827,7 @@ Every milestone: adversary and QA review, coverage at least 90 % per touched cra
 | Q11 | May an extension node read a vault (`inject` only)? | **Answered (Morgan): yes,** with its own adversary review; PM writes the contract row when it is proposed. |
 | Q12 | Accept wasmtime as an engine dependency? | **Answered (Morgan): yes,** behind a Cargo feature, pinned (with a CVE watch). |
 | Q13 | Which seam gets call sites first? | **Answered (Morgan): programs** (§3.4). "I'd like to (personally) build an extension that implements the wheel interpreter, which can either run within the extension code or be built as a CLI tool like python3 and node." |
-| Q14 | May a WASM language pass task 26's script gate without Landlock? | **Adversary: conditionally yes** (five conditions, §3.4). Waits on task 26's owner. |
+| Q14 | May a WASM language pass task 26's script gate without Landlock? | **Answered: conditionally yes** (adversary; accepted by sdk as task 26 plan owner). All five conditions in §3.4. |
 | Q15 | Single-uid wheeld: detect-only opt-in? | **Answered (Morgan): yes.** "That's fine". PM adds the root-owned store as the recommended setup; detect-only is the fallback (§8.1). |
 
 The narrowing of task 31's `read` mode for Claude subscription credentials (§8.3, keyed per C4) is **approved by Morgan**.
