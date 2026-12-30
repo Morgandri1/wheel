@@ -2473,6 +2473,39 @@ mod tests {
         assert!(plan.workspace_git.is_empty(), "workspaces untouched");
     }
 
+    /// U3: the token source alone changing, same URL, is its own line.
+    #[test]
+    fn a_workspace_vault_ref_change_alone_is_shown_by_name() {
+        let ws = |vault: &str| serde_json::json!([{"path": "a", "git": {"url": "https://example.test/a.git", "vault_ref": vault}}]);
+        let (_, existing) = existing_agent(serde_json::json!({
+            "harness": "claude", "system_prompt": "p", "workspaces": ws("gh/TOKEN"),
+        }));
+        let b = board(serde_json::json!({
+            "nodes": [{"name": "researcher", "type": "agent", "config": {
+                "harness": "claude", "system_prompt": "p", "workspaces": ws("other/TOKEN"),
+            }}]
+        }));
+        let plan = validate(
+            &b,
+            &existing,
+            ApplyPolicy {
+                allow_patch: true,
+                ..Default::default()
+            },
+        )
+        .expect("legal");
+        assert_eq!(
+            plan.workspace_git,
+            [WorkspaceGitChange {
+                node: "researcher".into(),
+                path: "a".into(),
+                field: "vault_ref",
+                old: Some("gh/TOKEN".into()),
+                new: Some("other/TOKEN".into()),
+            }]
+        );
+    }
+
     // --- capability truth ---------------------------------------------------
 
     /// The engine refuses a codex node at creation, so a board carrying one must be refused here —
