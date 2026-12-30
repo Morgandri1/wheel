@@ -18,7 +18,7 @@ use wheel_std_extensions::adapters::program::{CommandProgram, CommandSpec};
 const BASE: u32 = 56000;
 const NAME: &str = "a_program_childs_tmpdir_is_its_run_directory_whatever_the_input_says";
 
-async fn run() {
+async fn a_program_childs_tmpdir_is_its_run_directory_whatever_the_input_says() {
     run_children_in(UidBlock::new(BASE, 64).unwrap()).unwrap();
     let node = NodeUid::for_slot(0).unwrap();
     let uid = node.uid().unwrap();
@@ -63,6 +63,8 @@ fn main() {
     }
     // SAFETY: takes no arguments and cannot fail.
     assert_eq!(unsafe { libc::geteuid() }, 0, "run as root");
-    tokio::runtime::Runtime::new().unwrap().block_on(run());
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(a_program_childs_tmpdir_is_its_run_directory_whatever_the_input_says());
     println!("test {NAME} ... ok");
 }
