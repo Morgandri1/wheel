@@ -241,16 +241,19 @@ sudo wheeld extension remove <id>@<sha256>    # exact arguments: open
 
 - Run it only from a `wheeld` binary owned by root. `sudo` on a binary an agent
   can write would run the agent's code as root.
+- It ignores your user config, `$HOME`, proxy variables and other inherited
+  environment, and writes only to the store.
 - The store is then root-owned. Fetch and `rm` through the API or CLI answer
   with an error that says to use `sudo`; enable, disable and revoke work.
 - The store path must come from root-owned configuration.
-- Agents can still switch between or disable the installed versions, because the
-  daemon's own records are yours to write. They cannot add code to the store.
+- Agents can still change which installed versions a project enables, or
+  disable them, because the daemon's own records are yours to write. They cannot
+  add code to the store.
 
 A store owned by your user is **refused** unless the daemon's environment has
 `WHEEL_EXTENSIONS_UNSEPARATED=detect`. In that mode files are checked before
 every start, but **tampering is not prevented and may not be detected**. A store
-with mixed ownership is always refused.
+with mixed ownership, even one user-writable file, is always refused.
 
 In containers, the store must be a read-only mount, and the engine must not hold
 `CAP_SYS_ADMIN`.
