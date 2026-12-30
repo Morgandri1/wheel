@@ -108,7 +108,8 @@ pub(crate) fn sweep_scratch(scratch_root: &Path, uids: &Range<u32>, bases: &[u32
         }
         let path = entry.path();
         tracing::warn!(path = %path.display(), owner, "removing scratch no project holds");
-        if let Err(e) = remove(&path) {
+        // As the stray uid itself, never root: one owner is known here (adversary M2).
+        if let Err(e) = remove_as(&path, Some((owner, owner))) {
             tracing::error!(path = %path.display(), error = %e, "could not remove it");
         }
     }
@@ -116,10 +117,17 @@ pub(crate) fn sweep_scratch(scratch_root: &Path, uids: &Range<u32>, bases: &[u32
 
 /// Remove whatever is at `path`, without following it if it is a link. Nothing there is fine.
 /// On Linux by `rm` in a child ([`crate::host::migrate::rm_at`], adversary M2): no tree, however
-/// deep, is walked by the host. Root runs it: what is here belongs to no project the host knows,
-/// so there is no one owner to run it as.
+/// deep, is walked by the host. Root runs it, a named M2 exception: the callers delete a whole
+/// project (files of every uid in its block) or names a new block must not inherit, which have no
+/// one owner to run as.
 #[cfg(target_os = "linux")]
 pub(crate) fn remove(path: &Path) -> std::io::Result<()> {
+    remove_as(path, None)
+}
+
+/// [`remove`], run as `owner` when the host is root and one is given.
+#[cfg(target_os = "linux")]
+pub(crate) fn remove_as(path: &Path, owner: Option<(u32, u32)>) -> std::io::Result<()> {
     use std::os::fd::AsFd;
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(std::io::Error::other(format!(
@@ -134,7 +142,7 @@ pub(crate) fn remove(path: &Path) -> std::io::Result<()> {
     };
     let name = std::ffi::CString::new(name.as_encoded_bytes())
         .map_err(|_| std::io::Error::other("a nul in the name"))?;
-    crate::host::migrate::rm_at(parent.as_fd(), &name, None)
+    crate::host::migrate::rm_at(parent.as_fd(), &name, owner)
         .map_err(|e| std::io::Error::other(format!("{e:#}")))
 }
 
@@ -142,6 +150,11 @@ pub(crate) fn remove(path: &Path) -> std::io::Result<()> {
 fn is_missing(e: &anyhow::Error) -> bool {
     e.downcast_ref::<std::io::Error>()
         .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn remove_as(path: &Path, _owner: Option<(u32, u32)>) -> std::io::Result<()> {
+    remove(path)
 }
 
 #[cfg(not(target_os = "linux"))]
