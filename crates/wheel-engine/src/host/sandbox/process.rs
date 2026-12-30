@@ -412,7 +412,7 @@ impl ProcessSandbox {
             .await?;
         anyhow::ensure!(
             base >= self.cfg.uid_range_start
-                && (base - self.cfg.uid_range_start) % self.cfg.uid_stride == 0,
+                && (base - self.cfg.uid_range_start).is_multiple_of(self.cfg.uid_stride),
             "uid {base} is not the start of a block of {} from {}",
             self.cfg.uid_stride,
             self.cfg.uid_range_start
@@ -499,16 +499,6 @@ pub(crate) fn prepare_scratch_parent(path: &std::path::Path, owner: u32) -> Resu
         .with_context(|| format!("restricting {}", path.display()))
 }
 
-/// Everything the child does between fork and exec.
-///
-/// Order is the whole point and is not interchangeable:
-///   1. `setgid` **before** `setuid`. After dropping the uid we no longer hold the privilege
-///      needed to change the group, so the reverse order silently leaves the child in the host's
-///      group.
-///   2. `setgroups([])` before dropping too. Supplementary groups survive `setuid` and would carry
-///      the host's group memberships into the tenant.
-///   3. `no_new_privs` so no setuid binary or file capability can raise privilege again.
-///   4. rlimits last, after the drop, so the tenant cannot raise what it did not set.
 /// The engine for the block at `base`: the uid drop that keeps ambient SETUID/SETGID
 /// ([`crate::host::engine_drop`]), then rlimits, then the seccomp filter that confines those two
 /// capabilities to the block (finding 070). The filter goes last so nothing after it needs a
