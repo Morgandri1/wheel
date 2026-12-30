@@ -217,6 +217,7 @@ Cells are fixed data. The engine checks the wire. **Your handler never decides w
 never sees a call that is not; the engine tells you who called and over which wire.
 
 Wires from your node to a vault, or that manage an agent, are made only by a user, in the UI or API, with confirmation.
+For a vault wire the user confirms the vault and the exact keys by name, and again to add keys.
 Board apply refuses them (`wire_needs_user`), whether or not `allow_wire` is set, and so does `grant`. An agent can place
 your node only if you declare it placeable and it has no such cell. On a hosted deployment, making such a wire takes a
 `wheel login` or UI session signed in within the last hour: an API token is refused. On `wheeld` your own token is the only
