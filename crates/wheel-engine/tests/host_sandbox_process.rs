@@ -164,7 +164,7 @@ async fn provision_creates_private_dirs_and_is_idempotent() {
         ("builder-run", 63, 0o700),
         ("oauth-refresh", 62, 0o700),
         ("fetch-run", 61, 0o700),
-        ("mirror", 61, 0o755),
+        ("mirror", 61, 0o711),
     ] {
         assert_owned(&project.join(dir), uid + system, uid + system, mode);
     }
