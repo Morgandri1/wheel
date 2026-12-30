@@ -25,7 +25,7 @@ format without their owners' review yet**.
 
 Goals:
 1. An extension is a Rust crate, fetched from a git URL at a pinned commit, that registers implementations into
-   `wheel_core::Extensions`: agents, programs, codecs, listeners, dialers, and (new) model providers.
+   `wheel_core::Extensions`: agents, programs, codecs, listeners, dialers, (new) model providers and (new) node types (§12).
 2. Claude and Codex are built-in providers in the same registry, with no behaviour change.
 3. The operator installs crates; a project admin enables them per project.
 4. **Hot-swappable:** changing a project's set takes a build (unless cached) and **one restart of that project's engine**,
@@ -38,10 +38,6 @@ Non-goals (v1):
 - A marketplace, search, automatic updates or signatures.
 - Containing an extension. The properties kept are the ones about **agents** (§8). **Native extension code in the engine
   can read the vault key and every value: (a) and C4 are not boundaries against the extension itself (K4).**
-- Extension **node types**. They are not a registry capability and are not designed here. If they are, adversary's N1 to N8
-  apply first: namespaced types; matrix cells as data; no capability laundering (a wire from an extension type to a vault or
-  to agent management is made only by the operator or a user, with consent); config schema rules; a disabled type denies;
-  verbs checked by token and wire; attribution; events.
 
 Acceptance tests (placeholders until QA assigns IDs):
 - `EXT-SWAP-1` (M2): with a fake provider crate X enabled, switch the project to crate Y. Y is usable; X's agent is kept
@@ -57,6 +53,7 @@ Acceptance tests (placeholders until QA assigns IDs):
 | `wheel-core/src/registry.rs` | `Extensions`: agents, programs, codecs, listeners, dialers. Compile-time registration. On main the first registration of a name silently wins |
 | task 30 M0 (branches) | Duplicate names are an error naming both registrants; each claim records its registrant; `install(name, register)`, `freeze()`; `wheel_engine::EngineBuilder::default().extension(name, register).run()` |
 | `wheel-board/src/node.rs` | `enum Harness { Claude, Codex }` |
+| `wheel-board/src/extension.rs` | The `extension` node type: inert, no kind registered |
 | `wheel-std-extensions/src/harness/` | `DriverRegistry`, a second registry keyed by that enum; `enum AcpAdapter` |
 | `wheel-kernel/src/auth.rs` | Credential names, token kinds, login stores and config-dir env are `match harness` |
 | `wheel-engine` call sites | **None asks the registry to run anything.** Agents go through `DriverRegistry`, scripts through a fixed language match, ingress and tools use their own code. The registry is only listed by `/v1/primitives` |
@@ -99,6 +96,7 @@ pub fn register(ext: &mut wheel_core::Extensions) -> Result<(), wheel_core::Regi
 | codec | `PacketCodec` | same |
 | listener, dialer | `SocketListener`, `SocketDialer` | same |
 | provider (new, M1b) | §4 | same |
+| node type (new, M1c) | `NodeTypeHandler` (§12) | same |
 
 Built-ins register first, so a crate cannot take their names. **Fixed, not a seam:** the `agent-prompt` envelope and its
 escaping.
@@ -574,6 +572,7 @@ engine conditions (W2 to W4 move to Appendix A), L3.
 | M0 | Task 30 M0 merged. Snapshot tests, then the provider registry and `ProviderId` with Claude and Codex built-in. No argv, env or stored-value change. Rollback floor (C6) | sdk-core, sdk-harness, sdk-runtime |
 | M1a | Programs call site: the script runner asks the registry; `ProgramInput` source and board handle; callback token with depth and concurrency limits (L1, L2) | sdk-core, sdk-runtime, sdk-extensions, web, api |
 | M1b | Agents and providers: per-agent session context, drivers from the registry, capability enforcement (§6.2), registrant accessor and C4 | sdk-core, sdk-harness, sdk-runtime, web, api |
+| M1c | Node types (§12) | sdk-core, sdk-runtime, sdk-extensions |
 | M2 | wheeld: `sudo` install, vendor, build, store, self-check, per-set child engine; the example crates built and tested; `docs/EXTENSIONS.md` checked against a real build | sdk-runtime, sdk-extensions, api, sdk-core |
 | M3 | Hosted: host store and build scheduler, API, CLI, web, self-update rebuild, `EXT-SWAP-2` | sdk-runtime, api, sdk-extensions, web |
 | M4 | Codec call sites | sdk-core, sdk-runtime, sdk-extensions |
@@ -603,7 +602,141 @@ Open, with recommendations:
 | O4 | Shared target directory (§5.2)? | Root-owned warm base, copied per build |
 | O5 | Refuse non-crates.io dependencies (§5.1)? | Yes in v1 |
 | O6 | A Rust toolchain on a user's machine is a new requirement for wheeld extensions | State it at install; root-owned toolchain only |
+| O7 | Store a node type as `type: "extension"` with `{extension, kind}`, not a new type string (§12.1)? | Yes: already on main, no migration, older engines that know `extension` keep loading it |
+| O8 | `NodeTypeHandler` in `wheel-core`, replacing the proposal's `NodeKind` in `wheel-kernel`? | Yes, so a crate has one dependency; sdk-core to confirm |
 | Q4, Q9 | Custom base URLs: built into the crate. Resume after a version change: try, surface a failure | |
+
+## 12. Node types
+
+Morgan's addition: a crate can also export new node types. The rulings are sdk's; where this section departs from one it
+says so (O7, O8).
+
+**This extends what is on main, not a second mechanism.** `main` already has the `extension` node type
+(`wheel-board/src/extension.rs`): config `{extension, kind, version, settings}`, `NodeKindSpec` with a settings schema and
+wire cells, one built-in cell (`extension → agent (send)`), and nodes of an unregistered kind that load inert. The design it
+came from is sdk-core's proposal (`sdk-core/extension-nodes`), which `wheel.std/loop` uses.
+
+### 12.1 Declaration
+
+```rust
+ext.register_node_type(NodeTypeDecl {
+    name: "acme.queue",                 // <extension id>.<kind>
+    config_schema,                      // the JSON Schema subset the tool node uses
+    wires: vec![WireDecl::from_builtin("agent", WireKind::Write)],
+    handler: Arc::new(Queue),           // Arc<dyn NodeTypeHandler>
+})?;
+```
+
+- The part before the last `.` is the registrant's id, checked: a crate cannot declare another's type. The kind is
+  `^[a-z0-9][a-z0-9-]{0,31}$`. A package name cannot contain `.`, so a crate cannot take `wheel.std`, and a built-in node
+  type cannot be collided with. A duplicate fails the build.
+- **Stored as today:** `type: "extension"`, `config: {extension: "acme", kind: "queue", version, settings}`. The name
+  `acme.queue` is how people and the schema refer to it (O7: the ruling says a type string).
+- `NodeTypeDecl` and `NodeTypeHandler` live in `wheel-core`, so a crate still depends on that alone. They therefore use no
+  board or database types: peers and wire kinds are names the engine checks, and storage is a trait the engine implements.
+  The proposal put its `NodeKind` trait in `wheel-kernel`; sdk-core to confirm the move (O8).
+
+### 12.2 Wire cells
+
+`wire_allowed` stays the `const`, deny-by-default table of built-in cells. Declared cells are data in a second table that
+the **engine** consults only when an end is an extension node. A handler never decides whether a wire permits anything.
+
+Checked at registration; a violation fails the build:
+
+1. At least one end is one of the crate's own types. The other is its own or a built-in; never another crate's.
+2. No cell between two built-ins, and no built-in cell relaxed or altered.
+3. The wire kind is `read`, `write` or `send`, with its existing verbs.
+4. The built-in denials hold: nothing writes a vault, nothing wires to an endpoint, and `vault`, `table`, `chest` and `mcp`
+   are never a wire's source.
+
+**No capability laundering.** A handler acts with its node's wires on behalf of whoever calls it, so two wires can give an
+agent what neither shows. Proposed, engine-enforced:
+
+- An extension node with a **vault** wire cannot be wired to by an agent, directly or through other extension nodes, and the
+  reverse. Refused at wire creation and on apply.
+- A wire from an extension node to a vault, or with `write` to an agent (manage), needs an explicit confirmation from a user
+  or the operator that names what it grants. Apply, import, templates and the builder cannot give it.
+- `wheel place`, `grant` and `revoke` refuse extension types: no node token creates such a node or wires one in v1.
+
+The vault rule guards (a) against honest handlers with a gap. It is no boundary against the crate itself (K4). An agent
+wired to a node can still get whatever its handler returns from that node's other wires, so the board shows both.
+
+### 12.3 Engine handling
+
+**Config.** Create and PATCH validate `settings` against the schema (400 with a JSON pointer), then the handler's
+`validate`. `extension`, `kind` and `version` are fixed at creation. Settings are at most 64 KiB, hold no secrets or vault
+references, have no remote `$ref`, and show as `{}` to guests.
+
+**Storage.** The node is a row like any other. Handler data goes only through the engine's per-node store: a key and JSON
+value space (the proposal's `extension_state`) and a blob area, both engine-owned. No paths and no database handle.
+Proposed limits: 1 MiB per value, 50 MiB per blob, a per-node total. It is deleted with the node and, like table rows, is
+not part of an export.
+
+**Verbs.** The engine authenticates the node token and checks the wire **before** the handler is called.
+
+| Caller's verb (CLI and MCP) | Wire needed | Handler method |
+|---|---|---|
+| `read`, `ls` | `read` | `read`, `ls` |
+| `write`, `rm` | `write` | `write`, `rm` |
+| `msg` | `send` | `msg` |
+| `tool ls`, `tool call` | `read` | `tool_list`, `tool_call` |
+
+- `write` does not imply `read` for extension types.
+- A method the type does not implement is `405 verb_not_supported`, naming the type.
+- The caller's identity comes from the engine. A handler cannot set `from`: what it sends is a message from its own node, on
+  its own `send` wire, through the one delivery queue, with the engine's limits (one queued message per node and agent,
+  budget, size). Envelope escaping is unchanged.
+- §3c size limits apply to inputs and replies. Calls have a timeout, a panic is caught and returns an error, and no handler
+  runs under the database lock across an await. **Open:** synchronous or async methods.
+
+**Events.** `board.changed` is the engine's. A handler publishes `node.state` through an engine call, bounded in size; it
+must carry no secrets. Every verb call and wire change on an extension node is logged with the caller, the type and the
+outcome.
+
+Handler code is trusted and runs in the engine. Children it spawns go through `child_command(run_as)` (§8.2).
+
+### 12.4 Disabled, missing or changed
+
+| Case | State | Behaviour |
+|---|---|---|
+| Type not in this engine | `extension_unavailable`, with the extension id | Verbs and messages to it: `409 node_type_unavailable` |
+| Stored config fails the registered schema, or its `version` is newer | `config_invalid` | the same |
+| A new version drops a cell an existing wire uses | the wire is kept and flagged | that wire permits nothing |
+
+The node, its wires, its settings verbatim and its stored data persist. New wires and config patches are refused; rename,
+move, export and an explicit user delete work. Queued messages **from** it are cancelled, visibly, as in the proposal.
+Re-enabling restores it after revalidation. Nothing is deleted silently.
+
+**Older binaries.** Engines with the `extension` type (main 257b727a) already load an unknown kind. Older ones cannot parse
+it and would hide the node, and even a newer one that predates this section knows nothing of declared cells. So the rollback
+floor gains the feature `extension-node-types`, and nodes of extension types count as blockers.
+
+### 12.5 Board and web
+
+`/v1/board` carries the `NodeKindSpec` (schema, cells, verbs) of each type present, so web can draw a generic node with a
+schema-driven inspector. Web work is later; no UI now. `wheel-api` cannot validate settings, so apply, the builder and
+templates refuse extension nodes until the engine has a validate-only route.
+
+### 12.6 §3 changes (for PM's contract line)
+
+- **Node types:** the built-ins, plus `extension`, whose kinds are declared by installed extensions and named
+  `<extension-id>.<kind>`.
+- **Wire matrix:** default deny. The built-in rows are fixed. An extension may add cells with at least one end on its own
+  types, using `read`, `write` or `send`; it can never change a built-in cell, join two built-ins or touch another
+  extension's type.
+- **Runtime state:** adds `extension_unavailable` and `config_invalid`.
+- **Errors:** adds `409 node_type_unavailable` and `405 verb_not_supported`.
+- **Message sender `type`:** adds `extension`.
+
+### 12.7 Tests (QA assigns IDs)
+
+Every forbidden cell fails registration; a verb without its wire is denied before the handler runs; an undeclared method is
+405; the vault and agent wires are refused together, including through a second extension node; no node token places or
+grants an extension type; disable, restart and re-enable returns the same node, wires, settings and data; a schema change
+gives `config_invalid`; rollback below the floor is refused while such a node exists.
+
+Milestone **M1c**, after M1a: sdk-core (types, matrix, floor), sdk-runtime (verbs, store, events), sdk-extensions (decl,
+`wheel.std` as the first user), web later.
 
 ## Appendix A: guidance for crates that host WASM programs
 
