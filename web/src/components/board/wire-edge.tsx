@@ -27,6 +27,8 @@ export interface WireData extends Record<string, unknown> {
   onRemove: () => void;
   /** This wire's lane in a zip tie, if it is in one. Visual only. */
   lane?: TieLane;
+  /** A vault wire's mode, as the board shows it (task 31). */
+  vaultBadge?: string | null;
 }
 
 function boxOf(n: InternalNode | undefined): Box | null {
@@ -46,6 +48,7 @@ function boxOf(n: InternalNode | undefined): Box | null {
  *   write      thick solid
  *   send       dashed
  *   injection  doubled line with ticks (ctx → agent: prepended, not delivered)
+ *   vault      a badge naming the mode
  */
 function WireEdgeInner({
   id,
@@ -60,7 +63,7 @@ function WireEdgeInner({
   data,
   selected,
 }: EdgeProps) {
-  const { wireType, injection, fromName, toName, onRemove, lane } = data as WireData;
+  const { wireType, injection, fromName, toName, onRemove, lane, vaultBadge } = data as WireData;
   const meta = WIRE_META[wireType];
 
   // Anchor each end to the side facing the other node (or, tied, the tie's stretch), rather than
@@ -132,6 +135,14 @@ function WireEdgeInner({
           className="group pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 p-2"
           style={{ transform: `translate(-50%,-50%) translate(${labelX}px,${labelY}px)` }}
         >
+          {vaultBadge ? (
+            <span
+              data-testid={`wire-vault-${fromName}-${toName}`}
+              className="pointer-events-none absolute left-1/2 top-full -translate-x-1/2 whitespace-nowrap border border-[var(--rule)] bg-[var(--panel-1)] px-1 text-micro text-ink-dim"
+            >
+              {vaultBadge}
+            </span>
+          ) : null}
           <button
             onClick={onRemove}
             title={`Remove ${wireType} wire ${fromName} → ${toName}`}

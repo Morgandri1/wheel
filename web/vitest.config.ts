@@ -84,6 +84,11 @@ export default defineConfig({
         "src/lib/wire-path.ts",
         "src/components/board/use-zip-ties.ts",
         "src/components/board/zip-tie-layer.tsx",
+        // Task 31: vault wire modes, and the inspector that sets them.
+        "src/lib/vault-wire.ts",
+        "src/components/board/wire-inspector.tsx",
+        "src/components/inspector/vault-env.tsx",
+        "src/components/inspector/env-pending.tsx",
       ],
       thresholds: { lines: 90, functions: 90, branches: 85, statements: 90 },
     },

@@ -1,0 +1,29 @@
+// Copyright Morgan Metz
+// Licensed under the PolyForm Noncommercial License 1.0.0.
+// See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { EnvPending } from "./env-pending";
+import type { WheelNode } from "@/lib/schema";
+
+afterEach(cleanup);
+
+const agent = (state: object) => ({ id: "a", name: "worker", type: "agent", state: { kind: "agent", ...state } }) as unknown as WheelNode;
+
+describe("an agent whose vault env changed while it runs", () => {
+  it("says it applies after the current turn and offers Stop as the immediate option", () => {
+    const onStop = vi.fn();
+    render(<EnvPending node={agent({ status: "running", env_pending: true })} onStop={onStop} />);
+    expect(screen.getByTestId("agent-env-pending").textContent).toContain(
+      "Applies after the current turn: the agent keeps its old environment until the engine parks it.",
+    );
+    fireEvent.click(screen.getByTestId("btn-env-pending-stop"));
+    expect(onStop).toHaveBeenCalledOnce();
+  });
+
+  it("is absent when the engine reports nothing pending", () => {
+    render(<EnvPending node={agent({ status: "running" })} onStop={vi.fn()} />);
+    expect(screen.queryByTestId("agent-env-pending")).toBeNull();
+  });
+});

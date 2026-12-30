@@ -1207,10 +1207,29 @@ export interface Position {
 
 export interface Wire {
   /**
+   * On a vault wire: absent is `read` mode, every value, `secret get` included. A list is `inject` mode: only these, as environment variables (for a tool, only these may its fills name).
+   */
+  inject?: InjectKey[] | null;
+  /**
    * Target node id.
    */
   to: string;
   type: WireType;
+}
+
+/**
+ * One vault key an `inject` wire selects.
+ */
+
+export interface InjectKey {
+  /**
+   * The variable it arrives as, when not the key itself.
+   */
+  env?: string | null;
+  /**
+   * The key in the vault.
+   */
+  key: string;
 }
 
 /**
@@ -1389,6 +1408,10 @@ export type Node = {
  */
 
 /**
+ * One vault key an `inject` wire selects.
+ */
+
+/**
  * Per-agent spend ceiling (§3e). Either field may be set independently.
  */
 
@@ -1562,9 +1585,17 @@ export interface SandboxUpsert {
 
 export interface WireSpec {
   from: string;
+  /**
+   * See [`InjectChange`].
+   */
+  inject?: InjectKey[] | null;
   to: string;
   type: WireType;
 }
+
+/**
+ * One vault key an `inject` wire selects.
+ */
 
 /**
  * What a wire permits. Wires are directional and stored on the *source* node.
@@ -1576,4 +1607,8 @@ export interface WireSpec {
 
 /**
  * An outgoing wire, as stored on its source node (`Node::wires`).
+ */
+
+/**
+ * One vault key an `inject` wire selects.
  */

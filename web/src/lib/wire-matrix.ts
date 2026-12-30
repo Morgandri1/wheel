@@ -283,6 +283,18 @@ export const WIRE_MATRIX: readonly WireRule[] = [
     commands: ["wheel tool ls <tool>", "wheel tool call <tool> <op> '<json args>'"],
   },
 
+  // ── mcp ───────────────────────────────────────────────────────────────────
+  // Task 31: always inject mode — only the selected keys, as the MCP server's environment.
+  {
+    from: "mcp",
+    to: "vault",
+    type: "read",
+    label: "Inject selected secrets",
+    outgoing: "the keys you select reach your server's environment once MCP servers are attached",
+    incoming: "its selected keys reach its server's environment once MCP servers are attached",
+    commands: ["(inject mode only; set in the wire inspector)"],
+  },
+
   // ── tool ──────────────────────────────────────────────────────────────────
   {
     from: "tool",

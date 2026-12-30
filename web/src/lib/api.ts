@@ -37,6 +37,7 @@ import type {
   ToolOperation,
   WheelNode,
   WireType,
+  InjectKey,
 } from "@/lib/schema";
 
 const PROXY = "/api/wheel";
@@ -292,11 +293,20 @@ export function engineApi(projectId: string) {
     deleteNode: (nodeId: string) =>
       request<void>(engine("nodes", nodeId), { ...p, method: "DELETE", expect: "void" }),
 
-    createWire: (from: string, to: string, type: WireType) =>
+    /** `inject` creates a vault wire in inject mode (task 31); absent leaves the engine's `read`. */
+    createWire: (from: string, to: string, type: WireType, inject?: InjectKey[]) =>
       request<{ from: string; to: string; type: WireType }>(engine("wires"), {
         ...p,
         method: "POST",
-        body: { from, to, type },
+        body: inject ? { from, to, type, inject } : { from, to, type },
+      }),
+
+    /** A vault wire's mode: a key list is inject, `null` is read. 404 `wire_not_found` if it is gone. */
+    patchWire: (from: string, to: string, type: WireType, inject: InjectKey[] | null) =>
+      request<{ from: string; to: string; type: WireType; inject?: InjectKey[] | null }>(engine("wires"), {
+        ...p,
+        method: "PATCH",
+        body: { from, to, type, inject },
       }),
 
     deleteWire: (from: string, to: string, type: WireType) =>

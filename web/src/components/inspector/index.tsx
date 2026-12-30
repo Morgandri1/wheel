@@ -23,6 +23,8 @@ import { EndpointPanel } from "@/components/inspector/endpoint-panel";
 import { TablePanel } from "@/components/inspector/table-panel";
 import { ToolPanel } from "@/components/inspector/tool-panel";
 import { ScriptPanel } from "@/components/inspector/script-panel";
+import { VaultEnv } from "@/components/inspector/vault-env";
+import { EnvPending } from "@/components/inspector/env-pending";
 import { McpPanel } from "@/components/inspector/mcp-panel";
 import { VaultPanel } from "@/components/inspector/vault-panel";
 import { ChestPanel } from "@/components/inspector/chest-panel";
@@ -124,7 +126,10 @@ export function Inspector({
             onChanged={onChanged}
           />
         ) : node.type === "script" ? (
-          <ScriptPanel node={node} api={api} onChanged={onChanged} />
+          <>
+            <ScriptPanel node={node} api={api} onChanged={onChanged} />
+            <VaultEnv node={node} nodes={nodes} />
+          </>
         ) : node.type === "mcp" ? (
           <McpPanel node={node} api={api} onChanged={onChanged} />
         ) : node.type === "vault" ? (
@@ -458,6 +463,10 @@ function AgentPanel({
           </Button>
         </div>
       </div>
+
+      <EnvPending node={node} onStop={() => void lifecycle("stop")} />
+
+      <VaultEnv node={node} nodes={nodes} />
 
       {node.state?.last_error ? (
         <p className="border border-[color-mix(in_srgb,var(--danger)_45%,transparent)] px-2.5 py-2 text-micro text-[var(--danger)]">

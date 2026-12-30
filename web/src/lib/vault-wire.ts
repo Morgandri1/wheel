@@ -1,0 +1,166 @@
+// Copyright Morgan Metz
+// Licensed under the PolyForm Noncommercial License 1.0.0.
+// See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
+
+import type { InjectKey, NodeType, WheelNode, Wire, WireType } from "@/lib/schema";
+
+/**
+ * Task 31: a `read` wire to a vault from an agent, script, tool or MCP server has a mode.
+ * `read` (inject absent) gives every value; `inject` gives only the selected keys, as environment
+ * variables (for a tool: only the keys its fills may name). An MCP wire is always `inject`.
+ */
+export type VaultWireSource = "agent" | "script" | "tool" | "mcp";
+
+export function vaultWireSource(fromType: NodeType, toType: NodeType, wireType: WireType): VaultWireSource | null {
+  if (toType !== "vault" || wireType !== "read") return null;
+  return fromType === "agent" || fromType === "script" || fromType === "tool" || fromType === "mcp" ? fromType : null;
+}
+
+export const isInjectMode = (wire: Wire): boolean => Array.isArray(wire.inject);
+
+/** Only agents and scripts get environment variables; a tool's selection only limits its fills. */
+export const takesEnvNames = (source: VaultWireSource): boolean => source === "agent" || source === "script";
+
+/** The plan's wording for each mode, for the kind of node the wire comes from. */
+export function modeWording(mode: "read" | "inject", source: VaultWireSource): string {
+  if (source === "tool") {
+    return mode === "read"
+      ? "This tool's vault fills may name any key in this vault."
+      : "This tool's vault fills may name only the selected keys.";
+  }
+  const noun = source === "mcp" ? "MCP server" : source;
+  return mode === "read"
+    ? `This ${noun} can read every value in this vault (wheel secret get), and all of them are in its environment.`
+    : `Only the selected values are put in this ${noun}'s environment. It cannot fetch others. Anything in its environment can be read by the ${noun} and its AI provider.`;
+}
+
+export const TO_READ_CONSEQUENCE = "Every key in this vault becomes readable by the agent and its AI provider.";
+export const MCP_INJECT_NOTE = "Used once MCP servers are attached.";
+export const NOT_FOR_AGENT_HINT = "Give this secret to a tool or script instead.";
+export const PER_PROJECT_SCOPE = "Injected values are isolated per project, not per agent, on this host.";
+export const SCRIPT_MASKING_NOTE = "Values are masked from callers that can't read them.";
+
+/** The credentials a harness signs in with; an agent wire pre-selects whichever the vault holds. */
+export const INFERENCE_KEYS: readonly string[] = [
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "ANTHROPIC_API_KEY",
+  "CODEX_API_KEY",
+  "CODEX_AUTH_JSON",
+];
+
+const ENV_NAME = /^[A-Z_][A-Z0-9_]*$/;
+/** Mirrors wheel-board `env_names.rs` (plan §2.2): names the engine sets or relies on. */
+const ENGINE_SET = new Set([
+  "PATH", "HOME", "USER", "SHELL", "TMPDIR", "LANG", "LC_ALL", "TZ", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
+  "IS_SANDBOX", "CARGO_HOME", "CARGO_TARGET_DIR", "RUSTUP_HOME", "PNPM_HOME", "XDG_DATA_HOME",
+  "NPM_CONFIG_CACHE", "PLAYWRIGHT_BROWSERS_PATH", "PUPPETEER_CACHE_DIR", "UV_CACHE_DIR", "PIP_CACHE_DIR",
+]);
+const LOADING = new Set([
+  "PERLLIB", "RUBYOPT", "RUBYLIB", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "BASH_ENV", "ENV", "IFS",
+  "SHELLOPTS", "GLIBC_TUNABLES", "GCONV_PATH", "LOCALDOMAIN", "HOSTALIASES", "RES_OPTIONS",
+]);
+const LOADING_PREFIXES = ["LD_", "DYLD_", "NODE_", "PYTHON", "PERL5", "GIT_", "SSH_", "MALLOC_"];
+const ROUTING = new Set([
+  "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+  "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL",
+]);
+
+/**
+ * Why an env name would be refused, or null. A courtesy that mirrors plan §2.2 so the problem
+ * shows while typing; the engine's own refusal is the authority and is shown as it comes.
+ */
+export function envNameProblem(name: string): string | null {
+  if (!ENV_NAME.test(name)) return "Use capital letters, digits and _, not starting with a digit.";
+  const reason = reservedReason(name);
+  return reason ? `${name} is reserved: ${reason}.` : null;
+}
+
+export function isReservedEnvName(name: string): boolean {
+  return reservedReason(name) !== null;
+}
+
+function reservedReason(name: string): string | null {
+  if (ENGINE_SET.has(name) || name.startsWith("WHEEL_")) return "the engine sets or relies on it";
+  if (LOADING.has(name) || LOADING_PREFIXES.some((p) => name.startsWith(p))) {
+    return "it changes how a process loads code or configuration";
+  }
+  if (ROUTING.has(name) || name.toUpperCase().endsWith("_PROXY")) {
+    return "it changes where traffic goes or what TLS is trusted";
+  }
+  return null;
+}
+
+/** The keys a tool's vault fills name in this vault, so drawing the wire never invalidates the tool. */
+export function toolFillKeys(tool: WheelNode, vaultName: string): string[] {
+  if (tool.type !== "tool") return [];
+  const keys = new Set<string>();
+  for (const op of tool.config.operations ?? []) {
+    for (const p of op.params ?? []) {
+      const ref = p.fill?.mode === "vault" ? p.fill.vault_ref : null;
+      if (ref?.startsWith(`${vaultName}/`)) keys.add(ref.slice(vaultName.length + 1));
+    }
+  }
+  return [...keys];
+}
+
+/** What a vault wire drawn in the UI is created with (plan §5): never live in `read` unasked. */
+export function initialInject(source: VaultWireSource, from: WheelNode, vault: WheelNode): InjectKey[] {
+  const held = vault.type === "vault" ? vault.config.keys : [];
+  switch (source) {
+    case "agent":
+      return INFERENCE_KEYS.filter((k) => held.includes(k)).map((key) => ({ key }));
+    case "tool":
+      return toolFillKeys(from, vault.name).map((key) => ({ key }));
+    case "script":
+    case "mcp":
+      return [];
+  }
+}
+
+export interface EnvRow {
+  env: string;
+  vault: string;
+  key: string;
+  mode: "read" | "inject";
+  /** Skipped at spawn: the key is gone from the vault, or a read-mode key has a reserved name. */
+  skipped: "not in the vault" | "reserved name" | null;
+}
+
+/** Each environment variable an agent or script gets from its vault wires, derived from the board. */
+export function envFromVaults(node: WheelNode, nodes: readonly WheelNode[]): EnvRow[] {
+  const rows: EnvRow[] = [];
+  for (const wire of node.wires ?? []) {
+    const vault = nodes.find((n) => n.id === wire.to);
+    if (vault?.type !== "vault" || vaultWireSource(node.type, vault.type, wire.type) === null) continue;
+    if (Array.isArray(wire.inject)) {
+      for (const pick of wire.inject) {
+        const held = vault.config.keys.includes(pick.key);
+        rows.push({ env: pick.env || pick.key, vault: vault.name, key: pick.key, mode: "inject", skipped: held ? null : "not in the vault" });
+      }
+    } else {
+      for (const key of vault.config.keys) {
+        rows.push({ env: key, vault: vault.name, key, mode: "read", skipped: isReservedEnvName(key) ? "reserved name" : null });
+      }
+    }
+  }
+  return rows;
+}
+
+/** The mode a vault wire shows on the board. A tool's `read` wire is a plain read: no badge. */
+export function vaultWireBadge(source: VaultWireSource | null, wire: Wire): string | null {
+  if (!source) return null;
+  if (Array.isArray(wire.inject)) return `inject ${wire.inject.length}`;
+  return takesEnvNames(source) ? "read: all keys" : null;
+}
+
+export const APPLIES_AFTER_TURN = "Applies after the current turn: the agent keeps its old environment until the engine parks it.";
+export const STOP_NOW_HINT = "Stop it to apply now.";
+
+/**
+ * The engine marks an agent whose effective vault env changed while its process is alive: a mode or
+ * selection change, a grant cascade, a key rotated or deleted. The env catches up when the engine
+ * parks it after the current turn. Read through here so the field's name lives in one place.
+ */
+export function envPending(node: WheelNode): boolean {
+  return (node.state as { env_pending?: boolean } | null | undefined)?.env_pending === true;
+}

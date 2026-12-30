@@ -24,6 +24,7 @@ import { NodePlate, type PlateData } from "@/components/board/node-plate";
 import { WireEdge, type WireData } from "@/components/board/wire-edge";
 import { Palette } from "@/components/board/palette";
 import { WirePopover } from "@/components/board/wire-popover";
+import { WireInspector } from "@/components/board/wire-inspector";
 import { CommandPalette } from "@/components/board/command-palette";
 import { ZipTieLayer } from "@/components/board/zip-tie-layer";
 import { useZipTies } from "@/components/board/use-zip-ties";
@@ -38,12 +39,13 @@ import {
   type RegisteredKinds,
 } from "@/lib/wire-matrix";
 import { clampPosition, suggestName } from "@/lib/validate";
+import { envPending, initialInject, vaultWireBadge, vaultWireSource } from "@/lib/vault-wire";
 import { dropOverride, settleOverrides, storedPosition } from "@/lib/drag-overrides";
 import { newNodeInput } from "@/lib/node-defaults";
 import { useBoardStore } from "@/store/board";
 import { toast, toastError } from "@/components/ui/toast";
 import type { EngineApi } from "@/lib/api";
-import type { NodeType, Position, WheelNode, WireType } from "@/lib/schema";
+import type { InjectKey, NodeType, Position, WheelNode, WireType } from "@/lib/schema";
 
 const nodeTypes = { plate: NodePlate };
 const edgeTypes = { wire: WireEdge };
@@ -58,11 +60,13 @@ interface CanvasProps {
   boardProjectId: string | null;
   /** `EngineInfo.node_kinds`. Empty until engine info loads, so extension wiring fails closed. */
   nodeKinds?: RegisteredKinds;
+  /** The caller's tier on this project; decides what is offered, never what is allowed. */
+  tier?: string;
 }
 
 const NO_KINDS: RegisteredKinds = [];
 
-function CanvasInner({ nodes, api, onChanged, projectId, boardProjectId, nodeKinds = NO_KINDS }: CanvasProps) {
+function CanvasInner({ nodes, api, onChanged, projectId, boardProjectId, nodeKinds = NO_KINDS, tier }: CanvasProps) {
   const { screenToFlowPosition, getViewport, setCenter } = useReactFlow();
   const wrapper = useRef<HTMLDivElement>(null);
   const select = useBoardStore((s) => s.select);
@@ -179,6 +183,7 @@ function CanvasInner({ nodes, api, onChanged, projectId, boardProjectId, nodeKin
             toName: target.name,
             onRemove: () => removeWire(n.id, w.to, w.type),
             lane: lanes.get(id),
+            vaultBadge: vaultWireBadge(vaultWireSource(n.type, target.type, w.type), w),
           } satisfies WireData,
         });
       }
@@ -191,6 +196,25 @@ function CanvasInner({ nodes, api, onChanged, projectId, boardProjectId, nodeKin
     setSelectedTie(null);
     setPickedWires((prev) => togglePick(prev, edge.id, e.shiftKey || e.metaKey || e.ctrlKey));
   }, []);
+
+  /** The one picked wire, for the wire inspector. Two or more picked is a zip-tie gesture. */
+  const inspected = useMemo(() => {
+    if (pickedWires.length !== 1) return null;
+    const [fromId, toId, type] = pickedWires[0]!.split(":");
+    const from = byId.get(fromId ?? "");
+    const to = byId.get(toId ?? "");
+    const wire = from?.wires?.find((w) => w.to === toId && w.type === type);
+    return from && to && wire ? { from, to, wire } : null;
+  }, [byId, pickedWires]);
+
+  const setInject = useCallback(
+    async (inject: InjectKey[] | null) => {
+      if (!inspected) return;
+      await api.patchWire(inspected.from.id, inspected.to.id, inspected.wire.type, inject);
+      onChanged();
+    },
+    [api, inspected, onChanged],
+  );
 
   /** Tie the picked wires where they run today: between their nodes' centres. */
   const tiePicked = useCallback(() => {
@@ -276,14 +300,31 @@ function CanvasInner({ nodes, api, onChanged, projectId, boardProjectId, nodeKin
     [byId, nodeKinds, setPendingWire],
   );
 
+  /** A vault wire drawn here is created in its intended mode (plan §5), never as a full read. */
+  const drawnInject = useCallback(
+    (fromId: string, toId: string, type: WireType): InjectKey[] | undefined => {
+      const from = byId.get(fromId);
+      const to = byId.get(toId);
+      const source = from && to ? vaultWireSource(from.type, to.type, type) : null;
+      return from && to && source ? initialInject(source, from, to) : undefined;
+    },
+    [byId],
+  );
+
   const commitWire = useCallback(
     async (type: WireType) => {
       if (!pendingWire) return;
       const { from, to } = pendingWire;
       setWireError(null);
+      const inject = drawnInject(from, to, type);
       try {
-        await api.createWire(from, to, type);
+        await api.createWire(from, to, type, inject);
         setPendingWire(null);
+        // A vault wire opens in the inspector on the mode it was created with.
+        if (inject) {
+          setSelectedTie(null);
+          setPickedWires([`${from}:${to}:${type}`]);
+        }
         onChanged();
       } catch (e) {
         // The engine is the authority. A refusal stays IN the popover rather than in a toast:
@@ -294,7 +335,7 @@ function CanvasInner({ nodes, api, onChanged, projectId, boardProjectId, nodeKin
         onChanged();
       }
     },
-    [api, onChanged, pendingWire, setPendingWire],
+    [api, onChanged, pendingWire, setPendingWire, drawnInject],
   );
 
   const create = useCallback(
@@ -513,6 +554,24 @@ function CanvasInner({ nodes, api, onChanged, projectId, boardProjectId, nodeKin
             >
               Clear
             </button>
+          </div>
+        ) : null}
+
+        {inspected ? (
+          <div className="absolute right-4 top-14 z-30">
+            <WireInspector
+              key={pickedWires[0]}
+              from={inspected.from}
+              to={inspected.to}
+              wire={inspected.wire}
+              tier={tier}
+              onSetInject={setInject}
+              appliesAfterTurn={envPending(inspected.from)}
+              onWireGone={() => {
+                setPickedWires([]);
+                onChanged();
+              }}
+            />
           </div>
         ) : null}
 

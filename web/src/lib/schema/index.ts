@@ -65,6 +65,7 @@ export type {
   ToolOperation,
   ToolParam,
   VaultConfig,
+  InjectKey,
   Wire,
   WireDenial,
   WireSpec,

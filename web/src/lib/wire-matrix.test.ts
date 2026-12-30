@@ -61,11 +61,12 @@ describe("wire matrix — shape of what the UI is offered", () => {
 });
 
 describe("wire matrix — structural invariants from §3", () => {
-  it("gives ctx, table, vault, chest and mcp no outgoing wires except ctx → agent", () => {
+  it("gives ctx, table, vault, chest and mcp no outgoing wires except ctx → agent and mcp → vault", () => {
     expect(hasOutgoingWires("table")).toBe(false);
     expect(hasOutgoingWires("vault")).toBe(false);
     expect(hasOutgoingWires("chest")).toBe(false);
-    expect(hasOutgoingWires("mcp")).toBe(false);
+    expect(connectableTargets("mcp")).toEqual(["vault"]);
+    expect(allowedWireTypes("mcp", "vault")).toEqual(["read"]);
     expect(connectableTargets("ctx")).toEqual(["agent"]);
     expect(allowedWireTypes("ctx", "agent")).toEqual(["send"]);
   });
@@ -201,7 +202,8 @@ describe("helpers the board leans on", () => {
     expect(hasOutgoingWires("endpoint")).toBe(true);
     expect(hasOutgoingWires("script")).toBe(true);
     expect(hasOutgoingWires("tool")).toBe(true);
-    for (const t of ["table", "vault", "chest", "mcp"] as const) {
+    expect(hasOutgoingWires("mcp")).toBe(true);
+    for (const t of ["table", "vault", "chest"] as const) {
       expect(hasOutgoingWires(t), t).toBe(false);
     }
   });
