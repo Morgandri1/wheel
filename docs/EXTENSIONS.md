@@ -57,7 +57,9 @@ git add Cargo.lock
 
   Another extension in the same project must agree with you too. When a Wheel update moves a shared dependency, do this
   again and publish a new commit.
-- **Proposed:** every other dependency comes from crates.io.
+- **Every other dependency comes from crates.io.** A git dependency is refused (`source_refused`).
+- **Do not commit `.cargo/config`, `.cargo/config.toml`, `rust-toolchain` or `rust-toolchain.toml`**, anywhere in the
+  repository. A crate holding one is refused (`source_refused`), and so is a dependency that ships one.
 
 ## 3. The entry point (M0)
 
@@ -293,7 +295,7 @@ Only the codes in `code` are fixed by the plan.
 | `no_lockfile` | No committed `Cargo.lock`, or it is out of date | Run `cargo generate-lockfile`, commit it, install the new commit |
 | `wheel_core_mismatch` | Your `wheel-core` requirement does not accept the host's | Update the requirement and code, push, install the new commit |
 | `lock_conflict` | Your locked versions differ from Wheel's or another enabled extension's | Rebuild your lock from Wheel's (section 2) and publish a new commit |
-| `source_refused` | The URL or a dependency comes from a source that is not allowed | Use `https` and crates.io |
+| `source_refused` | A source that is not allowed, or a Cargo or toolchain config file | Use `https` and crates.io; remove the file |
 | `extension_build_failed` | It does not compile, a name is taken, or a limit was hit. The log's end is shown; the old engine keeps running | Fix, push, install the new commit |
 | `extension_engine_stale` | It no longer builds with the updated Wheel; the project stays on the old binary | As above |
 | `409 provider_unavailable` | The agent's provider is not in this engine | Enable the extension |
