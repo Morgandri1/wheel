@@ -27,6 +27,12 @@ measure every node by category before choosing caps.
    Login files, settings, `projects/*/memory/` (the agent's own memory) and unknown names are never
    candidates.
 4. Decisions come from the engine's database and clock, not from anything in `creds/`.
+5. **No removal without the uid split.** The sweep and cache removal refuse to run unless the split is
+   live, with no engine-uid fallback for `as_node`. Otherwise the engine would delete, with its own
+   privileges, over a tree an agent planted. So single-uid `wheeld` gets measurement and warnings only.
+6. **Removal never touches spend accounting.** The budget total is the engine's own, only grows, and is
+   never recomputed from what is left in `creds/`. (Finding 071 is separate; this neither depends on
+   its fix nor makes it harder.)
 
 ## 3. Which sessions are live, parked or superseded (needs sdk-runtime)
 
@@ -42,6 +48,11 @@ forgotten. Needed:
 - `resume_failed` and `replaced` get a longer grace: a failure may be transient, and it is not verified
   that a new id's file holds the old history.
 - Removal runs under the node's supervisor slot lock and re-reads the current id inside it.
+- Only the engine writes this table. An id comes only from a top-level harness event (F008) and must
+  match the pattern in §4.
+- It is bounded: a row is deleted once its files are gone, and a node keeps at most 256 superseded
+  rows. An agent can mint ids with repeated clears, so past the cap the oldest session is removed early,
+  files first and then the row.
 
 **Sessions older than this table** (today's backlog) have no row. They are eligible only if the id is
 not current, the file is older than 30 days, and the operator turns `retain_unknown=false` on. Default:
@@ -51,6 +62,11 @@ keep. An agent's own nested `claude` or `codex` runs look the same, which is why
 
 A session id is used in a path only if it matches `^[A-Za-z0-9_-]{8,64}$`. It is harness-reported, so
 it is untrusted.
+
+**Every other path component is untrusted too**, including the Claude `<cwd>` directory name and Codex's
+`YYYY/MM/DD`. A component from `list` is refused if it is empty, `.`, `..`, `memory`, or contains `/` or
+NUL. Each step is an `lstat` through the parent's descriptor with `O_NOFOLLOW`, and a symlink at **any**
+component drops the candidate.
 
 | | Claude | Codex |
 |---|---|---|
@@ -78,21 +94,29 @@ It ships on its own, after 070's harness change, in `harness/`:
 - the image also sets it in Claude's managed settings, because a `claude` that the agent starts itself
   shares the config directory, gets no driver settings, and would delete the parked transcript at 30 days.
 
-Tests: both drivers send the value; a nested `claude` in a node's config directory keeps a 31-day-old
-transcript. Verify on the CLI bundled with the pinned ACP adapter, not only the system one.
+The managed file and its directory are root-owned (0644 in 0755), writable by no node uid.
+
+Tests: both drivers send the value; image test of owner and modes; a nested `claude` keeps a 31-day-old
+transcript although the node's `settings.json`, and a `.claude/settings.local.json` written by another
+node in a shared workspace, ask for 1 day. The shared case is the cross-node one: without the managed
+file, node A could make node B's nested `claude` delete B's parked transcript. Verify on the CLI bundled with the pinned ACP adapter, not only the system one.
 
 ## 5. What is removed, and when
 
-1. **Caches**, at park: `remove_tree` of the cache rows above. Also set `features.plugins=false` for
+1. **Caches**, at park, after the supervisor's `signal_all` has reaped every process of the node uid, so
+   nothing can swap a path mid-walk or refill the cache: `remove_tree` of the cache rows above. Also set `features.plugins=false` for
    codex agents if nothing needs plugins (separate decision: it changes behaviour).
 2. **Superseded sessions**, after `WHEEL_TRANSCRIPT_KEEP_DAYS` (default 14; 30 for `resume_failed` and
    `replaced`), counted from `superseded_at`.
 3. **Over the per-node cap** (`WHEEL_CREDS_NODE_CAP`, default 512 MiB): that node's superseded
    sessions, oldest first, ignoring the keep period except for the newest one. If nothing is eligible,
-   warn `creds_over_cap` with used and cap. Never refuse a spawn and never touch the current session.
+   warn `creds_over_cap` with used and cap (rate-limited per node). Never refuse a spawn and never touch the current session.
 4. **Disk low** (`statvfs` on `/data` by the engine, warn below 15 % or 512 MiB free): warn
-   `data_disk_low` with free bytes, then apply rule 2 early to the oldest superseded sessions, by
-   database age.
+   `data_disk_low` with free bytes (one per engine, rate-limited), then apply rule 2 early to the oldest
+   superseded sessions by database age, **never younger than 24 hours**. `/data` is shared by every
+   project on the host, so one tenant filling it shortens every project's superseded history, as one
+   node does to its siblings. Accepted as Low: only superseded data is affected. Per-project quota is
+   the follow-up.
 
 A node's reported size drives removals **only in that node**. Under the split an agent can influence
 what a helper running as its uid says, so a per-project byte total must never decide what another node
@@ -118,7 +142,7 @@ current session is never compressed.
 Per agent, in `wheel-board` wire types with schema export:
 `disk: { total, transcripts, caches, measured_at }`, measured at park and served from the database
 (no walk per request). Show the node's size, the cap and the two warnings. Label it as measured inside
-the agent's own account. Project free space is shown separately from `statvfs`.
+the agent's own account. The numbers are `u64` and are never summed into a project figure. Project free space is shown separately from `statvfs`.
 
 ## 9. Tests
 
@@ -130,6 +154,11 @@ the agent's own account. Project free space is shown separately from `statvfs`.
 - A hostile id (`..`, `/`, `memory`, empty) composes no path.
 - A symlink planted at any candidate is not followed; another node's files are unreachable.
 - A node lying about its size changes nothing in another node.
+- A symlinked `projects/<cwd>` directory is not followed, and hostile component names compose no path.
+- An engine without the uid split removes nothing.
+- Spend is the same before and after a sweep.
+- The history stays within 256 rows under repeated clears.
+- Cache removal does not start while a process of the node uid is alive.
 - Two uids (gate test): every access runs as the owning node.
 - Claude with `cleanupPeriodDays` = 365 keeps a 31-day-old parked session.
 - Codex starts and resumes after a superseded rollout is removed.
@@ -149,5 +178,5 @@ the agent's own account. Project free space is shown separately from `statvfs`.
 | | Question | Recommendation |
 |---|---|---|
 | R1 | Delete or keep by default? | Delete superseded after 14 days; keep unknown |
-| R2 | Who owns the layout table? | A method on each harness driver, so a new provider must declare its own or get none |
+| R2 | Who owns the layout table? | A method on each harness driver; a driver without one gets no removal |
 | R3 | Caps per node only? | Yes; project pressure from `statvfs` |
