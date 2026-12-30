@@ -609,10 +609,10 @@ fn inside_engine(base: u32) -> Vec<Line> {
 /// Informational: it chooses between G1's options, it does not decide the split.
 fn block_namespace(base: u32) -> Line {
     // SAFETY: fork takes no arguments; the caller handles every return.
-    block_namespace_with(base, || unsafe { libc::fork() })
+    block_namespace_with(base, |_| unsafe { libc::fork() })
 }
 
-fn block_namespace_with(base: u32, fork: impl FnOnce() -> libc::pid_t) -> Line {
+fn block_namespace_with(base: u32, fork: impl FnOnce(&[libc::c_int; 4]) -> libc::pid_t) -> Line {
     const NAME: &str = "userns block map (G1 option 1)";
     let (mut ready, mut mapped) = ([0; 2], [0; 2]);
     // SAFETY: two pipes for the handshake with the child below.
@@ -620,7 +620,7 @@ fn block_namespace_with(base: u32, fork: impl FnOnce() -> libc::pid_t) -> Line {
         return info(NAME, "not tested: pipe failed");
     }
     // The child makes raw syscalls only and leaves with `_exit`.
-    let pid = fork();
+    let pid = fork(&[ready[0], ready[1], mapped[0], mapped[1]]);
     if pid < 0 {
         let e = std::io::Error::last_os_error();
         close_fds(&[ready[0], ready[1], mapped[0], mapped[1]]);
@@ -805,12 +805,16 @@ mod tests {
             .spawn()
             .expect("spawn");
         std::thread::sleep(std::time::Duration::from_millis(200));
-        let failed = || {
+        let mut pipes = Vec::new();
+        let failed = |fds: &[libc::c_int; 4]| {
+            pipes = opened(fds);
             // SAFETY: sets this thread's errno as a failing fork would.
             unsafe { *libc::__errno_location() = libc::EAGAIN };
             -1
         };
         let line = block_namespace_with(61_504, failed);
+        assert_eq!(pipes.len(), 4);
+        assert_all_closed(&pipes);
         assert_eq!(line.verdict, Verdict::Info);
         assert!(
             line.detail.starts_with("not tested: fork failed"),
@@ -824,7 +828,9 @@ mod tests {
     /// child's pipe ends after the fork: reported as unavailable, promptly, not a hang.
     #[test]
     fn a_probe_child_that_dies_before_the_handshake_is_reported_not_waited_on_forever() {
-        let dies = || {
+        let mut pipes = Vec::new();
+        let dies = |fds: &[libc::c_int; 4]| {
+            pipes = opened(fds);
             // SAFETY: the child only _exits.
             let pid = unsafe { libc::fork() };
             if pid == 0 {
@@ -837,6 +843,28 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert_eq!(line.verdict, Verdict::Info);
         assert!(line.detail.starts_with("unavailable"), "{}", line.detail);
+        assert_eq!(pipes.len(), 4);
+        assert_all_closed(&pipes);
+    }
+
+    fn identity(fd: libc::c_int) -> Option<(u64, u64)> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: fstat on a plain fd number; an unopened one is EBADF.
+        (unsafe { libc::fstat(fd, &mut st) } == 0).then_some((st.st_dev, st.st_ino))
+    }
+
+    fn opened(fds: &[libc::c_int; 4]) -> Vec<(libc::c_int, (u64, u64))> {
+        fds.iter()
+            .filter_map(|&fd| identity(fd).map(|id| (fd, id)))
+            .collect()
+    }
+
+    /// Each probe pipe end is closed: its fd number is free, or (another test thread took the
+    /// number) now names a different file.
+    fn assert_all_closed(pipes: &[(libc::c_int, (u64, u64))]) {
+        for (fd, id) in pipes {
+            assert_ne!(identity(*fd), Some(*id), "fd {fd} still open");
+        }
     }
 
     const STATUS: &str = "Name:\tx\nUid:\t0\t0\t0\t0\nCapEff:\t000001ffffffffff\n\
