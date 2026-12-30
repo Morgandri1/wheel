@@ -171,7 +171,9 @@ export function vaultWireBadge(source: VaultWireSource | null, wire: Wire): stri
 }
 
 export const APPLIES_AFTER_TURN = "Applies after the current turn: the agent keeps its old environment until the engine parks it.";
-export const STOP_NOW_HINT = "Stop it to apply now.";
+export const STOP_NOW_HINT = "Stop now interrupts the current turn and stops the agent; it gets the new environment when it next starts.";
+export const NARROWED_NOT_CONTAINMENT =
+  "A key was removed or a wire narrowed, but this agent keeps the old values until its current turn ends, which can take hours. That is not containment: it may already have copied them.";
 
 /**
  * The engine marks an agent whose effective vault env changed while its process is alive: a mode or
@@ -180,4 +182,9 @@ export const STOP_NOW_HINT = "Stop it to apply now.";
  */
 export function envPending(node: WheelNode): boolean {
   return node.state?.env_pending === true;
+}
+
+/** The pending change takes something away: a key removed or a wire narrowed (`state.env_pending_narrows`). */
+export function envPendingNarrows(node: WheelNode): boolean {
+  return envPending(node) && (node.state as { env_pending_narrows?: boolean } | null | undefined)?.env_pending_narrows === true;
 }

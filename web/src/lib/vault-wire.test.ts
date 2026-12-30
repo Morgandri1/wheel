@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 import {
   envFromVaults,
   envPending,
+  envPendingNarrows,
   envNameProblem,
   initialInject,
   skippedEnv,
@@ -198,6 +199,14 @@ describe("an agent whose env is waiting for the park", () => {
     expect(envPending(withState({ kind: "agent", status: "running" }))).toBe(false);
     expect(envPending(withState(null))).toBe(false);
     expect(envPending(withState(undefined))).toBe(false);
+  });
+
+  it("narrows only when the engine says the pending change takes something away", () => {
+    const withState = (state: unknown) => ({ id: "a", name: "a", type: "agent", state }) as unknown as WheelNode;
+    expect(envPendingNarrows(withState({ kind: "agent", status: "running", env_pending: true, env_pending_narrows: true }))).toBe(true);
+    expect(envPendingNarrows(withState({ kind: "agent", status: "running", env_pending: true }))).toBe(false);
+    expect(envPendingNarrows(withState({ kind: "agent", status: "parked", env_pending_narrows: true }))).toBe(false);
+    expect(envPendingNarrows(withState(null))).toBe(false);
   });
 });
 

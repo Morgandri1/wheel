@@ -75,6 +75,12 @@ it("creates a vault wire with its inject list, and leaves inject out otherwise",
   ]);
 });
 
+it("interrupts an agent's turn with POST /v1/agents/:id/interrupt", async () => {
+  await engineApi(ID).agent("a1").interrupt();
+  expect(urlOf()).toBe(`/api/wheel/v1/projects/${ID}/engine/v1/agents/a1/interrupt`);
+  expect((fetchMock.mock.calls[0] as [string, RequestInit])[1].method).toBe("POST");
+});
+
 it("changes a vault wire's mode with PATCH /v1/wires, null meaning read", async () => {
   await engineApi(ID).patchWire("a1", "v1", "read", [{ key: "K" }]);
   await engineApi(ID).patchWire("a1", "v1", "read", null);

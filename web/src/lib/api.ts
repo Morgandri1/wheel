@@ -320,6 +320,8 @@ export function engineApi(projectId: string) {
     agent: (nodeId: string) => ({
       start: () => request<void>(engine("agents", nodeId, "start"), { ...p, method: "POST" }),
       stop: () => request<void>(engine("agents", nodeId, "stop"), { ...p, method: "POST" }),
+      /** Cancel the in-flight turn, keeping the session. */
+      interrupt: () => request<void>(engine("agents", nodeId, "interrupt"), { ...p, method: "POST" }),
       restart: () => request<void>(engine("agents", nodeId, "restart"), { ...p, method: "POST" }),
       clear: () => request<void>(engine("agents", nodeId, "clear"), { ...p, method: "POST" }),
       send: (body: string) =>

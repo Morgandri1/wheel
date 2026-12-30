@@ -16,7 +16,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { randomUUID } from "node:crypto";
 import { TicketStore } from "./tickets";
 import { WebSocketServer, type WebSocket } from "ws";
-import type { AgentNode, EngineEvent, InjectKey, WheelNode, WireType } from "@/lib/schema";
+import type { AgentNode, EngineEvent, InjectKey, NodeState, WheelNode, WireType } from "@/lib/schema";
 import {
   EngineRefusal,
   OWNER,
@@ -227,9 +227,11 @@ async function engine(
       if (!existing) throw new EngineRefusal(404, "no such wire", "wire_not_found");
       const inject = assertInjectAllowed(from, to, body.type, body.inject ?? undefined);
       if (!inject && from.type === "mcp") throw new EngineRefusal(400, "an mcp → vault wire is always inject", "inject_required");
+      const before = envNamesOf(existing, to);
       if (inject) existing.inject = inject;
       else delete existing.inject;
-      parkAfterTurn(record, from);
+      const after = envNamesOf(existing, to);
+      parkAfterTurn(record, from, before.some((name) => !after.includes(name)));
     } else {
       from.wires! = from.wires!.filter((w) => !(w.to === to.id && w.type === body.type));
     }
@@ -238,7 +240,7 @@ async function engine(
     return true;
   }
 
-  const agentMatch = /^\/v1\/agents\/([^/]+)\/(start|stop|restart|clear|send|log|messages)$/.exec(path);
+  const agentMatch = /^\/v1\/agents\/([^/]+)\/(start|stop|restart|clear|interrupt|send|log|messages)$/.exec(path);
   if (agentMatch) {
     const node = agentOf(record, agentMatch[1]!);
     const action = agentMatch[2]!;
@@ -246,6 +248,10 @@ async function engine(
     if (method === "POST") {
       if (action === "start") startAgent(record, node);
       else if (action === "stop") stopAgent(record, node);
+      else if (action === "interrupt") {
+        if (node.state?.status !== "running") throw new EngineRefusal(409, "no turn in flight", "no_turn");
+        setAgentState(record, node, { status: "idle" });
+      }
       else if (action === "restart") {
         stopAgent(record, node);
         setTimeout(() => startAgent(record, node), 250);
@@ -441,6 +447,19 @@ async function engine(
     noContent(res); // The value is never echoed back. Not even here.
     return true;
   }
+  if (vaultMatch && method === "DELETE") {
+    const node = findNode(record, vaultMatch[1]!);
+    if (!node || node.type !== "vault") throw new EngineRefusal(404, "vault not found");
+    const key = decodeURIComponent(vaultMatch[2]!);
+    const keys = record.vaults.get(node.id) ?? new Set<string>(node.config.keys);
+    if (!keys.delete(key)) throw new EngineRefusal(404, "no such key");
+    record.vaults.set(node.id, keys);
+    node.config = { keys: [...keys] };
+    parkReadersOf(record, node, true);
+    boardChanged(record);
+    noContent(res);
+    return true;
+  }
 
   const tableRows = /^\/v1\/tables\/([^/]+)\/rows$/.exec(path);
   if (tableRows && method === "GET") {
@@ -530,21 +549,28 @@ async function engine(
  * Task 31 I3: a running agent's env catches up only when the engine parks it after the current
  * turn. The mock stands in for that turn with a short delay, then parks and emits node.state.
  */
-function parkAfterTurn(record: ProjectRecord, node: WheelNode) {
+function parkAfterTurn(record: ProjectRecord, node: WheelNode, narrows = false) {
   const status = node.type === "agent" ? node.state?.status : undefined;
   if (status !== "running" && status !== "idle" && status !== "starting") return;
-  setAgentState(record, node as AgentNode, { env_pending: true });
+  const wasNarrowing = (node.state as { env_pending_narrows?: boolean } | null)?.env_pending_narrows === true;
+  setAgentState(record, node as AgentNode, { env_pending: true, env_pending_narrows: narrows || wasNarrowing } as Partial<NodeState>);
   setTimeout(() => {
     if (!node.state?.env_pending) return; // Stopped meanwhile.
-    setAgentState(record, node as AgentNode, { status: "parked", env_pending: false });
+    setAgentState(record, node as AgentNode, { status: "parked", env_pending: false, env_pending_narrows: false } as Partial<NodeState>);
     boardChanged(record);
   }, PARK_AFTER_TURN_MS);
 }
 
-function parkReadersOf(record: ProjectRecord, vault: WheelNode) {
+function parkReadersOf(record: ProjectRecord, vault: WheelNode, narrows = false) {
   for (const node of record.nodes) {
-    if (node.wires?.some((w) => w.to === vault.id && w.type === "read")) parkAfterTurn(record, node);
+    if (node.wires?.some((w) => w.to === vault.id && w.type === "read")) parkAfterTurn(record, node, narrows);
   }
+}
+
+/** The env names a vault wire gives its node: every key on a read wire, the picks on an inject wire. */
+function envNamesOf(wire: { inject?: InjectKey[] | null }, vault: WheelNode): string[] {
+  if (Array.isArray(wire.inject)) return wire.inject.map((k) => k.env || k.key);
+  return vault.type === "vault" ? [...vault.config.keys] : [];
 }
 
 const PARK_AFTER_TURN_MS = Number(process.env.MOCK_PARK_AFTER_TURN_MS ?? 3000);
