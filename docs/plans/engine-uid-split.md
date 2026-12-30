@@ -259,7 +259,8 @@ choice that merges the sharers' trust domains.
 |---|---|
 | `base` (uid and gid) | the engine |
 | gid `base + 1` | the project's agent group; no process runs with uid `base + 1` |
-| uid `base + 2 + slot`, gid `base + 1`, slot 0..61 | each node that spawns children: agents, and script nodes for their runs. MCP and tool children run as their agent's uid |
+| uid `base + 63` (system) | engine children that act for no node, e.g. the Builder; never assigned to a node |
+| uid `base + 2 + slot`, gid `base + 1`, slot 0..60 | each node that spawns children: agents, and script nodes for their runs. MCP and tool children run as their agent's uid |
 
 - **Slot allocation.** The engine keeps an engine-owned `node_slots (node_id, slot)` table and allocates
   the lowest free slot on a node's first spawn. When slots run out, the spawn is refused with
