@@ -27,7 +27,7 @@ migration (U1e), and a test enumerates a real data dir against it.
 | `builder-run/` (replaces `run/builder`) | engine : engine | 0711 (only so the system uid can reach its own turn dirs) |
 | `builder-run/<uuid>` (one Builder turn: HOME, CLAUDE_CONFIG_DIR, `system.md`) | system uid `base + 63` : agent group | 0700 |
 | `oauth-refresh/` | engine : engine | 0711 |
-| `oauth-refresh/<uuid>` (one vault OAuth renewal: the CLI's config dir) | refresh uid `base + 62` : agent group | 0700 |
+| `oauth-refresh/<uuid>` (one vault OAuth renewal: the CLI's config dir) | vault-credential uid `base + 62` : agent group | 0700 |
 | `chest/`, `scripts/` (and run dirs) | engine : engine | 0700, except `scripts/`: run dirs 0755, files 0644, set explicitly |
 | `creds/`, `run/`, `oauth-staging/`, `tmp/` (per-node scratch) | engine : agent group | 1730 (sticky, group may create, nobody lists) |
 | `creds/<node>`, `run/<node>`, `oauth-staging/<node>`, `tmp/<node>` | node uid : agent group | 0700 |
@@ -153,7 +153,7 @@ token, or swap a turn directory between creation and use. The Builder's state th
   hostile input, refresh holds a vault refresh token, and the Builder holds the operator's credential. On a
   shared uid, a compromised one could read another's `/proc/<pid>/environ`. A new system job gets a new
   reserved uid, which lowers the node cap.
-- The system uids `base + 61` (crate fetch), `base + 62` (vault OAuth refresh, below) and `base + 63` (Builder) are excluded from
+- The system uids `base + 61` (crate fetch), `base + 62` (vault credentials: OAuth refresh and vault-bound login, below) and `base + 63` (Builder) are excluded from
   slot allocation, from slot recycling and from the migration manifest, and cli.sock refuses them by
   name. They stay inside the seccomp `set*uid` range only so the engine can drop to them. Node cap: 59
   (slots 0..58). Gate test: cli.sock refuses peers with uid `base + 61`, `base + 62` and `base + 63`, and
@@ -164,6 +164,14 @@ token, or swap a turn directory between creation and use. The Builder's state th
   `oauth-refresh/<uuid>`, which the engine creates with as_node `mkdir` as that uid and removes with
   `remove_tree`. The engine does not create it first. What the CLI writes back is read with as_node `read`
   as `base + 62`, validated, then stored in the vault by the engine. It is untrusted until validated (AN2).
+- **Login captured into a vault (`save_to_vault`; sdk-core's S1 review).** Today the login CLI runs as the
+  node in `oauth-staging/<node>`, and the engine copies the result into a vault. A node's own agent could
+  plant another account's tokens there and have them shared. When `save_to_vault` is set, the login CLI
+  therefore runs as the vault-credential uid `base + 62`, in `oauth-refresh/<uuid>`, exactly like refresh.
+  Both are engine-driven runs of the harness CLI and never an LLM turn, so they share one purpose: writing
+  a vault credential. A login WITHOUT `save_to_vault` still runs as the node, and its result stays in
+  that node's own `creds/<node>`. Gate test: a token planted in `oauth-staging/<X>` by node X's agent
+  never reaches a vault.
 - Gate test: with `creds/builder` and `run/builder` pre-created by an agent, the Builder neither reads
   nor writes them, and migration quarantines them. A Builder child reports uid `base + 63` and cannot open `wheel.db`.
 
@@ -301,8 +309,9 @@ script run dir.
      path.
    - **AN2, results are untrusted.** Node X's own agents can ptrace the helper or swap the files it
      reads, so everything it returns is treated like harness stdout (F008): size-capped, strictly
-     parsed, and able to influence ONLY node X's own state. No `as_node::read` result is ever written
-     into a vault, another node's files or shared engine state. `refresh.rs` and the auth probe are
+     parsed, and able to influence ONLY node X's own state. Nothing read from a NODE-writable path is ever
+     written into a vault, another node's files or shared engine state. Results read as a system uid
+     from its own engine-parented dir (refresh, vault login) may be, after strict validation. `refresh.rs` and the auth probe are
      read-only consumers; in particular a child's `.credentials.json` is never synced back into a shared
      credential vault.
    - **AN4, the walk.** Every path op walks with `openat` and `O_NOFOLLOW` and never crosses devices.
@@ -446,7 +455,7 @@ choice that merges the sharers' trust domains.
 | `base` (uid and gid) | the engine |
 | gid `base + 1` | the project's agent group; no process runs with uid `base + 1` |
 | uid `base + 61` (system: crate fetch) | `__fetch-crates` and mirror fetches: writes `S/crates/` and `mirror/` only; network, no secrets; never assigned to a node |
-| uid `base + 62` (system: refresh) | the vault OAuth refresh CLI; never assigned to a node |
+| uid `base + 62` (system: vault credentials) | the harness CLI for vault OAuth refresh and for `save_to_vault` logins; never an LLM turn; never assigned to a node |
 | uid `base + 63` (system: Builder) | Builder turns; never assigned to a node |
 | uid `base + 2 + slot`, gid `base + 1`, slot 0..58 | each node that spawns children: agents, and script nodes for their runs. MCP and tool children run as their agent's uid |
 
