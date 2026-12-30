@@ -204,6 +204,15 @@ pub async fn dispatch_with(action: config::Action, lane: Option<Arc<update::Lane
             );
             Ok(())
         }
+        config::Action::PrintFeatures => {
+            for feature in update::floor::FEATURES {
+                println!("{feature}");
+            }
+            Ok(())
+        }
+        config::Action::OverrideRollbackFloor { data_dir } => {
+            update::floor::allow_once(&data_dir, &mut std::io::stdout())
+        }
         config::Action::Run(settings) => run_with_updates(settings, lane).await,
         config::Action::Update {
             data_dir,

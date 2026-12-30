@@ -60,6 +60,9 @@ pub trait UpdateDriver: Send + Sync {
     fn swap(&self, staged: &Staged) -> Result<()>;
     /// Put back what the last swap replaced.
     fn rollback(&self) -> Result<()>;
+    /// Whether the daemon `rollback` would restore reports `feature`. True when
+    /// there is none to restore; false when it cannot say.
+    fn previous_has(&self, feature: &str) -> bool;
     /// After a healthy restart: make the source match what runs.
     fn settle(&self, target: &str) -> Result<()>;
 }
@@ -398,6 +401,23 @@ impl UpdateDriver for SourceDriver {
         Ok(())
     }
 
+    fn previous_has(&self, feature: &str) -> bool {
+        let prev = self.bin_dir.join("wheeld.prev");
+        if matches!(prev.try_exists(), Ok(false)) {
+            return true;
+        }
+        Command::new(&prev)
+            .arg("--features")
+            .stdin(Stdio::null())
+            .output()
+            .is_ok_and(|out| {
+                out.status.success()
+                    && String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .any(|line| line == feature)
+            })
+    }
+
     fn settle(&self, target: &str) -> Result<()> {
         if self.git.is_clean()? && self.git.is_ancestor("HEAD", target)? {
             self.git.fast_forward(target)?;
@@ -686,6 +706,23 @@ pub(crate) mod tests {
         std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o755)).unwrap();
         let e = driver(&r).with_cargo(&empty).build(&first).unwrap_err();
         assert!(e.to_string().contains("produced no"), "{e}");
+    }
+
+    #[test]
+    fn only_a_previous_daemon_that_names_a_feature_has_it() {
+        let (r, _) = repos();
+        let d = driver(&r);
+        assert!(d.previous_has("inject-wires"), "nothing to restore");
+        for (script, has) in [
+            ("echo other; echo inject-wires", true),
+            ("echo inject-wires-not", false),
+            ("echo 'unknown argument' >&2; exit 1", false),
+        ] {
+            let prev = d.bin_dir.join("wheeld.prev");
+            std::fs::write(&prev, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&prev, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(d.previous_has("inject-wires"), has, "{script}");
+        }
     }
 
     #[test]

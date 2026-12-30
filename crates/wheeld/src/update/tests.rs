@@ -30,6 +30,7 @@ struct FakeDriver {
     build_fails: AtomicBool,
     smoke_fails: AtomicBool,
     swap_fails: AtomicBool,
+    previous_is_old: AtomicBool,
 }
 
 const RUNNING: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -114,6 +115,9 @@ impl UpdateDriver for FakeDriver {
     fn rollback(&self) -> Result<()> {
         self.note("rollback");
         Ok(())
+    }
+    fn previous_has(&self, _feature: &str) -> bool {
+        !self.previous_is_old.load(Ordering::SeqCst)
     }
     fn settle(&self, _target: &str) -> Result<()> {
         self.note("settle");
@@ -1082,4 +1086,169 @@ fn from_operator_reports_status_and_records_a_request_exactly_when_asked() {
 
     std::env::remove_var(policy::ENV_MODE);
     std::fs::remove_dir_all(&data_dir).ok();
+}
+
+// --- the rollback floor (task 31) ---
+
+/// A project under the fixture's data directory with an agent and an mcp node,
+/// each on an `inject` wire to one vault.
+fn project_with_inject_wires(f: &Fixture) -> (rusqlite::Connection, Uuid, Uuid, Uuid) {
+    use wheel_board::{AgentConfig, InjectKey, Node, NodeConfig, Position, WireType};
+    use wheel_engine::db::board;
+
+    let db = f
+        .dir
+        .join("projects")
+        .join(Uuid::new_v4().to_string())
+        .join("wheel.db");
+    let conn = wheel_engine::db::open(&db).unwrap();
+    let node = |name: &str, config| {
+        let node = Node::new(
+            Uuid::new_v4(),
+            name.parse().unwrap(),
+            Position::default(),
+            config,
+        );
+        board::create(&conn, &node).unwrap();
+        node.id
+    };
+    let agent = node("worker", NodeConfig::Agent(AgentConfig::default()));
+    let mcp = node(
+        "server",
+        serde_json::from_value::<wheel_board::McpConfig>(serde_json::json!({
+            "transport": "stdio", "command": "true",
+        }))
+        .map(NodeConfig::Mcp)
+        .unwrap(),
+    );
+    let vault = node(
+        "creds",
+        NodeConfig::Vault(wheel_board::VaultConfig { keys: vec![] }),
+    );
+    for from in [agent, mcp] {
+        let keys = vec![InjectKey {
+            key: "SERVICE_TOKEN".into(),
+            env: None,
+        }];
+        board::create_wire(&conn, from, vault, WireType::Read, Some(keys)).unwrap();
+    }
+    (conn, agent, mcp, vault)
+}
+
+fn failed_build() -> Pending {
+    Pending {
+        from: "c".repeat(40),
+        to: RUNNING.into(),
+        by: agent(),
+        components: vec![Component::Engine],
+        attempts: 1,
+        at: 0,
+    }
+}
+
+#[tokio::test]
+async fn an_inject_wire_stops_a_rollback_to_a_build_that_would_widen_it() {
+    let f = fixture(Mode::Prompt);
+    f.driver.previous_is_old.store(true, Ordering::SeqCst);
+    let _project = project_with_inject_wires(&f);
+    f.updater.store_pending_for_test(failed_build());
+
+    assert_eq!(
+        f.updater.settle_boot().unwrap(),
+        BootAction::Probation,
+        "the build keeps running rather than go back"
+    );
+    assert_eq!(
+        f.updater.roll_back(&failed_build()).unwrap(),
+        RollBack::Refused
+    );
+    assert!(!f.driver.did().contains(&"rollback".to_string()));
+    let state = state::peek(&f.dir.join("update"));
+    assert!(state.pending.is_some() && state.bad.is_empty());
+
+    let why = floor::refusal(&f.dir, "old").unwrap();
+    assert!(why.contains("2 inject wire(s)"), "{why}");
+    assert!(why.contains("worker -> creds (SERVICE_TOKEN)"), "{why}");
+    assert!(why.starts_with("rollback floor:"), "{why}");
+}
+
+#[tokio::test]
+async fn an_override_lists_the_wires_allows_one_rollback_and_is_recorded() {
+    let f = fixture(Mode::Prompt);
+    f.driver.previous_is_old.store(true, Ordering::SeqCst);
+    let _project = project_with_inject_wires(&f);
+
+    let mut said = Vec::new();
+    floor::allow_once(&f.dir, &mut said).unwrap();
+    let said = String::from_utf8(said).unwrap();
+    assert!(said.starts_with("WARNING"), "{said}");
+    for wire in [
+        "worker -> creds (SERVICE_TOKEN)",
+        "server -> creds (SERVICE_TOKEN)",
+    ] {
+        assert!(said.contains(wire), "{said}");
+    }
+
+    assert_eq!(
+        f.updater.roll_back(&failed_build()).unwrap(),
+        RollBack::Done
+    );
+    let log = std::fs::read_to_string(f.dir.join("update/rollback-overrides.log")).unwrap();
+    assert!(
+        log.contains("override used") && log.contains("uid="),
+        "{log}"
+    );
+    assert_eq!(
+        f.updater.roll_back(&failed_build()).unwrap(),
+        RollBack::Refused,
+        "good for one rollback only"
+    );
+}
+
+#[tokio::test]
+async fn an_override_does_not_carry_over_to_a_later_update() {
+    let f = fixture(Mode::Prompt);
+    floor::allow_once(&f.dir, &mut Vec::new()).unwrap();
+    let ready = f.updater.apply(agent(), &*FakeRuntime::quiet()).await;
+    f.updater.install(&ready.expect("a build")).unwrap();
+    assert_eq!(floor::take_override(&f.dir), None);
+}
+
+#[tokio::test]
+async fn no_inject_wires_means_no_refusal() {
+    let f = fixture(Mode::Prompt);
+    f.driver.previous_is_old.store(true, Ordering::SeqCst);
+    let (conn, agent, mcp, vault) = project_with_inject_wires(&f);
+    for from in [agent, mcp] {
+        wheel_engine::db::board::remove_wire(&conn, from, vault, wheel_board::WireType::Read)
+            .unwrap();
+    }
+    assert_eq!(
+        f.updater.roll_back(&failed_build()).unwrap(),
+        RollBack::Done
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_project_counts_as_having_an_inject_wire() {
+    let f = fixture(Mode::Prompt);
+    f.driver.previous_is_old.store(true, Ordering::SeqCst);
+    let project = f.dir.join("projects").join("broken");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("wheel.db"), b"not a database at all").unwrap();
+
+    assert_eq!(
+        f.updater.roll_back(&failed_build()).unwrap(),
+        RollBack::Refused
+    );
+}
+
+#[tokio::test]
+async fn a_previous_build_that_knows_inject_is_restored_over_any_wires() {
+    let f = fixture(Mode::Prompt);
+    let _project = project_with_inject_wires(&f);
+    assert_eq!(
+        f.updater.roll_back(&failed_build()).unwrap(),
+        RollBack::Done
+    );
 }

@@ -13,6 +13,7 @@ USAGE:
     wheeld token list [--data-dir <path>]
     wheeld token revoke <id> [--data-dir <path>]
     wheeld update [--status] [--data-dir <path>]
+    wheeld update --override-rollback-floor [--data-dir <path>]
 
 OPTIONS:
     --data-dir <path>   Where boards, secrets and project data live.
@@ -94,6 +95,13 @@ pub enum Action {
         data_dir: PathBuf,
         command: TokenCommand,
     },
+    /// Allow one rollback below the floor. Never implied by anything else.
+    OverrideRollbackFloor {
+        data_dir: PathBuf,
+    },
+    /// What this build understands, for a newer one deciding whether it may be
+    /// restored.
+    PrintFeatures,
     /// Ask the running daemon to update itself, or report what is pending.
     Update {
         data_dir: PathBuf,
@@ -129,6 +137,7 @@ impl Settings {
             match arg.as_str() {
                 "-h" | "--help" => return Ok(Action::PrintUsage),
                 "-V" | "--version" => return Ok(Action::PrintVersion),
+                "--features" => return Ok(Action::PrintFeatures),
                 "--data-dir" => {
                     let v = it.next().context("--data-dir needs a path")?;
                     data_dir = Some(PathBuf::from(v));
@@ -165,11 +174,13 @@ impl Settings {
 fn parse_update(args: &[String]) -> Result<Action> {
     let mut data_dir: Option<PathBuf> = None;
     let mut status_only = false;
+    let mut override_floor = false;
     let mut it = args.iter().map(String::as_str);
     while let Some(arg) = it.next() {
         match arg {
             "-h" | "--help" => return Ok(Action::PrintUsage),
             "--status" => status_only = true,
+            "--override-rollback-floor" => override_floor = true,
             "--data-dir" => {
                 data_dir = Some(PathBuf::from(it.next().context("--data-dir needs a path")?))
             }
@@ -180,6 +191,11 @@ fn parse_update(args: &[String]) -> Result<Action> {
                 None => bail!("unknown argument {other:?} for `wheeld update`\n\n{USAGE}"),
             },
         }
+    }
+    if override_floor {
+        return Ok(Action::OverrideRollbackFloor {
+            data_dir: resolve_data_dir(data_dir)?,
+        });
     }
     Ok(Action::Update {
         data_dir: resolve_data_dir(data_dir)?,
@@ -407,6 +423,20 @@ mod tests {
             let e = Settings::parse(args.clone()).unwrap_err();
             assert!(format!("{e:#}").contains(says), "{args:?}: {e:#}");
         }
+    }
+
+    #[test]
+    fn the_floor_override_and_the_feature_list_are_asked_for_by_name() {
+        let parse = |args: &[&str]| Settings::parse(args.iter().copied()).unwrap();
+        assert!(matches!(parse(&["--features"]), Action::PrintFeatures));
+        assert!(matches!(
+            parse(&["update", "--override-rollback-floor", "--data-dir=/tmp/x"]),
+            Action::OverrideRollbackFloor { .. }
+        ));
+        assert!(matches!(
+            parse(&["update", "--data-dir=/tmp/x"]),
+            Action::Update { .. }
+        ));
     }
 }
 

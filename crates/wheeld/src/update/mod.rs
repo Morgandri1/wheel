@@ -13,6 +13,7 @@ pub mod boot;
 pub mod ci;
 pub mod components;
 pub mod driver;
+pub mod floor;
 pub mod policy;
 pub mod state;
 
@@ -92,6 +93,13 @@ pub struct Ready {
     pub by: Requester,
     pub candidate: Candidate,
     pub staged: Staged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollBack {
+    Done,
+    /// The rollback floor forbids it (see [`floor`]).
+    Refused,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -555,6 +563,7 @@ impl Updater {
     pub fn install(&self, ready: &Ready) -> Result<()> {
         let c = &ready.candidate;
         let now = self.clock.now();
+        floor::clear_override(self.data_dir()?);
         self.store.update(|s| {
             s.pending = Some(Pending {
                 from: self.running.clone(),
@@ -567,7 +576,9 @@ impl Updater {
             s.request = None;
         })?;
         if let Err(e) = self.driver.swap(&ready.staged) {
-            let _ = self.driver.rollback();
+            if let Err(e) = self.restore_previous(&self.running) {
+                tracing::error!(error = %format_args!("{e:#}"), "the failed swap was not undone");
+            }
             self.store.update(|s| {
                 s.pending = None;
                 s.record(Row {
@@ -607,8 +618,11 @@ impl Updater {
             }
             boot::Boot::RollBack(p) => {
                 tracing::error!(to = %p.to, "the new binary never proved healthy; rolling back");
-                self.roll_back(&p)?;
-                Ok(BootAction::Restart)
+                // Refused, this build keeps running and may still confirm.
+                match self.roll_back(&p)? {
+                    RollBack::Done => Ok(BootAction::Restart),
+                    RollBack::Refused => Ok(BootAction::Probation),
+                }
             }
             boot::Boot::Probation(_) => {
                 self.store.update(|s| {
@@ -622,10 +636,41 @@ impl Updater {
     }
 
     /// Put the previous binaries back and never offer this SHA again.
-    pub fn roll_back(&self, p: &Pending) -> Result<()> {
-        self.driver.rollback()?;
+    pub fn roll_back(&self, p: &Pending) -> Result<RollBack> {
+        if self.restore_previous(&p.from)? == RollBack::Refused {
+            return Ok(RollBack::Refused);
+        }
         self.store.update(|s| s.mark_bad(&p.to))?;
-        self.close(p, Outcome::RolledBack)
+        self.close(p, Outcome::RolledBack)?;
+        Ok(RollBack::Done)
+    }
+
+    fn data_dir(&self) -> Result<&std::path::Path> {
+        self.store
+            .dir()
+            .parent()
+            .context("the update state has no data directory")
+    }
+
+    /// The one way previous binaries are put back, so the floor cannot be
+    /// walked around. `target` names them in a refusal.
+    fn restore_previous(&self, target: &str) -> Result<RollBack> {
+        if !self.driver.previous_has(floor::INJECT_WIRES) {
+            let data_dir = self.data_dir()?;
+            if let Some(why) = floor::refusal(data_dir, target) {
+                let Some(actor) = floor::take_override(data_dir) else {
+                    tracing::error!(
+                        "not rolling back. {why}\nTo roll back anyway, run `{}`, then restart.",
+                        floor::OVERRIDE_COMMAND
+                    );
+                    return Ok(RollBack::Refused);
+                };
+                tracing::warn!("rolling back on the operator's override ({actor}). {why}");
+                floor::record(data_dir, &format!("{actor} override used: {why}"))?;
+            }
+        }
+        self.driver.rollback()?;
+        Ok(RollBack::Done)
     }
 
     /// The new binary proved healthy: keep it, and make the checkout match.
@@ -917,8 +962,13 @@ impl Lane {
             boot::watchdog(deadline, healthy, move || {
                 tracing::error!("the new build did not become healthy in time; rolling back");
                 if let Some(pending) = updater.pending() {
-                    if let Err(e) = updater.roll_back(&pending) {
-                        tracing::error!(error = %format_args!("{e:#}"), "the rollback failed");
+                    match updater.roll_back(&pending) {
+                        // Restarting would only boot this same build again.
+                        Ok(RollBack::Refused) => return,
+                        Ok(RollBack::Done) => {}
+                        Err(e) => {
+                            tracing::error!(error = %format_args!("{e:#}"), "the rollback failed");
+                        }
                     }
                 }
                 restart_process(restart, &bin_dir);
