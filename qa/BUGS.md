@@ -1575,7 +1575,7 @@ this job's own disposable test branch needs and nothing else does.
 **Status:** merged (`89ceb67`). Filed as its own entry per PM's ask, so it does not get
 re-litigated as a fresh mystery the next time someone hits it.
 
-### 044 — the per-agent `TMPDIR` is too deep for unix sockets: every agent tool that binds one under `$TMPDIR` can fail (S2, SDK-runtime (layout) + owners of the socket tests, **open**)
+### 044 — the per-agent `TMPDIR` is too deep for unix sockets: every agent tool that binds one under `$TMPDIR` can fail (S2, SDK-runtime (layout) + owners of the socket tests, **fixed**)
 
 **Supersedes 043's "does not affect production".** Since #186 deployed, the engine gives every
 agent `TMPDIR=/var/lib/wheel/scratch/<36-char project uuid>/tmp/<12 hex>`: about 77 bytes before
@@ -1610,6 +1610,14 @@ project, with no workaround an agent would think of; CI is structurally blind to
 
 **Verify (after the fix):** on a board agent, `python3 -c "import socket,os; s=socket.socket(socket.AF_UNIX); s.bind(os.path.join(os.environ['TMPDIR'], 'x'*40))"`
 must succeed, and `cargo test -p wheel-cli` must pass with the engine-provided `TMPDIR`.
+
+**Fixed, verified live 2026-12-30 by QA** after PR #190 (main 257b727a) deployed: `TMPDIR` is now
+`/var/lib/wheel/s/<base uid>/tmp/<12 hex>` (39 bytes here); the bind above succeeds (80-byte path); `cargo test -p
+wheel-cli` on main with that `TMPDIR` passes 67/0. `/var/lib/wheel` and `/var/lib/wheel/s` are root 0711 and the project
+dir is 0700. Product half: sdk-runtime short-tmpdir (+ boot refusal of a root over 38 bytes, and the `scratch_dir(u32::MAX)`
+bound test, which kills a 36-char-name and a long-root mutant). Test half: sdk-extensions bug-044-cli (`wheel-cli` and
+`adapters/socket.rs` fixtures). The old `/var/lib/wheel/scratch` trees were on the container filesystem and went with the
+redeploy.
 
 ### 043 — a deep sandbox `TMPDIR` breaks any test that binds a real unix socket (S3, QA + API, **open**)
 
