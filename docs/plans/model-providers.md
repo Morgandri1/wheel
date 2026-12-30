@@ -206,19 +206,8 @@ made by the loader at engine start. A duplicate id (built-in or another extensio
 **Two dependencies that decide when a language can run at all:**
 - **No Script node runs on main today.** The gate in `script_routes.rs` refuses a child that shares the engine's uid,
   even with `WHEEL_SCRIPT_EXEC=1`. Task 26 replaces that predicate with a Landlock check. This plan does not open or
-  widen the gate, so an extension language runs exactly when python does, with one proposed exception. What confines a
-  script run is open (Q16, §11).
-- **Pending Q16 (unchanged until Morgan answers). WASM before task 26's Landlock (Q14: conditionally yes; adversary, accepted by sdk as task 26's plan owner).** The gate exists
-  because a same-uid native child can read engine state. Here the native process is the engine's own runner and the
-  untrusted code is inside wasmtime. **All** of these are required:
-  1. task 26 V1 has landed (engine non-dumpable, so the same uid cannot read its `environ` or memory);
-  2. the runner sets `no_new_privs` and a seccomp filter denying `ptrace`, `process_vm_readv`/`writev` and new execs;
-  3. fuel or epoch limit, memory cap, no WASI sockets, no env, and only the read-only run-dir preopen;
-  4. `WHEEL_SCRIPT_EXEC` is still required;
-  5. the gate predicate is "the runtime is the engine's WASM runner with (2) applied", never "the language says wasm".
-
-  Residual: a wasmtime or runner escape is a same-uid process that can read the project's files, node credential dirs
-  included. That is the project boundary, as for agents.
+  widen the gate, so an extension language of either shape runs exactly when python does.
+- **Script runs are trusted (Q16, Morgan).** This plan puts no containment on a run.
 - **A script cannot call `wheel` back today.** The runner passes no token and no engine URL, and stdin is closed,
   although the contract says a script runs with a token scoped to its own wires. An orchestration language needs this
   (our reading of "wheel interpreter"; Morgan to correct). M1a implements it for **every** language: a per-run token
@@ -231,7 +220,7 @@ made by the loader at engine start. A duplicate id (built-in or another extensio
 - **Recursion and fan-out (adversary L2).** With a callback a script can `wheel run` itself, or A → B → A, and an
   endpoint → script wire makes that reachable from public ingress. The run token carries a call depth (default limit 4), and a
   project has a cap on concurrent script runs (default 8). They refuse with `script_depth_exceeded` and
-  `script_concurrency_exceeded`. Test both.
+  `script_concurrency_exceeded`. Test both. These are robustness limits against runaway runs, not containment.
 
 **Manifest.** `languages` leaves the forward keys and becomes real in M2 (this amends the §4.3 text; sdk-core owns the
 type). `runtime` gains `"wasm"`.
@@ -265,25 +254,25 @@ registration.
 **Shape (b): interpreter inside the extension = a WASI module.** An interpreter written in Rust compiles to
 `wasm32-wasip1`; the extension ships only the `.wasm`. The engine image gains one runner, `wheel-wasm-run` (wasmtime,
 pinned, Cargo feature), which the engine starts as a **child** like any interpreter. It runs agent-written source, and the
-engine holds the vault key, so it is never run inside the engine. That is engine code once, not per
+engine holds the vault key, so it is never run inside the engine: a crash stays in the child and wasmtime stays out of the
+process holding the key. No sandbox claim is made for it. That is engine code once, not per
 extension. So wasmtime arrives in M2, not M4.
 
 | | WASM in a runner child (chosen) | WASM inside the engine | Out-of-process component on a socket |
 |---|---|---|---|
-| Isolation | Module sandbox, plus the child's script profile | One layer, in the process holding the vault key, running agent-written scripts | Child profile only |
+| Where a failure lands | In the child | In the engine process, which holds the vault key | In the child |
 | Startup | Process start plus module compile per run; measure in M2 | Cheapest | Long-lived, so no per-run cost |
 | Fit with one-run-per-call | Same path as (a) | A second execution path | Adds a protocol and state between runs; nothing (a) lacks |
 
-How a run maps, the same for both shapes. The WASM runner child keeps its limits (no env, no sockets, a read-only
-preopen, fuel or epoch and memory caps) until Morgan answers Q16.
+How a run maps, the same for both shapes:
 
 | | (a) CLI | (b) WASM |
 |---|---|---|
 | stdin | closed, as today | closed |
 | args | argv after the fixed lists | WASI argv; `argv[0]` is the language id, then the same lists, file and args |
-| env | cleared allowlist; `HOME` a per-run unwritable dir (R3b); no manifest env | only what the runner grants: none from the host by default |
-| files | the per-run script dir, under the script profile | that dir preopened **read-only** at guest path `/work`, the script passed as `/work/<main_file>`; nothing else |
-| network | as the script profile allows | none |
+| env | cleared allowlist; `HOME` a per-run unwritable dir (R3b); no manifest env | what the runner passes; not part of the v1 contract |
+| files | the per-run script dir | that dir at guest path `/work`, the script passed as `/work/<main_file>` |
+| network | the child's | use `wheel.call` |
 | exit code | returned as is | `proc_exit` code; a trap is a failed run with one line on stderr |
 | output | stdout and stderr, 1,000,000-byte cap each | the same |
 | timeout | `timeout_secs` (default 60, max 300), process group killed | the same, plus a memory limit in the runner |
@@ -753,7 +742,8 @@ and a test proves traversal grants nothing else: `host.db` is 0600 and no secret
 
 **Known gap, not changed by this task.** There is no per-node uid: until task 26 V3 an agent can read what the project
 uid can read, including sibling nodes' credential dirs, with built-in providers as with installed ones. This also
-reaches a script run: its token file (L1) is readable by the same uid while the run lasts. Script runs are Q16.
+reaches a script run: its token file (L1) is readable by the same uid while the run lasts. Scripts are trusted (Q16), so whoever can write a script's source gets what a run can reach: the script node's
+wires, and what the project uid can read. Morgan's assumption is that at most one or two agents can write to a script.
 
 ### 8.3 Credential keys and vault rules
 
@@ -788,8 +778,7 @@ tries the resume; a failure is surfaced on the agent. Context is never discarded
 Reserved names and claimed provider ids refused; node token gets 404 on every extension route and exit 3 from the CLI;
 admin cannot enable a non-installed hash; a manifest with `probe` is refused; the extension child's env equals the
 built-in child's env shape (no engine variables); no install script runs. Languages: task 30's R1 to R7 tests run
-against an installed language of each shape; `wheel.call` is refused where the node has no wire. Pending Q16: a WASM
-module cannot open a file outside its run dir, reach the network or read the token. C4: no Claude
+against an installed language of each shape; `wheel.call` is refused where the node has no wire. C4: no Claude
 subscription credential reaches a non-built-in agent by env, `secret get`, fallback or tool fill, over a `read` wire
 too, including renamed by `inject` and an OAuth token stored under another key.
 
@@ -806,7 +795,6 @@ write to the store or the root config; any load from a store that fails the prec
 | C3 | `engine_env` and `config_dir_env` reserved for that provider's agents only (correctness) | M2 | §4.5 |
 | C4 | Claude subscription credentials withheld by vault key and token shape | M2 | §8.3 |
 | S1 | A process holding secrets that are not the agent's own: separate uid or non-dumpable; secrets by descriptor | M5 | §8.2 |
-| Q14 | WASM gate exception and its five conditions. **Pending Q16** | M2 | §3.4 |
 | C6 | Rollback floor enforced, shared with task 31 D1 (data compatibility) | M0 release | §9 |
 | C8 | Store location does not loosen the host data dir | M3 | §8.2 |
 | W1 | wheeld reads the store path only from a root-owned config file; otherwise no installed extensions | M2 | §8.1 |
@@ -815,11 +803,12 @@ write to the store or the root config; any load from a store that fails the prec
 | W3 | `wheel.call` request is method, path, body only; strict path check; method allowlist | M2 | §3.4 |
 | W4 | `wheel.call` pointers bounds-checked; request body cap | M2 | §3.4 |
 | L1 | Script callback token: per run, revoked at end, file only | M1a | §3.4 |
-| L2 | Script call depth and concurrent-run caps | M1a | §3.4 |
+| L2 | Script call depth and concurrent-run caps (robustness) | M1a | §3.4 |
 | L3 | Compile cache only root-owned, keyed by module sha256 | M2 | §3.4 |
 
 Withdrawn by Morgan's ruling: C2 (unprivileged unpacker), C5 (consent text), C7 (revoke by hash), C9 and C10 (codec
-ordering, dialer fills), and the detect-only mode with its wording (L4).
+ordering, dialer fills), the detect-only mode with its wording (L4), and, scripts being trusted, Q14's WASM runner
+restrictions and gate exception.
 
 ## 9. Rollback and flags (task 28)
 
@@ -842,9 +831,9 @@ M0 to M2 follow sdk-harness's delivery order (§6.4).
 | | Content | Owners |
 |---|---|---|
 | M0 | Needs task 30 M0 merged. Snapshot tests taken first; then the provider registry and `ProviderId` (unknown ids load and refuse to run) with Claude and Codex as built-ins; `DriverRegistry` keyed by it, the ACP override explicit. Auth still matched by built-in id (§4.6 e). No argv, env or stored-value change. **Release boundary: the rollback floor, enforced as in task 31 D1 (C6).** | sdk-core, sdk-harness, sdk-runtime |
-| M1a | **Programs first:** task 30 M1 to M3 as task 30 defines them (language hook, engine-owned spawn, string config, web list, validate route), plus the script callback token with L1 and L2 (§3.4). Whether running a script still needs task 26's gate is Q16. | sdk-core, sdk-runtime, sdk-extensions, web, api |
+| M1a | **Programs first:** task 30 M1 to M3 as task 30 defines them (language hook, engine-owned spawn, string config, web list, validate route), plus the script callback token with L1 and L2 (§3.4). This plan does not change task 26's gate. | sdk-core, sdk-runtime, sdk-extensions, web, api |
 | M1b | Providers: capability enforcement (§6.2); session ownership by provider id; registry-derived name sets; schema string; `providers` in engine info; web reads the list. | sdk-core, sdk-harness, sdk-runtime, web, api |
-| M2 | The operator's declaration (file, then manifest), verifying loader, generic ACP provider, `WHEEL_EXTENSIONS`, behind the flag. **`languages` first** (both shapes, `wheel-wasm-run`, the two examples, `docs/EXTENSIONS.md`), then providers. Includes the digest list, the load precondition, the root config and `wheeld extension install`, `remove`, `enable` and `disable` (C1, W1, A1), per-provider reserved names (§4.5), C4's kernel withholding (sdk-core) and Q14's runner conditions (in force until Q16 is answered). Tested with `qa/harness/fake-acp`. Options to API and web. `EXT-SWAP-1`. | sdk-core, sdk-extensions, sdk-harness, sdk-runtime |
+| M2 | The operator's declaration (file, then manifest), verifying loader, generic ACP provider, `WHEEL_EXTENSIONS`, behind the flag. **`languages` first** (both shapes, `wheel-wasm-run`, the two examples, `docs/EXTENSIONS.md`), then providers. Includes the digest list, the load precondition, the root config and `wheeld extension install`, `remove`, `enable` and `disable` (C1, W1, A1), per-provider reserved names (§4.5), C4's kernel withholding (sdk-core). Tested with `qa/harness/fake-acp`. Options to API and web. `EXT-SWAP-1`. | sdk-core, sdk-extensions, sdk-harness, sdk-runtime |
 | M3 | Host store and fetch, API routes, CLI, web; store location (C8); restart on enable and disable (hosted), `EXT-SWAP-2`; on wheeld the named error that points to sudo. | sdk-runtime, api, sdk-extensions, web |
 | M4 | Engine call sites resolve codecs by name; WASM codec host with the §3.3 limits. | sdk-core, sdk-runtime, sdk-extensions |
 | M5 | WASM-socket spike; call sites for dialers and listeners; component supervisor and frame protocol; per-node dialer choice. | sdk-runtime, sdk-extensions, sdk-core |
@@ -868,6 +857,6 @@ Every milestone: adversary and QA review, coverage at least 90 % per touched cra
 | Q11 | May an extension node read a vault (`inject` only)? | **Answered (Morgan): yes,** with its own adversary review; PM writes the contract row when it is proposed. |
 | Q12 | Accept wasmtime as an engine dependency? | **Answered (Morgan): yes,** behind a Cargo feature, pinned (with a CVE watch). |
 | Q13 | Which seam gets call sites first? | **Answered (Morgan): programs** (§3.4). "I'd like to (personally) build an extension that implements the wheel interpreter, which can either run within the extension code or be built as a CLI tool like python3 and node." |
-| Q14 | May a WASM language pass task 26's script gate without Landlock? | **Answered: conditionally yes** (adversary; accepted by sdk as task 26 plan owner). All five conditions in §3.4. **Pending Q16.** |
+| Q14 | May a WASM language pass task 26's script gate without Landlock? | **Withdrawn** (Q16). |
 | Q15 | Single-uid wheeld: detect-only opt-in? | **Superseded by Morgan's ruling:** not shipped. Root-owned store; a user-owned store gives no protection and is refused (§8.1). |
-| Q16 | Are script runs (agent-authored source run by a trusted interpreter) confined to the script node's own wires? | **Open; Morgan is answering.** (A) Confined: a run reaches only what the node's wires allow. Where scripts share the engine's uid this needs task 26's sandbox, and no Script node runs there until it lands. (B) Not confined: a run has the interpreter's reach, so no sandbox gate is needed; whoever can write or drive a script's source can then read what the project uid can, including sibling credentials and, on a shared uid, engine state, which goes past property (a). |
+| Q16 | Are script runs confined to the script node's own wires? | **Answered (Morgan): scripts are trusted.** "Scripts are the black box, and you're right to be skeptical. I'm going to treat scripts as trusted, going under the assumption that max 1-2 agents will have write permissions to it." The callback token is still scoped to the script node's wires, the normal wire model. |
