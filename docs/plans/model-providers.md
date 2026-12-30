@@ -411,6 +411,8 @@ module's sha256, never in the run or project dir.
   key is wired. Their element types are defined when each milestone lands.
 - **(sdk ruling)** `providers` and `languages` both default to empty, and a manifest must have at least one of them
   non-empty.
+- **Reserved extension id (sdk-core, M2).** `resolve` matches the id grammar but is refused as an extension id by the
+  manifest validator: §7.4 uses it as a route segment. Test: a manifest with `"id": "resolve"` is refused by name.
 - Read `manifest_version` before the strict parse, so a v2 manifest on a v1 engine reports the version, not a stray
   unknown field.
 
