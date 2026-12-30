@@ -95,17 +95,10 @@ fn distinct_scratch_keys(nodes: &[Node]) -> Result<()> {
 }
 
 /// `--migrate-uids --check`: everything the migration would refuse for, found without writing, so
-/// a release can run it against a live project before stopping it. `info` collects what will
-/// change without refusing anything.
-pub fn check_uids(data_dir: &Path, block: UidBlock, info: &mut Vec<String>) -> Result<()> {
+/// a release can run it against a live project before stopping it.
+pub fn check_uids(data_dir: &Path, block: UidBlock) -> Result<()> {
     let data_dir = &std::fs::canonicalize(data_dir)?;
-    database_names(data_dir)?;
-    let conn = Connection::open_with_flags(
-        data_dir.join("wheel.db"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    let nodes = board::list(&conn)?;
-    info.extend(anonymous_workspaces(&nodes));
+    let nodes = board_of(data_dir)?;
     distinct_scratch_keys(&nodes)?;
     let needed = nodes
         .iter()
@@ -119,6 +112,26 @@ pub fn check_uids(data_dir: &Path, block: UidBlock, info: &mut Vec<String>) -> R
     migrate_repos::check(data_dir, &agents(&nodes))
 }
 
+/// The board, read without writing to it.
+fn board_of(data_dir: &Path) -> Result<Vec<Node>> {
+    database_names(data_dir)?;
+    let conn = Connection::open_with_flags(
+        data_dir.join("wheel.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    board::list(&conn)
+}
+
+/// What the migration will not refuse and an operator should still know, for `--check` and the
+/// run itself. Read before the run, which leaves repointed worktrees unrecognisable.
+pub fn migration_notes(data_dir: &Path) -> Result<Vec<String>> {
+    let data_dir = &std::fs::canonicalize(data_dir)?;
+    let nodes = board_of(data_dir)?;
+    let mut notes = migrate_repos::unfinished(data_dir, &agents(&nodes))?;
+    notes.extend(anonymous_workspaces(&nodes));
+    Ok(notes)
+}
+
 /// After the split a mirror is fetched with a workspace's `vault_ref` or with nothing.
 fn anonymous_workspaces(nodes: &[Node]) -> impl Iterator<Item = String> + '_ {
     nodes
@@ -129,7 +142,9 @@ fn anonymous_workspaces(nodes: &[Node]) -> impl Iterator<Item = String> + '_ {
                 .workspaces
                 .iter()
                 .filter(|ws| ws.git.as_ref().is_some_and(|git| git.vault_ref.is_none()))
-                .map(move |ws| format!("{name}: workspace {} is fetched anonymously", ws.path))
+                .map(move |ws| {
+                    format!("INFO: {name}: workspace {} is fetched anonymously", ws.path)
+                })
         })
 }
 

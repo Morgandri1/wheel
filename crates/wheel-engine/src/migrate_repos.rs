@@ -26,6 +26,8 @@ pub struct Agent {
 }
 
 struct Worktree {
+    /// The name of the node whose workspace this is.
+    agent: String,
     store: PathBuf,
     private: PathBuf,
     /// The entry's name under `worktrees/`.
@@ -137,6 +139,35 @@ fn check_packed_refs(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What git leaves in a worktree's own directory while an operation is unfinished. None of it is
+/// copied.
+const UNFINISHED: [(&str, &str); 5] = [
+    ("MERGE_HEAD", "merge"),
+    ("rebase-merge", "rebase"),
+    ("rebase-apply", "rebase"),
+    ("CHERRY_PICK_HEAD", "cherry-pick"),
+    ("BISECT_LOG", "bisect"),
+];
+
+/// The worktrees an operator should finish with before the migration, one line each.
+pub fn unfinished(data_dir: &Path, agents: &[Agent]) -> Result<Vec<String>> {
+    let (found, _) = worktrees(data_dir, agents)?;
+    let mut lines = Vec::new();
+    for wt in &found {
+        let own = wt.store.join("worktrees").join(&wt.entry);
+        for (marker, operation) in UNFINISHED {
+            if std::fs::symlink_metadata(own.join(marker)).is_ok() {
+                lines.push(format!(
+                    "WARNING: {}: {} is mid-{operation}, which the migration does not carry over",
+                    wt.agent,
+                    wt.pointer.display()
+                ));
+            }
+        }
+    }
+    Ok(lines)
 }
 
 /// Every rule [`privatise`] applies, writing nothing.
@@ -269,6 +300,7 @@ fn worktrees(data_dir: &Path, agents: &[Agent]) -> Result<(Vec<Worktree>, Vec<St
                 continue;
             };
             found.push(Worktree {
+                agent: agent.name.clone(),
                 private: repos.join(agent.node.to_string()).join(store_name),
                 entry: entry.file_name().unwrap_or_default().to_os_string(),
                 store: store.clone(),

@@ -271,3 +271,21 @@ fn ref_names_follow_gits_rules() {
     assert!(ref_content_ok("ref: refs/heads/main\n"));
     assert!(!ref_content_ok("ref: ../../wheel.db\n"));
 }
+
+#[test]
+fn a_worktree_caught_mid_operation_is_listed_and_still_migrates() {
+    let f = fixture();
+    let agents = std::slice::from_ref(&f.agent);
+    assert!(unfinished(&f.data, agents).unwrap().is_empty());
+    let own = std::fs::read_to_string(f.ws.join(".git")).unwrap();
+    let own = PathBuf::from(own.trim_end().strip_prefix("gitdir: ").unwrap());
+    std::fs::write(own.join("MERGE_HEAD"), "0".repeat(40)).unwrap();
+    std::fs::create_dir(own.join("rebase-merge")).unwrap();
+
+    let lines = unfinished(&f.data, agents).unwrap();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(lines[0].starts_with("WARNING: ") && lines[0].contains("mid-merge"));
+    assert!(lines[1].contains(&f.agent.name) && lines[1].contains("mid-rebase"));
+    check(&f.data, agents).unwrap();
+    privatise(&f.data, agents).unwrap();
+}

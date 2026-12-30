@@ -61,6 +61,13 @@ fn main() -> ExitCode {
     }
 }
 
+/// Whatever stops the notes being read stops the check or the run too, which says why.
+fn print_notes(cfg: &Config) {
+    for line in wheel_engine::migration_notes(&cfg.data_dir).unwrap_or_default() {
+        println!("wheel-engine: {line}");
+    }
+}
+
 fn migrate(cfg: &Config) -> ExitCode {
     // Read-only, so it runs against a project that has no block yet.
     if std::env::args_os().nth(2).is_some_and(|a| a == "--check") {
@@ -69,12 +76,8 @@ fn migrate(cfg: &Config) -> ExitCode {
         else {
             return ExitCode::from(2);
         };
-        let mut info = Vec::new();
-        let checked = wheel_engine::check_uids(&cfg.data_dir, block, &mut info);
-        for line in info {
-            println!("wheel-engine: INFO: {line}");
-        }
-        return match checked {
+        print_notes(cfg);
+        return match wheel_engine::check_uids(&cfg.data_dir, block) {
             Ok(()) => {
                 println!("wheel-engine: the migration would not be refused");
                 ExitCode::SUCCESS
@@ -89,6 +92,7 @@ fn migrate(cfg: &Config) -> ExitCode {
         eprintln!("wheel-engine: --migrate-uids needs a uid block");
         return ExitCode::from(2);
     };
+    print_notes(cfg);
     match wheel_engine::migrate_uids(&cfg.data_dir, block) {
         Ok(nodes) => {
             let paths: usize = nodes.iter().map(|node| node.paths.len()).sum();

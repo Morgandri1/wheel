@@ -169,9 +169,11 @@ fn a_check_refuses_what_the_run_would_and_writes_nothing() {
         db::tokens::mint(&conn, node.id).unwrap();
     }
 
-    let mut info = Vec::new();
-    check_uids(&data.0, block(), &mut info).unwrap();
-    assert_eq!(info, ["one: workspace src is fetched anonymously"]);
+    check_uids(&data.0, block()).unwrap();
+    assert_eq!(
+        migration_notes(&data.0).unwrap(),
+        ["INFO: one: workspace src is fetched anonymously"]
+    );
     assert!(!written(&data).exists());
     let conn = db::open(&data.0.join("wheel.db")).unwrap();
     let tokens: i64 = conn
@@ -181,6 +183,6 @@ fn a_check_refuses_what_the_run_would_and_writes_nothing() {
     drop(conn);
 
     std::fs::create_dir(data.0.join("wheel.db-journal")).unwrap();
-    let why = check_uids(&data.0, block(), &mut Vec::new()).unwrap_err();
+    let why = check_uids(&data.0, block()).unwrap_err();
     assert!(why.to_string().contains("database_untrusted"), "{why:#}");
 }
