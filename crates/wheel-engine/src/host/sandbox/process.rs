@@ -314,17 +314,12 @@ impl ProcessSandbox {
     ) -> Result<()> {
         let socket = self.socket_path(id);
         let mut cmd = self.engine_command(id, secrets, &socket, uid)?;
-        cmd.arg("--migrate-uids").kill_on_drop(true);
+        cmd.arg("--migrate-uids");
         if check {
             cmd.arg("--check");
         }
-        let out = tokio::time::timeout(
-            Duration::from_secs(self.cfg.start_timeout_secs.max(60)),
-            cmd.output(),
-        )
-        .await
-        .context("refusing to start: wheel-engine --migrate-uids did not finish")?
-        .context("spawning wheel-engine --migrate-uids")?;
+        let limit = crate::host::config::migrate_timeout()?;
+        let out = run_bounded(cmd, limit, check).await?;
         crate::host::prepare::migrate_outcome(out.status, &out.stderr, check)
     }
 
@@ -934,10 +929,93 @@ fn is_dead(status: &Path) -> bool {
     field("State:") == Some("Z") && field("Threads:") == Some("1")
 }
 
+/// `cmd` (the migration) in its own process group, at most `limit`. Past it the whole group is
+/// killed, so no copy the engine started outlives it, and the error is `migration_timeout`.
+#[cfg(target_os = "linux")]
+async fn run_bounded(
+    mut cmd: tokio::process::Command,
+    limit: Duration,
+    check: bool,
+) -> Result<std::process::Output> {
+    cmd.process_group(0)
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = cmd
+        .spawn()
+        .context("spawning wheel-engine --migrate-uids")?;
+    let pgid = child
+        .id()
+        .context("the migration exited before it could be watched")?;
+    let wait = child.wait_with_output();
+    tokio::pin!(wait);
+    tokio::select! {
+        out = &mut wait => out.context("waiting for wheel-engine --migrate-uids"),
+        () = tokio::time::sleep(limit) => {
+            // SAFETY: the group this call made. It still has a member until the wait below
+            // completes (the leader, or a child holding the output pipes open), so its id
+            // cannot belong to anyone else.
+            unsafe { libc::killpg(pgid as libc::pid_t, libc::SIGKILL) };
+            let _ = wait.await;
+            Err(crate::host::prepare::migration_timed_out(limit, check))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A fake slow migrator: it starts a "copy" of its own and never finishes. The host kills the
+    /// whole group at the timeout and says `migration_timeout`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_slow_migration_is_killed_with_its_group_at_its_own_timeout() {
+        let dir = std::env::temp_dir().join(format!("wheel-mig-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pidfile = dir.join("copier");
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            &format!("sleep 60 & echo $! > {}; sleep 60", pidfile.display()),
+        ]);
+        let started = Instant::now();
+        let err = run_bounded(cmd, Duration::from_secs(1), true)
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(20));
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("migration_timeout") && text.contains("--check"),
+            "{text}"
+        );
+        let copier: libc::pid_t = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut gone = false;
+        for _ in 0..200 {
+            // SAFETY: signal 0 only checks for existence.
+            if unsafe { libc::kill(copier, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(gone, "the migration's own child outlived the timeout");
+
+        let mut quick = tokio::process::Command::new("/bin/sh");
+        quick.args(["-c", "echo report >&2; exit 3"]);
+        let out = run_bounded(quick, Duration::from_secs(10), true)
+            .await
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "report");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Review round 2, finding 2: the engine's own shutdown sequence can legitimately take close
     /// to 25s (a 2s HTTP drain, up to 20s for turns in flight, a 3s SIGTERM grace for its agents),

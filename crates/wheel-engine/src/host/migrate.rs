@@ -62,12 +62,10 @@ pub struct Manifest {
     pub version: u32,
     pub base: u32,
     pub nodes: Vec<NodeEntry>,
+    /// Always empty until shares land (plan): a non-empty list refuses the manifest. Retired
+    /// slots are never here; they exist only in the engine's retired list.
     #[serde(default)]
     pub shared_workspaces: Vec<SharedWorkspace>,
-    /// Slots of deleted nodes, not yet free. Nothing before the split ran as a slot, so a retired
-    /// uid owns nothing here; it is checked and left to the recycle step.
-    #[serde(default)]
-    pub retired: Vec<u32>,
 }
 
 impl Manifest {
@@ -78,7 +76,6 @@ impl Manifest {
             base,
             nodes: Vec::new(),
             shared_workspaces: Vec::new(),
-            retired: Vec::new(),
         }
     }
 }
@@ -133,30 +130,11 @@ fn split_path(path: &str) -> Result<(&str, &str), String> {
 pub fn validate(m: &Manifest, base: u32) -> Result<(), String> {
     check_header(m.version, m.base, base)?;
     let mut paths = HashSet::new();
-    let uids = validate_nodes(&m.nodes, base, &mut paths, Distinct::Everything)?;
-    let mut gids = HashSet::new();
-    for s in &m.shared_workspaces {
-        let (parent, _) = split_path(&s.path)?;
-        if parent != "ws" {
-            return Err(format!("shared {:?} is not a workspace", s.path));
-        }
-        if !uids.contains(&s.uid) {
-            return Err(format!("shared {:?} is owned by no node", s.path));
-        }
-        if !slots(base).contains(&s.gid) || !gids.insert(s.gid) {
-            return Err(format!("shared {:?} has a bad or repeated gid", s.path));
-        }
-        if !paths.insert(s.path.clone()) {
-            return Err(format!("{:?} is claimed twice", s.path));
-        }
-    }
-    let mut retired = HashSet::new();
-    for uid in &m.retired {
-        if !slots(base).contains(uid) || uids.contains(uid) || !retired.insert(*uid) {
-            return Err(format!(
-                "retired uid {uid} is outside the slots, a live node's or repeated"
-            ));
-        }
+    validate_nodes(&m.nodes, base, &mut paths, Distinct::Everything)?;
+    if !m.shared_workspaces.is_empty() {
+        return Err(
+            "shared workspaces are not split until shares land; the list must be empty".into(),
+        );
     }
     Ok(())
 }
@@ -176,8 +154,6 @@ pub(crate) fn check_header(version: u32, found: u32, base: u32) -> Result<(), St
     Ok(())
 }
 
-/// Each node: a slot uid, and a uid, node and key of its own; each path its own and claimed once.
-/// Returns the uids.
 /// What must differ between the entries of a node list.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Distinct {
@@ -189,6 +165,8 @@ pub(crate) enum Distinct {
     Uid,
 }
 
+/// Each node: a slot uid, and a uid, node and key of its own; each path its own and claimed once.
+/// Returns the uids.
 pub(crate) fn validate_nodes(
     nodes: &[NodeEntry],
     base: u32,
@@ -1465,7 +1443,6 @@ mod tests {
             base: BASE,
             nodes,
             shared_workspaces: vec![],
-            retired: vec![],
         }
     }
 
@@ -1479,14 +1456,9 @@ mod tests {
             ),
             node("b", BASE + 60, &["creds/b"]),
         ]);
-        m.shared_workspaces.push(SharedWorkspace {
-            path: "ws/team".into(),
-            uid: BASE + 2,
-            gid: BASE + 3,
-        });
         assert_eq!(validate(&m, BASE), Ok(()));
-        m.retired = vec![BASE + 40, BASE + 41];
-        assert_eq!(validate(&m, BASE), Ok(()), "retired slots of deleted nodes");
+        m.nodes.pop();
+        assert_eq!(validate(&m, BASE), Ok(()));
     }
 
     #[test]
@@ -1494,12 +1466,6 @@ mod tests {
         type Break = fn(&mut Manifest);
         let cases: &[(&str, Break)] = &[
             ("version", |m| m.version = 2),
-            ("retired engine", |m| m.retired.push(BASE)),
-            ("retired system uid", |m| m.retired.push(BASE + 61)),
-            ("retired live node", |m| m.retired.push(m.nodes[0].uid)),
-            ("retired twice", |m| {
-                m.retired.extend([BASE + 40, BASE + 40])
-            }),
             ("block", |m| m.base += 64),
             ("engine uid", |m| m.nodes[0].uid = BASE),
             ("agent group as uid", |m| m.nodes[0].uid = BASE + 1),
@@ -1542,30 +1508,9 @@ mod tests {
             ("one path twice", |m| {
                 m.nodes[1].paths.push("ws/a-ws".into())
             }),
-            ("share of nobody", |m| {
+            ("any share, before shares land", |m| {
                 m.shared_workspaces.push(SharedWorkspace {
-                    path: "ws/x".into(),
-                    uid: BASE + 30,
-                    gid: BASE + 3,
-                })
-            }),
-            ("share gid out of range", |m| {
-                m.shared_workspaces.push(SharedWorkspace {
-                    path: "ws/x".into(),
-                    uid: BASE + 2,
-                    gid: BASE + 1,
-                })
-            }),
-            ("share outside ws", |m| {
-                m.shared_workspaces.push(SharedWorkspace {
-                    path: "creds/a".into(),
-                    uid: BASE + 2,
-                    gid: BASE + 3,
-                })
-            }),
-            ("share of a private path", |m| {
-                m.shared_workspaces.push(SharedWorkspace {
-                    path: "ws/a-ws".into(),
+                    path: "ws/team".into(),
                     uid: BASE + 2,
                     gid: BASE + 3,
                 })
@@ -1806,31 +1751,40 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_workspace_gets_its_group_and_setgid() {
-        let data = pre_split();
-        write(&data.join("ws/team/src/notes"), "x");
-        let (b, node, share) = (me(), me() + 2, me() + 9);
-        write_manifest(
-            &data,
-            &format!(
-                r#"{{"version":1,"base":{b},"nodes":[
-                    {{"node":"{}","key":"a","scratch_key":"0123456789ab","uid":{node},"paths":["creds/a"]}}],
-                    "shared_workspaces":[{{"path":"ws/team","uid":{node},"gid":{share}}}]}}"#,
-                Uuid::new_v4()
+    fn a_manifest_with_a_retired_list_or_a_share_is_refused_and_nothing_changes() {
+        let node = me() + 2;
+        for (extra, why) in [
+            (r#""retired":[]"#.to_string(), "unknown field `retired`"),
+            (
+                format!(
+                    r#""shared_workspaces":[{{"path":"ws/team","uid":{node},"gid":{}}}]"#,
+                    me() + 9
+                ),
+                "shares land",
             ),
-        );
-        let (out, chowns, notes) = migrated(&data);
-        out.unwrap();
-        assert!(chowns.contains(&(data.join("ws/team"), node, share)));
-        assert!(chowns.contains(&(data.join("ws/team/src/notes"), node, share)));
-        let mode = |p: &str| std::fs::symlink_metadata(data.join(p)).unwrap().mode() & 0o7777;
-        assert_eq!(mode("ws/team"), 0o2770);
-        assert_eq!(mode("ws/team/src") & 0o2070, 0o2070);
-        assert!(
-            notes.iter().any(|n| n.contains("a-ws")),
-            "a workspace no longer claimed is moved aside: {notes:?}"
-        );
-        std::fs::remove_dir_all(&data).unwrap();
+        ] {
+            let data = pre_split();
+            write(&data.join("ws/team/src/notes"), "x");
+            write_manifest(
+                &data,
+                &format!(
+                    r#"{{"version":1,"base":{},"nodes":[
+                        {{"node":"{}","key":"a","scratch_key":"0123456789ab","uid":{node},"paths":["creds/a"]}}],
+                        {extra}}}"#,
+                    me(),
+                    Uuid::new_v4()
+                ),
+            );
+            let mut rec = Recorder::default();
+            let mig = Migration::new(&data, ids(), &mut rec).unwrap();
+            let err = format!("{:#}", mig.manifest().unwrap_err());
+            assert!(err.contains(why), "{extra}: {err}");
+            drop(mig);
+            assert!(rec.0.is_empty(), "{extra}: {:?}", rec.0);
+            assert!(data.join("ws/team/src/notes").exists());
+            assert!(!is_marked(&data));
+            std::fs::remove_dir_all(&data).unwrap();
+        }
     }
 
     #[test]

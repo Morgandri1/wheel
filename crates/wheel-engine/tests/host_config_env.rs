@@ -192,4 +192,27 @@ fn host_config_validation() {
     std::env::set_var("SANDBOX_BACKEND", "docker");
     assert!(Config::from_env().is_ok(), "docker makes no scratch root");
     std::env::remove_var("WHEEL_SCRATCH_ROOT");
+
+    // --- the migration's own timeout, apart from the start timeout --------------------------
+    base();
+    use wheel_engine::host::config::migrate_timeout;
+    assert_eq!(migrate_timeout().unwrap().as_secs(), 1800, "the default");
+    std::env::set_var("START_TIMEOUT_SECS", "5");
+    assert_eq!(
+        migrate_timeout().unwrap().as_secs(),
+        1800,
+        "not the start timeout"
+    );
+    std::env::set_var("WHEEL_MIGRATE_TIMEOUT_SECS", "3600");
+    assert_eq!(migrate_timeout().unwrap().as_secs(), 3600);
+    for bad in ["0", "-1", "soon"] {
+        std::env::set_var("WHEEL_MIGRATE_TIMEOUT_SECS", bad);
+        let refused = Config::from_env()
+            .err()
+            .expect("refused at boot")
+            .to_string();
+        assert!(refused.contains("WHEEL_MIGRATE_TIMEOUT_SECS"), "{refused}");
+    }
+    std::env::remove_var("WHEEL_MIGRATE_TIMEOUT_SECS");
+    std::env::remove_var("START_TIMEOUT_SECS");
 }

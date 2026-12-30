@@ -201,6 +201,8 @@ pub(crate) mod backoff {
     pub const RECORD: &str = ".uid-split-refused";
     /// What an engine refusal says when the board's workspaces cannot be split.
     pub const WORKSPACE_FAILED: &str = "migration_workspace_failed";
+    /// What the host says when the migration ran past its timeout and was killed.
+    pub const TIMED_OUT: &str = "migration_timeout";
     pub const DEBOUNCE_SECS: u64 = 30;
     const REASON_MAX: usize = 2048;
     const RECORD_MAX: i64 = 8192;
@@ -215,9 +217,14 @@ pub(crate) mod backoff {
 
     impl std::fmt::Display for Record {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let code = if self.reason.contains(TIMED_OUT) {
+                TIMED_OUT
+            } else {
+                WORKSPACE_FAILED
+            };
             write!(
                 f,
-                "{WORKSPACE_FAILED}: the uid split migration refused {} time(s), last at {} (unix); \
+                "{code}: the uid split migration refused {} time(s), last at {} (unix); \
                  it runs again only on an explicit start: {}",
                 self.refusals, self.at, self.reason
             )
@@ -251,7 +258,7 @@ pub(crate) mod backoff {
     /// else passes through as it was.
     pub fn on_refusal(data: &Path, e: anyhow::Error, now: u64) -> anyhow::Error {
         let text = format!("{e:#}");
-        if !text.contains(WORKSPACE_FAILED) {
+        if !text.contains(WORKSPACE_FAILED) && !text.contains(TIMED_OUT) {
             return e;
         }
         let record = Record {
@@ -319,6 +326,55 @@ const CHECK_REPORT_MAX: usize = 4096;
 
 /// A `--migrate-uids` run's exit as the start's outcome. A failed `--check` carries its whole
 /// report (capped); a failed migration its last line.
+/// The error for a migration killed at its timeout; [`backoff`] holds the project on it, so no
+/// start redoes the copies until someone asks.
+pub(crate) fn migration_timed_out(limit: std::time::Duration, check: bool) -> anyhow::Error {
+    let what = if check {
+        "wheel-engine --migrate-uids --check"
+    } else {
+        "wheel-engine --migrate-uids"
+    };
+    anyhow::anyhow!(
+        "refusing to start: {}: {what} did not finish within {} s and was killed with its \
+         process group (raise WHEEL_MIGRATE_TIMEOUT_SECS for a large board)",
+        backoff::TIMED_OUT,
+        limit.as_secs()
+    )
+}
+
+/// Runs `cmd` in its own process group, at most `limit`. Past it, the whole group is killed (a
+/// copy the engine started must not outlive it) and the error is [`migration_timed_out`].
+pub(crate) fn run_bounded(
+    mut cmd: std::process::Command,
+    limit: std::time::Duration,
+    check: bool,
+) -> Result<std::process::Output> {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = cmd
+        .spawn()
+        .context("spawning wheel-engine --migrate-uids")?;
+    let pgid = child.id() as libc::pid_t;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(limit) {
+        Ok(out) => out.context("waiting for wheel-engine --migrate-uids"),
+        Err(_) => {
+            // SAFETY: the group this call made. It still has a member until the waiting thread
+            // finishes (the leader, or a child holding the output pipes open), so its id cannot
+            // belong to anyone else.
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            let _ = rx.recv();
+            Err(migration_timed_out(limit, check))
+        }
+    }
+}
+
 pub(crate) fn migrate_outcome(
     status: std::process::ExitStatus,
     stderr: &[u8],
@@ -408,6 +464,68 @@ fn retire_old_scratch(scratch: &Path, engine: (u32, u32)) -> Result<OldScratch> 
 #[cfg(test)]
 mod quarantine_tests {
     use super::*;
+
+    fn sh(script: &str) -> std::process::Command {
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", script]);
+        cmd
+    }
+
+    #[test]
+    fn a_migration_past_its_timeout_is_killed_with_everything_it_started() {
+        let dir = std::env::temp_dir().join(format!("wheel-prep-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pidfile = dir.join("copier");
+        let started = std::time::Instant::now();
+        let err = run_bounded(
+            sh(&format!(
+                "sleep 60 & echo $! > {}; sleep 60",
+                pidfile.display()
+            )),
+            std::time::Duration::from_secs(1),
+            false,
+        )
+        .unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        let text = format!("{err:#}");
+        assert!(text.contains(backoff::TIMED_OUT), "{text}");
+        assert!(text.contains("WHEEL_MIGRATE_TIMEOUT_SECS"), "{text}");
+        let copier: libc::pid_t = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let gone = (0..200).any(|_| {
+            // SAFETY: signal 0 only checks for existence.
+            let dead = unsafe { libc::kill(copier, 0) } != 0;
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            dead
+        });
+        assert!(gone, "the migration's own child outlived the timeout");
+
+        let out = run_bounded(
+            sh("echo done >&2"),
+            std::time::Duration::from_secs(10),
+            true,
+        )
+        .unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "done");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_timed_out_migration_is_held_until_an_explicit_start() {
+        let dir = std::env::temp_dir().join(format!("wheel-prep-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let e = migration_timed_out(std::time::Duration::from_secs(1800), false);
+        let e = backoff::on_refusal(&dir, e, 1000);
+        assert!(format!("{e:#}").contains("held"), "{e:#}");
+        let held = backoff::holds(&dir, false, 5000).expect("held on a reconcile");
+        assert!(held.to_string().starts_with(backoff::TIMED_OUT), "{held}");
+        assert!(backoff::holds(&dir, true, 1000 + backoff::DEBOUNCE_SECS).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn me() -> (u32, u32) {
         // SAFETY: no arguments, cannot fail.
