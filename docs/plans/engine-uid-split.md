@@ -187,7 +187,8 @@ script run dir.
    control socket, which admits only the engine's own uid and root (`peercred.rs`). After the split
    that would shut every node out. So the engine listens on a second, CLI-only socket
    `sock/cli.sock`. It serves only `/v1/cli/*`, and its `SO_PEERCRED` admission accepts uids in
-   `[base + 2, base + 64)`.
+   `[base + 2, base + 63)`: node slots only. The system uid `base + 63` holds no node token and is refused
+   by the socket.
    - **Placement (S1).** `sock/` is engine : agent group 0750, which is NOT group-writable, so no node
      can bind an impostor there while the engine is down. `cli.sock` inside it is 0660. The engine
      unlinks, binds, then `lstat`-verifies the socket's owner and mode.
@@ -277,7 +278,7 @@ script run dir.
        - it is read only while no process of ANY uid in the block is alive (`/proc`);
        - it is opened `O_NOFOLLOW` and must be a regular file with `nlink == 1`, under a size cap, and
          parsed with a strict schema;
-       - every target uid is in `[base + 2, base + 64)`, the node → uid mapping is injective, and every
+       - every target uid is in `[base + 2, base + 63)`, the node → uid mapping is injective (node slots only; `base + 63` is never a manifest target), and every
          per-node path (`creds/<X>`, `run/<X>`, `tmp/<X>`, `repos/<X>`, `S/<X>`, private `ws/`) maps to
          node X's own uid;
        - a manifest that breaks any rule refuses the migration, changes nothing, and is reported.
