@@ -17,10 +17,11 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
-use super::layout::{Ids, ENGINE_TMP};
+use super::layout::{Ids, ENGINE_TMP, NODE_PARENTS};
 use super::migrate::{
     block_process, check_header, cstr, fstat, kind, last_os, lstat_at, names, open_dir,
-    open_dir_at, read_engine_file, remove_tree, validate_nodes, Chown, NodeEntry,
+    open_dir_at, read_engine_file, remove_tree, validate_nodes, Chown, NodeEntry, REMOVE_MAX_DEPTH,
+    REMOVE_MAX_ENTRIES,
 };
 
 /// Written by the engine when it retires a slot.
@@ -29,7 +30,11 @@ pub const RETIRED: &str = "uid-retired.json";
 pub const RECYCLED: &str = "uid-recycled.json";
 
 /// Where a retired uid may have left files outside the data dir.
-pub const SHARED_TEMP: [&str; 3] = ["/tmp", "/var/tmp", "/dev/shm"];
+pub const SHARED_TEMP: [&str; 4] = ["/tmp", "/var/tmp", "/dev/shm", "/run/lock"];
+
+/// Names in a shared temp dir the owner sweep never enters: the scratch root and its quarantines,
+/// where each project's `S` is swept by that project alone.
+const SWEEP_SKIP: &str = "wheel-scratch";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,8 +68,10 @@ pub struct Places<'a> {
     pub sysvipc: PathBuf,
 }
 
-/// Recycles every retired slot that has no process left, and reports them free. A slot with a
-/// live process stays retired and is tried again at the next start. Returns the freed uids.
+/// Recycles every retired slot that has no process left, and reports them free. A slot that cannot
+/// be recycled cleanly (a live process, a per-node dir under another node's key, any error on the
+/// way) stays retired, is noted, and is tried again at the next start; the others still go free
+/// and the project still starts (adversary M4). Returns the freed uids.
 pub fn recycle(
     places: &Places,
     retired: &Retired,
@@ -74,19 +81,57 @@ pub fn recycle(
 ) -> Result<Vec<u32>> {
     let mut freed = Vec::new();
     for node in &retired.nodes {
-        if let Some(pid) = block_process(places.proc_root, node.uid, 1) {
-            notes.push(format!(
-                "uid {} kept retired: pid {pid} still runs as it",
-                node.uid
-            ));
-            continue;
+        match recycle_slot(places, node, ids, owner, notes) {
+            Ok(Some(why)) => notes.push(format!("uid {} kept retired: {why}", node.uid)),
+            Ok(None) => freed.push(node.uid),
+            Err(e) => notes.push(format!("uid {} kept retired: {e:#}", node.uid)),
         }
-        recycle_one(places, node, ids, owner, notes)
-            .with_context(|| format!("recycling uid {}", node.uid))?;
-        freed.push(node.uid);
     }
     write_recycled(places.data_dir, ids, &freed, owner)?;
     Ok(freed)
+}
+
+/// `Some(reason)` when the slot must stay retired without anything being touched.
+fn recycle_slot(
+    places: &Places,
+    node: &NodeEntry,
+    ids: Ids,
+    owner: &mut dyn Chown,
+    notes: &mut Vec<String>,
+) -> Result<Option<String>> {
+    if let Some(pid) = block_process(places.proc_root, node.uid, 1)? {
+        return Ok(Some(format!("pid {pid} still runs as it")));
+    }
+    let data = open_dir(places.data_dir)?;
+    if let Some(other) = foreign_node_dir(data.as_fd(), node)? {
+        return Ok(Some(format!(
+            "it owns {other}, a per-node dir that is not its own ({})",
+            node.key
+        )));
+    }
+    recycle_one(places, node, ids, owner, notes)?;
+    Ok(None)
+}
+
+/// A per-node dir the retired uid owns under a key other than its own: the slot is already
+/// another node's, and recycling it would take that node's files.
+fn foreign_node_dir(data: BorrowedFd, node: &NodeEntry) -> Result<Option<String>> {
+    for parent in NODE_PARENTS.iter().filter(|p| **p != "ws") {
+        let dir = match open_dir_at(data, &cstr(parent)?) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(anyhow::Error::new(e).context(format!("opening {parent}"))),
+        };
+        for entry in names(dir.as_fd())? {
+            let Some(st) = lstat_at(dir.as_fd(), &entry)? else {
+                continue;
+            };
+            if st.st_uid == node.uid && entry.to_bytes() != node.key.as_bytes() {
+                return Ok(Some(format!("{parent}/{}", entry.to_string_lossy())));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn recycle_one(
@@ -101,15 +146,24 @@ fn recycle_one(
         let (parent, name) = path.split_once('/').expect("validated");
         remove_if_owned(data.as_fd(), parent, name, node.uid, notes)?;
     }
-    if let Ok(scratch) = open_dir(places.scratch) {
-        remove_named_if_owned(scratch.as_fd(), &node.scratch_key, node.uid, notes)?;
+    match open_dir(places.scratch) {
+        Ok(scratch) => {
+            remove_named_if_owned(scratch.as_fd(), &node.scratch_key, node.uid, notes)?;
+            sweep_owned(scratch.as_fd(), places.scratch, node.uid, None, notes)?;
+        }
+        Err(e) if missing(&e) => {}
+        Err(e) => return Err(e.context("opening the project's scratch dir")),
     }
     hand_to_engine(data.as_fd(), node.uid, ids, owner, notes)?;
     for root in &places.temp {
         sweep(root, node.uid, notes)?;
     }
-    remove_ipc(&places.sysvipc, node.uid, notes);
-    Ok(())
+    remove_ipc(&places.sysvipc, node.uid, notes)
+}
+
+fn missing(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
 }
 
 fn remove_if_owned(
@@ -148,8 +202,9 @@ fn remove_named_if_owned(
 }
 
 /// Everything else under the data dir the retired uid still owns becomes the engine's, without
-/// following a link or leaving the filesystem. A multi-link file of that uid is removed rather
-/// than handed over, since its other names are out of sight.
+/// following a link or leaving the filesystem. What is handed over loses group/other write and
+/// setuid/setgid; a link, fifo, socket or device of that uid, and a multi-link file (its other
+/// names are out of sight), are removed rather than handed over (adversary L4).
 fn hand_to_engine(
     data: BorrowedFd,
     uid: u32,
@@ -158,11 +213,12 @@ fn hand_to_engine(
     notes: &mut Vec<String>,
 ) -> Result<()> {
     let dev = fstat(data)?.st_dev;
-    let mut stack = vec![(open_dir_at(data, &cstr(".")?)?, true)];
-    while let Some((dir, at_top)) = stack.pop() {
+    let mut seen = 0u64;
+    let mut stack = vec![(open_dir_at(data, &cstr(".")?)?, 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
         for entry in names(dir.as_fd())? {
             // A quarantine, the engine's or the host's, stays as it was moved: engine-only 0700.
-            if at_top
+            if depth == 0
                 && entry
                     .to_bytes()
                     .starts_with(super::migrate::QUARANTINE_PREFIX.as_bytes())
@@ -172,28 +228,42 @@ fn hand_to_engine(
             let Some(st) = lstat_at(dir.as_fd(), &entry)? else {
                 continue;
             };
+            seen += 1;
+            anyhow::ensure!(
+                seen <= REMOVE_MAX_ENTRIES,
+                "the data dir holds more than {REMOVE_MAX_ENTRIES} entries"
+            );
             let mine = st.st_uid == uid;
             match kind(&st) {
                 libc::S_IFDIR if st.st_dev != dev => {}
                 libc::S_IFDIR => {
+                    anyhow::ensure!(
+                        depth + 1 < REMOVE_MAX_DEPTH,
+                        "the data dir is deeper than {REMOVE_MAX_DEPTH} levels"
+                    );
                     let sub = open_dir_at(dir.as_fd(), &entry)?;
                     if mine {
                         owner.chown(sub.as_fd(), None, ids.engine_uid, ids.engine_gid)?;
+                        defang(sub.as_fd(), st.st_mode)?;
                     }
-                    stack.push((sub, false));
+                    stack.push((sub, depth + 1));
                 }
-                libc::S_IFREG if mine && st.st_nlink > 1 => {
-                    // SAFETY: valid fd and name; unlink does not follow a link.
-                    if unsafe { libc::unlinkat(dir.as_raw_fd(), entry.as_ptr(), 0) } != 0 {
-                        return Err(last_os("removing a multi-link file of a retired uid"));
-                    }
-                    notes.push(format!(
-                        "removed {}: a multi-link file of a retired uid",
-                        entry.to_string_lossy()
-                    ));
+                libc::S_IFREG if mine && st.st_nlink == 1 => {
+                    let Some(file) = open_file_nofollow(dir.as_fd(), &entry)? else {
+                        continue;
+                    };
+                    owner.chown(file.as_fd(), None, ids.engine_uid, ids.engine_gid)?;
+                    defang(file.as_fd(), st.st_mode)?;
                 }
                 _ if mine => {
-                    owner.chown(dir.as_fd(), Some(&entry), ids.engine_uid, ids.engine_gid)?
+                    // SAFETY: valid fd and name; unlink does not follow a link.
+                    if unsafe { libc::unlinkat(dir.as_raw_fd(), entry.as_ptr(), 0) } != 0 {
+                        return Err(last_os("removing a special file of a retired uid"));
+                    }
+                    notes.push(format!(
+                        "removed {}: a link, special or multi-link file of a retired uid",
+                        entry.to_string_lossy()
+                    ));
                 }
                 _ => {}
             }
@@ -202,21 +272,94 @@ fn hand_to_engine(
     Ok(())
 }
 
-/// Removes the retired uid's top-level entries in a shared temp dir.
+/// Clears group/other write and setuid/setgid on what a retired uid hands over.
+fn defang(fd: BorrowedFd, mode: u32) -> Result<()> {
+    let keep = mode & 0o7777 & !(0o022 | libc::S_ISUID | libc::S_ISGID);
+    if keep != mode & 0o7777 {
+        super::migrate::fchmod(fd, keep)?;
+    }
+    Ok(())
+}
+
+/// A regular file opened without following a link or blocking on it; `None` if it went away.
+fn open_file_nofollow(dir: BorrowedFd, name: &std::ffi::CStr) -> Result<Option<OwnedFd>> {
+    // SAFETY: valid fd and name; O_NOFOLLOW refuses a link, O_NONBLOCK|O_NOCTTY never wait on or
+    // adopt anything that is not a plain file.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(anyhow::Error::new(e).context(format!("opening {}", name.to_string_lossy())));
+    }
+    // SAFETY: just opened.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    anyhow::ensure!(
+        kind(&fstat(fd.as_fd())?) == libc::S_IFREG,
+        "{} changed type under the walk",
+        name.to_string_lossy()
+    );
+    Ok(Some(fd))
+}
+
+/// Removes the retired uid's entries anywhere in a shared temp dir (adversary M5).
 fn sweep(root: &Path, uid: u32, notes: &mut Vec<String>) -> Result<()> {
     let dir = match open_dir(root) {
         Ok(d) => d,
-        Err(_) => return Ok(()),
+        Err(e) if missing(&e) => return Ok(()),
+        Err(e) => return Err(e.context(format!("opening {}", root.display()))),
     };
-    for entry in names(dir.as_fd())? {
-        if let Some(st) = lstat_at(dir.as_fd(), &entry)? {
+    sweep_owned(dir.as_fd(), root, uid, Some(SWEEP_SKIP), notes)
+}
+
+/// Every entry under `root` that `uid` owns is removed, at any depth, without following a link or
+/// entering another filesystem; top-level names starting with `skip` are not entered. Bounded by
+/// the [`remove_tree`] caps, past which it refuses (the slot then stays retired).
+fn sweep_owned(
+    root: BorrowedFd,
+    shown: &Path,
+    uid: u32,
+    skip: Option<&str>,
+    notes: &mut Vec<String>,
+) -> Result<()> {
+    let dev = fstat(root)?.st_dev;
+    let mut seen = 0u64;
+    let mut stack = vec![(open_dir_at(root, &cstr(".")?)?, 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        for entry in names(dir.as_fd())? {
+            if depth == 0 && skip.is_some_and(|s| entry.to_bytes().starts_with(s.as_bytes())) {
+                continue;
+            }
+            let Some(st) = lstat_at(dir.as_fd(), &entry)? else {
+                continue;
+            };
+            seen += 1;
+            anyhow::ensure!(
+                seen <= REMOVE_MAX_ENTRIES,
+                "{} holds more than {REMOVE_MAX_ENTRIES} entries",
+                shown.display()
+            );
             if st.st_uid == uid {
                 remove_tree(dir.as_fd(), &entry)?;
                 notes.push(format!(
-                    "removed {}/{}",
-                    root.display(),
-                    entry.to_string_lossy()
+                    "removed {} under {}",
+                    entry.to_string_lossy(),
+                    shown.display()
                 ));
+            } else if kind(&st) == libc::S_IFDIR && st.st_dev == dev {
+                anyhow::ensure!(
+                    depth + 1 < REMOVE_MAX_DEPTH,
+                    "{} is deeper than {REMOVE_MAX_DEPTH} levels",
+                    shown.display()
+                );
+                stack.push((open_dir_at(dir.as_fd(), &entry)?, depth + 1));
             }
         }
     }
@@ -267,18 +410,25 @@ pub fn remove_ipc_object(kind: Ipc, id: i32) -> std::io::Result<()> {
     Ok(())
 }
 
-fn remove_ipc(sysvipc: &Path, uid: u32, notes: &mut Vec<String>) {
+/// Removes the uid's SysV IPC objects. Any it cannot remove keep the slot retired (adversary L5).
+fn remove_ipc(sysvipc: &Path, uid: u32, notes: &mut Vec<String>) -> Result<()> {
+    let mut left = Vec::new();
     for (file, kind) in [("shm", Ipc::Shm), ("msg", Ipc::Msg), ("sem", Ipc::Sem)] {
-        let Ok(listing) = std::fs::read_to_string(sysvipc.join(file)) else {
-            continue;
+        let listing = match std::fs::read_to_string(sysvipc.join(file)) {
+            Ok(l) => l,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => anyhow::bail!("cannot list SysV {file}: {e}"),
         };
         for id in ipc_ids(&listing, uid) {
             match remove_ipc_object(kind, id) {
                 Ok(()) => notes.push(format!("removed SysV {file} {id} of uid {uid}")),
-                Err(e) => notes.push(format!("could not remove SysV {file} {id}: {e}")),
+                Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {}
+                Err(e) => left.push(format!("{file} {id}: {e}")),
             }
         }
     }
+    anyhow::ensure!(left.is_empty(), "SysV objects left: {}", left.join(", "));
+    Ok(())
 }
 
 /// Replaces `engine-tmp/uid-recycled.json` with the freed uids, as the engine's 0600 file.
@@ -446,8 +596,8 @@ mod tests {
         assert!(notes.iter().any(|n| n.contains("multi-link")), "{notes:?}");
         assert!(!scratch.join("0123456789ab").exists());
         assert!(
-            scratch.join("gone/kept").exists(),
-            "scratch is found by scratch_key, never by key"
+            !scratch.join("gone/kept").exists(),
+            "anything else the uid owns in S goes too, whatever its name"
         );
         assert!(!tmp.join("gone-socket-dir").exists());
         assert!(
@@ -515,6 +665,148 @@ mod tests {
         for d in [data, scratch, proc_root] {
             std::fs::remove_dir_all(d).unwrap();
         }
+    }
+
+    fn places<'a>(
+        data: &'a Path,
+        scratch: &'a Path,
+        proc_root: &'a Path,
+        temp: Vec<PathBuf>,
+    ) -> Places<'a> {
+        Places {
+            data_dir: data,
+            scratch,
+            proc_root,
+            temp,
+            sysvipc: proc_root.join("sysvipc"),
+        }
+    }
+
+    #[test]
+    fn a_slot_owning_another_keys_dir_stays_retired_and_the_rest_go_free() {
+        let (data, scratch, proc_root) = (tempdir(), tempdir(), tempdir());
+        let ids = ids();
+        std::fs::create_dir(data.join(ENGINE_TMP)).unwrap();
+        write(&data.join("creds/newer/.claude.json"), "x");
+        let retired: Retired = serde_json::from_str(&format!(
+            r#"{{"version":1,"base":{b},"nodes":[
+                {{"node":"{}","key":"gone","scratch_key":"0123456789ab","uid":{mine},"paths":["creds/gone"]}},
+                {{"node":"{}","key":"other","scratch_key":"0123456789ac","uid":{free},"paths":["creds/other"]}}]}}"#,
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            b = ids.engine_uid,
+            mine = me(),
+            free = me() + 1,
+        ))
+        .unwrap();
+        let (mut rec, mut notes) = (Recorder::default(), Vec::new());
+        let freed = recycle(
+            &places(&data, &scratch, &proc_root, vec![]),
+            &retired,
+            ids,
+            &mut rec,
+            &mut notes,
+        )
+        .unwrap();
+        assert_eq!(freed, [me() + 1], "one bad slot never holds up the others");
+        assert!(data.join("creds/newer/.claude.json").exists());
+        assert!(!rec
+            .0
+            .iter()
+            .any(|(p, ..)| p.starts_with(data.join("creds/newer"))));
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("kept retired") && n.contains("creds/newer")),
+            "{notes:?}"
+        );
+        for d in [data, scratch, proc_root] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_unreadable_proc_keeps_the_slot_retired() {
+        let (data, scratch) = (tempdir(), tempdir());
+        let ids = ids();
+        std::fs::create_dir(data.join(ENGINE_TMP)).unwrap();
+        let no_proc = data.join("no-proc");
+        let retired: Retired = serde_json::from_str(&retired_json(ids.engine_uid, me())).unwrap();
+        let (mut rec, mut notes) = (Recorder::default(), Vec::new());
+        let freed = recycle(
+            &places(&data, &scratch, &no_proc, vec![]),
+            &retired,
+            ids,
+            &mut rec,
+            &mut notes,
+        )
+        .unwrap();
+        assert!(freed.is_empty(), "{notes:?}");
+        for d in [data, scratch] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    #[test]
+    fn what_is_handed_over_loses_write_for_others_and_set_id_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = tempdir();
+        let ids = ids();
+        write(&data.join("ws/team/tool"), "x");
+        std::fs::set_permissions(
+            data.join("ws/team/tool"),
+            std::fs::Permissions::from_mode(0o6777),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            data.join("ws/team"),
+            std::fs::Permissions::from_mode(0o2777),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("/etc/shadow", data.join("ws/team/link")).unwrap();
+        let fifo = cstr(data.join("ws/team/fifo").to_str().unwrap()).unwrap();
+        // SAFETY: a valid path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o666) }, 0);
+
+        let (mut rec, mut notes) = (Recorder::default(), Vec::new());
+        let d = open_dir(&data).unwrap();
+        hand_to_engine(d.as_fd(), me(), ids, &mut rec, &mut notes).unwrap();
+        let mode = |p: &str| {
+            std::fs::symlink_metadata(data.join(p))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+        assert_eq!(mode("ws/team/tool"), 0o755);
+        assert_eq!(mode("ws/team"), 0o755);
+        assert!(std::fs::symlink_metadata(data.join("ws/team/link")).is_err());
+        assert!(std::fs::symlink_metadata(data.join("ws/team/fifo")).is_err());
+        assert!(rec
+            .0
+            .contains(&(data.join("ws/team/tool"), ids.engine_uid, ids.engine_gid)));
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn the_temp_sweep_finds_the_uid_at_any_depth_and_never_enters_the_scratch_root() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempdir();
+        write(&tmp.join("a/b/c/mine"), "x");
+        write(&tmp.join("wheel-scratch/p/mine"), "x");
+        write(&tmp.join("wheel-scratch.quarantine-x/mine"), "x");
+        let mut notes = Vec::new();
+        // Everything is this test's uid, so a sweep of it would take the whole tree; sweep a uid
+        // that owns only what the test hands it instead.
+        sweep(&tmp, me() + 1, &mut notes).unwrap();
+        assert!(tmp.join("a/b/c/mine").exists(), "another uid's files stay");
+        sweep(&tmp, me(), &mut notes).unwrap();
+        assert!(!tmp.join("a").exists(), "found below the top level");
+        assert!(tmp.join("wheel-scratch/p/mine").exists());
+        assert!(tmp.join("wheel-scratch.quarantine-x/mine").exists());
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o700)).unwrap();
+        sweep(&tmp.join("absent"), me(), &mut notes).unwrap();
+        std::fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]

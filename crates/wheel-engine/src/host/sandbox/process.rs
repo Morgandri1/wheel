@@ -95,7 +95,7 @@ impl ProcessSandbox {
     /// backstop for when that path does not get to run.
     async fn reap_leftovers(&self, id: &Uuid, uid_base: u32) -> Result<()> {
         let range = uid_base..uid_base.saturating_add(self.cfg.uid_stride);
-        let leftovers = leftover_pids(&self.proc_root, &range);
+        let leftovers = leftover_pids(&self.proc_root, &range)?;
         if leftovers.is_empty() {
             return Ok(());
         }
@@ -112,7 +112,7 @@ impl ProcessSandbox {
 
         let deadline = Instant::now() + Duration::from_secs(self.cfg.reap_grace_secs);
         while Instant::now() < deadline {
-            if leftover_pids(&self.proc_root, &range).is_empty() {
+            if leftover_pids(&self.proc_root, &range)?.is_empty() {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -125,7 +125,7 @@ impl ProcessSandbox {
         let deadline =
             Instant::now() + Duration::from_secs(self.cfg.reap_grace_secs) + Duration::from_secs(1);
         loop {
-            let alive = leftover_pids(&self.proc_root, &range);
+            let alive = leftover_pids(&self.proc_root, &range)?;
             if alive.is_empty() {
                 return Ok(());
             }
@@ -326,9 +326,18 @@ impl ProcessSandbox {
             }
             Ok(())
         };
-        self.store
+        let base = self
+            .store
             .allocate_uid_after(id, self.cfg.uid_range_start, self.cfg.uid_stride, clear)
-            .await
+            .await?;
+        anyhow::ensure!(
+            base >= self.cfg.uid_range_start
+                && (base - self.cfg.uid_range_start) % self.cfg.uid_stride == 0,
+            "uid {base} is not the start of a block of {} from {}",
+            self.cfg.uid_stride,
+            self.cfg.uid_range_start
+        );
+        Ok(base)
     }
 }
 
@@ -523,7 +532,9 @@ impl Rlimits {
     /// rejects — which is how this failed the Linux gate after the type error was fixed.
     /// Inference picks correctly on both.
     fn as_pairs(&self) -> Vec<(u32, libc::rlim_t)> {
+        // No core dumps: a core of the engine or a node holds its secrets (adversary note).
         let mut v = vec![
+            (libc::RLIMIT_CORE as _, 0),
             (libc::RLIMIT_NPROC as _, self.nproc),
             (libc::RLIMIT_FSIZE as _, self.fsize),
             (libc::RLIMIT_NOFILE as _, self.nofile),
@@ -584,7 +595,6 @@ impl Sandbox for ProcessSandbox {
             crate::host::migrate::write_marker(
                 std::os::fd::AsFd::as_fd(&fd),
                 &mut crate::host::migrate::Kernel,
-                ids,
             )?;
         }
         // 0700 and engine-only: the control socket inside is the engine's alone (070 criterion 8).
@@ -757,14 +767,18 @@ pub(crate) async fn healthz_over_socket(socket: &std::path::Path) -> bool {
 /// real /proc: this is the function that decides what dies, so it is the one that must be pinned.
 /// uid 0 is never in range — a project uid range starting at 0 would mean root, and killing root
 /// processes is never what we want, whatever the config says.
-fn leftover_pids(proc_root: &Path, range: &std::ops::Range<u32>) -> Vec<i32> {
+/// A `/proc` that cannot be listed is an error, never "nothing is running" (adversary L2).
+fn leftover_pids(proc_root: &Path, range: &std::ops::Range<u32>) -> Result<Vec<i32>> {
     if range.is_empty() || range.start == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let me = std::process::id() as i32;
-    let Ok(entries) = std::fs::read_dir(proc_root) else {
-        return Vec::new();
-    };
+    let entries = std::fs::read_dir(proc_root).with_context(|| {
+        format!(
+            "cannot list {} to find leftover processes",
+            proc_root.display()
+        )
+    })?;
 
     let mut out = Vec::new();
     for entry in entries.flatten() {
@@ -781,7 +795,7 @@ fn leftover_pids(proc_root: &Path, range: &std::ops::Range<u32>) -> Vec<i32> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// Processes running under a uid that has been given out, other than those of a project about to
@@ -791,8 +805,8 @@ fn stray_pids(
     given_out: &std::ops::Range<u32>,
     restoring: &[u32],
     stride: u32,
-) -> Vec<i32> {
-    leftover_pids(proc_root, given_out)
+) -> Result<Vec<i32>> {
+    Ok(leftover_pids(proc_root, given_out)?
         .into_iter()
         .filter(|pid| {
             real_uid(&proc_root.join(pid.to_string()).join("status")).is_some_and(|uid| {
@@ -802,7 +816,7 @@ fn stray_pids(
                         .any(|&base| uid >= base && uid - base < stride)
             })
         })
-        .collect()
+        .collect())
 }
 
 /// Kill what no restored project will account for, before any engine starts: after a lost
@@ -816,7 +830,7 @@ pub(crate) async fn kill_strays(cfg: &Config, store: &Store) -> Result<()> {
     let proc_root = Path::new("/proc");
     let deadline = Instant::now() + Duration::from_secs(cfg.reap_grace_secs + 1);
     loop {
-        let strays = stray_pids(proc_root, &given_out, &restoring, cfg.uid_stride);
+        let strays = stray_pids(proc_root, &given_out, &restoring, cfg.uid_stride)?;
         if strays.is_empty() {
             return Ok(());
         }
@@ -1361,7 +1375,7 @@ mod tests {
         let entries: Vec<(&str, &str)> = entries.iter().map(|(p, s)| (*p, s.as_str())).collect();
         let proc = fake_proc(&entries);
 
-        let mut strays = stray_pids(&proc, &(20_000..70_000), &[20_064], 64);
+        let mut strays = stray_pids(&proc, &(20_000..70_000), &[20_064], 64).unwrap();
         strays.sort_unstable();
 
         assert_eq!(strays, vec![102, 105]);
@@ -1381,7 +1395,7 @@ mod tests {
             ("103", &status_for(19_999)),
             ("104", &status_for(0)),
         ]);
-        let mut pids = leftover_pids(&proc, &(20_000..20_064));
+        let mut pids = leftover_pids(&proc, &(20_000..20_064)).unwrap();
         pids.sort_unstable();
         assert_eq!(
             pids,
@@ -1395,13 +1409,13 @@ mod tests {
     #[test]
     fn a_range_that_would_include_root_selects_nothing() {
         let proc = fake_proc(&[("100", &status_for(0)), ("101", &status_for(1))]);
-        assert!(leftover_pids(&proc, &(0..64)).is_empty());
+        assert!(leftover_pids(&proc, &(0..64)).unwrap().is_empty());
     }
 
     #[test]
     fn an_empty_range_selects_nothing() {
         let proc = fake_proc(&[("100", &status_for(20_000))]);
-        assert!(leftover_pids(&proc, &(20_000..20_000)).is_empty());
+        assert!(leftover_pids(&proc, &(20_000..20_000)).unwrap().is_empty());
     }
 
     #[test]
@@ -1412,7 +1426,7 @@ mod tests {
             (&me.to_string(), &status_for(20_000)),
             ("4242", &status_for(20_000)),
         ]);
-        assert_eq!(leftover_pids(&proc, &(20_000..20_064)), vec![4242]);
+        assert_eq!(leftover_pids(&proc, &(20_000..20_064)).unwrap(), vec![4242]);
     }
 
     #[test]
@@ -1424,12 +1438,12 @@ mod tests {
             ("kthreadd", &status_for(20_000)),
             ("103", &status_for(20_001)),
         ]);
-        assert_eq!(leftover_pids(&proc, &(20_000..20_064)), vec![103]);
+        assert_eq!(leftover_pids(&proc, &(20_000..20_064)).unwrap(), vec![103]);
     }
 
     #[test]
-    fn a_proc_that_cannot_be_read_is_not_an_error() {
-        assert!(leftover_pids(Path::new("/nonexistent-proc"), &(20_000..20_064)).is_empty());
+    fn a_proc_that_cannot_be_listed_refuses_rather_than_reading_as_empty() {
+        assert!(leftover_pids(Path::new("/nonexistent-proc"), &(20_000..20_064)).is_err());
     }
 
     /// The real uid, not the effective one: a child that dropped privileges further is still the
@@ -1639,7 +1653,7 @@ mod tests {
         let leader_gone = "State:\tZ (zombie)\nUid:\t20000\t0\t0\t0\nThreads:\t3\n";
         let proc = fake_proc(&[("41", zombie), ("42", leader_gone)]);
 
-        assert_eq!(leftover_pids(&proc, &range), vec![42]);
+        assert_eq!(leftover_pids(&proc, &range).unwrap(), vec![42]);
     }
 
     /// The sweep must do nothing when there is nothing to sweep — it runs on every start, including

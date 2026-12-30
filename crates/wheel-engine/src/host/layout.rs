@@ -15,7 +15,7 @@
 //! untouched: adopting it could hand an agent's plant to the engine. Pre-split projects are brought
 //! to this layout by the migration step before this check runs.
 
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -138,24 +138,34 @@ fn verify(path: &Path, found: &std::fs::Metadata, uid: u32, gid: u32, mode: u32)
     Ok(())
 }
 
+/// Made with `mkdirat` under a no-follow fd of its parent, then owned and moded through its own
+/// fd: a name swapped in between is caught (not root's, or not empty) rather than adopted
+/// (adversary L3).
 fn create(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<()> {
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(path)
-        .with_context(|| format!("creating {}", path.display()))?;
-    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
-        .context("path contained an interior nul")?;
-    // SAFETY: `c` is a valid nul-terminated path for the duration of the call. No link is followed.
-    let rc = unsafe {
-        libc::fchownat(
-            libc::AT_FDCWD,
-            c.as_ptr(),
-            uid,
-            gid,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
+    use super::migrate::{cstr, fchmod, fstat, names, open_dir, open_dir_at};
+    use std::os::fd::{AsFd, AsRawFd};
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        anyhow::bail!("{} has no parent", path.display());
     };
-    if rc != 0 {
+    let parent = open_dir(parent)?;
+    let name = cstr(&name.to_string_lossy())?;
+    // SAFETY: valid fd and name.
+    if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("creating {}", path.display()));
+    }
+    let dir = open_dir_at(parent.as_fd(), &name)
+        .with_context(|| format!("opening {}", path.display()))?;
+    // SAFETY: no arguments, cannot fail.
+    let me = unsafe { libc::geteuid() };
+    let st = fstat(dir.as_fd())?;
+    anyhow::ensure!(
+        st.st_uid == me && names(dir.as_fd())?.is_empty(),
+        "refusing to start: {} was replaced while it was being created",
+        path.display()
+    );
+    // SAFETY: valid fd.
+    if unsafe { libc::fchown(dir.as_raw_fd(), uid, gid) } != 0 {
         return Err(std::io::Error::last_os_error()).with_context(|| {
             format!(
                 "chown {} to {uid}:{gid} (the process backend runs as root)",
@@ -165,8 +175,7 @@ fn create(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<()> {
     }
     // After the chown, which would clear a setgid bit, and explicitly, since mkdir masks the
     // sticky bit with the umask.
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-        .with_context(|| format!("setting mode on {}", path.display()))?;
+    fchmod(dir.as_fd(), mode)?;
     let made = std::fs::symlink_metadata(path)
         .with_context(|| format!("inspecting {}", path.display()))?;
     verify(path, &made, uid, gid, mode)
@@ -175,6 +184,7 @@ fn create(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     /// The host creates exactly what the kernel's table says the engine and nodes may trust:
     /// one table each side, and this keeps them the same (finding 070 B1/AN6).

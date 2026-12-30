@@ -20,6 +20,8 @@
 //!   refused, since a uid map written with `CAP_SETUID` could name any uid;
 //! - `clone3` answers `ENOSYS`, because its flags live in memory the filter cannot inspect, so libc
 //!   falls back to `clone`;
+//! - `mq_open` is refused: a POSIX message queue outlives its creator in a namespace every tenant
+//!   shares, out of reach of a slot's recycle sweep;
 //! - `io_uring_setup`, `io_uring_enter` and `io_uring_register` answer `ENOSYS`: io_uring runs
 //!   operations without passing them through this filter;
 //! - any ABI other than native x86_64 kills the process.
@@ -236,6 +238,7 @@ pub fn block_filter(base: u32) -> Result<Vec<libc::sock_filter>, String> {
         p.jump(SET, new_user, Label::Deny, Label::Here(0));
     });
     p.load(OFFSET_NR);
+    p.jump(EQ, libc::SYS_mq_open as u32, Label::Deny, Label::Here(0));
     for unseen in [
         libc::SYS_io_uring_setup,
         libc::SYS_io_uring_enter,
@@ -433,6 +436,12 @@ mod tests {
                 "{nr}"
             );
         }
+    }
+
+    #[test]
+    fn posix_message_queues_are_refused() {
+        assert_eq!(call(libc::SYS_mq_open, &[0, 0o100, 0o600, 0]), EPERM);
+        assert_eq!(call(libc::SYS_mq_unlink, &[0]), Verdict::Allow);
     }
 
     #[test]

@@ -184,6 +184,7 @@ fn from_host(base: u32) -> Vec<Line> {
     };
     lines.push(block_namespace(base));
     lines.push(private_mount());
+    lines.push(cgroup_pids());
     let mut cmd = Command::new(exe);
     cmd.args([SUBCOMMAND, AS_ENGINE, &base.to_string()])
         .env_clear();
@@ -549,7 +550,10 @@ fn block_namespace(base: u32) -> Line {
     const NAME: &str = "userns block map (G1 option 1)";
     let (mut ready, mut mapped) = ([0; 2], [0; 2]);
     // SAFETY: two pipes for the handshake with the child below.
-    if unsafe { libc::pipe(ready.as_mut_ptr()) != 0 || libc::pipe(mapped.as_mut_ptr()) != 0 } {
+    if unsafe {
+        libc::pipe2(ready.as_mut_ptr(), libc::O_CLOEXEC) != 0
+            || libc::pipe2(mapped.as_mut_ptr(), libc::O_CLOEXEC) != 0
+    } {
         return info(NAME, "not tested: pipe failed");
     }
     // SAFETY: the child makes raw syscalls only and leaves with `_exit`.
@@ -623,6 +627,46 @@ fn block_namespace(base: u32) -> Line {
 /// Plan S2: can root give a project a mount namespace of its own, so its scratch need not live in
 /// the shared `/tmp`? Mounts a small tmpfs in a forked child's private namespace and checks that
 /// nothing written there shows through outside. Informational, like the namespace line.
+/// Adversary M3: RLIMIT_NPROC counts per uid across every tenant, so a per-project process cap
+/// needs a cgroup with the `pids` controller the host may delegate. Informational only.
+fn cgroup_pids() -> Line {
+    let own = read("/proc/self/cgroup").unwrap_or_default();
+    let Some(path) = cgroup_v2_path(&own) else {
+        return info(
+            CGROUP_PIDS,
+            "not tested: no cgroup v2 entry in /proc/self/cgroup",
+        );
+    };
+    let dir = format!("/sys/fs/cgroup{path}");
+    let c = std::ffi::CString::new(dir.clone()).unwrap_or_default();
+    // SAFETY: a valid path; access only reads.
+    let writable = unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0;
+    info(
+        CGROUP_PIDS,
+        pids_detail(
+            &dir,
+            &read(&format!("{dir}/cgroup.controllers")).unwrap_or_default(),
+            &read(&format!("{dir}/cgroup.subtree_control")).unwrap_or_default(),
+            writable,
+        ),
+    )
+}
+
+const CGROUP_PIDS: &str = "cgroup pids (M3 per-project process cap)";
+
+fn cgroup_v2_path(self_cgroup: &str) -> Option<&str> {
+    self_cgroup.lines().find_map(|l| l.strip_prefix("0::"))
+}
+
+fn pids_detail(dir: &str, controllers: &str, subtree: &str, writable: bool) -> String {
+    let has = |list: &str| list.split_whitespace().any(|c| c == "pids");
+    format!(
+        "{dir}: pids available {}, delegated to children {}, writable {writable}",
+        has(controllers),
+        has(subtree)
+    )
+}
+
 fn private_mount() -> Line {
     use std::os::unix::ffi::OsStrExt;
     const NAME: &str = "private mount (S2 scratch)";
@@ -702,6 +746,19 @@ fn mount_verdict(ended: Result<i32, i32>, leaked: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cgroup_line_reads_v2_and_the_pids_controller() {
+        assert_eq!(
+            cgroup_v2_path("12:cpu:/x\n0::/system.slice/host\n"),
+            Some("/system.slice/host")
+        );
+        assert_eq!(cgroup_v2_path("12:cpu:/x\n"), None);
+        assert_eq!(
+            pids_detail("/sys/fs/cgroup/h", "cpu memory pids\n", "memory\n", true),
+            "/sys/fs/cgroup/h: pids available true, delegated to children false, writable true"
+        );
+    }
 
     const STATUS: &str = "Name:\tx\nUid:\t0\t0\t0\t0\nCapEff:\t000001ffffffffff\n\
                           CapBnd:\t000001ffffffffff\nNoNewPrivs:\t0\nSeccomp:\t0\n";

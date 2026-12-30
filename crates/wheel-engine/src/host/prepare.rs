@@ -37,7 +37,7 @@ impl Block<'_> {
 
     /// Nothing of the block is alive, by any of its uids (plan U1a).
     pub fn ensure_quiet(&self) -> Result<()> {
-        match migrate::block_process(self.proc_root, self.base, self.stride) {
+        match migrate::block_process(self.proc_root, self.base, self.stride)? {
             None => Ok(()),
             Some(pid) => {
                 bail!("refusing to migrate: pid {pid} still runs in the project's uid block")
@@ -101,9 +101,10 @@ impl Block<'_> {
     pub fn ensure_layout(&self) -> Result<()> {
         let ids = self.ids();
         layout::ensure(self.data, ids)?;
+        migrate::check_engine_files(self.data, ids.engine_uid)?;
         if !migrate::is_marked(self.data) {
             let fd = migrate::open_dir(self.data)?;
-            migrate::write_marker(std::os::fd::AsFd::as_fd(&fd), &mut migrate::Kernel, ids)?;
+            migrate::write_marker(std::os::fd::AsFd::as_fd(&fd), &mut migrate::Kernel)?;
         }
         layout::ensure_scratch(self.scratch, ids)
     }

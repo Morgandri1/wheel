@@ -31,8 +31,12 @@ const MANIFEST_MAX: u64 = 1 << 20;
 /// Any top-level entry named so is a quarantine, the engine's or the host's: neither touches it.
 pub(crate) const QUARANTINE_PREFIX: &str = ".quarantine-";
 const DB: &str = "wheel.db";
+/// A rollback journal is part of the database: kept, and the engine's like the file itself.
+const DB_JOURNAL: &str = "wheel.db-journal";
 /// Top-level entries the engine owns and the host does not create.
-const ENGINE_DIRS: [&str; 3] = ["chest", "scripts", "builder"];
+const ENGINE_DIRS: [&str; 2] = ["chest", "scripts"];
+/// Top-level names that exist before the split besides the per-node parents and the sidecars.
+const PRE_SPLIT_ENTRIES: [&str; 5] = [DB, DB_JOURNAL, "chest", "scripts", ENGINE_TMP];
 const DB_SIDECARS: [&str; 2] = ["wheel.db-wal", "wheel.db-shm"];
 /// Shared caches agents built under the old `HOME=<data>`. Deleted, not quarantined: they are
 /// rebuilt per node off `/data`, and keeping them would spend the disk the migration frees.
@@ -352,14 +356,14 @@ pub struct Migration<'a> {
 
 impl<'a> Migration<'a> {
     pub fn new(data_dir: &Path, ids: Ids, owner: &'a mut dyn Chown) -> Result<Self> {
-        let stamp = time::OffsetDateTime::now_utc().unix_timestamp();
         Ok(Migration {
             data: open_dir(data_dir)?,
             data_dir: data_dir.to_path_buf(),
             ids,
             owner,
             quarantine: None,
-            quarantine_name: format!("{QUARANTINE_PREFIX}{stamp}-host"),
+            // Unguessable, so nothing can be planted under the name beforehand (adversary M1).
+            quarantine_name: format!("{QUARANTINE_PREFIX}host-{}", Uuid::new_v4().simple()),
             moved: 0,
             notes: Vec::new(),
         })
@@ -379,7 +383,7 @@ impl<'a> Migration<'a> {
     fn quarantine_dir(&mut self) -> Result<BorrowedFd<'_>> {
         if self.quarantine.is_none() {
             // The engine moves the old shared `repos/` into a `.quarantine-<ts>` of its own before it
-            // writes the manifest; the host's carries `-host`, and a taken name is never adopted.
+            // writes the manifest; the host's name is random, and a taken name is never adopted.
             let base = self.quarantine_name.clone();
             let mut n = 0;
             let name = loop {
@@ -442,6 +446,8 @@ impl<'a> Migration<'a> {
 
     /// Every step, in the plan's order. Callers have checked the block is quiet and read `m`.
     pub fn apply(&mut self, m: &Manifest) -> Result<()> {
+        // Every check that can refuse runs before anything changes (adversary L1).
+        self.check_db()?;
         self.allowlist()?;
         self.drop_sidecars_and_scripts()?;
         let claims = claims(m, self.ids);
@@ -453,27 +459,76 @@ impl<'a> Migration<'a> {
         self.mark()
     }
 
-    /// Unknown top-level entries go to quarantine (U1e).
+    /// Unknown top-level entries go to quarantine (U1e). "Known" means what can legitimately exist
+    /// BEFORE the split: a name that only the split layout creates (`builder/`, `sock/`, the
+    /// system-uid dirs, the marker) was planted by an agent that was then the engine uid, so it is
+    /// quarantined and the layout step makes a fresh one (adversary B3). `engine-tmp/` held the
+    /// manifest, already read, and may hold a planted retired list: it goes too. A `.quarantine-*`
+    /// may be the engine's or a plant; it is made the engine's and 0700, so it can be neither a
+    /// drop box nor a hiding place for anything an agent could later reach (adversary M1).
     fn allowlist(&mut self) -> Result<()> {
-        let known: HashSet<&str> = layout::entries(self.ids)
+        let known: HashSet<&str> = PRE_SPLIT_ENTRIES
             .iter()
-            .map(|e| e.rel)
-            .chain(ENGINE_DIRS)
+            .copied()
+            .chain(NODE_PARENTS)
             .chain(DB_SIDECARS)
-            .chain([DB, MARKER])
-            .filter(|r| !r.is_empty())
             .collect();
         for name in names(self.data.as_fd())? {
-            let s = name.to_string_lossy();
-            if known.contains(s.as_ref()) || s.starts_with(QUARANTINE_PREFIX) {
-                continue;
-            }
+            let s = name.to_string_lossy().into_owned();
             let data = self.data.try_clone()?;
-            if OLD_CACHES.contains(&s.as_ref()) {
-                self.remove_as_engine(&s)?;
-                self.notes.push(format!("deleted {s}: an old shared cache"));
+            if s.starts_with(QUARANTINE_PREFIX) {
+                self.seal_quarantine(data.as_fd(), &name)?;
+            } else if known.contains(s.as_str()) {
+                continue;
+            } else if OLD_CACHES.contains(&s.as_str()) {
+                self.delete_as_engine(data.as_fd(), &name, "an old shared cache")?;
             } else {
-                self.quarantine(data.as_fd(), &name, "not in the split layout")?;
+                self.quarantine(data.as_fd(), &name, "not in the layout before the split")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// An existing `.quarantine-*`: a directory becomes engine:engine 0700 through a no-follow fd;
+    /// anything else is moved into this migration's own quarantine.
+    fn seal_quarantine(&mut self, data: BorrowedFd, name: &CStr) -> Result<()> {
+        match open_dir_at(data, name) {
+            Ok(fd) => {
+                self.owner
+                    .chown(fd.as_fd(), None, self.ids.engine_uid, self.ids.engine_gid)?;
+                fchmod(fd.as_fd(), 0o700)
+            }
+            Err(_) => self.quarantine(data, name, "a quarantine name that is not a directory"),
+        }
+    }
+
+    /// Deletes `name` as the engine uid (never root), and if that fails, quarantines it instead:
+    /// a tree too deep or too odd to delete still leaves the layout.
+    fn delete_as_engine(&mut self, data: BorrowedFd, name: &CStr, why: &str) -> Result<()> {
+        let s = name.to_string_lossy().into_owned();
+        match self.remove_as_engine(&s) {
+            Ok(()) => {
+                self.notes.push(format!("deleted {s}: {why}"));
+                Ok(())
+            }
+            Err(e) => self.quarantine(data, name, &format!("{why}; deleting it failed: {e:#}")),
+        }
+    }
+
+    /// The database is absent, or a single-link regular file: checked before any change, and again
+    /// at the end, since the engine replaced a hard-linked one before writing the manifest.
+    fn check_db(&self) -> Result<()> {
+        for name in [DB, DB_JOURNAL] {
+            if let Some(fd) = open_nofollow(self.data.as_fd(), name)? {
+                let st = fstat(fd.as_fd())?;
+                if kind(&st) != libc::S_IFREG || st.st_nlink != 1 {
+                    bail!(
+                        "refusing to migrate: {name} has {} links or is not a regular file after \
+                         wheel-engine --migrate-uids, which replaces a hard-linked one with a fresh \
+                         copy (plan C1-C4); something linked it again while the block was quiet",
+                        st.st_nlink
+                    );
+                }
             }
         }
         Ok(())
@@ -495,7 +550,12 @@ impl<'a> Migration<'a> {
         let scripts = cstr("scripts")?;
         if lstat_at(self.data.as_fd(), &scripts)?.is_some() {
             let data = self.data.try_clone()?;
-            remove_tree(data.as_fd(), &scripts)?;
+            self.delete_as_engine(data.as_fd(), &scripts, "rebuilt by the engine")?;
+        }
+        let tmp = cstr(ENGINE_TMP)?;
+        if lstat_at(self.data.as_fd(), &tmp)?.is_some() {
+            let data = self.data.try_clone()?;
+            self.quarantine(data.as_fd(), &tmp, "made fresh after the manifest is read")?;
         }
         Ok(())
     }
@@ -602,38 +662,22 @@ impl<'a> Migration<'a> {
         Ok(())
     }
 
-    /// Last (U1d): the database is a single-link regular file, then the engine's.
+    /// Last (U1d): the database and its journal, each a single-link regular file, become the
+    /// engine's, 0600, through the fd that was checked.
     fn engine_files(&mut self) -> Result<()> {
+        self.check_db()?;
         let (e_uid, e_gid) = (self.ids.engine_uid, self.ids.engine_gid);
-        let db = cstr(DB)?;
-        // SAFETY: valid fd and name; the fd is owned below.
-        let fd = unsafe {
-            libc::openat(
-                self.data.as_raw_fd(),
-                db.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            let e = std::io::Error::last_os_error();
-            if e.kind() != std::io::ErrorKind::NotFound {
-                return Err(anyhow::Error::new(e).context("opening wheel.db"));
+        for name in [DB, DB_JOURNAL] {
+            if let Some(fd) = open_nofollow(self.data.as_fd(), name)? {
+                let st = fstat(fd.as_fd())?;
+                anyhow::ensure!(
+                    kind(&st) == libc::S_IFREG && st.st_nlink == 1,
+                    "refusing to migrate: {name} changed while the block was quiet"
+                );
+                self.owner.chown(fd.as_fd(), None, e_uid, e_gid)?;
+                fchmod(fd.as_fd(), 0o600)?;
             }
-            return self.engine_dirs();
         }
-        // SAFETY: just opened.
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        let st = fstat(fd.as_fd())?;
-        if kind(&st) != libc::S_IFREG || st.st_nlink != 1 {
-            bail!(
-                "refusing to migrate: wheel.db has {} links or is not a regular file after \
-                 wheel-engine --migrate-uids, which replaces a hard-linked one with a fresh copy \
-                 (plan C1-C4); something linked it again while the block was quiet",
-                st.st_nlink
-            );
-        }
-        self.owner.chown(fd.as_fd(), None, e_uid, e_gid)?;
-        fchmod(fd.as_fd(), 0o600)?;
         self.engine_dirs()
     }
 
@@ -659,7 +703,7 @@ impl<'a> Migration<'a> {
     }
 
     fn mark(&mut self) -> Result<()> {
-        write_marker(self.data.as_fd(), self.owner, self.ids)
+        write_marker(self.data.as_fd(), self.owner)
     }
 }
 
@@ -711,8 +755,35 @@ pub(crate) fn read_engine_file(
     Ok(Some(text))
 }
 
+/// At every start, as root, before the engine runs (adversary B2): the database and each of its
+/// sidecars, where present, is a single-link regular file the engine owns, mode 0600. A link, a
+/// second name or another owner is refused, never repaired; a looser mode is tightened.
+pub fn check_engine_files(data_dir: &Path, engine_uid: u32) -> Result<()> {
+    let data = open_dir(data_dir)?;
+    for name in [DB, DB_JOURNAL].into_iter().chain(DB_SIDECARS) {
+        let fd = open_nofollow(data.as_fd(), name)
+            .with_context(|| format!("refusing to start: {name} is not a plain file"))?;
+        let Some(fd) = fd else {
+            continue;
+        };
+        let st = fstat(fd.as_fd())?;
+        anyhow::ensure!(
+            kind(&st) == libc::S_IFREG && st.st_nlink == 1 && st.st_uid == engine_uid,
+            "refusing to start: {name} is {} links, uid {}, type {:o}; want one link of a regular \
+             file the engine ({engine_uid}) owns",
+            st.st_nlink,
+            st.st_uid,
+            kind(&st)
+        );
+        if st.st_mode & 0o7777 != 0o600 {
+            fchmod(fd.as_fd(), 0o600)?;
+        }
+    }
+    Ok(())
+}
+
 /// Records that this data dir is in the split layout, so no later start migrates it again.
-pub fn write_marker(data: BorrowedFd, owner: &mut dyn Chown, ids: Ids) -> Result<()> {
+pub fn write_marker(data: BorrowedFd, owner: &mut dyn Chown) -> Result<()> {
     let n = cstr(MARKER)?;
     // SAFETY: valid fd and name; O_EXCL with O_NOFOLLOW never opens anything already there.
     let fd = unsafe {
@@ -728,43 +799,121 @@ pub fn write_marker(data: BorrowedFd, owner: &mut dyn Chown, ids: Ids) -> Result
     }
     // SAFETY: just opened.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    owner.chown(fd.as_fd(), None, ids.engine_uid, ids.engine_gid)?;
+    let root = marker_owner();
+    owner.chown(fd.as_fd(), None, root, root)?;
     let file = std::fs::File::from(fd);
     std::io::Write::write_all(&mut &file, b"1\n")?;
     file.sync_all()?;
     Ok(())
 }
 
-/// Whether the data dir has been brought to (or created in) the split layout.
-pub fn is_marked(data_dir: &Path) -> bool {
-    std::fs::symlink_metadata(data_dir.join(MARKER)).is_ok()
+/// Whoever runs the migration: root in production. Before the split every agent was the engine
+/// uid and owned the data dir, so a marker anyone else owns proves nothing (adversary B2).
+fn marker_owner() -> u32 {
+    // SAFETY: no arguments, cannot fail.
+    unsafe { libc::geteuid() }
 }
 
-/// Deletes a tree without following links or leaving the directory's filesystem.
+/// Whether the data dir has been brought to (or created in) the split layout: the marker is a
+/// single-link regular file the migration's owner wrote, read through a no-follow fd. Anything
+/// else at that name is a plant, and the migration runs (and quarantines it).
+pub fn is_marked(data_dir: &Path) -> bool {
+    let Ok(data) = open_dir(data_dir) else {
+        return false;
+    };
+    match open_nofollow(data.as_fd(), MARKER) {
+        Ok(Some(fd)) => fstat(fd.as_fd()).is_ok_and(|st| {
+            kind(&st) == libc::S_IFREG && st.st_nlink == 1 && st.st_uid == marker_owner()
+        }),
+        _ => false,
+    }
+}
+
+/// `name` in `dir` opened read-only without following a link or blocking on a fifo; `None` if
+/// absent.
+pub(crate) fn open_nofollow(dir: BorrowedFd, name: &str) -> Result<Option<OwnedFd>> {
+    let n = cstr(name)?;
+    // SAFETY: valid fd and name; the fd is owned below.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            n.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(anyhow::Error::new(e).context(format!("opening {name}")));
+    }
+    // SAFETY: just opened.
+    Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+/// How deep [`remove_tree`] descends, and how many entries it removes, before it refuses. Each
+/// level holds one fd; the caps bound the fds and the time a planted tree can cost (adversary M2).
+pub(crate) const REMOVE_MAX_DEPTH: usize = 256;
+pub(crate) const REMOVE_MAX_ENTRIES: u64 = 4_000_000;
+
+/// Deletes a tree without following links or leaving the directory's filesystem. Iterative, with
+/// [`REMOVE_MAX_DEPTH`] and [`REMOVE_MAX_ENTRIES`] as caps: past either it stops with an error and
+/// leaves the rest, so a deep tree can neither overflow the stack nor exhaust fds.
 pub(crate) fn remove_tree(dir: BorrowedFd, name: &CStr) -> Result<()> {
     let Some(st) = lstat_at(dir, name)? else {
         return Ok(());
     };
-    if kind(&st) == libc::S_IFDIR {
-        let sub = open_dir_at(dir, name)?;
-        for child in names(sub.as_fd())? {
-            match lstat_at(sub.as_fd(), &child)? {
-                Some(c) if kind(&c) == libc::S_IFDIR && c.st_dev != st.st_dev => {
-                    bail!(
-                        "{} holds a mount; not removing across it",
-                        name.to_string_lossy()
-                    )
-                }
-                _ => remove_tree(sub.as_fd(), &child)?,
+    if kind(&st) != libc::S_IFDIR {
+        return unlink(dir, name, 0);
+    }
+    let dev = st.st_dev;
+    let mut removed = 0u64;
+    let mut stack: Vec<(OwnedFd, CString)> = vec![(open_dir_at(dir, name)?, name.to_owned())];
+    while let Some((top, _)) = stack.last() {
+        let top = top.try_clone()?;
+        let mut descended = false;
+        for child in names(top.as_fd())? {
+            let Some(c) = lstat_at(top.as_fd(), &child)? else {
+                continue;
+            };
+            removed += 1;
+            anyhow::ensure!(
+                removed <= REMOVE_MAX_ENTRIES,
+                "{} holds more than {REMOVE_MAX_ENTRIES} entries; not removing it",
+                name.to_string_lossy()
+            );
+            if kind(&c) != libc::S_IFDIR {
+                unlink(top.as_fd(), &child, 0)?;
+                continue;
+            }
+            anyhow::ensure!(
+                c.st_dev == dev,
+                "{} holds a mount; not removing across it",
+                name.to_string_lossy()
+            );
+            anyhow::ensure!(
+                stack.len() < REMOVE_MAX_DEPTH,
+                "{} is deeper than {REMOVE_MAX_DEPTH} levels; not removing it",
+                name.to_string_lossy()
+            );
+            stack.push((open_dir_at(top.as_fd(), &child)?, child));
+            descended = true;
+            break;
+        }
+        if !descended {
+            let (_, done) = stack.pop().expect("non-empty");
+            match stack.last() {
+                Some((parent, _)) => unlink(parent.as_fd(), &done, libc::AT_REMOVEDIR)?,
+                None => unlink(dir, &done, libc::AT_REMOVEDIR)?,
             }
         }
     }
-    let flag = if kind(&st) == libc::S_IFDIR {
-        libc::AT_REMOVEDIR
-    } else {
-        0
-    };
-    // SAFETY: valid fd and name.
+    Ok(())
+}
+
+fn unlink(dir: BorrowedFd, name: &CStr, flag: libc::c_int) -> Result<()> {
+    // SAFETY: valid fd and name; unlinkat never follows a link.
     if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flag) } != 0 {
         return Err(last_os(format_args!("removing {}", name.to_string_lossy())));
     }
@@ -950,14 +1099,23 @@ fn claims(m: &Manifest, ids: Ids) -> HashMap<(String, String), Claim> {
 
 /// A pid with ANY of its uids (real, effective, saved, filesystem) in `base`'s block. The manifest
 /// is read, and the tree changed, only while this finds nothing.
-pub fn block_process(proc_root: &Path, base: u32, stride: u32) -> Option<i32> {
+pub fn block_process(proc_root: &Path, base: u32, stride: u32) -> Result<Option<i32>> {
     let block = base..base.saturating_add(stride);
-    for entry in std::fs::read_dir(proc_root).ok()?.flatten() {
+    let entries = std::fs::read_dir(proc_root).with_context(|| {
+        format!(
+            "cannot list {} to check the uid block is quiet",
+            proc_root.display()
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("cannot list {}", proc_root.display()))?;
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
             continue;
         };
-        let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else {
-            continue;
+        let status = match std::fs::read_to_string(entry.path().join("status")) {
+            Ok(status) => status,
+            Err(e) if gone(&e) => continue,
+            Err(e) => bail!("cannot read the status of pid {pid}: {e}"),
         };
         let zombie = status
             .lines()
@@ -972,10 +1130,15 @@ pub fn block_process(proc_root: &Path, base: u32, stride: u32) -> Option<i32> {
                     .any(|u| block.contains(&u))
             });
         if in_block && !zombie {
-            return Some(pid);
+            return Ok(Some(pid));
         }
     }
-    None
+    Ok(None)
+}
+
+/// A process that exited between the listing and the read: not an unreadable /proc.
+pub(crate) fn gone(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
 }
 
 #[cfg(test)]
@@ -1520,16 +1683,48 @@ mod tests {
             &format!("{BASE}\t{BASE}\t{BASE}\t{BASE}"),
             "Z (zombie)",
         );
-        assert_eq!(block_process(&root, BASE, 64), None);
+        assert_eq!(block_process(&root, BASE, 64).unwrap(), None);
         let saved = BASE + 7;
         proc_entry("12", &format!("1000\t1000\t{saved}\t1000"), "S (sleeping)");
         assert_eq!(
-            block_process(&root, BASE, 64),
+            block_process(&root, BASE, 64).unwrap(),
             Some(12),
             "a saved uid counts"
         );
-        assert_eq!(block_process(&root, BASE + 64, 64), None);
+        assert_eq!(block_process(&root, BASE + 64, 64).unwrap(), None);
         std::fs::remove_dir_all(&root).unwrap();
+        assert!(
+            block_process(&root, BASE, 64).is_err(),
+            "an unreadable /proc refuses rather than reading as quiet"
+        );
+    }
+
+    #[test]
+    fn every_start_refuses_a_linked_or_foreign_database_and_tightens_its_mode() {
+        let data = tempdir();
+        assert!(check_engine_files(&data, me()).is_ok(), "nothing there yet");
+        write(&data.join(DB), "db");
+        std::fs::set_permissions(data.join(DB), std::fs::Permissions::from_mode(0o644)).unwrap();
+        check_engine_files(&data, me()).unwrap();
+        assert_eq!(
+            std::fs::metadata(data.join(DB)).unwrap().mode() & 0o7777,
+            0o600
+        );
+        assert!(
+            check_engine_files(&data, me() + 1).is_err(),
+            "another owner"
+        );
+
+        std::fs::hard_link(data.join(DB), data.join("elsewhere")).unwrap();
+        assert!(check_engine_files(&data, me()).is_err(), "a second name");
+        std::fs::remove_file(data.join("elsewhere")).unwrap();
+
+        std::os::unix::fs::symlink(data.join(DB), data.join("wheel.db-wal")).unwrap();
+        assert!(check_engine_files(&data, me()).is_err(), "a link");
+        std::fs::remove_file(data.join("wheel.db-wal")).unwrap();
+        std::fs::create_dir(data.join(DB_JOURNAL)).unwrap();
+        assert!(check_engine_files(&data, me()).is_err(), "a dir");
+        std::fs::remove_dir_all(data).unwrap();
     }
 
     #[test]
