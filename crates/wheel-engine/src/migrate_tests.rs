@@ -155,10 +155,13 @@ fn a_check_refuses_what_the_run_would_and_writes_nothing() {
     let data = data();
     {
         let conn = db::open(&data.0.join("wheel.db")).unwrap();
-        let config: AgentConfig = serde_json::from_value(serde_json::json!({
-            "workspaces": [{ "path": "src", "git": { "url": "https://example.invalid/r" } }]
-        }))
-        .unwrap();
+        let workspaces = serde_json::json!(
+            [{ "path": "src", "git": { "url": "https://example.invalid/r" } }]
+        );
+        let config = AgentConfig {
+            workspaces: serde_json::from_value(workspaces).unwrap(),
+            ..AgentConfig::default()
+        };
         let node = Node::new(
             Uuid::new_v4(),
             "one".parse().unwrap(),

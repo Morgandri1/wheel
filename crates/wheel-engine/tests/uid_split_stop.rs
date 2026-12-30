@@ -21,6 +21,7 @@ use wheel_engine::harness::{
 };
 use wheel_engine::supervisor::{ClearReason, StopReason, Supervisor};
 use wheel_engine::Config;
+use wheel_kernel::config::{HarnessAuthPolicy, DEFAULT_STARTUP_DEADLINE_SECS};
 use wheel_kernel::layout;
 use wheel_kernel::spawn::{run_children_in, UidBlock};
 
@@ -106,12 +107,19 @@ async fn run(root: PathBuf) {
     std::fs::write(&stub, STUB).unwrap();
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    std::env::set_var("WHEEL_PROJECT_ID", project.to_string());
-    std::env::set_var("WHEEL_ENGINE_SECRET", "uid-split-stop");
-    std::env::set_var("WHEEL_DATA_DIR", &data);
-    std::env::set_var("WHEEL_ISOLATION", "shared_uid");
-    let cfg = Arc::new(Config::from_env().unwrap());
-    // After the config, which would refuse a block that is not this process's own.
+    let cfg = Arc::new(Config {
+        project_id: project,
+        engine_secret: "uid-split-stop".into(),
+        vault_key: None,
+        data_dir: data,
+        listen: wheel_board::ListenAddr::parse("tcp://127.0.0.1:7999").unwrap(),
+        json_logs: false,
+        tool_allow_hosts: Vec::new(),
+        startup_deadline_secs: DEFAULT_STARTUP_DEADLINE_SECS,
+        harness_auth: HarnessAuthPolicy::default(),
+        script_execution_enabled: false,
+        ingress_diagnostic_logging: false,
+    });
     run_children_in(block).unwrap();
 
     let conn = db::open(&cfg.db_path()).unwrap();
