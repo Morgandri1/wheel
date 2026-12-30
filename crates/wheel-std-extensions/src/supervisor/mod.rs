@@ -233,6 +233,13 @@ impl Running {
     /// killing only the process we spawned orphaned every one of them.
     async fn kill(&mut self) -> std::io::Result<()> {
         self.signal_group(libc::SIGKILL);
+        // A `setsid` child leaves the group but not the uid. Never on a shared
+        // uid, where this would reach the engine.
+        if self.run_as.uid().is_some() {
+            if let Err(e) = wheel_kernel::as_node::signal_all(self.run_as, libc::SIGKILL).await {
+                tracing::error!(error = %e, "could not kill what an agent left behind");
+            }
+        }
         self.interrupt();
         self.wait_exit().await;
         Ok(())
@@ -2946,8 +2953,9 @@ impl Supervisor {
     /// nothing, exactly as after `stop`.
     async fn halt_child(&self, agent: Uuid) {
         let slot = self.slot(agent).await;
-        let taken = slot.lock().await.take();
-        if let Some(mut r) = taken {
+        // Held across the kill: a child started meanwhile has the same uid.
+        let mut guard = slot.lock().await;
+        if let Some(mut r) = guard.take() {
             if let Err(e) = r.kill().await {
                 tracing::warn!(%agent, error = %e, "killing a rate-limited agent's process failed; kill_on_drop is the backstop");
             }
