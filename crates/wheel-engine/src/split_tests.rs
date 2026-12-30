@@ -249,3 +249,24 @@ fn a_child_is_given_neither_engine_secret() {
         .collect();
     assert!(leaked.is_empty(), "{leaked:?}");
 }
+
+#[test]
+fn only_this_projects_scratch_directory_is_accepted() {
+    let block = UidBlock::new(20000, 64).unwrap();
+    assert!(check_scratch_name(block, Path::new("/tmp/wheel-scratch/20000")).is_ok());
+    for other in [
+        // Another project's.
+        "/tmp/wheel-scratch/20064",
+        "/tmp/wheel-scratch/20000/",
+        "/tmp/wheel-scratch/20000/.",
+        "/tmp/wheel-scratch/20064/../20000",
+        "/tmp/wheel-scratch",
+        "/var/tmp/wheel-scratch/20000",
+    ] {
+        let why = check_scratch_name(block, Path::new(other)).unwrap_err();
+        assert!(
+            why.to_string().contains("scratch_root_untrusted"),
+            "{other}: {why}"
+        );
+    }
+}

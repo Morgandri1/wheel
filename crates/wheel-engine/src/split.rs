@@ -38,6 +38,8 @@ pub enum BootRefusal {
         found: String,
         want: String,
     },
+    #[error("scratch_root_untrusted: {found} is not {want}")]
+    ScratchName { found: PathBuf, want: PathBuf },
     #[error("process_dumpable: a child of the same user could read the engine's memory")]
     Dumpable,
     #[error("boot_unreadable: {path}: {source}")]
@@ -49,6 +51,20 @@ type Ids<'a> = &'a dyn Fn(Owner) -> (u32, u32);
 
 /// The engine's alone, so it makes them itself.
 const OWN_DIRS: [(&str, u32); 3] = [("chest", 0o700), ("scripts", 0o711), ("builder", 0o700)];
+
+/// The scratch directory comes from the environment, so it is only ever the one this engine's
+/// block names: another project's is as well formed and as well owned.
+fn check_scratch_name(block: UidBlock, scratch: &Path) -> Result<(), BootRefusal> {
+    let want = Path::new(layout::SCRATCH_ROOT).join(block.base().to_string());
+    // Compared as written: `Path` equality would pass a trailing `/` or `/.`.
+    if scratch.as_os_str() == want.as_os_str() {
+        return Ok(());
+    }
+    Err(BootRefusal::ScratchName {
+        found: scratch.to_path_buf(),
+        want,
+    })
+}
 
 /// Creates what is the engine's to create, and checks every directory it will
 /// trust. What the host's root step made is only checked: the engine is not in
@@ -185,6 +201,7 @@ pub fn prepare(block: UidBlock, data_dir: &Path, scratch: &Path) -> Result<(), B
     check_hardlinks(&read("/proc/sys/fs/protected_hardlinks")?)?;
     // SAFETY: takes an integer and cannot fail. Children set their own.
     unsafe { libc::umask(0o077) };
+    check_scratch_name(block, scratch)?;
     prepare_layout(data_dir, scratch, &|owner| owner.ids(block))?;
     // `verify_dir` follows links in parents, and every project's scratch shares this one.
     let root = scratch.parent().unwrap_or(scratch);
