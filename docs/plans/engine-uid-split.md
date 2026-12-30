@@ -300,6 +300,8 @@ script run dir.
         2770 shared workspaces. B's `<data>` is 0711, so it is traversable. (Making `<data>` 0710
         engine : agent group would only add a step, since A can add that gid too; not relied on.)
      Gate test for 1 or 2: from the engine, `setgroups([<another project's base + 1>])` fails.
+     Residual-tracking test for 3 (adversary): under option 3 the same call SUCCEEDS, and the test
+     asserts that, so adopting option 1 flips it and the residual cannot silently outlive the follow-up.
      - **U2a, user namespaces:** with `CAP_SETUID` in the parent namespace, a `uid_map` write can map any
        uid, and seccomp cannot filter that write. So `clone`, `unshare` and `setns` carrying
        `CLONE_NEWUSER` are denied, and `clone3` returns ENOSYS (its flags sit in memory and can't be
