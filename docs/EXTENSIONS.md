@@ -29,6 +29,10 @@ by SHA-256. It can add:
 - **languages** for Script nodes, and
 - **model providers**, which run agents.
 
+**An extension is trusted code.** The operator who installs it trusts it as they
+trust the engine; Wheel does not try to contain it. Agents are what Wheel treats
+as untrusted.
+
 It is never native code inside the engine. Your files run as a child process
 (or as a WASM module in a runner process). The engine reads extensions only when
 it starts, so installing, enabling or removing one takes one engine restart.
@@ -132,9 +136,6 @@ A provider runs agents over [ACP](https://agentclientprotocol.com).
 
 - `probe` is not supported in v1 and is refused if present. An agent counts as
   authenticated when an accepted credential is wired to it.
-- You cannot declare `CLAUDE_OAUTH_SESSION` or `CLAUDE_CODE_OAUTH_TOKEN`. The
-  engine never gives a Claude subscription credential to an installed provider,
-  under any variable name, including an OAuth token stored under another key.
 - Login flows and fallback credentials are not available. Credentials come from
   vaults wired to the agent.
 
@@ -186,7 +187,7 @@ v1. Both examples have a `pack.sh` that does all of this.
 
 | Who | May |
 |---|---|
-| Deployment operator | install (fetch), remove, revoke |
+| Deployment operator | install (fetch), remove |
 | Project admin | enable and disable extensions the host already has |
 | Agents, scripts, node tokens | nothing: no route, command or tool |
 
@@ -201,7 +202,6 @@ wheel extension fetch <manifest url> --sha256 <hex>
 wheel extension enable  <id>@<sha256> --project <id>
 wheel extension disable <id> --project <id>
 wheel extension rm <id>@<sha256>              refused while any project enables it
-wheel extension revoke <id>@<sha256>          emergency: disable everywhere, stop now
 ```
 
 They use an operator or admin API token, given as `--api-url` /
@@ -212,7 +212,6 @@ an operator token file, the command refuses with exit 3.
 | API route | Purpose |
 |---|---|
 | `GET`, `POST`, `DELETE /v1/admin/extensions` | list, fetch, remove |
-| `POST /v1/admin/extensions/:extension/revoke` `{manifest_sha256}` | revoke |
 | `GET /v1/projects/:id/extensions` | what a project has |
 | `PUT`, `DELETE /v1/projects/:id/extensions/:extension` `{manifest_sha256}` | enable, disable |
 
@@ -222,8 +221,6 @@ an operator token file, the command refuses with exit 3.
   turn, then restarts once. Queued messages stay queued.
 - **Disable** of a provider in use leaves those agents unable to start. Nothing
   is deleted.
-- **Revoke** refuses that hash from the next start of any process, disables it
-  in every project and stops its running processes without waiting.
 - **Upgrade:** each version is a different `id@sha256`, and two can be
   installed together. Enabling the new one for a project replaces the old one
   in a single restart; do not disable first.
@@ -239,32 +236,30 @@ sudo wheeld extension install <manifest url> --sha256 <hex>
 sudo wheeld extension remove <id>@<sha256>
 ```
 
-In M2, before the `wheel extension` commands exist, you enable an installed
-extension by listing its `id@sha256` for a project in the root-owned config
-under `/etc/wheel` (file and key names: open). On a hosted deployment the host
-passes the enabled list to the engine.
-
-
 - Run it only from a `wheeld` binary owned by root. `sudo` on a binary an agent
   can write would run the agent's code as root.
 - It ignores your user config, `$HOME`, proxy variables and other inherited
   environment, and writes only to the store.
 - The store is then root-owned. Fetch and `rm` through the API or CLI answer
-  with an error that says to use `sudo`; enable, disable and revoke work.
+  with an error that says to use `sudo`; enable and disable work.
 - The store path is read **only** from a root-owned config file, for example
   `/etc/wheel/wheeld.toml` (name and keys: open). The file and its parent
   directories must be root-owned and not writable by your user. Without it, no
   installed extensions load.
-- Agents can still change which installed versions a project enables, or
-  disable them, because the daemon's own records are yours to write. They cannot
-  add code to the store.
+- With `wheel extension enable` (M3), agents can still change which installed
+  versions a project enables, or disable them, because the daemon's own records
+  are yours to write. They cannot add code to the store.
 
-A store owned by your user is **refused** unless that same root-owned file sets
-`WHEEL_EXTENSIONS_UNSEPARATED` to `detect`. Neither setting is read from the
-environment or your user config: if either is found in the environment,
-`wheeld` logs why and loads no installed extensions. In detect mode files are checked before
-every start, but **tampering is not prevented and may not be detected**. A store
-with mixed ownership, even one user-writable file, is always refused.
+In M2, before the `wheel extension` commands exist, you enable an installed
+extension by listing its `id@sha256` for a project in the root-owned config
+under `/etc/wheel` (file and key names: open). On a hosted deployment the host
+passes the enabled list to the engine.
+
+**A store owned by your user gives no protection; use the root-owned store.**
+`wheeld` refuses to load from one, and from a store with even one file your user
+can write. The store path is never read from the environment or your user
+config: if it is found in the environment, `wheeld` logs why and loads no
+installed extensions.
 
 In containers, the store must be a read-only mount, and the engine must not hold
 `CAP_SYS_ADMIN`.
@@ -272,8 +267,9 @@ In containers, the store must be a read-only mount, and the engine must not hold
 ## 5. How a script runs (M1a; installed languages M2)
 
 > Not built yet. In addition, **no Script node runs at all on current engines**
-> when scripts would share the engine's user id. Running them needs the
-> script sandbox work (task 26), and `WHEEL_SCRIPT_EXEC` set by the operator.
+> when scripts would share the engine's user id. That needs the script sandbox
+> work (task 26) and `WHEEL_SCRIPT_EXEC` set by the operator, unless the open
+> question in section 7 is decided the other way.
 
 The command is:
 
@@ -332,8 +328,8 @@ Build a WASI preview 1 **command** module (`wasm32-wasip1`, entry `_start`).
 |---|---|
 | arguments | WASI argv: `argv[0]` is your language id, then `argv_before_file`, the file, `argv_after_file`, the caller's arguments |
 | files | only the run's directory, **read-only**, at `/work`; the file argument is `/work/<main_file>` |
-| environment | nothing from the host |
-| network | none: no sockets |
+| environment | not part of the v1 contract; do not rely on any |
+| network | WASI preview 1 opens no sockets; use `wheel.call` |
 | limits | 256 MiB of memory; CPU bounded by the script's time limit (`timeout_secs`, default 60, at most 300) |
 | exit | your `proc_exit` code; a trap is a failed run with one line on stderr |
 
@@ -371,27 +367,24 @@ large enough buffer the first time.
 
 > Not built yet.
 
-**Enabling an installed provider trusts this provider with every credential and
-file of the project.**
+Your extension is trusted code. The limits below protect the project from its
+**agents**, which are not trusted:
 
-That is meant literally. Today the security boundary is the project, not the
-node: a provider process can read what any process in the project can read,
-including other agents' credential directories. On a single-user `wheeld`
-without user separation it can reach the user's own files.
+- an agent reads secrets only through the vault wires of its own node;
+- an agent cannot change an extension's files.
 
-A provider **gets**: the same kind of process an agent of a built-in provider
-gets, its own node's token and therefore its node's wires, vault values wired to
-that node, the network as agents have it, and the prompts and conversation of
-every agent that uses it.
+A **provider** starts the way any agent does: its node's own token and therefore
+its node's wires, vault values wired to that node, and none of the engine's
+secrets. It receives the prompts and conversation of every agent that uses it.
+Treat those agents' text as untrusted input.
 
-It **does not get**: the engine's secrets or vault key, the host, other
-projects, Claude subscription credentials, or any way to change the one-process
-per-agent rule, message framing or wire checks.
+The boundary today is the project, not the node: a process can read what any
+process in the project can read, including other agents' credential directories.
 
-A **language** runs with its Script node's wires only. A native interpreter
-runs under the same script sandbox as `python`. A WASM module is narrower still:
-no network, no environment, one read-only directory. A flaw in the WASM runtime
-would give code in it the project's files.
+A **language** runs source that agents may have written. **Open:** whether such a
+run is limited to its Script node's wires, or has the same reach as your
+interpreter. Write your interpreter so that it gives a script no more than the
+language is meant to offer.
 
 ## 8. When something is refused (M2 and M3)
 
@@ -405,9 +398,9 @@ would give code in it the project's files.
 | Refused, reserved or already claimed name | A variable name, provider id or language id is taken | Choose another |
 | Fetch stores nothing | A hash or size differs from the manifest or from `--sha256` | Re-hash the exact bytes you serve |
 | Unpack refused | Links, device files, unsafe paths, setuid bits, duplicates or caps (section 3) | Rebuild the archive |
-| Skipped at engine start | Missing or changed files, or a store that is writable, mixed, or user-owned without the opt-in | Reinstall; fix ownership (4.3). The engine info and the board give the reason |
-| `409` on `rm` | Still enabled somewhere | Disable it, or revoke |
-| `409 provider_unavailable` | The agent's provider is disabled, revoked or failed to load | Enable it, or read the load reason |
+| Skipped at engine start | Missing or changed files, or a store that an agent or the daemon can write | Reinstall; fix ownership (4.3). The engine info and the board give the reason |
+| `409` on `rm` | Still enabled somewhere | Disable it |
+| `409 provider_unavailable` | The agent's provider is disabled or failed to load | Enable it, or read the load reason |
 | `400 unknown_provider` | No such provider on this engine | Check the id and that it is enabled |
 | `409 language_unavailable` | A stored Script node's language is not loaded | Enable the extension |
 | `400 unknown_language` | Creating a Script node with a language the engine lacks | Check the id and that it is enabled |
@@ -420,7 +413,7 @@ would give code in it the project's files.
 > Not built yet, and the formats are not defined. Do not put these keys in a
 > manifest.
 
-Codecs will be WASM modules with no imports (M4). Dialers and listeners will be
+Codecs will be WASM modules (M4). Dialers and listeners will be
 separate processes speaking to the engine (M5). Both start only when a real use
 needs them.
 
