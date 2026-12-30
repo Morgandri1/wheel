@@ -4,9 +4,9 @@ Primary editor: sdk-extensions. Status: **draft for adversary review. No code.**
 Base: `main` 9da695c. Builds on task 30 (`sdk/script-languages-plan` fa5f2bd, `sdk-core/t30-m0` c3f3f75,
 `sdk-runtime/t30-m0` a973422), task 31 (`sdk/vault-broker-plan` 0f26981) and task 28 (`sdk/releases-flags-plan`).
 
-§4 is sdk-core's text, as sent. §6 (built-ins), the load-order and storage parts of §5 and §7, and the API parts of §7
-belong to sdk-harness, sdk-runtime and api. Those are drafted here from the code; **their own text has not been received
-yet** and replaces the draft when it arrives.
+§4 is sdk-core's text and §6.1 to §6.4 are sdk-harness's, both as sent; §6.0 and §6.5 are the editor's. The
+load-order and storage parts of §5 and §7, and the API parts of §7, belong to sdk-runtime and api. Those are drafted
+here from the code; **their own text has not been received yet** and replaces the draft when it arrives.
 
 ## 1. Goals and non-goals
 
@@ -24,8 +24,7 @@ Non-goals (v1):
 - **Native** third-party code in the engine: no `dlopen`. (Sandboxed WASM for codecs is in scope, §3.3.)
 - Extensions overriding a security control: envelope framing and escaping, wire enforcement, auth, redaction,
   sandbox profiles, SSRF policy. "Change the way the engine works" stops there.
-- Extension OAuth or device-code login flows. Installed providers authenticate with a key from a vault or the
-  node's stored token.
+- Extension OAuth or device-code login flows. Installed providers authenticate with a key from a vault only (§6).
 - A marketplace, search, automatic updates, or signature infrastructure.
 - Long-running extension services. A provider runs only as an agent's child.
 
@@ -246,17 +245,148 @@ One path, extending `wheel_engine::EngineBuilder`:
 - The embedded wheeld runner and the host's spawn use the same builder.
 - `GET /v1/primitives` gains `providers` (id, display name, agents, models, credential key names, source and hash).
 
-## 6. Built-in providers (draft for sdk-harness)
+## 6. Harness: built-in and fetched providers (sdk-harness)
 
-- `claude` and `codex` register through `register_provider` in wheel-std-extensions, feature-gated as today. Claude
-  carries the agents `acp` and `cli` (the direct `ClaudeDriver`); the default is `acp` when `harness-acp` is built,
-  else `cli`. Codex carries `acp`. This reproduces today's replacement explicitly.
-- No per-node agent choice in v1: a node gets the provider's default (Q7).
-- `AcpDriver` takes a data description (program, args, config-dir variable, extra env, login CLI if any) in place of
-  `AcpAdapter`. The two built-ins are two such descriptions with the current values: the image's `codex-acp` and
-  `claude-agent-acp` programs (versions pinned in `Dockerfile.host`), `CODEX_HOME`/`CLAUDE_CONFIG_DIR`, `IS_SANDBOX=1`.
-- `HarnessDriver::kind()` returns a `ProviderId`. `HarnessDriverAdapter` stops hard-coding Claude.
-- The builder stays on the built-in Claude CLI and never proposes an installed provider.
+### 6.0 What a fetched provider is (editor's reconciliation)
+
+sdk-harness's section was written for two forms: compiled-in providers, and an operator's root-owned file
+(`/etc/wheel/adapters.toml`) read at boot, with no runtime loading. The confirmed scope adds host fetch and
+enable/disable, and seams beyond providers (§3.3). The two fit like this:
+- **A fetched provider is its "file-declared provider", as data:** no Rust hooks, vault-only auth, no `fallback_vault`,
+  no Claude subscription keys, refused under `ApiKeyOnly`. Plus hash-pinned artifacts that only the host operator fetches.
+- The operator file is the local form of the same declaration, for programs the operator installed; fetch and enable
+  generalise it. Nothing is ever loaded from board, vault or tenant data.
+- "Extension", in §6.1 to §6.4 as in task 30, means code compiled into the engine. Elsewhere this plan says
+  "installed extension" for the fetched, data-only kind.
+
+So the harness answer "loadable extensions: no" holds for native and compiled code, not for fetched declarations (Q1).
+Base read by sdk-harness: main 9da695c. Longer treatment of the operator file:
+`docs/proposals/configurable-adapters.md` (`sdk-harness/adapters-proposal` @ 659b944, local). SDK ruled there: no
+tenant-supplied adapters; a manage wire cannot change another agent's adapter; custom adapters refused under ApiKeyOnly.
+
+### 6.1 Claude and Codex as built-ins, zero behaviour change
+
+"Today" depends on the build, and must stay so:
+- full (engine, wheeld): default_registry() inserts ClaudeDriver (stream-json), then AcpDriver for claude REPLACES it
+  (same map key). So claude and codex both run over ACP.
+- harness-claude only: claude over stream-json; codex does not exist.
+- The Workflow Builder stays on the direct Claude driver in every build.
+
+A ProviderSpec declares:
+
+| Field | claude (ACP) | claude (stream-json) | codex (ACP) |
+|---|---|---|---|
+| id | claude | claude | codex |
+| program / pinned package | claude-agent-acp, @agentclientprotocol/claude-agent-acp@0.120.1 | claude | codex-acp, @agentclientprotocol/codex-acp@2.18.0 |
+| login CLI | claude | claude | codex |
+| protocol | ACP v1 | stream-json | ACP v1 |
+| config dir env (plus HOME, IS_SANDBOX=1) | CLAUDE_CONFIG_DIR | CLAUDE_CONFIG_DIR | CODEX_HOME |
+| recognised credential keys, in priority order (vault.rs credential_detail) | CLAUDE_OAUTH_SESSION, CLAUDE_CODE_OAUTH_TOKEN, ANTHROPIC_API_KEY | same | CODEX_API_KEY (plus the per-node auth.json from the codex_auth flow) |
+| login flows | paste-code, setup-token, API key (kernel oauth.rs / auth.rs) | same | stored codex OAuth, API key, CLI login |
+| resume | session/load, only if advertised | --resume | session/load |
+| interrupt | kill the process group | same | same |
+| system prompt | ACP systemPrompt, only if advertised | --append-system-prompt-file | ACP systemPrompt |
+| MCP | mcpServers in session/new and load | --mcp-config | mcpServers |
+| model | session config option "model" | --model | config option "model" |
+| cost | usage_update, USD; resume baseline read from the transcript, trusted only at 0.120.1 | result.total_cost_usd | none reported |
+| rate limit | error -32003 or errorKind=rate_limit | text / result markers | -32003, no reset time |
+| "not logged in" markers | shared ACP list | Claude CLI's | shared ACP list |
+
+RECOMMEND: split the declaration in two. Data (ids, program, args, env names, keys, markers, pin) and behaviour HOOKS
+that are Rust, available only to compiled providers: login flows, credential materialisation, cost baseline, auth probe,
+limit parsing. A file-declared provider gets no hooks. Do not turn the cost baseline or the OAuth flows into manifest
+options.
+
+Auth probe: do not promise a uniform one. The contract names `claude auth status --json` and `codex login status`, but
+GET auth is decided from stored files and vault keys; I found no code running those probes (grep of
+agent_routes/auth.rs, not exhaustive). RECOMMEND an optional hook; file providers report "authenticated" only as "an
+accepted key is wired".
+
+Acceptance for zero change: stored boards byte-identical ("claude"/"codex" keep their spelling); per built-in and per
+build, a snapshot test of program, args, env names and new/load request params taken BEFORE the refactor.
+
+### 6.2 Generalising AcpAdapter (harness/acp.rs:58)
+
+Generic already (keep in one AcpDriver): spawn through child_command (env_clear, F015); Lines transport over our pipes;
+initialize / session/new / session/load; mcpServers; one text block per turn; permission answering (allow_once
+preferred); session-id-matched updates; TurnComplete from the prompt response; process-group kill.
+
+Claude- or Codex-specific today:
+- enum match for program, package, login CLI, config env, harness kind. Becomes data.
+- classify_startup_failure: one marker list that is the union of both CLIs'. Becomes per-provider extra markers on a
+  small generic set.
+- cost.rs: Claude transcript format, version-pinned. A Claude hook.
+- model + system prompt sent together on load: found because of codex-acp 2.18.0 (drops the stored prompt if only the
+  model changes). Keep it for EVERY provider; it is harmless.
+- limit_of: -32003 is the two adapters' convention. Keep generic; errorKind is extra.
+- Capabilities: system prompt and model are sent only if advertised, so a provider without systemPrompt silently runs
+  with NO board preamble or ctx. RECOMMEND: missing protocol v1 or systemPrompt fails the start as a configuration error
+  (session and message kept, no retry loop); missing loadSession starts fresh and says so (today it is not checked);
+  missing model option warns. Both built-ins pass (checked at their pins).
+- Settings-file env override (Claude): env blocks in settings.json files the agent can write override the process env.
+  With the proxy dropped this is not a containment gap (an agent already controls its own process). No generic
+  mechanism; note that any FUTURE engine guarantee delivered by env var can be undone this way.
+- Plugin downloads (Codex): API-key mode fetches plugins from github.com / chatgpt.com by default;
+  features.plugins=false stops it. Not part of a provider declaration and not changed by this task (zero behaviour
+  change). Decide separately whether the image should set it.
+- Model lists and commands: both return a "model" select in session/new and load, and available_commands_update. Display
+  only, after a first session, free text allowed, never validated against. Commands are never passed through (task 18
+  allowlist).
+- A third adapter has never been run against this code. RECOMMEND extending qa/harness/fake-acp with per-capability
+  switches, and calling third-party providers unsupported-but-allowed.
+
+### 6.3 What a provider cannot be trusted to declare; the engine enforces regardless
+
+A declaration says what to launch. It never says what to believe. Items 1-4 and 6, and env_clear in 5, exist today; the
+reserved env names (5) and item 7 are requirements the plan must add. No manifest field may turn off:
+1. One process per agent, one stdin writer (supervisor), one delivery per turn.
+2. Envelope framing and escaping: built by the engine before the driver sees it. For compiled drivers, keep the one-line
+   stdin conformance tests (a4313f1d) and require them of any new driver.
+3. Event integrity (F008): events only from the child's protocol stdout, matched to the current run and session id;
+   content is never parsed as an event. Every new driver runs both conformance assertions in harness/driver.rs.
+4. Turn completion only from the protocol response, with the engine's own timeout and kill. A provider's "done" is not
+   otherwise trusted.
+5. env_clear spawn, per-node uid and config dir, secrets never in argv or logs; reserved env names refused (PATH, HOME,
+   IS_SANDBOX, NODE_OPTIONS, LD_*, WHEEL_*).
+6. Wire checks on every CLI/MCP call: the capability is the node token, never anything the provider states.
+7. Credential rules: Claude subscription credentials (CLAUDE_OAUTH_SESSION, CLAUDE_CODE_OAUTH_TOKEN) never exported to
+   or readable by a non-built-in provider (adversary's ruling on task 15); a file provider cannot claim those key names;
+   ApiKeyOnly refuses non-built-ins before any token-shape check. Task 31's read/inject wire modes apply on top and
+   replace automatic export for wires set to inject.
+8. Self-reports are untrusted: cost, usage, limits, model lists. CONSEQUENCE to state in the plan: max_usd cannot be
+   enforced for a provider that reports no cost (codex today) or lies. max_turns is engine-counted and is the only hard
+   budget. Bound and escape all reported strings.
+
+Also: a provider program runs with the agent's credentials and full tool access. Choosing it is a trust decision by the
+host operator; the engine does not contain it beyond the sandbox.
+
+### 6.4 Lightweight/full split and the ACP SDK
+
+- Keep the cargo features. harness-claude: no extra dependency. harness-acp: the official agent-client-protocol SDK
+  5.10, default-features=false (we spawn the child; its process/stdio transports are unused). No bespoke JSON-RPC.
+- The registry type, ProviderSpec and the manifest parser must not require harness-acp or wheel-kernel: kernel receives
+  a plain CredentialFacts struct from callers (kernel sits below std-extensions).
+- A build without harness-acp must refuse an ACP provider entry with a named reason, not ignore it. Advertise from the
+  registry (GET /v1/engine) so API/web never offer what the build lacks.
+- No runtime npm/npx. Built-ins stay pinned in docker/Dockerfile.host; third-party adapters are installed by the
+  operator at exact versions.
+- RECOMMEND CI clippy + tests for both feature sets; the override of stream-json claude by ACP claude should become
+  explicit (provider + transport chosen by the build) rather than HashMap insert order.
+
+sdk-harness's recommendations: (1) `ProviderId` newtype; tolerate unregistered ids on load, refuse on write and start.
+(2) A file entry may not override a built-in id. (3) No dynamic extensions (see §6.0). (4) Custom providers: vault-only
+auth, no `fallback_vault`, in v1. (5) Store the provider id beside `session_id` and compare before every stdin write
+(sdk-runtime, sdk-core). (6) Order: snapshot tests; registry and id type with the built-ins; capability enforcement;
+operator file; options to API and web.
+
+### 6.5 Where this and §4 differ (editor; to be settled by sdk)
+
+| Point | §4 (sdk-core) | §6 (sdk-harness) | Plan assumes |
+|---|---|---|---|
+| Id pattern | `^[a-z][a-z0-9-]{0,62}$` | `^[a-z0-9][a-z0-9-]{0,31}$` | §4 |
+| Claude subscription keys | refuses only `CLAUDE_OAUTH_SESSION` in a manifest | refuses both, and never exports or serves either to a non-built-in | §6 (stricter) |
+| Auth probe | `probe` field in the manifest | none for file providers | §6; the field is unused in v1 |
+| `per-node uid` (§6.3 item 5) | | listed with env_clear | per-node uids are not in place (§8.2): the boundary today is the project |
 
 ## 7. Host fetch and enable (API and CLI)
 
@@ -330,9 +460,9 @@ Honest limits, to state in the UI and docs:
   prompt-injected agent. On wheeld without uid separation it can reach the operator's files, and could modify installed
   files between loads (the load-time digest check detects this; it does not prevent it).
 - It receives the credentials and the conversation of every agent that uses it. Enabling it trusts it with them.
-- The engine believes its ACP events, so it can **misreport usage and turn completion**. Both budget limits are
-  advisory for installed providers: `spend_delta` takes the reported turn count when there is one. M2 should count one
-  turn per `result` for installed providers and ignore their figure. Events still pass the F008 session-id check.
+- The engine believes its ACP events, so it can **misreport cost and turn completion**. `budget.max_usd` cannot be
+  enforced on it. `max_turns` can: the ACP session counts turns itself (`acp/session.rs`). The stream-json driver takes
+  the CLI's `num_turns`, but no installed provider uses it. Events still pass the F008 session-id check.
 - Its output is untrusted text: transcripts, logs and envelopes are escaped and redacted as for any harness.
 
 **Codec modules and connector components** (§3.3) add to the review: a WASM module is instantiated with an empty
@@ -341,11 +471,13 @@ with looping, allocating and oversized modules. A connector's frames are untrust
 length, no sender or wire fields), and its network reach is a child's, outside SSRF policy.
 
 ### 8.3 Credential keys and vault rules
-- The rules are §4.5. A provider's names join the credential set, so fallback withholding, auth detection and redaction
-  apply.
+- The rules are §4.5, plus §6.3 item 7: an installed provider may not declare `CLAUDE_OAUTH_SESSION` or
+  `CLAUDE_CODE_OAUTH_TOKEN`, and its agents are never given either, by env or `secret get`, even over a `read` wire.
+  This narrows task 31's `read` mode for those agents. A provider's names join the credential set, so auth detection and
+  redaction apply. It has no `fallback_vault`.
 - Two providers may declare the same name, including `ANTHROPIC_API_KEY`. Declaring grants nothing: values still arrive
-  only over the node's own wires. But wiring a Claude vault to an installed provider's agent hands that code the Claude
-  key, so enable must show the declared names and the inspector the provider.
+  only over the node's own wires. But wiring a vault holding `ANTHROPIC_API_KEY` to an installed provider's agent hands
+  that code the key, so enable must show the declared names and the inspector the provider.
 - Disabling a provider removes its keys from the set: they become ordinary vault keys. Nothing is deleted.
 - A provider's credential reaches a node only through its own wires. The builder stays on Claude.
 
@@ -371,17 +503,20 @@ hash; the extension child's env equals the built-in child's env shape (no engine
 - M0 is a refactor and is not flagged.
 - Integrity checks, reserved names and authorization are security controls and are **not** flaggable.
 - Disable is the per-project rollback; it deletes nothing.
-- **Binary rollback:** an engine with the closed enum cannot parse an unknown `harness` value and hides that node (§4.1). So M1
+- **Binary rollback:** an engine with the closed enum cannot parse an unknown `harness` value and hides that node (§4.1). So M0
   (tolerant loading) ships in a release **before** anything can create such a value, and that release is the documented
-  rollback floor. `rm` of an installed hash is refused while enabled, so a rollback target stays on disk.
+  rollback floor.
+  `rm` of an installed hash is refused while enabled, so a rollback target stays on disk.
 
 ## 10. Milestones
 
+M0 to M2 follow sdk-harness's delivery order (§6.4).
+
 | | Content | Owners |
 |---|---|---|
-| M0 | Needs task 30 M0 merged. Provider registry; Claude and Codex as built-ins through it; `DriverRegistry` folded in; auth still matched by built-in id (§4.6 e); no wire, schema or argv change. Golden tests: argv, env and driver choice per feature set are identical. | sdk-core, sdk-harness, sdk-runtime |
-| M1 | `harness` becomes a validated string; tolerant loading and `409`/`400`; registry-derived name sets; `providers` in primitives; web reads the list; validate route (task 30 M3). Release boundary. | sdk-core, sdk-runtime, web, api |
-| M2 | Manifest types, verifying loader, generic ACP provider, `WHEEL_EXTENSIONS`, behind the flag. Tested with a fake ACP agent from a local directory. | sdk-core, sdk-extensions, sdk-harness, sdk-runtime |
+| M0 | Needs task 30 M0 merged. Snapshot tests taken first; then the provider registry and `ProviderId` (unknown ids load and refuse to run) with Claude and Codex as built-ins; `DriverRegistry` keyed by it, the ACP override explicit. Auth still matched by built-in id (§4.6 e). No argv, env or stored-value change. **Release boundary: the rollback floor.** | sdk-core, sdk-harness, sdk-runtime |
+| M1 | Capability enforcement (§6.2); session ownership by provider id; registry-derived name sets; schema string; `providers` in engine info; web reads the list; validate route (task 30 M3). | sdk-core, sdk-harness, sdk-runtime, web, api |
+| M2 | The operator's declaration (file, then manifest), verifying loader, generic ACP provider, `WHEEL_EXTENSIONS`, behind the flag. Tested with `qa/harness/fake-acp`. Options to API and web. | sdk-core, sdk-extensions, sdk-harness, sdk-runtime |
 | M3 | Host store and fetch, API routes, CLI, web. | sdk-runtime, api, sdk-extensions, web |
 | M4 | Engine call sites resolve codecs by name; WASM codec host with the §3.3 limits. | sdk-core, sdk-runtime, sdk-extensions |
 | M5 | WASM-socket spike; call sites for dialers and listeners; component supervisor and frame protocol. | sdk-runtime, sdk-extensions, sdk-core |
@@ -396,7 +531,7 @@ Every milestone: adversary and QA review, coverage at least 90 % per touched cra
 | Q2 | Script languages from manifests? | Later; reserve the key. |
 | Q3 | wheel-core holds provider data only (§4.2). Where do drivers live, and how does a compiled extension supply one? | A driver table in the harness crates, built once from the same frozen registry. (sdk-harness, sdk-runtime) |
 | Q4 | Providers that need a custom base URL? | Built into the extension's own files or args, visible in `show`. No routing variables from vaults or manifests (§4.6 d). |
-| Q5 | Auth probe? | As §4.3 declares it: fixed argv on the pinned entrypoint, run under the agent's own profile; an ACP auth error also maps to `needs_auth`. |
+| Q5 | Auth probe? | None for installed providers in v1 (§6.1): authenticated means an accepted key is wired; an ACP auth error maps to `needs_auth`. |
 | Q6 | A listed extension fails verification: stop the engine or skip it? | Skip and report. |
 | Q7 | Per-node choice of a provider's agent? | Not in v1. |
 | Q8 | Signatures? | Not in v1; hash pinning by the operator. |
