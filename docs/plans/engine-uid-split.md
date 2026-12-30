@@ -259,7 +259,9 @@ script run dir.
        project's agent group or `g_ws`, or a system group, and reach those group-shared dirs. Its uid
        stays inside the block; its groups do not. G1 below closes this;
      - anything else returns EPERM.
-   - **G1, groups outside the block (adversary).** In order of preference, decided by S0's result:
+   - **G1, groups outside the block (adversary). Decided (PM): option 3 ships in this task as a named
+     residual; option 1 is the tracked follow-up, adopted if the S0 boot self-probe reports a root-made
+     per-project user namespace available.** The options, in order of strength:
      1. The host starts each engine inside a per-project user namespace whose `uid_map` and `gid_map`
         contain only that project's block. The kernel then refuses any id outside it, groups included.
         The engine stays unable to create a user namespace (U2a). S0 probes whether the platform allows
@@ -272,8 +274,10 @@ script run dir.
         it needs an engine compromise first): "a compromised engine can join any group, including
         other projects' agent and shared-workspace groups and system groups, and reach their
         group-permitted files; containment against that rests on the engine not being compromised."
-        Group-shared dirs across projects are kept to none (every cross-project dir is root-owned and
-        not group-accessible). Option 1 stays the follow-up.
+        In PM's words: after an engine compromise, the engine can set arbitrary supplementary groups,
+        which gives cross-tenant group access. It applies only once the engine itself is compromised.
+        Production has one tenant today; it is still a real gap. Group-shared dirs across projects are
+        kept to none (every cross-project dir is root-owned and not group-accessible).
      Gate test for 1 or 2: from the engine, `setgroups([<another project's base + 1>])` fails.
      - **U2a, user namespaces:** with `CAP_SETUID` in the parent namespace, a `uid_map` write can map any
        uid, and seccomp cannot filter that write. So `clone`, `unshare` and `setns` carrying
