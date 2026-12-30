@@ -31,6 +31,28 @@ async fn measure(run_as: NodeUid, dir: &Path) -> u64 {
     }
 }
 
+/// The prefix of an entry set aside in the scratch root.
+const QUARANTINE: &str = ".quarantine-";
+
+/// Every entry directly in the scratch root, and who owns it. A node can make one under any name.
+fn entries(root: &Path) -> std::io::Result<Vec<(PathBuf, u32)>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(root)? {
+        let path = entry?.path();
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => found.push((path, meta.uid())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(found)
+}
+
+fn is_quarantine(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with(QUARANTINE))
+}
+
 /// Move aside anything at `own` that is not a directory of `uid`'s, so that the node's own child
 /// makes a fresh one. Returns who owned what was moved; nothing is deleted. `own`'s parent is the
 /// engine's and sticky, so only the engine and the entry's owner can move it.
@@ -42,7 +64,7 @@ fn set_aside(own: &Path, uid: u32) -> std::io::Result<Option<u32>> {
     if found.is_dir() && found.uid() == uid {
         return Ok(None);
     }
-    let aside = own.with_file_name(format!(".quarantine-{}", Uuid::new_v4().simple()));
+    let aside = own.with_file_name(format!("{QUARANTINE}{}", Uuid::new_v4().simple()));
     std::fs::rename(own, aside)?;
     Ok(Some(found.uid()))
 }
@@ -207,6 +229,9 @@ impl Supervisor {
             return Ok(());
         };
         self.check_scratch_roots()?;
+        let slots = db::slots::all(&self.db.lock().unwrap()).map_err(|e| e.to_string())?;
+        // Before this start sets anything aside, so what it does stays to be looked at.
+        self.remove_quarantines(&slots).await;
         let own = self.node_scratch(agent);
         let squatter = set_aside(&own, uid)
             .map_err(|e| format!("scratch_root_untrusted: {}: {e}", own.display()))?;
@@ -222,16 +247,15 @@ impl Supervisor {
             super::log_line_bus(&self.events, &conn, agent, "engine", &why);
         }
         let mine = self.trim_over_cap(run_as, agent).await;
-        let slots = db::slots::all(&self.db.lock().unwrap()).map_err(|e| e.to_string())?;
         let mut others = Vec::new();
-        for slot in slots.iter().filter(|s| !s.retired && s.node != agent) {
+        for slot in slots.iter().filter(|s| s.node != agent) {
             let Ok(uid) = NodeUid::for_slot(slot.slot) else {
                 continue;
             };
             let known = self.scratch_used.lock().unwrap().get(&slot.node).copied();
             let used = match known {
                 Some(used) => used,
-                None => self.record(slot.node, measure(uid, &self.node_scratch(slot.node)).await),
+                None => self.record(slot.node, self.held(uid).await),
             };
             others.push((used, uid, slot.node));
         }
@@ -288,8 +312,43 @@ impl Supervisor {
         self.trim_over_cap(run_as, agent).await;
     }
 
+    /// Everything in the scratch root that `run_as` owns, whatever it is called.
+    async fn held(&self, run_as: NodeUid) -> u64 {
+        let listed = entries(&self.scratch_root());
+        let Ok(found) = listed else {
+            tracing::warn!("could not list the scratch root");
+            return u64::MAX;
+        };
+        let mut used = 0u64;
+        for (path, owner) in found {
+            if run_as.uid() == Some(owner) {
+                used = used.saturating_add(measure(run_as, &path).await);
+            }
+        }
+        used
+    }
+
+    /// Removed as their owners, the only ones besides root who can.
+    async fn remove_quarantines(&self, slots: &[db::slots::Slot]) {
+        let Ok(found) = entries(&self.scratch_root()) else {
+            return;
+        };
+        for (path, owner) in found.into_iter().filter(|(path, _)| is_quarantine(path)) {
+            let Some(run_as) = slots
+                .iter()
+                .filter_map(|slot| NodeUid::for_slot(slot.slot).ok())
+                .find(|run_as| run_as.uid() == Some(owner))
+            else {
+                continue;
+            };
+            if let Err(e) = as_node::remove_tree(run_as, &path).await {
+                tracing::warn!(dir = %path.display(), owner, error = %e, "could not remove a quarantined directory");
+            }
+        }
+    }
+
     async fn trim_over_cap(&self, run_as: NodeUid, node: Uuid) -> u64 {
-        let used = measure(run_as, &self.node_scratch(node)).await;
+        let used = self.held(run_as).await;
         if used > self.disk.node_cap {
             return self.trim_target(run_as, node).await;
         }
@@ -306,7 +365,7 @@ impl Supervisor {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => tracing::warn!(%node, error = %e, "could not trim a node's scratch"),
         }
-        self.record(node, measure(run_as, &own).await)
+        self.record(node, self.held(run_as).await)
     }
 
     fn record(&self, node: Uuid, used: u64) -> u64 {
@@ -318,6 +377,23 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_entry_of_the_scratch_root_is_attributed_to_its_owner_without_following_it() {
+        let root = std::env::temp_dir().join(format!("wheel-room-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(root.join(".quarantine-1")).unwrap();
+        std::fs::write(root.join("any name"), "x").unwrap();
+        std::os::unix::fs::symlink("/", root.join("link")).unwrap();
+        let me = std::fs::symlink_metadata(&root).unwrap().uid();
+
+        let found = entries(&root).unwrap();
+
+        assert_eq!(found.len(), 3);
+        assert!(found.iter().all(|(_, owner)| *owner == me), "{found:?}");
+        let aside: Vec<_> = found.iter().filter(|(p, _)| is_quarantine(p)).collect();
+        assert_eq!(aside.len(), 1);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn a_scratch_the_node_does_not_own_is_moved_aside_and_never_followed() {
