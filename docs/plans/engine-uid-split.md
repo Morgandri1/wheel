@@ -815,3 +815,34 @@ in parallel, but it means little until this lands.
   `--migrate-uids --check` lists every git workspace without a `vault_ref` as INFO ("fetched anonymously"), never
   as a warning or failure: it cannot tell a private repo offline, and a public repo (such as the wheel-dev board's)
   needs nothing set. An operator with a private repo sets `vault_ref` on it. A node's own push/fetch with its vault token in env is unchanged.
+
+## Integration rulings (sdk, after 3b22b954)
+
+- **Alternates.** The engine records in its database every mirror key a node's store has borrowed from and
+  regenerates `objects/info/alternates` whole from that record at each checkout. It never reads or appends
+  to the existing file. Each line is `mirror/<32 hex>` naming an existing directory owned by the fetch uid;
+  the file is opened `O_NOFOLLOW` and refused if `objects/info` or the file is a link. A credential change
+  keeps the old key, so borrowed objects stay reachable. Test: a planted line is gone after the next
+  checkout.
+- **Object content.** The migration copy inflates and hashes every loose object (sha1 or sha256 per the
+  repository format) and refuses the node on a mismatch, in process, never with git as the engine uid. At
+  the first checkout, before alternates are written, `git index-pack --verify` runs on each copied pack as
+  the node uid with `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null` and `core.hooksPath=/dev/null`; a
+  failing pack is quarantined with a node event.
+- **E1, host half.** After quiescing and before `--migrate-uids`, root snapshots every child of
+  `<data>/repos` by (dev, ino). A store the manifest claims whose (dev, ino) is in the snapshot is
+  quarantined whole. No manifest field is needed. The engine half is unchanged: never adopt an existing
+  `repos/<key>`; build in staging and rename with `RENAME_NOREPLACE`, failing the node with
+  `migration_workspace_failed` if the name exists.
+- **Retired slots.** `uid-retired.json` (`{version, base, nodes: [{node, key, scratch_key, uid, paths}]}`)
+  lists only `creds`, `run`, `oauth-staging` and `tmp` under `<key>`; uids are unique, and node/key may
+  repeat. The host acts only on paths it derives from `key`, and refuses an entry naming anything else,
+  keeping that slot retired. `ws/` and `repos/<key>` are handed to the engine and never deleted, so
+  unpushed work survives an agent delete. The host answers with `uid-recycled.json`
+  (`{version, base, recycled: [uid]}`). The engine drops a reused uid from the retired list before its new
+  node starts.
+- **Manifest.** There is no `retired` key (`deny_unknown_fields` refuses it), and a non-empty
+  `shared_workspaces` is refused while shares are deferred.
+- **Workspace validation.** `validate_workspace` refuses duplicate paths after normalisation, and hidden
+  or control characters in path, url, ref and vault_ref. The mirror accepts only `https://host:443`.
+  Narrowing validation itself to https only is a follow-up after 070.
