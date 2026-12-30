@@ -59,8 +59,16 @@ the fetcher-owned `mirror/` through `objects/info/alternates`, which is mandator
 copied per node. Each node's new objects go into its own `repos/<node>`. The mirror (adversary D1, D4):
 - It is written only by the fetch uid `base + 61`: not the engine uid (which holds the database and
   keys), never a node uid, never root.
-- Its `hooks/` is empty and its config is fetcher-owned. It fetches only from a fixed remote URL in
-  engine config, never from a URL a node supplies, with `env_clear`, no global or system git config
+- **Which URL (sdk ruling).** The mirror set is the distinct `git.url` values of agent `workspaces` in the
+  board DB. Those are written only through user routes (Session/ApiToken board writes); no node-token route
+  can change an agent's `workspaces`, and if one is ever added it must refuse `git.url`/`vault_ref` changes
+  (gate test). Each URL is canonicalised and must be `https://`, with no userinfo, query or fragment, and pass
+  the §3d SSRF policy, else that workspace refuses with `workspace_url_refused`. One mirror per canonical
+  URL at `mirror/<first 16 hex of sha256(canonical url)>/`. The `vault_ref` token is offered by askpass only
+  for that URL's host. Nothing a node can write (its repo's `remote.*`, its files, its env) is ever read to
+  pick a URL.
+- Its `hooks/` is empty and its config is fetcher-owned. It fetches only from a fixed remote URL (below),
+  never from a URL a node supplies, with `env_clear`, no global or system git config
   (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`), `HOME` set to an empty fetcher-owned dir,
   `protocol.allow=never` with `protocol.https.allow=always`, and no credential in the URL. The two
   `protocol.*` settings are passed as `-c` on the git command line (fixed constants, no secret), never
@@ -128,8 +136,12 @@ that store. Deleting it destroys them and leaves `ws/<…>/.git` dangling. Migra
    it under the fresh config.
 2. Moves the old store whole, by rename, to `<data>/.quarantine-<ts>/repos/` (engine : engine 0700, no node
    uid can reach it), emits an event naming it, and keeps it until the operator removes it.
-3. If any step fails for a node, that node's workspace is left exactly as it was, the node refuses to start
-   with `migration_workspace_failed` naming the path, and nothing of the old store is moved.
+3. If any step fails for any node, the WHOLE migration refuses (`migration_workspace_failed`, naming every
+   failing node and path), the engine exits non-zero, the host changes nothing, and the project stays on the
+   pre-split layout until the operator fixes it. (The manifest cannot express a half-migrated node, so
+   per-node refusal is not offered in this range.) To find this before a deploy restarts the board,
+   `wheel-engine --migrate-uids --check` runs every copy rule read-only, writes nothing, and prints the
+   same report; the release runs it against the live data dir before quiescing and aborts on a failure.
 Accepted residual: refs and objects that other nodes created before the split are copied into each node's
 private store, exactly as pre-split `ws/` contents carry over unchanged. The split separates nodes from now
 on; it does not retroactively separate what was shared before it.
