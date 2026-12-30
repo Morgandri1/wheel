@@ -93,6 +93,8 @@ fn migrate(cfg: &Config) -> ExitCode {
         return ExitCode::from(2);
     };
     print_notes(cfg);
+    // What the migration reports about the board it was given is logged, not returned.
+    wheel_engine::init_tracing(cfg.json_logs);
     match wheel_engine::migrate_uids(&cfg.data_dir, block) {
         Ok(nodes) => {
             let paths: usize = nodes.iter().map(|node| node.paths.len()).sum();

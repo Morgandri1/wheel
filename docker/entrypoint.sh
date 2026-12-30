@@ -5,9 +5,13 @@
 # The roles need different privilege, which is why the drop happens here rather than via a single
 # `USER` line in the Dockerfile:
 #
-#   engine — must be NON-ROOT. `--permission-mode bypassPermissions` is refused as root with exit 1
+#   engine — the engine process must be NON-ROOT. `--permission-mode bypassPermissions` is refused as root with exit 1
 #            and empty stdout, which is indistinguishable from "not logged in", so an engine running
 #            as root would make every agent look permanently unauthenticated.
+#            With a uid block (WHEEL_UID_BASE, finding 070) the container starts as root and
+#            `wheel-host engine-entry` lays out the volume and drops to the block itself. It must
+#            not be dropped here first: the block's base can be AGENT_UID, so the engine would
+#            start without the capabilities that keep its nodes apart.
 #   host   — must be ROOT when SANDBOX_BACKEND=process. It chowns each project's 0700 tree and
 #            setuids every engine to that project's own uid; unprivileged it can do neither, and
 #            would leave every project's data owned by one shared user.
@@ -34,7 +38,18 @@ exec_as_agent() {
 }
 
 case "${WHEEL_ROLE:-engine}" in
-  engine) exec_as_agent /usr/bin/tini -- /usr/local/bin/wheel-engine "$@" ;;
+  engine)
+    if [ -z "${WHEEL_UID_BASE:-}" ]; then
+      # No block: the engine refuses to start unless WHEEL_ISOLATION=shared_uid says so.
+      exec_as_agent /usr/bin/tini -- /usr/local/bin/wheel-engine "$@"
+    fi
+    if [ "$(id -u)" != "0" ]; then
+      echo "wheel: WHEEL_UID_BASE is set, so the engine role must start as root," >&2
+      echo "       but this container is running as uid $(id -u)." >&2
+      exit 2
+    fi
+    exec /usr/local/bin/wheel-host engine-entry "$@"
+    ;;
   host)
     if [ ! -x /usr/local/bin/wheel-host ]; then
       echo "wheel: WHEEL_ROLE=host but wheel-host is not in this image" >&2
