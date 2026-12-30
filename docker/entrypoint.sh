@@ -6,9 +6,10 @@
 # `USER` line:
 #
 #   engine — started as root, it is handed to `wheel-host engine-entry`, which lays out the volume
-#            and drops to the project's uid block (finding 070). Started unprivileged, it runs as
-#            is, and refuses without a block unless WHEEL_ISOLATION=shared_uid. The engine itself
-#            must never be root: `--permission-mode bypassPermissions` is refused as root in a way
+#            and drops to the project's uid block (finding 070). Started unprivileged with a block,
+#            it is refused here: nothing would lay the volume out or drop. Started unprivileged
+#            without one, it runs as is, and the engine refuses unless WHEEL_ISOLATION=shared_uid.
+#            The engine itself must never be root: `--permission-mode bypassPermissions` is refused as root in a way
 #            indistinguishable from "not logged in".
 #   host   — must be ROOT when SANDBOX_BACKEND=process. It chowns each project's 0700 tree and
 #            setuids every engine to that project's own uid; unprivileged it can do neither, and
@@ -23,6 +24,10 @@ case "${WHEEL_ROLE:-engine}" in
   engine)
     if [ "$(id -u)" = "0" ]; then
       exec /usr/local/bin/wheel-host engine-entry "$@"
+    fi
+    if [ -n "${WHEEL_UID_BASE:-}" ]; then
+      echo "wheel: WHEEL_UID_BASE is set, so the engine role must start as root, not uid $(id -u)" >&2
+      exit 2
     fi
     exec /usr/bin/tini -- /usr/local/bin/wheel-engine "$@" ;;
   host)
