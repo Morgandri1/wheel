@@ -79,6 +79,9 @@ pub struct NodeEntry {
     pub node: Uuid,
     /// The node's directory name under each per-node parent.
     pub key: String,
+    /// The node's dir under the scratch root `S`: the first 12 hex of its id, short for the socket
+    /// path limit. Not derived from `key`, and never from the id here: the engine names it.
+    pub scratch_key: String,
     pub uid: u32,
     /// `<parent>/<name>`, two components. Outside `ws/`, `<name>` is the node's own key.
     pub paths: Vec<String>,
@@ -91,6 +94,10 @@ pub struct SharedWorkspace {
     pub path: String,
     pub uid: u32,
     pub gid: u32,
+}
+
+fn scratch_key_ok(k: &str) -> bool {
+    k.len() == 12 && k.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn component_ok(c: &str) -> bool {
@@ -159,6 +166,7 @@ pub(crate) fn validate_nodes(
     paths: &mut HashSet<String>,
 ) -> Result<HashSet<u32>, String> {
     let (mut uids, mut ids, mut keys) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let mut scratch_keys = HashSet::new();
     for n in nodes {
         if !slots(base).contains(&n.uid) {
             return Err(format!(
@@ -171,6 +179,9 @@ pub(crate) fn validate_nodes(
         }
         if !component_ok(&n.key) || n.key == OLD_BUILDER {
             return Err(format!("node {} has a bad key", n.node));
+        }
+        if !scratch_key_ok(&n.scratch_key) || !scratch_keys.insert(n.scratch_key.as_str()) {
+            return Err(format!("node {} has a bad or repeated scratch_key", n.node));
         }
         for p in &n.paths {
             let (parent, name) = split_path(p)?;
@@ -972,9 +983,11 @@ mod tests {
     const BASE: u32 = 40_000;
 
     fn node(key: &str, uid: u32, paths: &[&str]) -> NodeEntry {
+        let node = Uuid::new_v4();
         NodeEntry {
-            node: Uuid::new_v4(),
+            node,
             key: key.into(),
+            scratch_key: node.simple().to_string()[..12].into(),
             uid,
             paths: paths.iter().map(|p| p.to_string()).collect(),
         }
@@ -1023,6 +1036,21 @@ mod tests {
             ("shared node", |m| m.nodes[1].node = m.nodes[0].node),
             ("shared key", |m| m.nodes[1].key = "a".into()),
             ("bad key", |m| m.nodes[0].key = "..".into()),
+            ("shared scratch key", |m| {
+                m.nodes[1].scratch_key = m.nodes[0].scratch_key.clone()
+            }),
+            ("short scratch key", |m| {
+                m.nodes[0].scratch_key = "abc".into()
+            }),
+            ("upper-case scratch key", |m| {
+                m.nodes[0].scratch_key = "ABCDEF012345".into()
+            }),
+            ("scratch key with a path", |m| {
+                m.nodes[0].scratch_key = "../abcdef012".into()
+            }),
+            ("scratch key from the key", |m| {
+                m.nodes[0].scratch_key = "a".into()
+            }),
             ("another node's dir", |m| {
                 m.nodes[0].paths.push("creds/b".into())
             }),
@@ -1082,7 +1110,7 @@ mod tests {
     fn unknown_fields_are_refused() {
         let text = r#"{"version":1,"base":1,"nodes":[],"extra":true}"#;
         assert!(serde_json::from_str::<Manifest>(text).is_err());
-        let text = r#"{"version":1,"base":1,"nodes":[{"node":"00000000-0000-0000-0000-000000000000","key":"a","uid":3,"paths":[],"gid":1}]}"#;
+        let text = r#"{"version":1,"base":1,"nodes":[{"node":"00000000-0000-0000-0000-000000000000","key":"a","scratch_key":"000000000000","uid":3,"paths":[],"gid":1}]}"#;
         assert!(serde_json::from_str::<Manifest>(text).is_err());
     }
 
@@ -1135,7 +1163,7 @@ mod tests {
     fn good_manifest_text(base: u32) -> String {
         format!(
             r#"{{"version":1,"base":{base},"nodes":[
-                {{"node":"{}","key":"a","uid":{},"paths":["creds/a","run/a","ws/a-ws"]}}]}}"#,
+                {{"node":"{}","key":"a","scratch_key":"0123456789ab","uid":{},"paths":["creds/a","run/a","ws/a-ws"]}}]}}"#,
             Uuid::new_v4(),
             base + 2
         )
@@ -1288,7 +1316,7 @@ mod tests {
             &data,
             &format!(
                 r#"{{"version":1,"base":{b},"nodes":[
-                    {{"node":"{}","key":"a","uid":{node},"paths":["creds/a"]}}],
+                    {{"node":"{}","key":"a","scratch_key":"0123456789ab","uid":{node},"paths":["creds/a"]}}],
                     "shared_workspaces":[{{"path":"ws/team","uid":{node},"gid":{share}}}]}}"#,
                 Uuid::new_v4()
             ),

@@ -102,7 +102,7 @@ fn recycle_one(
         remove_if_owned(data.as_fd(), parent, name, node.uid, notes)?;
     }
     if let Ok(scratch) = open_dir(places.scratch) {
-        remove_named_if_owned(scratch.as_fd(), &node.key, node.uid, notes)?;
+        remove_named_if_owned(scratch.as_fd(), &node.scratch_key, node.uid, notes)?;
     }
     hand_to_engine(data.as_fd(), node.uid, ids, owner, notes)?;
     for root in &places.temp {
@@ -364,7 +364,7 @@ mod tests {
 
     fn retired_json(base: u32, uid: u32) -> String {
         format!(
-            r#"{{"version":1,"base":{base},"nodes":[{{"node":"{}","key":"gone","uid":{uid},
+            r#"{{"version":1,"base":{base},"nodes":[{{"node":"{}","key":"gone","scratch_key":"0123456789ab","uid":{uid},
                 "paths":["creds/gone","run/gone","ws/gone-ws"]}}]}}"#,
             uuid::Uuid::new_v4()
         )
@@ -408,7 +408,8 @@ mod tests {
         write(&data.join("run/gone/token"), "x");
         write(&data.join("ws/gone-ws/src/lib.rs"), "x");
         write(&data.join("ws/team/left-behind"), "x");
-        write(&scratch.join("gone/target/debug/x"), "x");
+        write(&scratch.join("0123456789ab/target/debug/x"), "x");
+        write(&scratch.join("gone/kept"), "x");
         write(&tmp.join("gone-socket-dir/s"), "x");
         write(&data.join("wheel.db"), "db");
         write(&data.join(".quarantine-1/repos/old/HEAD"), "x");
@@ -443,7 +444,11 @@ mod tests {
             "the multi-link name is removed, the last one handed over"
         );
         assert!(notes.iter().any(|n| n.contains("multi-link")), "{notes:?}");
-        assert!(!scratch.join("gone").exists());
+        assert!(!scratch.join("0123456789ab").exists());
+        assert!(
+            scratch.join("gone/kept").exists(),
+            "scratch is found by scratch_key, never by key"
+        );
         assert!(!tmp.join("gone-socket-dir").exists());
         assert!(
             rec.0
