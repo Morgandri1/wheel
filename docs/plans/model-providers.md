@@ -934,6 +934,17 @@ an agent what neither shows. Engine-enforced:
   `may_place` alone is not enough.
 - C4 applies to these vault wires: no Claude subscription credential passes through one.
 
+**The consent object on a vault wire (ruled, sdk).** The request that creates an `inject` wire from an extension node
+carries `consent: {vault: "<vault node name>", keys: [..]}`.
+
+- At create time the engine checks it against the wire's actual vault node, by id, and the selected keys, which must be the
+  same set. A wrong vault, a missing key or an extra key is `409 consent_mismatch`; no `consent` object is
+  `409 consent_required`. Either way nothing is created.
+- The consent is stored with the vault's **id**, so renaming the vault does not invalidate it.
+- Widening the keys takes a new `consent` object, checked the same way against the new selection.
+- It does not replace the tier: on hosted the request needs an interactive Session with `auth_time` at most 1 h old (E1,
+  §7.4). On `wheeld` the owner token makes the request, with the same object and checks.
+
 **Secrets: inject only (ruled: Morgan, PM).**
 
 - The extension API exposes no vault read, no `secret_get` and no `SecretStore` or vault handle.
@@ -1060,7 +1071,8 @@ templates refuse extension nodes until the engine has a validate-only route.
   `<AgentPrompt id="…" from="jobs" type="extension" node_type="acme.queue">`. The engine generates every attribute; an
   extension node's message is never `user`, `system` or `agent`. Escaping stays in the engine.
 - **Wire consent:** extension-to-vault and extension-to-agent `write` wires are created only by a user through the UI or API,
-  with an interactive Session, never by `place`, `grant` or apply. Adds the error `wire_needs_user`.
+  with an interactive Session, never by `place`, `grant` or apply. Adds the error `wire_needs_user`. An `inject` wire also
+  carries the `consent` object of §12.2; adds `consent_required` and `consent_mismatch`.
 
 ### 12.7 Tests (QA assigns IDs)
 
@@ -1075,6 +1087,12 @@ extension-to-agent `write` wire is refused with `wire_needs_user`, `allow_wire` 
 vault-read symbol; a `read` cell to a vault fails registration; a disabled
 type's wires grant nothing; an ApiToken gets 403 on each consent wire of §7.4 (E1) and a Session succeeds; disable, restart and re-enable returns the same node, wires, settings and data; a schema change
 gives `config_invalid`; rollback below the floor is refused while such a node exists.
+
+Consent object (§12.2), each refusal checked to have created or changed nothing: no `consent` on an `inject` create gives
+`409 consent_required`; another vault's name, one key too few and one key too many each give `409 consent_mismatch`; a
+matching object creates the wire; renaming the vault afterwards leaves the wire and its consent working; widening the keys
+without a new object gives `consent_required`, with a stale or partial one `consent_mismatch`, and with a matching one
+succeeds; a matching object sent with an ApiToken, or with a Session older than 1 h, is still refused.
 
 Milestone **M1c**, after M1a: sdk-core (types, matrix, floor), sdk-runtime (verbs, store, events), sdk-extensions (decl,
 `wheel.std` as the first user), web later.
