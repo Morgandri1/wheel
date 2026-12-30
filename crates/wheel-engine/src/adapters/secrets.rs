@@ -16,6 +16,9 @@
 //! as that node's own wire allows: the same kernel checks `secret get` and
 //! `secret list` answer to.
 //!
+//! A write here reaches running agents as a write through the API does: each
+//! one whose environment it changes is parked.
+//!
 //! ## Mapping contexts to what the engine already does
 //!
 //! The engine's own rules decide which [`SecretContext`]s a store permits, and
@@ -38,6 +41,7 @@ use rusqlite::Connection;
 use wheel_core::derived::{SecretContext, SecretError, SecretStore, SecretValue};
 use wheel_core::BoxFuture;
 
+use crate::supervisor::Supervisor;
 use crate::vault::{self, VaultKey};
 
 /// The [`SecretContext`]s the engine's vault permits.
@@ -61,6 +65,8 @@ pub struct VaultSecrets {
     /// a provisioning gap, reported as [`SecretError::NoKey`] rather than as an
     /// empty store.
     key: Option<VaultKey>,
+    /// Told of every write, so no agent keeps a value that is no longer the vault's.
+    supervisor: Arc<Supervisor>,
 }
 
 impl VaultSecrets {
@@ -70,6 +76,7 @@ impl VaultSecrets {
         caller: uuid::Uuid,
         conn: Arc<Mutex<Connection>>,
         key: Option<VaultKey>,
+        supervisor: Arc<Supervisor>,
     ) -> Self {
         Self {
             name: name.into(),
@@ -77,6 +84,7 @@ impl VaultSecrets {
             caller,
             conn,
             key,
+            supervisor,
         }
     }
 }
@@ -105,27 +113,35 @@ impl SecretStore for VaultSecrets {
                 store: self.name.clone(),
                 reason: "this deployment started without a usable WHEEL_VAULT_KEY".into(),
             })?;
-            let conn = self.conn.lock().map_err(|_| SecretError::NoKey {
-                store: self.name.clone(),
-                reason: "the engine's database lock was poisoned".into(),
-            })?;
-            vault::put(&conn, vk, self.node, key, value).map_err(|e| SecretError::NoKey {
-                store: self.name.clone(),
-                reason: e.to_string(),
-            })
+            {
+                let conn = self.conn.lock().map_err(|_| SecretError::NoKey {
+                    store: self.name.clone(),
+                    reason: "the engine's database lock was poisoned".into(),
+                })?;
+                vault::put(&conn, vk, self.node, key, value).map_err(|e| SecretError::NoKey {
+                    store: self.name.clone(),
+                    reason: e.to_string(),
+                })?;
+            }
+            self.supervisor.vault_env_changed().await;
+            Ok(())
         })
     }
 
     fn delete<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<bool, SecretError>> {
         Box::pin(async move {
-            let conn = self.conn.lock().map_err(|_| SecretError::NoKey {
-                store: self.name.clone(),
-                reason: "the engine's database lock was poisoned".into(),
-            })?;
-            vault::delete(&conn, self.node, key).map_err(|e| SecretError::NoKey {
-                store: self.name.clone(),
-                reason: e.to_string(),
-            })
+            let removed = {
+                let conn = self.conn.lock().map_err(|_| SecretError::NoKey {
+                    store: self.name.clone(),
+                    reason: "the engine's database lock was poisoned".into(),
+                })?;
+                vault::delete(&conn, self.node, key).map_err(|e| SecretError::NoKey {
+                    store: self.name.clone(),
+                    reason: e.to_string(),
+                })?
+            };
+            self.supervisor.vault_env_changed().await;
+            Ok(removed)
         })
     }
 
@@ -192,11 +208,17 @@ impl SecretStore for VaultSecrets {
 pub struct Secrets {
     conn: Arc<Mutex<Connection>>,
     key: Option<VaultKey>,
+    supervisor: Arc<Supervisor>,
 }
 
 impl Secrets {
-    pub fn new(conn: Arc<Mutex<Connection>>, key: Option<VaultKey>) -> Self {
-        Self { conn, key }
+    pub fn new(conn: Arc<Mutex<Connection>>, supervisor: Arc<Supervisor>) -> Self {
+        let key = supervisor.vault_key().cloned();
+        Self {
+            conn,
+            key,
+            supervisor,
+        }
     }
 
     /// The store for one vault node as `caller` sees it, if `id` names one.
@@ -212,6 +234,7 @@ impl Secrets {
             caller,
             self.conn.clone(),
             self.key.clone(),
+            self.supervisor.clone(),
         )) as Arc<dyn SecretStore>)
     }
 
@@ -237,6 +260,11 @@ mod tests {
     fn key() -> VaultKey {
         use base64::Engine;
         VaultKey::from_base64(&base64::engine::general_purpose::STANDARD.encode([7u8; 32])).unwrap()
+    }
+
+    /// A supervisor with nothing running, for the tests that are not about parking.
+    fn idle() -> Arc<Supervisor> {
+        crate::api::test_state().supervisor
     }
 
     fn mk(conn: &Arc<Mutex<Connection>>, name: &str, config: NodeConfig) -> uuid::Uuid {
@@ -280,7 +308,7 @@ mod tests {
     #[tokio::test]
     async fn a_secret_round_trips_and_lists_by_name_only() {
         let (conn, id, caller) = state_with_vault();
-        let store = VaultSecrets::new("creds", id, caller, conn, Some(key()));
+        let store = VaultSecrets::new("creds", id, caller, conn, Some(key()), idle());
         store.put("TOKEN", "sk-ant-real").await.unwrap();
         assert_eq!(store.keys().await.unwrap(), ["TOKEN".to_string()]);
         let got = store
@@ -297,7 +325,7 @@ mod tests {
     #[tokio::test]
     async fn an_operator_context_is_refused_by_default() {
         let (conn, id, caller) = state_with_vault();
-        let store = VaultSecrets::new("creds", id, caller, conn, Some(key()));
+        let store = VaultSecrets::new("creds", id, caller, conn, Some(key()), idle());
         store.put("TOKEN", "value").await.unwrap();
         let err = store
             .reveal("TOKEN", SecretContext::Operator)
@@ -317,7 +345,7 @@ mod tests {
     #[tokio::test]
     async fn a_forbidden_context_cannot_enumerate_keys() {
         let (conn, id, caller) = state_with_vault();
-        let store = VaultSecrets::new("creds", id, caller, conn, Some(key()));
+        let store = VaultSecrets::new("creds", id, caller, conn, Some(key()), idle());
         // No value stored at all.
         let err = store
             .reveal("NOPE", SecretContext::Operator)
@@ -332,7 +360,7 @@ mod tests {
     #[tokio::test]
     async fn a_deployment_without_a_vault_key_reports_no_key_not_an_empty_store() {
         let (conn, id, caller) = state_with_vault();
-        let store = VaultSecrets::new("creds", id, caller, conn, None);
+        let store = VaultSecrets::new("creds", id, caller, conn, None, idle());
         let err = store.put("K", "v").await.unwrap_err();
         assert!(matches!(err, SecretError::NoKey { .. }));
         let err = store
@@ -354,7 +382,7 @@ mod tests {
     #[tokio::test]
     async fn every_permitted_context_reveals_and_delete_reports() {
         let (conn, id, caller) = state_with_vault();
-        let store = VaultSecrets::new("creds", id, caller, conn, Some(key()));
+        let store = VaultSecrets::new("creds", id, caller, conn, Some(key()), idle());
         store.put("K", "v").await.unwrap();
         for ctx in [
             SecretContext::SpawnEnv,
@@ -390,7 +418,7 @@ mod tests {
                 .unwrap();
         vault::put(&conn.lock().unwrap(), &old, id, "K", "v").unwrap();
         // ...read under another: the value is present but will not decrypt.
-        let store = VaultSecrets::new("creds", id, caller, conn.clone(), Some(key()));
+        let store = VaultSecrets::new("creds", id, caller, conn.clone(), Some(key()), idle());
         let err = store
             .reveal("K", SecretContext::SpawnEnv)
             .await
@@ -398,7 +426,7 @@ mod tests {
         assert!(matches!(err, SecretError::Undecryptable { .. }), "{err:?}");
 
         // And the connector finds the vault.
-        let secrets = Secrets::new(conn, Some(key()));
+        let secrets = Secrets::new(conn, idle());
         assert_eq!(secrets.count(), 1);
         assert!(secrets.get(id, caller).is_some());
         assert!(secrets.get(uuid::Uuid::new_v4(), caller).is_none());
@@ -411,15 +439,15 @@ mod tests {
         let (conn, id, caller) = state_with_vault();
         let second = vault_node(&conn, "spares");
         wire(&conn, caller, second, None);
-        let a = VaultSecrets::new("creds", id, caller, conn.clone(), Some(key()));
-        let b = VaultSecrets::new("spares", second, caller, conn.clone(), Some(key()));
+        let a = VaultSecrets::new("creds", id, caller, conn.clone(), Some(key()), idle());
+        let b = VaultSecrets::new("spares", second, caller, conn.clone(), Some(key()), idle());
         a.put("A", "one").await.unwrap();
         b.put("B", "two").await.unwrap();
         // Each store sees only its own key.
         assert_eq!(a.keys().await.unwrap(), ["A".to_string()]);
         assert_eq!(b.keys().await.unwrap(), ["B".to_string()]);
 
-        let secrets = Secrets::new(conn, Some(key()));
+        let secrets = Secrets::new(conn, idle());
         assert_eq!(secrets.count(), 2);
         assert!(secrets.get(second, caller).is_some());
     }
@@ -427,7 +455,7 @@ mod tests {
     #[tokio::test]
     async fn a_caller_gets_only_what_its_own_wire_allows() {
         let (conn, id, reader) = state_with_vault();
-        let store = VaultSecrets::new("creds", id, reader, conn.clone(), Some(key()));
+        let store = VaultSecrets::new("creds", id, reader, conn.clone(), Some(key()), idle());
         store.put("PICKED", "one").await.unwrap();
         store.put("OTHER", "two").await.unwrap();
         let injected = agent_node(&conn, "injected");
@@ -438,7 +466,7 @@ mod tests {
         wire(&conn, injected, id, Some(vec![picked]));
         let unwired = agent_node(&conn, "unwired");
 
-        let secrets = Secrets::new(conn, Some(key()));
+        let secrets = Secrets::new(conn, idle());
         for (caller, listed) in [(injected, vec!["PICKED".to_string()]), (unwired, vec![])] {
             let store = secrets.get(id, caller).unwrap();
             assert_eq!(store.keys().await.unwrap(), listed);
@@ -468,7 +496,7 @@ mod tests {
             Some(when),
         )
         .unwrap();
-        let store = VaultSecrets::new("creds", id, caller, conn, Some(key()));
+        let store = VaultSecrets::new("creds", id, caller, conn, Some(key()), idle());
         assert_eq!(store.expiry("TOKEN").await.unwrap(), Some(when));
     }
 }

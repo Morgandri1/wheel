@@ -72,7 +72,7 @@ impl EngineComponents {
     pub fn new(
         conn: Arc<Mutex<rusqlite::Connection>>,
         cfg: &crate::config::Config,
-        vault_key: Option<crate::vault::VaultKey>,
+        supervisor: Arc<crate::supervisor::Supervisor>,
         listener: Arc<dyn wheel_core::SocketListener>,
     ) -> Self {
         let mut extensions = engine_extensions();
@@ -84,7 +84,7 @@ impl EngineComponents {
         extensions.register_dialer("unix", Arc::new(DialerFor::unix()));
         Self {
             databases: Arc::new(Databases::new(conn.clone(), cfg.db_path())),
-            secrets: Arc::new(Secrets::new(conn.clone(), vault_key)),
+            secrets: Arc::new(Secrets::new(conn.clone(), supervisor)),
             contexts: Arc::new(ContextDocs::new(conn.clone())),
             stores: Arc::new(Stores::new(conn.clone(), cfg.chest_dir())),
             endpoints: Arc::new(Endpoints::new(conn, listener)),

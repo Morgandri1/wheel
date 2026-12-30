@@ -294,6 +294,28 @@ fn parked(state: &AppState, agent: Uuid) -> bool {
     board::agent_state(&conn, agent).unwrap().status == wheel_board::AgentStatus::Parked
 }
 
+/// The store handed to extensions writes the same vault the routes do, so it
+/// parks the same agents.
+#[tokio::test]
+async fn a_secret_store_write_parks_the_agent_whose_environment_it_changes() {
+    let state = running_state();
+    let worker = agent(&state);
+    let store = vault(&state, "store", &["TOKEN"]);
+    let wire = json!({ "from": worker, "to": store, "type": "read" });
+    operator(&state, "POST", "/v1/wires", wire).await;
+    let secrets = state.components.secrets.get(store, worker).unwrap();
+
+    state.supervisor.start(worker).await.unwrap();
+    assert!(!parked(&state, worker));
+    secrets.put("TOKEN", "rotated").await.unwrap();
+    assert!(parked(&state, worker), "a put");
+
+    state.supervisor.start(worker).await.unwrap();
+    assert!(!parked(&state, worker));
+    assert!(secrets.delete("TOKEN").await.unwrap());
+    assert!(parked(&state, worker), "a delete");
+}
+
 /// Every operator route that can change what a running agent's vaults give it
 /// parks that agent; a write that changes nothing does not.
 #[tokio::test]

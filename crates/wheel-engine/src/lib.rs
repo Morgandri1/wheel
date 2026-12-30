@@ -138,14 +138,13 @@ pub async fn serve_until_with(
         db.clone(),
         events.clone(),
     ));
-    // The engine's primitives, built once. The vault key is the supervisor's
-    // own (it already parsed and reported a bad one at construction), so the
-    // secret store cannot disagree with the supervisor about whether this
-    // deployment can read secrets at all.
+    // The engine's primitives, built once. The secret store takes its vault key
+    // from the supervisor, so the two cannot disagree about whether this
+    // deployment can read secrets at all, and tells it of every write.
     let components = Arc::new(adapters::EngineComponents::new(
         db.clone(),
         &cfg,
-        supervisor.vault_key().cloned(),
+        supervisor.clone(),
         Arc::new(adapters::AddressOnlyListener::new(
             wheel_core::Address::new("engine", cfg.listen.client_url()),
         )),

@@ -921,8 +921,7 @@ mod tests {
             let supervisor =
                 crate::supervisor::Supervisor::new(cfg.clone(), db.clone(), events.clone());
             let supervisor = std::sync::Arc::new(supervisor);
-            let components =
-                crate::api::test_components(&cfg, &db, supervisor.vault_key().cloned());
+            let components = crate::api::test_components(&cfg, &db, &supervisor);
             let state = AppState {
                 supervisor,
                 cfg,
@@ -1020,8 +1019,7 @@ mod tests {
                 let supervisor =
                     crate::supervisor::Supervisor::new(cfg.clone(), db.clone(), events.clone());
                 let supervisor = std::sync::Arc::new(supervisor);
-                let components =
-                    crate::api::test_components(&cfg, &db, supervisor.vault_key().cloned());
+                let components = crate::api::test_components(&cfg, &db, &supervisor);
                 let state = AppState {
                     supervisor,
                     cfg,

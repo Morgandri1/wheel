@@ -1406,7 +1406,7 @@ pub(crate) mod await_tests {
             events.clone(),
             Arc::new(crate::harness::fake::FakeClaude { config }),
         ));
-        let components = crate::api::test_components(&cfg, &db, supervisor.vault_key().cloned());
+        let components = crate::api::test_components(&cfg, &db, &supervisor);
         (
             AppState {
                 cfg,

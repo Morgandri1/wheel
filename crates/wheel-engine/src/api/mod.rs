@@ -541,7 +541,7 @@ pub(crate) fn test_state_on_disk() -> AppState {
         db.clone(),
         events.clone(),
     ));
-    let components = test_components(&cfg, &db, supervisor.vault_key().cloned());
+    let components = test_components(&cfg, &db, &supervisor);
     AppState {
         supervisor,
         cfg,
@@ -591,7 +591,7 @@ pub(crate) fn test_state_with(
     };
     tweak(&mut supervisor);
     let supervisor = Arc::new(supervisor);
-    let components = test_components(&cfg, &db, supervisor.vault_key().cloned());
+    let components = test_components(&cfg, &db, &supervisor);
     AppState {
         supervisor,
         cfg,
@@ -611,12 +611,12 @@ pub(crate) fn test_state_with(
 pub(crate) fn test_components(
     cfg: &Arc<Config>,
     db: &Arc<Mutex<Connection>>,
-    vault_key: Option<crate::vault::VaultKey>,
+    supervisor: &Arc<crate::supervisor::Supervisor>,
 ) -> Arc<crate::adapters::EngineComponents> {
     Arc::new(crate::adapters::EngineComponents::new(
         db.clone(),
         cfg,
-        vault_key,
+        supervisor.clone(),
         Arc::new(crate::adapters::AddressOnlyListener::new(
             wheel_core::Address::new("test", "engine"),
         )),
