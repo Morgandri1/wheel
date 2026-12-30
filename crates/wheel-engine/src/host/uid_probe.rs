@@ -952,8 +952,14 @@ mod tests {
         let me = std::process::id().to_string();
         let dir = places.proc_root.join(&me);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("status"), "State:\tS\nUid:\t900\t900\t900\t900\n").unwrap();
-        let l = clear_block(&(900..964), &places);
+        // The reserved probe block, so the root job's real kill(-1) can reach nothing else.
+        let uid = DEFAULT_BASE + 5;
+        std::fs::write(
+            dir.join("status"),
+            format!("State:\tS\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+        )
+        .unwrap();
+        let l = clear_block(&(DEFAULT_BASE..DEFAULT_BASE + 64), &places);
         assert_eq!(l.verdict, Verdict::Fail);
         assert!(l.detail.contains(&me), "{l}");
         std::fs::remove_dir_all(root).unwrap();
