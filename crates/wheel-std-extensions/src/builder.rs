@@ -431,7 +431,8 @@ pub async fn resolve(
             .ok_or_else(|| {
                 CredentialError::NeedsAuth(
                     "the builder has no credential in this project: store an API key or a \
-                     `claude setup-token` token for it, or point it at an agent or a vault"
+                     `claude setup-token` token for it, or point it at an agent or a vault. One stored before \
+                     an upgrade may not have carried over: store it again"
                         .into(),
                 )
             })?,
