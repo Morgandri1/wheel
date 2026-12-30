@@ -3300,3 +3300,77 @@ async fn keeping_the_hosts_settings_uses_the_lock_it_read_not_a_second_ask() {
         "a host-locked value was adopted"
     );
 }
+
+/// Adversary, after task 32 E1: on a hosted deployment an operator API token can READ host flags
+/// but never WRITE them (set, resolve, apply), because operator tokens end up in board vaults. The
+/// same operator signed in interactively still can. wheeld's token-only owner keeps its token.
+#[tokio::test]
+async fn host_flag_writes_take_an_operator_session_never_an_operator_api_token() {
+    let w = world().await;
+    let (status, minted) = call(
+        &w.app,
+        "POST",
+        "/v1/auth/tokens",
+        Some(&w.operator),
+        Some(json!({"name": "automation"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{minted}");
+    let token = minted["token"].as_str().unwrap().to_string();
+
+    let (status, _) = call(&w.app, "GET", "/v1/admin/flags", Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK, "reads stay token-capable");
+    let writes = [
+        ("PUT", "/v1/admin/flags/trial", json!({"enabled": true})),
+        ("POST", "/v1/admin/flags/resolve", json!({"keep": "stored"})),
+        ("POST", "/v1/admin/flags/apply", json!({})),
+    ];
+    for (method, uri, body) in &writes {
+        let (status, got) = call(&w.app, method, uri, Some(&token), Some(body.clone())).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}: {got}");
+    }
+    assert!(
+        wheel_api::flags::load_host(&w.state.db)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a refused token wrote a flag"
+    );
+    assert_eq!(w.host.count("POST", "/host/v1/flags/apply"), 0);
+
+    let (status, got) = call(
+        &w.app,
+        "PUT",
+        "/v1/admin/flags/trial",
+        Some(&w.operator),
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the operator's session writes: {got}"
+    );
+
+    let url = store();
+    let (host_url, _host) = recording_host().await;
+    let (app, state) = replica(&url, &host_url, None, Duration::from_secs(1)).await;
+    let owner =
+        wheel_api::auth::api_token::bootstrap_owner(&state.db, "op@example.test", "operator")
+            .await
+            .unwrap()
+            .expect("an empty store bootstraps");
+    let (status, got) = call(
+        &app,
+        "PUT",
+        "/v1/admin/flags/trial",
+        Some(&owner.token),
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "wheeld's owner has only a token: {got}"
+    );
+}

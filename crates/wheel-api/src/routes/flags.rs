@@ -43,6 +43,32 @@ impl FromRequestParts<AppState> for Operator {
     }
 }
 
+/// The operator, allowed to WRITE host-wide flags: an [`Operator`] who, on a hosted deployment,
+/// signed in interactively. An operator API token gets a 404 here, because operator tokens end up
+/// in board vaults (wheel-on-wheel, bootstrap scripts) and a host-wide write reaches every tenant:
+/// kill switches, experimental paths, drained restarts of every project (adversary, after task 32
+/// E1). Reads stay token-capable.
+///
+/// wheeld's token-only owner keeps its token: it has no other way to sign in, and on a one-user
+/// install the board's owner and the host's operator are the same person.
+pub struct OperatorWrite(pub AuthUser);
+
+impl FromRequestParts<AppState> for OperatorWrite {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let Operator(user) = Operator::from_request_parts(parts, state).await?;
+        let by_token = matches!(
+            user.credential(),
+            crate::auth::Credential::ApiToken(_) | crate::auth::Credential::WsTicket
+        );
+        if by_token && !crate::auth::local::is_token_only_principal(&state.db, &user).await? {
+            return Err(ApiError::NotFound);
+        }
+        Ok(OperatorWrite(user))
+    }
+}
+
 async fn is_operator(state: &AppState, user: &AuthUser) -> ApiResult<bool> {
     if state.cfg.operator_user_id.as_deref() == Some(user.id()) {
         return Ok(true);
@@ -175,7 +201,7 @@ pub async fn admin_list(
 /// `PUT /v1/admin/flags/{name}`
 pub async fn admin_set(
     State(state): State<AppState>,
-    Operator(user): Operator,
+    OperatorWrite(user): OperatorWrite,
     Path(name): Path<String>,
     Json(body): Json<SetFlag>,
 ) -> ApiResult<Json<WriteAnswer>> {
@@ -195,7 +221,7 @@ pub struct ApplyNow {
 /// or a rolling restart of all. Drained by the host, so no turn is cut off.
 pub async fn admin_apply(
     State(state): State<AppState>,
-    _op: Operator,
+    _op: OperatorWrite,
     body: Option<Json<ApplyNow>>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let project = body.and_then(|Json(b)| b.project_id);
@@ -333,7 +359,7 @@ pub struct Resolve {
 /// `POST /v1/admin/flags/resolve` — settle a host-wide layer that diverged from the host.
 pub async fn admin_resolve(
     State(state): State<AppState>,
-    Operator(user): Operator,
+    OperatorWrite(user): OperatorWrite,
     Json(body): Json<Resolve>,
 ) -> ApiResult<Json<flags::Resolved>> {
     Ok(Json(
