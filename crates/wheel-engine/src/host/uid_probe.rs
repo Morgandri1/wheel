@@ -16,7 +16,7 @@ use super::{engine_drop, seccomp};
 
 pub const SUBCOMMAND: &str = "probe-uid-split";
 const AS_ENGINE: &str = "--as-engine";
-const DEFAULT_BASE: u32 = (i32::MAX as u32) - 2 * seccomp::BLOCK;
+const DEFAULT_BASE: u32 = super::config::PROBE_BLOCK_BASE;
 
 /// A check's outcome, printed as `PASS|FAIL|INFO <name>: <detail>`.
 #[derive(Debug, PartialEq)]
@@ -244,6 +244,7 @@ const KNOWN: &[&str] = &[
     "setgid(slot)",
     "unshare(CLONE_NEWUSER)",
     "clone3",
+    "io_uring_setup",
     "i386 setuid32",
     "setresuid(slot)",
     "userns block map (G1 option 1)",
@@ -344,6 +345,11 @@ fn inside_engine(base: u32) -> Vec<Line> {
         ));
         let (ok, detail) = refused(libc::syscall(libc::SYS_clone3, 0, 0), libc::ENOSYS);
         lines.push(line(ok, "clone3", detail));
+        let (ok, detail) = refused(
+            libc::syscall(libc::SYS_io_uring_setup, 1, std::ptr::null_mut::<u8>()),
+            libc::ENOSYS,
+        );
+        lines.push(line(ok, "io_uring_setup", detail));
     }
     lines.push(
         match in_child(|| {

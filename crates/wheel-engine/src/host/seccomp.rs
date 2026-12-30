@@ -20,6 +20,8 @@
 //!   refused, since a uid map written with `CAP_SETUID` could name any uid;
 //! - `clone3` answers `ENOSYS`, because its flags live in memory the filter cannot inspect, so libc
 //!   falls back to `clone`;
+//! - `io_uring_setup`, `io_uring_enter` and `io_uring_register` answer `ENOSYS`: io_uring runs
+//!   operations without passing them through this filter;
 //! - any ABI other than native x86_64 kills the process.
 //!
 //! uid arguments are compared on their low 32 bits, which is all the kernel reads.
@@ -234,6 +236,13 @@ pub fn block_filter(base: u32) -> Result<Vec<libc::sock_filter>, String> {
         p.jump(SET, new_user, Label::Deny, Label::Here(0));
     });
     p.load(OFFSET_NR);
+    for unseen in [
+        libc::SYS_io_uring_setup,
+        libc::SYS_io_uring_enter,
+        libc::SYS_io_uring_register,
+    ] {
+        p.jump(EQ, unseen as u32, Label::NoSys, Label::Here(0));
+    }
     p.jump(EQ, libc::SYS_clone3 as u32, Label::NoSys, Label::Allow);
     p.assemble()
 }
@@ -413,6 +422,17 @@ mod tests {
             call(libc::SYS_clone3, &[0, 88]),
             Verdict::Errno(libc::ENOSYS as u32)
         );
+        for nr in [
+            libc::SYS_io_uring_setup,
+            libc::SYS_io_uring_enter,
+            libc::SYS_io_uring_register,
+        ] {
+            assert_eq!(
+                call(nr, &[0, 0]),
+                Verdict::Errno(libc::ENOSYS as u32),
+                "{nr}"
+            );
+        }
     }
 
     #[test]

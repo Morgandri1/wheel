@@ -328,6 +328,7 @@ pub(crate) fn fchmod(fd: BorrowedFd, mode: u32) -> Result<()> {
 /// One migration of one project's data dir.
 pub struct Migration<'a> {
     data: OwnedFd,
+    data_dir: std::path::PathBuf,
     ids: Ids,
     owner: &'a mut dyn Chown,
     quarantine: Option<OwnedFd>,
@@ -342,6 +343,7 @@ impl<'a> Migration<'a> {
         let stamp = time::OffsetDateTime::now_utc().unix_timestamp();
         Ok(Migration {
             data: open_dir(data_dir)?,
+            data_dir: data_dir.to_path_buf(),
             ids,
             owner,
             quarantine: None,
@@ -392,6 +394,26 @@ impl<'a> Migration<'a> {
         Ok(())
     }
 
+    /// Deletes `rel` under the data dir as the engine uid, which owns every pre-split tree, never as
+    /// root (plan, adversary Q6): `rm` neither follows a link nor leaves the filesystem.
+    fn remove_as_engine(&self, rel: &str) -> Result<()> {
+        use std::os::unix::process::CommandExt;
+        let status = std::process::Command::new("/bin/rm")
+            .args(["-rf", "--one-file-system", "--"])
+            .arg(self.data_dir.join(rel))
+            .env_clear()
+            .uid(self.ids.engine_uid)
+            .gid(self.ids.engine_gid)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .with_context(|| format!("deleting {rel}"))?;
+        anyhow::ensure!(
+            status.success(),
+            "deleting {rel} as the engine uid: {status}"
+        );
+        Ok(())
+    }
+
     /// Every step, in the plan's order. Callers have checked the block is quiet and read `m`.
     pub fn apply(&mut self, m: &Manifest) -> Result<()> {
         self.allowlist()?;
@@ -422,7 +444,7 @@ impl<'a> Migration<'a> {
             }
             let data = self.data.try_clone()?;
             if OLD_CACHES.contains(&s.as_ref()) {
-                remove_tree(data.as_fd(), &name)?;
+                self.remove_as_engine(&s)?;
                 self.notes.push(format!("deleted {s}: an old shared cache"));
             } else {
                 self.quarantine(data.as_fd(), &name, "not in the split layout")?;
@@ -482,10 +504,9 @@ impl<'a> Migration<'a> {
                     continue;
                 }
                 match (parent, key.1.as_str()) {
-                    // The shared object store; the mirror replaces it.
-                    ("repos", _) | ("run", OLD_BUILDER) => {
-                        remove_tree(fd.as_fd(), &child)?;
-                        self.notes.push(format!("deleted {parent}/{}", key.1));
+                    ("run", OLD_BUILDER) => {
+                        self.remove_as_engine(&format!("run/{OLD_BUILDER}"))?;
+                        self.notes.push(format!("deleted run/{OLD_BUILDER}"));
                     }
                     ("creds", OLD_BUILDER) => self.quarantine(
                         fd.as_fd(),
@@ -751,9 +772,10 @@ fn tree_bytes(dir: BorrowedFd, name: &CStr) -> Result<u64> {
 }
 
 /// What the migration needs free on `/data` (plan): the mirror, about the size of today's shared
-/// `repos/`, plus 8 MiB for each node's own gitdir, plus a 256 MiB margin. Nodes are counted by
-/// their `creds/` dirs, since the manifest does not exist yet. What the migration deletes is not
-/// counted.
+/// `repos/`; one more copy of it for each git workspace, since each node gets a private store
+/// built from it while the old one stays in quarantine; 8 MiB for each node's own gitdir; and a
+/// 256 MiB margin. Nodes are counted by their `creds/` dirs and git workspaces by a `.git` in a
+/// `ws/` entry, since the manifest does not exist yet. What the migration deletes is not counted.
 pub fn space_needed(data_dir: &Path) -> Result<u64> {
     let data = open_dir(data_dir)?;
     let repos = tree_bytes(data.as_fd(), &cstr("repos")?)?;
@@ -762,7 +784,20 @@ pub fn space_needed(data_dir: &Path) -> Result<u64> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
         Err(e) => return Err(anyhow::Error::new(e).context("counting creds/")),
     };
-    Ok(repos + nodes * 8 * MB + 256 * MB)
+    let git_workspaces = match open_dir_at(data.as_fd(), &cstr("ws")?) {
+        Ok(ws) => {
+            let mut n = 0u64;
+            for w in names(ws.as_fd())? {
+                if let Ok(d) = open_dir_at(ws.as_fd(), &w) {
+                    n += u64::from(lstat_at(d.as_fd(), &cstr(".git")?)?.is_some());
+                }
+            }
+            n
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(anyhow::Error::new(e).context("counting ws/")),
+    };
+    Ok(repos * (1 + git_workspaces) + nodes * 8 * MB + 256 * MB)
 }
 
 /// Makes the scratch root `root:root 0711`, once, at host boot (plan Q2). A root in any other
@@ -1273,7 +1308,7 @@ mod tests {
     }
 
     #[test]
-    fn old_caches_and_the_shared_object_store_are_deleted_and_the_builder_token_set_aside() {
+    fn old_caches_are_deleted_and_the_object_store_and_builder_token_set_aside() {
         let data = pre_split();
         write(&data.join(".rustup/toolchains/x"), "x");
         write(&data.join(".local-share/thing"), "x");
@@ -1300,6 +1335,10 @@ mod tests {
                 .any(|n| n.starts_with("quarantined") && n.contains(what))
         };
         assert!(quarantined(".local-share"), "{notes:?}");
+        assert!(
+            quarantined("wheel.git"),
+            "the old object store is kept, never deleted: {notes:?}"
+        );
         assert!(quarantined("re-store the Builder credential"), "{notes:?}");
         assert!(
             !quarantined(".rustup"),
