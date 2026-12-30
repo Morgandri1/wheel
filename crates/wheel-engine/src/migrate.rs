@@ -8,6 +8,10 @@
 //! The engine only says who should own what. The host's root step does the
 //! changing, and treats the manifest as input an agent may have steered: the
 //! database it comes from was agent-writable before the split.
+//!
+//! The host reports the first prefixed line on stderr as the engine's refusal, so during
+//! `--migrate-uids` and `--check` nothing else may write there before that line. Every child has
+//! stdout and stderr piped or null, never inherited, and tracing and notes go to stdout.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
