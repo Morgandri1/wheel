@@ -313,7 +313,14 @@ How a run maps, the same for both shapes:
   and `Content-Type`, never guest-supplied.
 - **Memory and size (W4).** Every pointer and length, the one `wheel_alloc` returns included, is bounds-checked against
   guest memory; a violation traps the guest, and host memory is never read. A request over 1 MiB is `-1`,
-  refused before sending, and `req_len` is checked before any guest memory is copied. The engine still applies each route's own limit (message 256 KiB, ctx or table row 1 MiB), so
+  refused before sending, and `req_len` is checked against it **before any copy or
+  allocation from guest memory**. Test: a `req_len` over 1 MiB with an out-of-bounds `req_ptr` returns `-1`, not a trap,
+  so nothing was read.
+- **Host memory for buffers (W4).** Worst case per project: 8 concurrent runs × depth 4 × (1 MiB request + 1 MiB
+  response) = 64 MiB, counted against the runner and engine budget. If a deployment cannot spare it, **the concurrency
+  default is what gives first** (operator-configurable); the size caps and depth stay. This is buffers only: module
+  memory (256 MiB per run) is separate and larger, up to 2 GiB at 8 runs. Test: at the cap, the runner's counted buffer
+  bytes stay within the bound, and one more run is refused with `script_concurrency_exceeded`. The engine still applies each route's own limit (message 256 KiB, ctx or table row 1 MiB), so
   a chest blob over 1 MiB cannot go through `wheel.call` in v1, in either direction; the `wheel` CLI and chest routes
   carry it.
 - Tests: `/v1/cli/../agents/x/start`, `/v1/cli/%2e%2e/x` and `/v1//cli/` each give `-1`; a bad pointer traps; an
