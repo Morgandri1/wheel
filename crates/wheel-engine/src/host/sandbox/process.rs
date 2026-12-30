@@ -239,7 +239,7 @@ impl ProcessSandbox {
     async fn migrate_if_needed(&self, id: &Uuid, secrets: &Secrets, uid: u32) -> Result<()> {
         let (data, scratch, label) = (self.project_dir(id), self.scratch_dir(uid), id.to_string());
         self.block(&data, &scratch, &label, uid)
-            .migrate_if_needed(|| self.run_migrate_uids(id, secrets, uid))
+            .migrate_if_needed(|check| self.run_migrate_uids(id, secrets, uid, check))
             .await
     }
 
@@ -261,12 +261,22 @@ impl ProcessSandbox {
     }
 
     /// The engine, once, with `--migrate-uids`: it checkpoints its database, writes the manifest
-    /// into `engine-tmp/` and exits.
+    /// into `engine-tmp/` and exits. With `check`, `--migrate-uids --check`: read-only, it only
+    /// says whether the board can be placed, and its report is the error if not.
     #[cfg(target_os = "linux")]
-    async fn run_migrate_uids(&self, id: &Uuid, secrets: &Secrets, uid: u32) -> Result<()> {
+    async fn run_migrate_uids(
+        &self,
+        id: &Uuid,
+        secrets: &Secrets,
+        uid: u32,
+        check: bool,
+    ) -> Result<()> {
         let socket = self.socket_path(id);
         let mut cmd = self.engine_command(id, secrets, &socket, uid)?;
         cmd.arg("--migrate-uids").kill_on_drop(true);
+        if check {
+            cmd.arg("--check");
+        }
         let out = tokio::time::timeout(
             Duration::from_secs(self.cfg.start_timeout_secs.max(60)),
             cmd.output(),
@@ -274,17 +284,7 @@ impl ProcessSandbox {
         .await
         .context("refusing to start: wheel-engine --migrate-uids did not finish")?
         .context("spawning wheel-engine --migrate-uids")?;
-        if !out.status.success() {
-            bail!(
-                "refusing to start: wheel-engine --migrate-uids exited with {}: {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-                    .lines()
-                    .last()
-                    .unwrap_or("")
-            );
-        }
-        Ok(())
+        crate::host::prepare::migrate_outcome(out.status, &out.stderr, check)
     }
 
     pub fn project_dir(&self, id: &Uuid) -> PathBuf {

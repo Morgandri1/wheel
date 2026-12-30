@@ -94,12 +94,20 @@ pub const G1_RESIDUAL: &str = "G1 (medium, accepted): a compromised engine can j
 including other projects' agent and shared-workspace groups and system groups, and reach their \
 group-permitted files; containment against that rests on the engine not being compromised";
 
+/// Adversary M3: until a per-project cgroup `pids.max` exists (the probe's cgroup line says
+/// whether it can), the process cap is the kernel's per-uid one.
+pub const NPROC_RESIDUAL: &str = "M3 (low, named): RLIMIT_NPROC counts per uid, so a project's \
+process cap is per node slot and engine, not per project; no cgroup pids.max yet";
+
 /// The residuals this host runs with, for healthz. Only the process backend splits uids, so only
 /// it carries G1.
 pub fn residuals(backend: Backend) -> Value {
     match backend {
         Backend::Process => {
-            serde_json::json!([{ "id": "G1", "severity": "medium", "detail": G1_RESIDUAL }])
+            serde_json::json!([
+                { "id": "G1", "severity": "medium", "detail": G1_RESIDUAL },
+                { "id": "M3", "severity": "low", "detail": NPROC_RESIDUAL },
+            ])
         }
         _ => serde_json::json!([]),
     }

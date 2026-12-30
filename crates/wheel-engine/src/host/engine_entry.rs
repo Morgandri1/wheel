@@ -131,32 +131,30 @@ fn prepare(block: &Block<'_>, filter: &[libc::sock_filter]) -> Result<()> {
         .enable_all()
         .build()
         .context("runtime for the migration")?;
-    runtime.block_on(block.migrate_if_needed(|| async { migrate_uids(block, filter.to_vec()) }))?;
+    runtime.block_on(block.migrate_if_needed(|check| {
+        let filter = filter.to_vec();
+        async move { migrate_uids(block, filter, check) }
+    }))?;
     block.ensure_layout()?;
     block.recycle_retired()
 }
 
 /// `wheel-engine --migrate-uids`, as the block's engine under the block filter, with this
 /// container's environment (the engine secret and vault key are already the engine's).
-fn migrate_uids(block: &Block<'_>, filter: Vec<libc::sock_filter>) -> Result<()> {
+fn migrate_uids(block: &Block<'_>, filter: Vec<libc::sock_filter>, check: bool) -> Result<()> {
     let mut cmd = std::process::Command::new(ENGINE);
-    cmd.arg("--migrate-uids")
-        .env("TMPDIR", block.engine_tmp())
+    cmd.arg("--migrate-uids");
+    if check {
+        cmd.arg("--check");
+    }
+    cmd.env("TMPDIR", block.engine_tmp())
         .env("HOME", block.data)
         .stdin(std::process::Stdio::null());
     become_engine_on_exec(&mut cmd, block.base, filter);
     let out = cmd
         .output()
         .context("spawning wheel-engine --migrate-uids")?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!(
-            "refusing to start: wheel-engine --migrate-uids exited with {}: {}",
-            out.status,
-            stderr.lines().last().unwrap_or("")
-        );
-    }
-    Ok(())
+    crate::host::prepare::migrate_outcome(out.status, &out.stderr, check)
 }
 
 fn become_engine_on_exec(
