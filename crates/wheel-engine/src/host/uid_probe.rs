@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
+use super::as_uid::{self, in_child, Ended};
 use super::{engine_drop, seccomp};
 
 pub const SUBCOMMAND: &str = "probe-uid-split";
@@ -254,8 +255,8 @@ fn clear_block(block: &Range<u32>, places: &Places) -> Line {
         }
         // Never a root kill(pid): a pid read from /proc may be reused by another tenant before
         // the signal lands. A child that is the block uid can signal only that uid's processes.
-        for uid in uids_in(&places.proc_root, block) {
-            let _ = in_child(|| kill_all_as(uid));
+        for uid in as_uid::block_uids(&places.proc_root, block) {
+            let _ = in_child(|| as_uid::signal_all(uid, libc::SIGKILL));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -305,44 +306,6 @@ fn pids_in(proc_root: &Path, block: &Range<u32>) -> Vec<i32> {
                 .filter_map(|v| v.parse::<u32>().ok())
                 .any(|u| block.contains(&u));
             (held && !zombie).then_some(pid)
-        })
-        .collect()
-}
-
-/// In a forked child: becomes `uid` and SIGKILLs every process it may signal, i.e. exactly
-/// those whose real or saved uid is `uid`. Without CAP_SETUID nothing is signalled.
-fn kill_all_as(uid: u32) -> i32 {
-    // SAFETY: plain syscalls in a forked child; setresuid failing leaves us unchanged and we
-    // return before any kill.
-    unsafe {
-        if libc::setgroups(0, std::ptr::null()) != 0 || libc::setresuid(uid, uid, uid) != 0 {
-            return 1;
-        }
-        libc::kill(-1, libc::SIGKILL);
-    }
-    0
-}
-
-/// The block uids live processes run under (real, effective or saved), each once.
-fn uids_in(proc_root: &Path, block: &Range<u32>) -> std::collections::BTreeSet<u32> {
-    let Ok(dir) = std::fs::read_dir(proc_root) else {
-        return Default::default();
-    };
-    dir.flatten()
-        .filter(|e| {
-            e.file_name()
-                .to_str()
-                .is_some_and(|n| n.parse::<i32>().is_ok())
-        })
-        .filter_map(|e| std::fs::read_to_string(e.path().join("status")).ok())
-        .flat_map(|status| {
-            status_field(&status, "Uid")
-                .unwrap_or_default()
-                .split_whitespace()
-                .take(3)
-                .filter_map(|v| v.parse::<u32>().ok())
-                .filter(|u| block.contains(u))
-                .collect::<Vec<_>>()
         })
         .collect()
 }
@@ -457,44 +420,6 @@ fn refused(rc: libc::c_long, want: i32) -> (bool, String) {
             "succeeded".into()
         },
     )
-}
-
-/// How a forked probe child ended.
-#[derive(Debug, PartialEq, Eq)]
-enum Ended {
-    Exited(i32),
-    Killed(i32),
-    /// fork or waitpid failed with this errno; no other child of the host was reaped.
-    NotRun(i32),
-}
-
-/// Runs in a forked child; reports how it ended.
-fn in_child(f: impl FnOnce() -> i32) -> Ended {
-    // SAFETY: the child makes raw syscalls only and leaves with `_exit`.
-    in_child_with(|| unsafe { libc::fork() }, f)
-}
-
-fn in_child_with(fork: impl FnOnce() -> libc::pid_t, f: impl FnOnce() -> i32) -> Ended {
-    let pid = fork();
-    if pid < 0 {
-        return Ended::NotRun(errno());
-    }
-    if pid == 0 {
-        unsafe { libc::_exit(f()) };
-    }
-    let mut status = 0;
-    // SAFETY: waits for the child just forked, by its own pid (never -1, which reaps any child).
-    while unsafe { libc::waitpid(pid, &mut status, 0) } < 0 {
-        let e = errno();
-        if e != libc::EINTR {
-            return Ended::NotRun(e);
-        }
-    }
-    if libc::WIFEXITED(status) {
-        Ended::Exited(libc::WEXITSTATUS(status))
-    } else {
-        Ended::Killed(libc::WTERMSIG(status))
-    }
 }
 
 fn inside_engine(base: u32) -> Vec<Line> {
@@ -860,23 +785,6 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_fork_reports_not_run_and_reaps_no_other_child() {
-        let mut other = std::process::Command::new("sleep")
-            .arg("0")
-            .spawn()
-            .expect("spawn");
-        std::thread::sleep(Duration::from_millis(200));
-        let failed = || {
-            // SAFETY: sets this thread's errno as a failing fork would.
-            unsafe { *libc::__errno_location() = libc::EAGAIN };
-            -1
-        };
-        assert_eq!(in_child_with(failed, || 0), Ended::NotRun(libc::EAGAIN));
-        // waitpid(-1) would have reaped it, and this wait would then fail with ECHILD.
-        assert!(other.wait().expect("still ours to reap").success());
-    }
-
-    #[test]
     fn the_mount_line_names_each_outcome() {
         assert!(mount_verdict(Ended::Exited(0), false).starts_with("available"));
         assert!(mount_verdict(Ended::Exited(0), true).starts_with("unexpected"));
@@ -987,7 +895,7 @@ mod tests {
             std::fs::write(dir.join("status"), format!("State:\tS\nUid:\t{uids}\n")).unwrap();
         }
         assert_eq!(
-            uids_in(&places.proc_root, &(500..564))
+            as_uid::block_uids(&places.proc_root, &(500..564))
                 .into_iter()
                 .collect::<Vec<_>>(),
             [501, 502, 503]
