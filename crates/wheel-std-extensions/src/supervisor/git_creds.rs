@@ -26,6 +26,8 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use wheel_kernel::as_node;
+use wheel_kernel::spawn::NodeUid;
 
 /// Environment variables an agent may hold a git credential in.
 ///
@@ -41,8 +43,7 @@ const TOKEN_VARS: [&str; 2] = ["GITHUB_TOKEN", "GH_TOKEN"];
 /// the token as an argument: `/proc/<pid>/cmdline` is world-readable, so a
 /// secret on a command line is a secret published to every other uid in the
 /// sandbox.
-pub fn write_askpass(run_dir: &Path) -> Result<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
+pub async fn write_askpass(run_as: NodeUid, run_dir: &Path) -> Result<PathBuf> {
     let path = run_dir.join("askpass.sh");
     let script = "#!/bin/sh\n\
                   # Supplied by the Wheel engine. Reads the token from the environment;\n\
@@ -51,10 +52,9 @@ pub fn write_askpass(run_dir: &Path) -> Result<PathBuf> {
                   \x20 *[Uu]sername*) echo \"x-access-token\" ;;\n\
                   \x20 *[Pp]assword*) echo \"${GITHUB_TOKEN:-$GH_TOKEN}\" ;;\n\
                   esac\n";
-    std::fs::write(&path, script)
+    as_node::write(run_as, &path, 0o700, script.as_bytes())
+        .await
         .with_context(|| format!("writing the git askpass helper at {}", path.display()))?;
-    std::fs::set_permissions(&path, PermissionsExt::from_mode(0o700))
-        .with_context(|| format!("restricting {}", path.display()))?;
     Ok(path)
 }
 
@@ -83,35 +83,86 @@ pub fn sanitise_remotes(root: &Path) -> Result<usize> {
         let Ok(text) = std::fs::read_to_string(&config) else {
             continue;
         };
-        let mut out = String::with_capacity(text.len());
-        let mut changed = false;
-        for line in text.lines() {
-            let trimmed = line.trim_start();
-            let rewritten = trimmed
-                .strip_prefix("url = ")
-                .and_then(strip_credentials)
-                .map(|clean| {
-                    changed = true;
-                    cleaned += 1;
-                    let indent = &line[..line.len() - trimmed.len()];
-                    format!("{indent}url = {clean}")
-                });
-            out.push_str(&rewritten.unwrap_or_else(|| line.to_string()));
-            out.push('\n');
-        }
-        if changed {
+        if let Some((out, urls)) = without_credentials(&text) {
             // Written in place: the file's own permissions are git's business,
             // and a temp file plus rename would change ownership under a uid
             // that is not ours.
             std::fs::write(&config, out)
                 .with_context(|| format!("rewriting {}", config.display()))?;
-            tracing::warn!(
-                config = %config.display(),
-                "removed a credential from a git remote URL; rotate that token"
-            );
+            cleaned += urls;
+            warn_cleaned(&config);
         }
     }
     Ok(cleaned)
+}
+
+/// [`sanitise_remotes`] for a workspace that may be a node's own.
+///
+/// Under a split every directory listed costs a helper process, so this looks
+/// only where a checkout normally is: `root` and one level below it. What it
+/// misses, only that node can read.
+pub async fn sanitise_remotes_as(run_as: NodeUid, root: &Path) -> Result<usize> {
+    if run_as.uid().is_none() {
+        return sanitise_remotes(root);
+    }
+    let entries = match as_node::list(run_as, root).await {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e).with_context(|| format!("listing {}", root.display())),
+    };
+    let checkouts = std::iter::once(root.to_path_buf()).chain(
+        entries
+            .iter()
+            .filter(|e| e.kind == as_node::Kind::Dir && e.name != ".git")
+            .map(|e| root.join(&e.name)),
+    );
+    let mut cleaned = 0;
+    for checkout in checkouts {
+        let config = checkout.join(".git").join("config");
+        // `.git` is a file in a worktree, and absent outside a checkout.
+        let Ok(bytes) = as_node::read(run_as, &config, MAX_CONFIG_BYTES).await else {
+            continue;
+        };
+        let Some((out, urls)) = without_credentials(&String::from_utf8_lossy(&bytes)) else {
+            continue;
+        };
+        as_node::write(run_as, &config, 0o600, out.as_bytes())
+            .await
+            .with_context(|| format!("rewriting {}", config.display()))?;
+        cleaned += urls;
+        warn_cleaned(&config);
+    }
+    Ok(cleaned)
+}
+
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+fn warn_cleaned(config: &Path) {
+    tracing::warn!(
+        config = %config.display(),
+        "removed a credential from a git remote URL; rotate that token"
+    );
+}
+
+/// `config` with every remote URL's credential removed, and how many there
+/// were. `None` when there were none.
+fn without_credentials(config: &str) -> Option<(String, usize)> {
+    let mut out = String::with_capacity(config.len());
+    let mut cleaned = 0;
+    for line in config.lines() {
+        let trimmed = line.trim_start();
+        let rewritten = trimmed
+            .strip_prefix("url = ")
+            .and_then(strip_credentials)
+            .map(|clean| {
+                cleaned += 1;
+                let indent = &line[..line.len() - trimmed.len()];
+                format!("{indent}url = {clean}")
+            });
+        out.push_str(&rewritten.unwrap_or_else(|| line.to_string()));
+        out.push('\n');
+    }
+    (cleaned > 0).then_some((out, cleaned))
 }
 
 /// Every `.git/config` under `root`, to a bounded depth.
@@ -251,13 +302,14 @@ mod tests {
     /// The helper must read the token from the environment, never take it as an
     /// argument: `/proc/<pid>/cmdline` is readable by every uid in the sandbox,
     /// so a token in argv is a token published.
-    #[test]
-    fn the_askpass_helper_reads_the_token_from_the_environment() {
+    #[tokio::test]
+    async fn the_askpass_helper_reads_the_token_from_the_environment() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("wheel-askpass-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
 
-        let helper = write_askpass(&dir).unwrap();
+        let me = NodeUid::for_slot(0).unwrap();
+        let helper = write_askpass(me, &dir).await.unwrap();
         let mode = std::fs::metadata(&helper).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700, "the helper is readable by other uids");
 

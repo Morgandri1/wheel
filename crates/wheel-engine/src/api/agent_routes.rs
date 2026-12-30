@@ -18,6 +18,7 @@ use uuid::Uuid;
 use wheel_board::{
     AgentStatus, MessageReceipt, MessageSender, NodeType, Timestamp, MAX_MESSAGE_BODY,
 };
+use wheel_kernel::spawn::{NodeUid, SystemUid};
 
 use super::{ApiError, ApiResult, AppState};
 use crate::db::{board, messages};
@@ -62,6 +63,12 @@ pub struct InboxQuery {
 
 /// Confirm the node exists and really is an agent, so lifecycle routes cannot
 /// be aimed at a ctx or a vault.
+/// Who `id`'s children and files belong to.
+fn run_as(s: &AppState, id: Uuid) -> ApiResult<NodeUid> {
+    let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
+    crate::supervisor::node_uid(&conn, id).map_err(|e| ApiError::internal(e.to_string()))
+}
+
 fn require_agent(s: &AppState, id: Uuid) -> ApiResult<()> {
     let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
     let node = board::get(&conn, id)
@@ -562,7 +569,8 @@ pub async fn auth_complete(
             ));
         }
         let config_dir = s.cfg.creds_dir().join(id.to_string());
-        crate::auth::store_codex_oauth(&config_dir, &auth)
+        crate::auth::store_codex_oauth(run_as(&s, id)?, &config_dir, &auth)
+            .await
             .map_err(|e| ApiError::invalid(e.to_string()))?;
         resume_if_blocked(&s, id).await?;
         return Ok(Json(
@@ -608,10 +616,13 @@ pub async fn auth_complete(
     };
 
     let config_dir = s.cfg.creds_dir().join(id.to_string());
-    let kind = crate::auth::store_token(&config_dir, &key, harness)
+    let run_as = run_as(&s, id)?;
+    let kind = crate::auth::store_token(run_as, &config_dir, &key, harness)
+        .await
         .map_err(|e| ApiError::invalid(e.to_string()))?;
     if harness == wheel_board::Harness::Codex {
-        crate::auth::ensure_codex_file_store(&config_dir)
+        crate::auth::ensure_codex_file_store(run_as, &config_dir)
+            .await
             .map_err(|e| ApiError::internal(e.to_string()))?;
     }
 
@@ -685,7 +696,8 @@ async fn finish_setup_token(
     }
 
     let config_dir = s.cfg.creds_dir().join(id.to_string());
-    crate::auth::store_token(&config_dir, token, harness)
+    crate::auth::store_token(run_as(s, id)?, &config_dir, token, harness)
+        .await
         .map_err(|e| ApiError::invalid(e.to_string()))?;
 
     let vaulted = match save_to_vault {
@@ -790,16 +802,55 @@ fn login_staging(s: &AppState, id: Uuid) -> std::path::PathBuf {
     s.cfg.data_dir.join("oauth-staging").join(id.to_string())
 }
 
-fn fresh_login_staging(s: &AppState, id: Uuid) -> ApiResult<std::path::PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = login_staging(s, id);
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).map_err(|e| ApiError::internal(e.to_string()))?;
-    for d in [dir.parent().unwrap_or(&dir), dir.as_path()] {
-        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| ApiError::internal(e.to_string()))?;
+/// The uid that handles vault credentials, which no node has.
+fn vault_uid() -> NodeUid {
+    NodeUid::system(SystemUid::VaultCredential)
+}
+
+/// Where a sign-in bound for a vault happens.
+fn vault_staging(s: &AppState, id: Uuid) -> std::path::PathBuf {
+    s.cfg
+        .data_dir
+        .join("oauth-refresh")
+        .join(format!("login-{id}"))
+}
+
+/// Where the sign-in being completed happened, and as whom.
+///
+/// Under a split a login that ran as the node can never reach a vault. Without
+/// one there is a single uid, and a caller that did not name the vault at
+/// `auth/begin` is served as before.
+async fn completed_staging(
+    s: &AppState,
+    id: Uuid,
+    for_vault: bool,
+) -> ApiResult<(NodeUid, std::path::PathBuf)> {
+    if for_vault {
+        let dir = vault_staging(s, id);
+        match wheel_kernel::as_node::stat(vault_uid(), &dir).await {
+            Ok(_) => return Ok((vault_uid(), dir)),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(ApiError::internal(e.to_string()))
+            }
+            Err(_) if wheel_kernel::spawn::uid_block().is_some() => {
+                return Err(ApiError::invalid(
+                    "start this sign-in again, naming save_to_vault when you start it",
+                ))
+            }
+            Err(_) => {}
+        }
     }
-    Ok(dir)
+    Ok((run_as(s, id)?, login_staging(s, id)))
+}
+
+/// Remove what a node owns. Nothing there is success.
+async fn remove_as(run_as: NodeUid, path: &std::path::Path) -> ApiResult<()> {
+    match wheel_kernel::as_node::remove_tree(run_as, path).await {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(ApiError::internal(e.to_string()))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The harness an agent node is configured for, or a 404/400 that says why not.
@@ -815,6 +866,14 @@ fn agent_harness(s: &AppState, id: Uuid) -> ApiResult<wheel_board::Harness> {
         .harness)
 }
 
+#[derive(Debug, Deserialize)]
+pub struct BeginLogin {
+    /// The vault the finished login will be saved to, if any. It has to be
+    /// said now: it decides whom the sign-in runs as.
+    #[serde(default)]
+    pub save_to_vault: Option<String>,
+}
+
 /// `POST /v1/agents/:id/auth/begin`
 ///
 /// Starts a real sign-in against the user's own Anthropic account and returns
@@ -827,7 +886,9 @@ fn agent_harness(s: &AppState, id: Uuid) -> ApiResult<wheel_board::Harness> {
 pub async fn auth_begin(
     State(s): State<AppState>,
     Path(id): Path<Uuid>,
+    body: Option<Json<BeginLogin>>,
 ) -> ApiResult<Json<wheel_board::AuthBegin>> {
+    let for_vault = body.is_some_and(|Json(b)| b.save_to_vault.is_some());
     let harness = agent_harness(&s, id)?;
     // Before anything is spawned: on `api-key-only` no login session may
     // exist at all, not one that is refused when it finishes.
@@ -845,12 +906,21 @@ pub async fn auth_begin(
     }
 
     s.logins.evict_expired().await;
-    let staging = fresh_login_staging(&s, id)?;
+    // A login bound for a vault is shared with every agent wired to it, so it
+    // must not sit where this node could put another account's tokens.
+    let (run_as, staging) = if for_vault {
+        (vault_uid(), vault_staging(&s, id))
+    } else {
+        (run_as(&s, id)?, login_staging(&s, id))
+    };
+    // One sign-in per agent: what either kind left goes.
+    remove_as(vault_uid(), &vault_staging(&s, id)).await?;
+    remove_as(self::run_as(&s, id)?, &login_staging(&s, id)).await?;
     let program = s.supervisor.harness_program().to_string();
 
     let (session, url) = s
         .logins
-        .begin(id, &program, &staging)
+        .begin(id, &program, &staging, run_as)
         .await
         .map_err(login_error)?;
 
@@ -883,18 +953,21 @@ async fn finish_paste_code(
         .map_err(login_error)?;
 
     let harness = agent_harness(s, id)?;
-    let staging = crate::auth::ScratchDir(login_staging(s, id));
+    let (run_as, dir) = completed_staging(s, id, save_to_vault.is_some()).await?;
+    let staging = crate::auth::ScratchDir(dir, run_as);
     // Read strictly, from the staging dir only: the CLI's own store file, a
     // regular file, and exactly its claude.ai login. The CLI exiting happily
     // with nothing readable there is a 502, not an agent that looks signed in
     // and fails on its first turn.
-    let captured = crate::auth::read_session(&staging.0).map_err(|e| {
-        ApiError::new(
-            StatusCode::BAD_GATEWAY,
-            "harness_error",
-            format!("the login reported success but left no usable credentials: {e}"),
-        )
-    })?;
+    let captured = crate::auth::read_session(run_as, &staging.0)
+        .await
+        .map_err(|e| {
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "harness_error",
+                format!("the login reported success but left no usable credentials: {e}"),
+            )
+        })?;
 
     let mut refreshable = None;
     let vaulted = match save_to_vault {
@@ -925,7 +998,9 @@ async fn finish_paste_code(
         }
         None => {
             let config_dir = s.cfg.creds_dir().join(id.to_string());
-            crate::auth::install_store(&staging.0, &config_dir)
+            // Both ends are the node's: without a vault the login never left it.
+            crate::auth::install_store(run_as, &staging.0, &config_dir)
+                .await
                 .map_err(|e| ApiError::internal(e.to_string()))?;
             None
         }
@@ -1279,17 +1354,18 @@ async fn auth_status_full(s: &AppState, id: Uuid) -> ApiResult<serde_json::Value
     }
 
     let config_dir = s.cfg.creds_dir().join(id.to_string());
-    let authenticated = crate::auth::has_stored_credentials(&config_dir, harness);
+    let run_as = run_as(&s, id)?;
+    let unreadable = |e: anyhow::Error| ApiError::internal(e.to_string());
+    let authenticated = crate::auth::has_stored_credentials(run_as, &config_dir, harness)
+        .await
+        .map_err(unreadable)?;
     // A stored token names its own kind. Otherwise credentials, if any, are
     // the harness's own login on disk. Nothing stored reports `null` rather
     // than a mode it does not have.
-    let mode = crate::auth::stored_token_kind(&config_dir, harness).or({
-        if authenticated {
-            Some(wheel_board::CredentialKind::OauthSession)
-        } else {
-            None
-        }
-    });
+    let mode = crate::auth::stored_token_kind(run_as, &config_dir, harness)
+        .await
+        .map_err(unreadable)?
+        .or(authenticated.then_some(wheel_board::CredentialKind::OauthSession));
 
     // For a login on disk, the harness's own store is the only thing that
     // knows when it lapses -- and it is the same store the child reads, so
@@ -1301,7 +1377,8 @@ async fn auth_status_full(s: &AppState, id: Uuid) -> ApiResult<serde_json::Value
         // agent that lies about its own credential's expiry misleads the UI
         // about itself and nothing else -- and at worst refuses to start,
         // which harms only it.
-        crate::auth::oauth_token_from_store(&config_dir, None)
+        crate::auth::oauth_token_from_store(run_as, &config_dir, None)
+            .await
             .ok()
             .and_then(|t| t.expires_at)
             .and_then(crate::vault::millis_to_timestamp)
@@ -1326,19 +1403,18 @@ async fn auth_status_full(s: &AppState, id: Uuid) -> ApiResult<serde_json::Value
 pub async fn auth_clear(State(s): State<AppState>, Path(id): Path<Uuid>) -> ApiResult<StatusCode> {
     let harness = agent_harness(&s, id)?;
     let config_dir = s.cfg.creds_dir().join(id.to_string());
+    let run_as = run_as(&s, id)?;
     if harness == wheel_board::Harness::Codex {
         for path in [
             config_dir.join("auth.json"),
             config_dir.join(".codex/auth.json"),
         ] {
-            match std::fs::remove_file(path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(ApiError::internal(e.to_string())),
-            }
+            remove_as(run_as, &path).await?;
         }
     }
-    crate::auth::clear_token(&config_dir).map_err(|e| ApiError::internal(e.to_string()))?;
+    crate::auth::clear_token(run_as, &config_dir)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2361,7 +2437,7 @@ mod tests {
         }
 
         async fn begin(&self) -> ApiResult<wheel_board::AuthBegin> {
-            auth_begin(State(self.state.clone()), Path(self.agent))
+            auth_begin(State(self.state.clone()), Path(self.agent), None)
                 .await
                 .map(|j| j.0)
         }

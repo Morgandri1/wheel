@@ -71,7 +71,7 @@ impl UidBlock {
     }
 
     /// The block's last three uids, never a node's.
-    fn system_uid(self, system: SystemUid) -> u32 {
+    pub(crate) fn system_uid(self, system: SystemUid) -> u32 {
         let from_the_end = match system {
             SystemUid::Fetch => 3,
             SystemUid::VaultCredential => 2,

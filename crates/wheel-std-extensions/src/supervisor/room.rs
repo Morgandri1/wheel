@@ -1,0 +1,204 @@
+//! Making room on disk before an agent starts, and after it parks.
+
+use std::path::{Path, PathBuf};
+
+use std::os::unix::fs::MetadataExt;
+
+use uuid::Uuid;
+use wheel_kernel::{
+    as_node::{self, Usage},
+    db, layout,
+    spawn::{self, NodeUid},
+};
+
+use super::Supervisor;
+
+/// What the node's scratch occupies. Anything that cannot be counted is over every cap.
+async fn measure(run_as: NodeUid, dir: &Path) -> u64 {
+    match as_node::usage(run_as, dir).await {
+        Ok(Usage::Bytes(n)) => n,
+        Ok(Usage::OverBound) => u64::MAX,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => {
+            tracing::warn!(dir = %dir.display(), error = %e, "could not measure a node's scratch");
+            u64::MAX
+        }
+    }
+}
+
+/// Move aside anything at `own` that is not a directory of `uid`'s, so that the node's own child
+/// makes a fresh one. Returns who owned what was moved. `own`'s parent is the engine's and sticky,
+/// so only the engine and the entry's owner can move it.
+fn set_aside(own: &Path, uid: u32) -> Result<Option<u32>, String> {
+    let refused = |e: std::io::Error| format!("scratch_root_untrusted: {}: {e}", own.display());
+    let found = match std::fs::symlink_metadata(own) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        other => other.map_err(refused)?,
+    };
+    if found.is_dir() && found.uid() == uid {
+        return Ok(None);
+    }
+    let aside = own.with_file_name(format!(".quarantine-{}", Uuid::new_v4().simple()));
+    std::fs::rename(own, aside).map_err(refused)?;
+    Ok(Some(found.uid()))
+}
+
+impl Supervisor {
+    fn node_scratch(&self, node: Uuid) -> PathBuf {
+        // Twelve characters keep socket paths under it short enough to bind.
+        self.scratch_root().join(&node.simple().to_string()[..12])
+    }
+
+    /// Checked before every use: another project's uid, or a redeploy, can change what is there.
+    fn check_scratch_roots(&self) -> Result<(), String> {
+        let Some(block) = spawn::uid_block() else {
+            return Ok(());
+        };
+        let project = self.scratch_root();
+        let root = project.parent().unwrap_or(&project);
+        let (uid, gid) = layout::PROJECT_SCRATCH.owner.ids(block);
+        layout::verify_chain(&[
+            (root, 0, 0, layout::SCRATCH_ROOT_MODE),
+            (&project, uid, gid, layout::PROJECT_SCRATCH.mode),
+        ])
+        .map_err(|e| format!("scratch_root_untrusted: {e}"))
+    }
+
+    /// `Err` with the reason when this agent may not start for want of disk.
+    pub(super) async fn make_room(&self, run_as: NodeUid, agent: Uuid) -> Result<(), String> {
+        self.disk.check_data_free(&self.cfg.data_dir)?;
+        // Without a split the scratch is one shared tree, and nothing is a node's to trim.
+        let Some(uid) = run_as.uid() else {
+            return Ok(());
+        };
+        self.check_scratch_roots()?;
+        if let Some(squatter) = set_aside(&self.node_scratch(agent), uid)? {
+            tracing::warn!(
+                event = "scratch_quarantined",
+                %agent,
+                squatter,
+                "moved aside a scratch directory this node does not own"
+            );
+        }
+        let mine = self.trim_over_cap(run_as, agent).await;
+        let slots = db::slots::all(&self.db.lock().unwrap()).map_err(|e| e.to_string())?;
+        let mut others = Vec::new();
+        for slot in slots.iter().filter(|s| !s.retired && s.node != agent) {
+            let Ok(uid) = NodeUid::for_slot(slot.slot) else {
+                continue;
+            };
+            let known = self.scratch_used.lock().unwrap().get(&slot.node).copied();
+            let used = match known {
+                Some(used) => used,
+                None => self.record(slot.node, measure(uid, &self.node_scratch(slot.node)).await),
+            };
+            others.push((used, uid, slot.node));
+        }
+        let total = |others: &[(u64, NodeUid, Uuid)]| {
+            others
+                .iter()
+                .fold(mine, |sum, (used, ..)| sum.saturating_add(*used))
+        };
+
+        others.sort_by_key(|(used, ..)| std::cmp::Reverse(*used));
+        for i in 0..others.len() {
+            if total(&others) <= self.disk.project_cap {
+                break;
+            }
+            let (used, uid, node) = others[i];
+            if used == 0 {
+                continue;
+            }
+            let slot = self.slot(node).await;
+            // Held while trimming, so it cannot start under us. A busy one is left alone, which
+            // also means two starts trimming for each other cannot deadlock.
+            let Ok(guard) = slot.try_lock() else {
+                continue;
+            };
+            if guard.is_none() {
+                others[i].0 = self.trim_target(uid, node).await;
+            }
+        }
+        let total = total(&others);
+        if total > self.disk.project_cap {
+            return Err(format!(
+                "scratch_full: the project's scratch holds {total} bytes, over its cap of {}",
+                self.disk.project_cap
+            ));
+        }
+        Ok(())
+    }
+
+    /// Empty the parked node's temporary files and trim it if it is over its cap.
+    pub(super) async fn tidy_parked(&self, run_as: NodeUid, agent: Uuid) {
+        if run_as.uid().is_none() {
+            return;
+        }
+        if let Err(reason) = self.check_scratch_roots() {
+            tracing::error!(%agent, %reason, "not tidying a parked agent's scratch");
+            return;
+        }
+        let tmp = self.node_scratch(agent).join("tmp");
+        if let Err(e) = as_node::remove_tree(run_as, &tmp).await {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(%agent, error = %e, "could not empty a parked agent's temporary files");
+            }
+        }
+        self.trim_over_cap(run_as, agent).await;
+    }
+
+    async fn trim_over_cap(&self, run_as: NodeUid, node: Uuid) -> u64 {
+        let used = measure(run_as, &self.node_scratch(node)).await;
+        if used > self.disk.node_cap {
+            return self.trim_target(run_as, node).await;
+        }
+        self.record(node, used)
+    }
+
+    /// Remove the node's build output, which a build remakes. Its caches stay.
+    async fn trim_target(&self, run_as: NodeUid, node: Uuid) -> u64 {
+        let own = self.node_scratch(node);
+        match as_node::remove_tree(run_as, &own.join("target")).await {
+            Ok(()) => {
+                tracing::warn!(event = "scratch_trimmed", %node, "removed a node's build output")
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(%node, error = %e, "could not trim a node's scratch"),
+        }
+        self.record(node, measure(run_as, &own).await)
+    }
+
+    fn record(&self, node: Uuid, used: u64) -> u64 {
+        self.scratch_used.lock().unwrap().insert(node, used);
+        used
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scratch_the_node_does_not_own_is_moved_aside_and_never_followed() {
+        let root = std::env::temp_dir().join(format!("wheel-room-{}", Uuid::new_v4().simple()));
+        let own = root.join("node");
+        std::fs::create_dir_all(&own).unwrap();
+        let me = std::fs::symlink_metadata(&own).unwrap().uid();
+
+        assert_eq!(set_aside(&own, me), Ok(None));
+        assert!(own.is_dir());
+        assert_eq!(set_aside(&own, me.wrapping_add(1)), Ok(Some(me)));
+        assert!(!own.exists());
+        assert_eq!(set_aside(&own, me), Ok(None));
+
+        let target = root.join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("kept"), "x").unwrap();
+        std::os::unix::fs::symlink(&target, &own).unwrap();
+        assert_eq!(set_aside(&own, me), Ok(Some(me)));
+        assert!(std::fs::symlink_metadata(&own).is_err());
+        assert!(target.join("kept").exists());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

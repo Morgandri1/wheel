@@ -37,6 +37,7 @@ use crate::harness::{Harness, SpawnSpec, StartupFailure};
 use wheel_kernel::{
     config::Config,
     db::{board, messages},
+    spawn::NodeUid,
 };
 
 /// Toolchain caches redirected from a node's `$HOME` to the project's own.
@@ -124,10 +125,13 @@ impl StartupTail {
 }
 
 pub mod awaits;
+pub mod disk;
 pub mod git_creds;
+pub mod mirror;
 mod prompt;
 mod quota;
 mod refresh;
+mod room;
 pub mod workspace;
 pub use prompt::compose_prompt;
 
@@ -156,6 +160,8 @@ struct Running {
     /// The agent leads its own process group (see `start`), so this is also the id of everything
     /// it spawned. Kept apart from `child.id()`, which is gone once the leader is reaped.
     pgid: Option<libc::pid_t>,
+    /// Who the group belongs to, and so who has to signal it.
+    run_as: NodeUid,
     /// The message currently occupying the child, if any. Exactly one at a
     /// time: the next is written only after this turn's `result`.
     in_flight: Option<Uuid>,
@@ -230,6 +236,13 @@ impl Running {
     /// killing only the process we spawned orphaned every one of them.
     async fn kill(&mut self) -> std::io::Result<()> {
         self.signal_group(libc::SIGKILL);
+        // A `setsid` child leaves the group but not the uid. Never on a shared
+        // uid, where this would reach the engine.
+        if self.run_as.uid().is_some() {
+            if let Err(e) = wheel_kernel::as_node::signal_all(self.run_as, libc::SIGKILL).await {
+                tracing::error!(error = %e, "could not kill what an agent left behind");
+            }
+        }
         self.interrupt();
         self.wait_exit().await;
         Ok(())
@@ -280,9 +293,12 @@ impl Running {
     }
 
     fn signal_group(&self, signal: libc::c_int) {
-        if let Some(pgid) = self.pgid {
-            // SAFETY: killpg only delivers a signal. The id is our child's own group.
-            unsafe { libc::killpg(pgid, signal) };
+        let Some(pgid) = self.pgid else { return };
+        match wheel_kernel::as_node::signal_group_blocking(self.run_as, pgid, signal) {
+            Err(e) if e.raw_os_error() != Some(libc::ESRCH) => {
+                tracing::error!(pgid, error = %e, "could not signal an agent's processes");
+            }
+            _ => {}
         }
     }
 }
@@ -305,6 +321,16 @@ type AgentSlots = Arc<AsyncMutex<HashMap<Uuid, AgentSlot>>>;
 /// call sites and tests name it as `supervisor::child_command`.
 pub use wheel_kernel::spawn::child_command;
 
+/// Who `node`'s children run as, giving it a uid slot on first use. Without a
+/// split every node is the engine's own uid and no slot is taken.
+pub fn node_uid(conn: &rusqlite::Connection, node: Uuid) -> Result<NodeUid> {
+    let slot = match wheel_kernel::spawn::uid_block() {
+        Some(block) => wheel_kernel::db::slots::slot_for(conn, node, block.slots())?,
+        None => 0,
+    };
+    Ok(NodeUid::for_slot(slot)?)
+}
+
 /// A spawn's "No such file or directory" is about the program or the working directory, and the
 /// OS error says neither.
 fn name_what_is_missing(
@@ -323,17 +349,45 @@ fn name_what_is_missing(
     anyhow::Error::from(error).context(missing)
 }
 
+/// The socket nodes call the engine on, where they cannot use its control
+/// socket: a split engine listening on a unix socket. Over TCP the token alone
+/// authenticates, and they keep using that.
+pub fn node_socket(cfg: &Config) -> Option<std::path::PathBuf> {
+    let split = wheel_kernel::spawn::uid_block().is_some();
+    (split && matches!(cfg.listen, wheel_board::ListenAddr::Unix(_)))
+        .then(|| cfg.data_dir.join("sock").join("cli.sock"))
+}
+
+/// The engine's uid, which under a split is the block's base.
+fn engine_uid() -> Option<String> {
+    wheel_kernel::spawn::uid_block().map(|block| block.base().to_string())
+}
+
+/// Write a file only `run_as` can read, into a directory of its own.
+async fn write_node_file(run_as: NodeUid, path: &std::path::Path, contents: &[u8]) -> Result<()> {
+    wheel_kernel::as_node::write(run_as, path, 0o600, contents)
+        .await
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+async fn make_node_dir(run_as: NodeUid, path: &std::path::Path) -> Result<()> {
+    wheel_kernel::as_node::mkdir(run_as, path, 0o700)
+        .await
+        .with_context(|| format!("creating {}", path.display()))
+}
+
 /// Write the harness's MCP config: one stdio server, `wheel mcp-serve`.
 ///
 /// The engine URL and the token FILE are passed as env on the server entry
 /// rather than baked into the prompt or an argument, so the token never
 /// reaches a command line (§5b: argv is world-readable across uids).
-fn write_mcp_config(
+async fn write_mcp_config(
+    run_as: NodeUid,
     run_dir: &std::path::Path,
     token_file: &std::path::Path,
-) -> Result<std::path::PathBuf> {
+) -> Result<(std::path::PathBuf, String)> {
     let path = run_dir.join("mcp.json");
-    let config = serde_json::json!({
+    let mut config = serde_json::json!({
         "mcpServers": {
             "wheel": {
                 "type": "stdio",
@@ -345,9 +399,13 @@ fn write_mcp_config(
             }
         }
     });
-    std::fs::write(&path, serde_json::to_string_pretty(&config)?)
-        .context("writing the mcp config")?;
-    Ok(path)
+    // A harness need not hand its own environment to an MCP server.
+    if let Some(uid) = engine_uid() {
+        config["mcpServers"]["wheel"]["env"][wheel_kernel::config::ENV_UID_BASE] = uid.into();
+    }
+    let text = serde_json::to_string_pretty(&config)?;
+    write_node_file(run_as, &path, text.as_bytes()).await?;
+    Ok((path, text))
 }
 
 /// Said when a project has no vault key at all — a provisioning gap in
@@ -413,6 +471,9 @@ pub struct Supervisor {
     cfg: Arc<Config>,
     /// [`ENV_HOST_SCRATCH`], when a host set it.
     host_scratch: Option<std::path::PathBuf>,
+    disk: disk::Limits,
+    /// What each node's scratch held when last measured.
+    scratch_used: Mutex<std::collections::HashMap<Uuid, u64>>,
     /// Parsed once at construction: a project with an unusable vault key
     /// should fail loudly at boot, not on the first secret read.
     vault_key: Option<wheel_kernel::vault::VaultKey>,
@@ -521,6 +582,8 @@ impl Supervisor {
             broker: refresh::Broker::default(),
             stops: Mutex::new(HashMap::new()),
             awaits: Arc::default(),
+            disk: disk::Limits::from_env(),
+            scratch_used: Mutex::default(),
             limit_jitter: quota::JITTER_SECS,
         }
     }
@@ -687,6 +750,39 @@ impl Supervisor {
         Self::private_scratch_dir(shared.join(name), "scratch tmp dir")
     }
 
+    /// Where this child's build output, caches and temporary files go, by the
+    /// variable that names each.
+    ///
+    /// One uid shares them across the project, downloading once. Under a split
+    /// they are each node's own: a cache another node can write is code that
+    /// node gets this one to run.
+    async fn child_dirs(
+        &self,
+        run_as: NodeUid,
+        node: Uuid,
+    ) -> Result<Vec<(&'static str, std::path::PathBuf)>> {
+        let mut dirs = Vec::new();
+        if run_as.uid().is_none() {
+            for (var, name) in TOOL_CACHES {
+                dirs.push((*var, self.project_cache(name)?));
+            }
+            dirs.push(("CARGO_TARGET_DIR", self.cargo_target_dir()?));
+            dirs.push(("TMPDIR", self.tmp_dir(node)?));
+            return Ok(dirs);
+        }
+        // Twelve characters for the same reason as [`Self::tmp_dir`].
+        let own = self.scratch_root().join(&node.simple().to_string()[..12]);
+        for (var, name) in TOOL_CACHES {
+            dirs.push((*var, own.join(name.trim_start_matches('.'))));
+        }
+        dirs.push(("CARGO_TARGET_DIR", own.join("target")));
+        dirs.push(("TMPDIR", own.join("tmp")));
+        for (_, dir) in &dirs {
+            make_node_dir(run_as, dir).await?;
+        }
+        Ok(dirs)
+    }
+
     /// Create (or find) `dir`, make it 0700, and refuse it if it turns out to
     /// be a symlink or if the mode does not stick -- the same hardening
     /// [`Self::project_cache`] applies to the registry cache, because the
@@ -776,6 +872,83 @@ impl Supervisor {
         })
     }
 
+    /// Make a new node's own directories as that node, so that under a split
+    /// no other node can take those names first. Failure is only logged: the
+    /// spawn makes them again, and refuses anything it does not own.
+    pub async fn provision_node(&self, node: &wheel_board::Node) {
+        if wheel_kernel::spawn::uid_block().is_none()
+            || !matches!(node.node_type(), NodeType::Agent | NodeType::Script)
+        {
+            return;
+        }
+        if let Err(e) = self.make_own_dirs(node).await {
+            tracing::warn!(node = %node.name, error = %format!("{e:#}"), "could not prepare this node's directories");
+        }
+    }
+
+    async fn make_own_dirs(&self, node: &wheel_board::Node) -> Result<()> {
+        let run_as = node_uid(&self.db.lock().unwrap(), node.id)?;
+        let id = node.id.to_string();
+        let mut dirs = vec![
+            self.cfg.creds_dir().join(&id),
+            self.cfg.node_run_dir(node.id),
+            self.cfg.data_dir.join("tmp").join(&id),
+        ];
+        if node.node_type() == NodeType::Agent {
+            dirs.push(self.cfg.workspace_dir(node.name.as_str()));
+        }
+        for dir in dirs {
+            make_node_dir(run_as, &dir).await?;
+        }
+        Ok(())
+    }
+
+    /// The uid `node` holds, if it holds one of its own. Never allocates. Ask
+    /// before deleting the node: deletion retires the slot.
+    pub fn held_uid(&self, node: Uuid) -> Result<Option<NodeUid>> {
+        if wheel_kernel::spawn::uid_block().is_none() {
+            return Ok(None);
+        }
+        let held = wheel_kernel::db::slots::all(&self.db.lock().unwrap())?
+            .into_iter()
+            .find(|slot| slot.node == node && !slot.retired);
+        Ok(held.map(|slot| NodeUid::for_slot(slot.slot)).transpose()?)
+    }
+
+    /// Kill every process a deleted node left, backgrounded ones included: a
+    /// survivor would be the next node given its uid.
+    pub async fn kill_all_of(&self, run_as: NodeUid) {
+        match wheel_kernel::as_node::signal_all(run_as, libc::SIGKILL).await {
+            Err(e) if e.raw_os_error() != Some(libc::ESRCH) => {
+                tracing::error!(uid = ?run_as.uid(), error = %e, "could not kill a deleted node's processes");
+            }
+            _ => {}
+        }
+    }
+
+    /// Remove a deleted node's credentials, runtime files and scratch, as the
+    /// node. Its workspace and git stores stay: they may hold the only copy of
+    /// somebody's work.
+    pub async fn remove_node_state(&self, node: Uuid, run_as: NodeUid) {
+        let id = node.to_string();
+        let data = &self.cfg.data_dir;
+        let scratch = self.scratch_root().join(&node.simple().to_string()[..12]);
+        for dir in [
+            self.cfg.creds_dir().join(&id),
+            self.cfg.node_run_dir(node),
+            data.join("oauth-staging").join(&id),
+            data.join("tmp").join(&id),
+            scratch,
+        ] {
+            match wheel_kernel::as_node::remove_tree(run_as, &dir).await {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    tracing::warn!(dir = %dir.display(), error = %e, "could not remove a deleted node's directory");
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub fn supports_harness(&self, harness: wheel_board::Harness) -> bool {
         self.drivers.has(harness)
     }
@@ -809,6 +982,8 @@ impl Supervisor {
                 return Ok(AgentStatus::Running);
             }
         }
+
+        let run_as = node_uid(&self.db.lock().unwrap(), agent)?;
 
         let (node, resume, fallback_until) = {
             let conn = self.db.lock().unwrap();
@@ -872,7 +1047,8 @@ impl Supervisor {
         // the point that cannot be bypassed.
         if self.cfg.harness_auth == wheel_kernel::config::HarnessAuthPolicy::ApiKeyOnly {
             let config_dir = self.cfg.creds_dir().join(agent.to_string());
-            if wheel_kernel::auth::is_oauth_shaped(&config_dir, agent_cfg.harness)
+            // An unreadable store is not proof of an API key.
+            if wheel_kernel::auth::is_oauth_shaped(run_as, &config_dir, agent_cfg.harness).await?
                 || self.vault_supplies_oauth(agent)
             {
                 let reason = "this project is api-key-only: an OAuth-shaped credential is not \
@@ -926,8 +1102,13 @@ impl Supervisor {
             return Ok(AgentStatus::Stopped);
         }
 
+        if let Err(reason) = self.make_room(run_as, agent).await {
+            self.set_status(agent, AgentStatus::Error, Some(reason.clone()));
+            anyhow::bail!(reason);
+        }
+
         let run_dir = self.cfg.node_run_dir(agent);
-        std::fs::create_dir_all(&run_dir)?;
+        make_node_dir(run_as, &run_dir).await?;
         // The agent's own working copy (§3e), not the data root. See
         // `Config::workspace_dir` for what this does and does not fix.
         let workspace = self.cfg.workspace_dir(node.name.as_str());
@@ -937,7 +1118,7 @@ impl Supervisor {
         // remote URL. Clones made before this ran keep that token for ever, so
         // repairing them is part of starting, not a migration someone
         // remembers to run.
-        match git_creds::sanitise_remotes(&workspace) {
+        match git_creds::sanitise_remotes_as(run_as, &workspace).await {
             Ok(0) => {}
             Ok(n) => tracing::warn!(
                 node = %node.name,
@@ -946,13 +1127,9 @@ impl Supervisor {
             ),
             Err(e) => tracing::warn!(node = %node.name, error = %e, "could not check git remotes"),
         }
-        std::fs::create_dir_all(&workspace).with_context(|| {
-            format!(
-                "creating the workspace for {} at {}",
-                node.name,
-                workspace.display()
-            )
-        })?;
+        make_node_dir(run_as, &workspace)
+            .await
+            .with_context(|| format!("creating the workspace for {}", node.name))?;
 
         // §3e `workspaces`, tickets A9/A8. Until this ran, agents improvised
         // their own clones — which is how a live PAT reached `.git/config`, and
@@ -971,8 +1148,15 @@ impl Supervisor {
                     })
             })
         };
+        // A node's clone holds its config and hooks, so under a split no other
+        // node may write it.
+        let mut stores = self.cfg.data_dir.join("repos");
+        if run_as.uid().is_some() {
+            stores.push(agent.to_string());
+        }
         let materialised = workspace::materialise(
-            &self.cfg.data_dir,
+            run_as,
+            &stores,
             &workspace,
             &run_dir,
             &agent_cfg.workspaces,
@@ -1011,7 +1195,7 @@ impl Supervisor {
         let materialised_ws = materialised.cwd.clone();
         let cwd = materialised.cwd.unwrap_or_else(|| workspace.clone());
         let config_dir = self.cfg.creds_dir().join(agent.to_string());
-        std::fs::create_dir_all(&config_dir)?;
+        make_node_dir(run_as, &config_dir).await?;
 
         // The composed prompt goes to a file, never argv.
         let prompt = {
@@ -1019,24 +1203,27 @@ impl Supervisor {
             compose_prompt(&conn, &node, &self.cfg.project_id.to_string())?
         };
         let prompt_file = run_dir.join("prompt.txt");
-        std::fs::write(&prompt_file, prompt).context("writing the composed prompt")?;
+        write_node_file(run_as, &prompt_file, prompt.as_bytes())
+            .await
+            .context("writing the composed prompt")?;
 
         // Mint the node's capability token and hand it over as a 0600 FILE.
         // Rotating here bounds a leaked token to one run, and a file rather
         // than an env var keeps it out of /proc/<pid>/environ, which any
         // process of the same uid can read (ADVERSARY F007).
         let token_file = run_dir.join("token");
-        {
+        let minted = {
             let conn = self.db.lock().unwrap();
-            let minted = wheel_kernel::db::tokens::mint(&conn, agent)?;
-            write_secret_file(&token_file, &minted.plaintext)
-                .context("writing the node token file")?;
-        }
+            wheel_kernel::db::tokens::mint(&conn, agent)?
+        };
+        write_node_file(run_as, &token_file, minted.plaintext.as_bytes())
+            .await
+            .context("writing the node token file")?;
 
         // The board as MCP tools (§3c#1). Written per start, next to the
         // prompt, so a harness that reads it once at launch gets the current
         // shape -- and so the token file it points at is this run's.
-        let mcp_config = write_mcp_config(&run_dir, &token_file)?;
+        let (mcp_config, mcp_servers) = write_mcp_config(run_as, &run_dir, &token_file).await?;
 
         let spec = SpawnSpec {
             node_id: agent,
@@ -1047,6 +1234,9 @@ impl Supervisor {
             resume,
             config_dir,
             cwd,
+            run_as,
+            prompt: Some(prompt),
+            mcp_servers: Some(mcp_servers),
         };
 
         self.set_status(agent, AgentStatus::Starting, None);
@@ -1056,12 +1246,10 @@ impl Supervisor {
         // to it (argv, env, stdio). The env_clear and the platform allowlist
         // are applied by `child_command` and by nothing else, so a driver
         // cannot re-implement the rule and get it wrong (F015).
-        let mut cmd = child_command(driver.program());
-        cmd.current_dir(&spec.cwd)
-            .stdin(Stdio::piped())
+        let mut cmd = child_command(driver.program(), run_as, &spec.cwd);
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
             // Its own process group, so stopping the agent can reach everything it started.
             .process_group(0);
         // How the child reaches its board. WHEEL_TOKEN is deliberately NOT set:
@@ -1070,9 +1258,16 @@ impl Supervisor {
         cmd.env(wheel_board::spawn::ENV_TOKEN_FILE, &token_file);
         cmd.env(
             wheel_board::spawn::ENV_ENGINE_URL,
-            self.cfg.listen.client_url(),
+            node_socket(&self.cfg).map_or_else(
+                || self.cfg.listen.client_url(),
+                |path| wheel_board::ListenAddr::Unix(path).client_url(),
+            ),
         );
         cmd.env(wheel_board::spawn::ENV_NODE, node.name.as_str());
+        // What the CLI checks the other end of the socket against.
+        if let Some(uid) = node_socket(&self.cfg).and(engine_uid()) {
+            cmd.env(wheel_kernel::config::ENV_UID_BASE, uid);
+        }
         // The cwd is already this path; the variable exists so an agent or a
         // script can NAME it without relying on not having moved. Set only when
         // a workspace was actually materialised — an empty value would read as
@@ -1084,7 +1279,7 @@ impl Supervisor {
         // Git authenticates from the ENVIRONMENT, so an agent never needs to
         // put a token in a remote URL — where it is written to disk — or on a
         // command line, where `/proc` publishes it to every other uid.
-        match git_creds::write_askpass(&run_dir) {
+        match git_creds::write_askpass(run_as, &run_dir).await {
             Ok(askpass) => {
                 cmd.env("GIT_ASKPASS", &askpass);
                 // Without this, git falls back to prompting on a tty that is
@@ -1112,25 +1307,11 @@ impl Supervisor {
         // So each is redirected to the PROJECT's cache, downloaded once and
         // shared by that tenant's agents. Per tenant, not per node — the same
         // reasoning M1.6 gives for CARGO_HOME and RUSTUP_HOME.
-        for (var, dir) in TOOL_CACHES {
-            match self.project_cache(dir) {
-                Ok(path) => {
-                    cmd.env(var, &path);
-                }
-                Err(e) => return Err(e),
-            }
-        }
         // Build output and temp files off the small persistent volume (PM
-        // ruling, live ENOSPC + memory-pressure incident on wheel-dev): a
-        // `cargo build --workspace` on `/data` is both the disk-full failure
-        // mode and the biggest measured contributor to reported memory
-        // pressure (page cache from that I/O counts against the project's
-        // cgroup). Set for every agent, not left for each one to hit ENOSPC
-        // and fix its own session. Unlike `TOOL_CACHES` above, this is build
-        // OUTPUT, not a registry cache -- not worth keeping, so it lives off
-        // `/data` entirely rather than under it.
-        cmd.env("CARGO_TARGET_DIR", self.cargo_target_dir()?);
-        cmd.env("TMPDIR", self.tmp_dir(agent)?);
+        // ruling, live ENOSPC + memory-pressure incident on wheel-dev).
+        for (var, dir) in self.child_dirs(run_as, agent).await? {
+            cmd.env(var, dir);
+        }
         // Stored credentials, if any. Absent is not an error: the harness may
         // hold OAuth credentials in its own config dir, and the authoritative
         // answer is its probe rather than our guess.
@@ -1139,7 +1320,10 @@ impl Supervisor {
         // and nothing else, so a token the agent planted in its own config dir
         // cannot ride along into it (credential-distribution rule).
         if !use_fallback {
-            for (k, v) in wheel_kernel::auth::credential_env(&spec.config_dir, agent_cfg.harness) {
+            let stored =
+                wheel_kernel::auth::credential_env(run_as, &spec.config_dir, agent_cfg.harness)
+                    .await?;
+            for (k, v) in stored {
                 cmd.env(k, v);
             }
         }
@@ -1198,6 +1382,7 @@ impl Supervisor {
             driver: driver.clone(),
             exited,
             pgid,
+            run_as,
             in_flight: None,
             consecutive_user: 0,
             counted_turns: 0,
@@ -1470,6 +1655,7 @@ impl Supervisor {
                     "killing a parked agent's process failed; kill_on_drop is the backstop"
                 );
             }
+            self.tidy_parked(r.run_as, agent).await;
         }
         {
             // Same reasoning as `stop`: a token outliving its process is a
@@ -1598,7 +1784,18 @@ impl Supervisor {
                 _ => return false,
             }
         };
-        if !wheel_kernel::auth::is_oauth_shaped(&config_dir, harness) {
+        // Fails closed: a store that cannot be read ends the process too.
+        let run_as = {
+            let conn = self.db.lock().unwrap();
+            node_uid(&conn, agent)
+        };
+        let shaped = match run_as {
+            Ok(run_as) => wheel_kernel::auth::is_oauth_shaped(run_as, &config_dir, harness)
+                .await
+                .unwrap_or(true),
+            Err(_) => true,
+        };
+        if !shaped {
             return false;
         }
 
@@ -2770,8 +2967,9 @@ impl Supervisor {
     /// nothing, exactly as after `stop`.
     async fn halt_child(&self, agent: Uuid) {
         let slot = self.slot(agent).await;
-        let taken = slot.lock().await.take();
-        if let Some(mut r) = taken {
+        // Held across the kill: a child started meanwhile has the same uid.
+        let mut guard = slot.lock().await;
+        if let Some(mut r) = guard.take() {
             if let Err(e) = r.kill().await {
                 tracing::warn!(%agent, error = %e, "killing a rate-limited agent's process failed; kill_on_drop is the backstop");
             }
@@ -3183,21 +3381,6 @@ fn log_line(conn: &rusqlite::Connection, agent: Uuid, stream: &str, text: &str) 
     seq as u64
 }
 
-/// Write a secret to a file only its owner can read, creating it with 0600
-/// from the start rather than chmod-ing afterwards — a token that is briefly
-/// world-readable is a token that leaked.
-fn write_secret_file(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
-    use std::{io::Write, os::unix::fs::OpenOptionsExt};
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    f.write_all(contents.as_bytes())?;
-    f.flush()
-}
-
 /// Broadcast a message row after a state transition, so the UI can show
 /// queued -> delivered -> consumed as it happens (§3c#4).
 fn publish_message(bus: &wheel_kernel::events::Bus, conn: &rusqlite::Connection, id: Uuid) {
@@ -3226,6 +3409,10 @@ fn redact_driver_event(mut event: DriverEvent, secrets: &[String]) -> DriverEven
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn me() -> NodeUid {
+        NodeUid::for_slot(0).unwrap()
+    }
 
     /// A harness backed by a shell script, so tests can exercise the real
     /// spawn/exit path — including what happens after a child dies — without
@@ -4551,10 +4738,12 @@ done
         .unwrap();
         let planted = "sk-ant-oat01-planted-by-the-agent";
         wheel_kernel::auth::store_token(
+            me(),
             &dir.join("creds").join(id.to_string()),
             planted,
             wheel_board::Harness::Claude,
         )
+        .await
         .unwrap();
         let standby = wired_vault(&sup, id, "standby", "ANTHROPIC_API_KEY", "sk-ant-api03-ok");
         choose_fallback(&sup, id, standby);
@@ -5033,10 +5222,12 @@ done
         let (sup, id, dir) = shim_supervisor_api_key_only("policy-oauth", ECHO_HARNESS);
         let config_dir = dir.join("creds").join(id.to_string());
         wheel_kernel::auth::store_token(
+            me(),
             &config_dir,
             "sk-ant-oat01-abc",
             wheel_board::Harness::Claude,
         )
+        .await
         .unwrap();
 
         assert_eq!(sup.start(id).await.unwrap(), AgentStatus::Error);
@@ -5058,10 +5249,12 @@ done
         let (sup, id, dir) = shim_supervisor_api_key_only("policy-apikey", ECHO_HARNESS);
         let config_dir = dir.join("creds").join(id.to_string());
         wheel_kernel::auth::store_token(
+            me(),
             &config_dir,
             "sk-ant-api03-abc",
             wheel_board::Harness::Claude,
         )
+        .await
         .unwrap();
 
         sup.start(id).await.unwrap();
@@ -5078,10 +5271,12 @@ done
         let (sup, id, dir) = shim_supervisor("policy-unset", ECHO_HARNESS);
         let config_dir = dir.join("creds").join(id.to_string());
         wheel_kernel::auth::store_token(
+            me(),
             &config_dir,
             "sk-ant-oat01-abc",
             wheel_board::Harness::Claude,
         )
+        .await
         .unwrap();
 
         sup.start(id).await.unwrap();

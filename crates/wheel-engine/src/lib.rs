@@ -10,6 +10,7 @@
 //! around [`serve`], so there is exactly one implementation of what an engine
 //! does and no second copy to drift.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 /// The engine's implementations of Wheel's primitives, wearing the
@@ -18,6 +19,7 @@ use std::sync::{Arc, Mutex};
 /// exposed through a trait object rather than reached for as a concrete type.
 pub mod adapters;
 pub mod api;
+mod cli_socket;
 mod harden;
 /// The sandbox supervisor: `wheel-host` (ARCHITECTURE §4b), absorbed into this
 /// crate so a host and an engine are one library. It has no public domain — the
@@ -25,6 +27,21 @@ mod harden;
 /// else may — and its own binary (`src/host_main.rs`) is a thin wrapper around
 /// [`host::serve`], the same way `src/main.rs` wraps [`serve`].
 pub mod host;
+mod migrate;
+mod migrate_repos;
+mod split;
+mod uid_recycle;
+
+pub use migrate::migrate_uids;
+
+/// Serves `__as-node` when that is what this process was started for, and says
+/// with what code to exit. Every binary that can run a split engine calls this
+/// first: a helper runs as a node and must reach nothing else.
+pub fn serve_as_node() -> Option<i32> {
+    let mut args = std::env::args_os().skip(1);
+    let helper = args.next()? == wheel_kernel::as_node::SUBCOMMAND;
+    helper.then(|| wheel_kernel::as_node::serve(args))
+}
 
 // The kernel's modules are re-exported so an existing caller that named
 // `wheel_engine::db` or `wheel_engine::config` keeps working, and so the
@@ -74,7 +91,7 @@ pub async fn serve_until(
 /// `/v1/cli/*` and to record a request — and how the updater reaches this
 /// engine to pause delivery while it waits for quiet.
 pub async fn serve_until_with(
-    cfg: Config,
+    mut cfg: Config,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     update: Option<Arc<dyn update::UpdateHook>>,
 ) -> anyhow::Result<()> {
@@ -125,9 +142,24 @@ pub async fn serve_until_with(
         );
     }
 
+    // Before anything is opened or spawned: the database is only as private as
+    // the directory it is in.
+    if let Some(block) = wheel_kernel::spawn::uid_block() {
+        // A node's own process refuses a path with a link in it.
+        cfg.data_dir = std::fs::canonicalize(&cfg.data_dir)
+            .with_context(|| format!("resolving {}", cfg.data_dir.display()))?;
+        let scratch = std::env::var_os(supervisor::ENV_HOST_SCRATCH)
+            .context("the host names a scratch directory for every split project")?;
+        split::prepare(block, &cfg.data_dir, Path::new(&scratch))?;
+    }
+
     let conn = db::open(&cfg.db_path())?;
     tracing::info!(db = %cfg.db_path().display(), "database ready");
     db::board::ensure_tables(&conn)?;
+    // Before anything can be given a slot.
+    if let Some(block) = wheel_kernel::spawn::uid_block() {
+        uid_recycle::free_recycled(&conn, &cfg.data_dir, block)?;
+    }
 
     let listen = cfg.listen.clone();
     let cfg = Arc::new(cfg);
@@ -172,6 +204,8 @@ pub async fn serve_until_with(
     // Before serving: agents configured to run on startup come up parked, and
     // any message left queued by the previous run resumes exactly the agents
     // that have work waiting.
+    // Bound before anything starts: a child's first call must find it.
+    let nodes_socket = serve_nodes(&state)?;
     state.supervisor.start_configured_agents().await;
     // Renewals are timers, and timers do not survive a restart: every vault
     // holding a refreshable login gets its next renewal scheduled again.
@@ -196,10 +230,33 @@ pub async fn serve_until_with(
         }
     };
     supervisor.shutdown().await;
+    // Last: a turn finishing during shutdown still calls home.
+    if let Some(serving) = nodes_socket {
+        serving.abort();
+    }
     served?;
 
     tracing::info!("shutdown complete");
     Ok(())
+}
+
+/// The nodes' own socket, where a split process-mode engine needs one.
+fn serve_nodes(state: &api::AppState) -> anyhow::Result<Option<tokio::task::JoinHandle<()>>> {
+    let (Some(block), Some(path)) = (
+        wheel_kernel::spawn::uid_block(),
+        supervisor::node_socket(&state.cfg),
+    ) else {
+        return Ok(None);
+    };
+    let listener = cli_socket::NodeListener::bind(&path, block)?;
+    let app = api::cli_socket_router(state.clone())
+        .into_make_service_with_connect_info::<cli_socket::PeerUid>();
+    tracing::info!(path = %path.display(), "listening for nodes");
+    Ok(Some(tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, app).await {
+            tracing::error!(error = %e, "the nodes' socket stopped");
+        }
+    })))
 }
 
 /// Resolves `HTTP_DRAIN` after the shutdown signal fired, and never if serving ended first.

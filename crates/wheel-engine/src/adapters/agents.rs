@@ -32,6 +32,8 @@ use wheel_core::agent::{
     Agent, AgentError, AgentEvent, AgentSession, AgentSource, AgentTurn, Usage,
 };
 use wheel_core::BoxFuture;
+use wheel_kernel::as_node::KillGuard;
+use wheel_kernel::spawn::NodeUid;
 
 /// The [`AgentSource`] kind a harness reports. Named `<cli>-cli` so it never
 /// collides with an HTTP source's `claude`/`openai`.
@@ -63,6 +65,8 @@ pub struct HarnessAgent {
     harness: Arc<dyn Harness>,
     spec: SpawnSpec,
     build: SpawnBuilder,
+    /// Who `build`'s children run as, which is who has to kill them.
+    run_as: NodeUid,
 }
 
 impl HarnessAgent {
@@ -71,6 +75,7 @@ impl HarnessAgent {
         kind: wheel_board::Harness,
         spec: SpawnSpec,
         build: SpawnBuilder,
+        run_as: NodeUid,
     ) -> Self {
         let source = AgentSource {
             kind: source_kind(kind).into(),
@@ -83,6 +88,7 @@ impl HarnessAgent {
             harness,
             spec,
             build,
+            run_as,
         }
     }
 }
@@ -124,7 +130,10 @@ impl Agent for HarnessAgent {
                     reason: "the child's stdout was not piped".into(),
                 })?;
             let stderr = child.stderr.take();
+            let guard = KillGuard::new(&child, self.run_as);
             let session = HarnessSession {
+                run_as: self.run_as,
+                guard,
                 harness: self.harness.clone(),
                 source_kind: self.source.kind.clone(),
                 stdin,
@@ -149,6 +158,9 @@ struct HarnessSession {
     // no bytes — the cancellation rule the harness driver established.
     stdout: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     child: Child,
+    run_as: NodeUid,
+    /// In place of `kill_on_drop`, which cannot signal another uid's process.
+    guard: KillGuard,
     session_id: Option<String>,
     started: bool,
     closed: bool,
@@ -182,6 +194,17 @@ impl HarnessSession {
                 raw: format!("rate_limit status={status} window={window:?}"),
             },
             HarnessEvent::Unknown { raw } => AgentEvent::Unknown { raw },
+        }
+    }
+}
+
+impl HarnessSession {
+    /// Kill the child and reap it. A child that could not be signalled is left
+    /// to the guard, which says so.
+    async fn stop(&mut self) {
+        match wheel_kernel::as_node::kill(&mut self.child, self.run_as).await {
+            Ok(()) => self.guard.disarm(),
+            Err(e) => tracing::error!(error = %e, "could not kill a harness child"),
         }
     }
 }
@@ -260,7 +283,7 @@ impl AgentSession for HarnessSession {
         Box::pin(async move {
             // The CLI's own turn cannot be cancelled without killing it, which
             // is what `interrupt` already means for a supervisor `Running`.
-            let _ = self.child.kill().await;
+            self.stop().await;
             Ok(())
         })
     }
@@ -268,8 +291,7 @@ impl AgentSession for HarnessSession {
     fn close(&mut self) -> BoxFuture<'_, Result<(), AgentError>> {
         Box::pin(async move {
             self.closed = true;
-            let _ = self.child.kill().await;
-            let _ = self.child.wait().await;
+            self.stop().await;
             Ok(())
         })
     }
@@ -350,25 +372,28 @@ mod tests {
         let harness: Arc<dyn Harness> = Arc::new(ProgramDriver(program.clone()));
         let program_for_build = program.clone();
         let harness_for_build = harness.clone();
+        let run_as = NodeUid::for_slot(0).unwrap();
         let build: SpawnBuilder = Arc::new(move |spec: &SpawnSpec| {
-            let mut cmd = crate::supervisor::child_command(&program_for_build);
+            let mut cmd = crate::supervisor::child_command(&program_for_build, run_as, &spec.cwd);
             cmd.args(harness_for_build.argv(spec));
             for (k, v) in harness_for_build.env(spec) {
                 cmd.env(k, v);
             }
             cmd.stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true);
+                .stderr(std::process::Stdio::piped());
             cmd
         });
-        HarnessAgent::new(harness, wheel_board::Harness::Claude, spec, build)
+        HarnessAgent::new(harness, wheel_board::Harness::Claude, spec, build, run_as)
     }
 
     fn spec_for(dir: &std::path::Path) -> SpawnSpec {
         let prompt_file = dir.join("prompt.txt");
         std::fs::write(&prompt_file, "test").unwrap();
         SpawnSpec {
+            run_as: wheel_kernel::spawn::NodeUid::for_slot(0).unwrap(),
+            prompt: String::new(),
+            mcp: None,
             node_id: uuid::Uuid::nil(),
             node_name: "worker".into(),
             model: None,
@@ -505,19 +530,25 @@ mod tests {
         // A `cat` child so the process is live and answers a line to stdout.
         let dir = scratch("ratelimit");
         let harness: Arc<dyn Harness> = Arc::new(RateLimitHarness);
+        let run_as = NodeUid::for_slot(0).unwrap();
         let build: SpawnBuilder = {
             let h = harness.clone();
             Arc::new(move |spec: &SpawnSpec| {
-                let mut cmd = crate::supervisor::child_command("cat");
+                let mut cmd = crate::supervisor::child_command("cat", run_as, &spec.cwd);
                 let _ = h.argv(spec);
                 cmd.stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::null())
-                    .kill_on_drop(true);
+                    .stderr(std::process::Stdio::null());
                 cmd
             })
         };
-        let agent = HarnessAgent::new(harness, wheel_board::Harness::Claude, spec_for(&dir), build);
+        let agent = HarnessAgent::new(
+            harness,
+            wheel_board::Harness::Claude,
+            spec_for(&dir),
+            build,
+            run_as,
+        );
         let mut session = agent.open(None).await.unwrap();
         // `cat` echoes the turn back, and the mock parses every line as a
         // RateLimit event — which must map to `Unknown`, not a turn.

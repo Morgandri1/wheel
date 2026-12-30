@@ -12,6 +12,10 @@
 //! that route. It answers the owner directly — no wire to check, the same as
 //! `POST /v1/tables/:id/query` needing none for the project's own owner.
 
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -20,6 +24,9 @@ use axum::{
 use serde::Deserialize;
 use uuid::Uuid;
 use wheel_board::{NodeConfig, NodeType, ScriptConfig, ScriptLanguage};
+use wheel_kernel::as_node::KillGuard;
+use wheel_kernel::db::slots::Slot;
+use wheel_kernel::spawn::{NodeUid, UidBlock};
 
 use super::{ApiError, ApiResult, AppState};
 use crate::db::board;
@@ -115,25 +122,31 @@ fn real_uid_of(_pid: u32) -> Option<u32> {
     None
 }
 
-/// The one fact that actually has to be true before this engine runs
-/// untrusted, agent-or-operator-authored code: the child's real uid differs
-/// from the engine's own. A pure comparison over plain `u32`s (rather than a
-/// function that spawns something) so the DECISION is unit-testable without
-/// a privileged process to observe -- see the tests below.
+/// What has to be true before this engine runs a script: the uid the child
+/// actually has is this script node's alone. Not the engine's, not a system
+/// uid, and no other node's, live or retired. Without a split that holds for
+/// no uid at all.
 ///
-/// `child` is `None` when it could not be determined, which counts as
-/// UNPROVEN and therefore refused: a fact this engine cannot verify is not
-/// one it may act as though it verified.
-///
-/// Under today's reality -- nothing in this engine calls setuid/setgid or
-/// `pre_exec` anywhere (F007 is unbuilt) -- `child` is always `Some(own)`,
-/// so this always returns `false` and [`execute`] always refuses, regardless
-/// of `WHEEL_SCRIPT_EXEC`. That is deliberate: the check does not need F007's
-/// code to exist to do its job, and it will start passing correctly, with no
-/// further change here, the day a real per-node uid drop lands and actually
-/// changes what a spawned child's uid is.
-fn uids_prove_isolation(own: u32, child: Option<u32>) -> bool {
-    child.is_some_and(|uid| uid != own)
+/// `child` is `None` when it could not be read, which is unproven and so
+/// refused.
+fn uids_prove_isolation(
+    own: u32,
+    child: Option<u32>,
+    block: Option<UidBlock>,
+    node: Uuid,
+    slots: &[Slot],
+) -> bool {
+    let (Some(uid), Some(block)) = (child, block) else {
+        return false;
+    };
+    // Node uids start two above the base; the system uids follow the last one.
+    let slot = uid.checked_sub(block.base() + 2);
+    let Some(slot) = slot.filter(|slot| *slot < block.slots()) else {
+        return false;
+    };
+    let mut holders = slots.iter().filter(|held| held.slot == slot);
+    let sole = holders.next().filter(|_| holders.next().is_none());
+    uid != own && sole.is_some_and(|held| held.node == node && !held.retired)
 }
 
 /// `enforce_isolation` exists ONLY so the tests below can exercise the spawn/capture/timeout
@@ -148,29 +161,14 @@ async fn execute(
     args: &[String],
     enforce_isolation: bool,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let dir = s
-        .cfg
-        .scripts_dir()
-        .join(id.to_string())
-        .join(Uuid::new_v4().to_string());
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| ApiError::internal(format!("creating the script's run directory: {e}")))?;
-    // 0700: the script's own source and its captured output sit here briefly, and this
-    // directory is one setuid drop away from being readable by an equally-isolated sibling
-    // that happens to share a supplementary group -- the same reasoning as the OAuth renewal
-    // scratch dir (`supervisor/refresh.rs`) right next to this code. Inert today (nothing else
-    // can reach `/data/scripts` under the single uid this runs as either), cheap now, and the
-    // exact thing F007's completion checklist would otherwise have to rediscover.
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
-            let _ = std::fs::remove_dir_all(&dir);
-            ApiError::internal(format!("locking down the script's run directory: {e}"))
-        })?;
-    }
+    let run_as = {
+        let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
+        crate::supervisor::node_uid(&conn, id).map_err(|e| ApiError::internal(e.to_string()))?
+    };
+    let RunDirs { dir, home, tmp } = run_dirs(s, id, run_as).await?;
+    let _tmp = RemovedAfter(tmp.clone(), run_as);
     let file = dir.join(cfg.language.main_file());
-    let write_result = std::fs::write(&file, &cfg.source);
-    if let Err(e) = write_result {
+    if let Err(e) = write_source(&file, &cfg.source, run_as) {
         let _ = std::fs::remove_dir_all(&dir);
         return Err(ApiError::internal(format!(
             "writing the script source: {e}"
@@ -178,7 +176,8 @@ async fn execute(
     }
 
     let (program, mut argv): (&str, Vec<std::ffi::OsString>) = match cfg.language {
-        ScriptLanguage::Python => ("python3", vec![file.clone().into()]),
+        // `-I`: no user site directory, no `PYTHON*`, nothing from the cwd.
+        ScriptLanguage::Python => ("python3", vec!["-I".into(), file.clone().into()]),
         ScriptLanguage::Js => ("node", vec![file.clone().into()]),
         // Node 22 strips TypeScript types natively behind this flag rather
         // than needing a second interpreter (`ts-node`/`tsx`) in the image.
@@ -193,13 +192,13 @@ async fn execute(
     };
     argv.extend(args.iter().map(std::ffi::OsString::from));
 
-    let mut cmd = crate::supervisor::child_command(program);
+    let mut cmd = crate::supervisor::child_command(program, run_as, &dir);
     cmd.args(&argv)
-        .current_dir(&dir)
+        .env("HOME", &home)
+        .env("TMPDIR", &tmp)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
         // Its own process group, so a timeout reaches whatever the script itself started.
         .process_group(0);
 
@@ -216,6 +215,8 @@ async fn execute(
     };
     let pid = child.id();
     let pgid = pid.and_then(|pid| libc::pid_t::try_from(pid).ok());
+    // Not `kill_on_drop`: the engine cannot signal another uid's process.
+    let mut guard = KillGuard::group(&child, run_as);
 
     // ADVERSARY review of this PR: `WHEEL_SCRIPT_EXEC` is discipline, not enforcement. This is
     // the enforcement -- checked against the just-spawned child's ACTUAL uid, as early as
@@ -225,12 +226,15 @@ async fn execute(
     if enforce_isolation {
         let own = own_real_uid();
         let child_uid = pid.and_then(real_uid_of);
-        if !uids_prove_isolation(own, child_uid) {
-            if let Some(pgid) = pgid {
-                // SAFETY: killpg only delivers a signal, to our own child's process group.
-                unsafe { libc::killpg(pgid, libc::SIGKILL) };
-            }
+        let slots = {
+            let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
+            wheel_kernel::db::slots::all(&conn).map_err(|e| ApiError::internal(e.to_string()))?
+        };
+        let block = wheel_kernel::spawn::uid_block();
+        if !uids_prove_isolation(own, child_uid, block, id, &slots) {
+            kill_group(run_as, pgid).await;
             let _ = child.wait().await;
+            guard.disarm();
             let _ = std::fs::remove_dir_all(&dir);
             return Err(ApiError::config(
                 "script execution refused: this engine cannot prove the spawned child would run \
@@ -249,15 +253,12 @@ async fn execute(
     let waited = tokio::time::timeout(timeout, child.wait()).await;
     let timed_out = waited.is_err();
     if timed_out {
-        // The leader alone: `kill_on_drop` only reaches the process we spawned, not whatever
-        // it forked. The whole group is what §3's "engine kills a script at `timeout_secs`"
+        // The whole group is what §3's "engine kills a script at `timeout_secs`"
         // promise has to mean.
-        if let Some(pgid) = pgid {
-            // SAFETY: killpg only delivers a signal, to our own child's process group.
-            unsafe { libc::killpg(pgid, libc::SIGKILL) };
-        }
+        kill_group(run_as, pgid).await;
         let _ = child.wait().await;
     }
+    guard.disarm();
     let exit_code = match waited {
         Ok(Ok(status)) => status.code(),
         _ => None,
@@ -275,6 +276,79 @@ async fn execute(
         "stdout_truncated": stdout_truncated,
         "stderr_truncated": stderr_truncated,
     })))
+}
+
+/// Removes a run's scratch, as the node, however the run ends.
+struct RemovedAfter(PathBuf, NodeUid);
+
+impl Drop for RemovedAfter {
+    fn drop(&mut self) {
+        let (path, run_as) = (std::mem::take(&mut self.0), self.1);
+        tokio::spawn(async move {
+            if let Err(e) = wheel_kernel::as_node::remove_tree(run_as, &path).await {
+                tracing::warn!(dir = %path.display(), error = %e, "could not remove a run's scratch");
+            }
+        });
+    }
+}
+
+struct RunDirs {
+    /// The source and the cwd: the engine's, and only readable by the run.
+    dir: PathBuf,
+    /// Empty and read-only, so nothing can be planted for an interpreter to load.
+    home: PathBuf,
+    /// The node's own, for whatever the script has to write.
+    tmp: PathBuf,
+}
+
+/// Modes are set explicitly, since the engine's umask would close them. Under a
+/// split another uid has to read the source; otherwise only this one does.
+fn modes(run_as: NodeUid) -> (u32, u32) {
+    match run_as.uid() {
+        Some(_) => (0o755, 0o644),
+        None => (0o700, 0o600),
+    }
+}
+
+async fn run_dirs(s: &AppState, id: Uuid, run_as: NodeUid) -> ApiResult<RunDirs> {
+    let made =
+        |e: std::io::Error| ApiError::internal(format!("creating the script's run directory: {e}"));
+    let run = Uuid::new_v4().to_string();
+    // Per run, so nothing an earlier run left is waiting in it.
+    let tmp = s.cfg.data_dir.join("tmp").join(id.to_string()).join(&run);
+    wheel_kernel::as_node::mkdir(run_as, &tmp, 0o700)
+        .await
+        .map_err(made)?;
+
+    let node_dir = s.cfg.scripts_dir().join(id.to_string());
+    let dir = node_dir.join(&run);
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).map_err(made)?;
+    let (dir_mode, _) = modes(run_as);
+    let set =
+        |path: &std::path::Path, mode| std::fs::set_permissions(path, Permissions::from_mode(mode));
+    set(&node_dir, dir_mode)
+        .and_then(|()| set(&dir, dir_mode))
+        .and_then(|()| set(&home, 0o555))
+        .map_err(|e| {
+            let _ = std::fs::remove_dir_all(&dir);
+            made(e)
+        })?;
+    Ok(RunDirs { dir, home, tmp })
+}
+
+fn write_source(file: &std::path::Path, source: &str, run_as: NodeUid) -> std::io::Result<()> {
+    std::fs::write(file, source)?;
+    std::fs::set_permissions(file, Permissions::from_mode(modes(run_as).1))
+}
+
+async fn kill_group(run_as: NodeUid, pgid: Option<libc::pid_t>) {
+    let Some(pgid) = pgid else { return };
+    if let Err(e) = wheel_kernel::as_node::signal_group(run_as, pgid, libc::SIGKILL).await {
+        if e.raw_os_error() != Some(libc::ESRCH) {
+            tracing::error!(pgid, error = %e, "could not kill a script's processes");
+        }
+    }
 }
 
 /// Drain a child's pipe to a capped buffer without deadlocking the child on a
@@ -337,19 +411,32 @@ mod tests {
     // --- the uid isolation gate (ADVERSARY review of this PR) ------------------------------
 
     #[test]
-    fn uids_prove_isolation_is_true_only_for_a_known_different_uid() {
+    fn only_a_uid_of_the_scripts_own_proves_isolation() {
+        let block = UidBlock::new(20000, 64);
+        let (script, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let held = |slot, node, retired| Slot {
+            slot,
+            node,
+            retired,
+        };
+        let mine = [held(0, script, false), held(1, other, false)];
+        let proves =
+            |child, block, slots: &[Slot]| uids_prove_isolation(20000, child, block, script, slots);
+        assert!(proves(Some(20002), block, &mine));
+        // Unread, unsplit, the engine's, the agents' group, another node's,
+        // unallocated, and the system uids.
+        assert!(!proves(None, block, &mine));
+        assert!(!proves(Some(20002), None, &mine));
+        for uid in [0, 20000, 20001, 20003, 20004, 20061, 20062, 20063, 20064] {
+            assert!(!proves(Some(uid), block, &mine), "{uid}");
+        }
+        let shared = [held(0, script, false), held(0, other, false)];
         assert!(
-            !uids_prove_isolation(1000, Some(1000)),
-            "the same uid, however it was spawned, proves nothing"
+            !proves(Some(20002), block, &shared),
+            "two nodes on one slot"
         );
-        assert!(
-            uids_prove_isolation(1000, Some(1001)),
-            "a genuinely different uid is what the check exists to find"
-        );
-        assert!(
-            !uids_prove_isolation(1000, None),
-            "an unreadable/undetermined child uid must be UNPROVEN, not assumed safe"
-        );
+        let retired = [held(0, script, true)];
+        assert!(!proves(Some(20002), block, &retired));
     }
 
     /// The end-to-end proof this review asked for: under today's reality (nothing in this

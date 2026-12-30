@@ -12,6 +12,9 @@ use std::process::ExitCode;
 use wheel_engine::Config;
 
 fn main() -> ExitCode {
+    if let Some(code) = wheel_engine::serve_as_node() {
+        return ExitCode::from(code as u8);
+    }
     // First, so that no thread or child ever exists in an unhardened engine.
     if let Err(e) = wheel_engine::harden_process() {
         eprintln!("wheel-engine: {e}");
@@ -29,6 +32,14 @@ fn main() -> ExitCode {
         }
     };
 
+    // Run by the host before the first split start: say who owns what, and exit.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == "--migrate-uids")
+    {
+        return migrate(&cfg);
+    }
+
     let json_logs = cfg.json_logs;
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(r) => r,
@@ -45,6 +56,24 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("wheel-engine: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn migrate(cfg: &Config) -> ExitCode {
+    let Some(block) = wheel_kernel::spawn::uid_block() else {
+        eprintln!("wheel-engine: --migrate-uids needs a uid block");
+        return ExitCode::from(2);
+    };
+    match wheel_engine::migrate_uids(&cfg.data_dir, block) {
+        Ok(nodes) => {
+            let paths: usize = nodes.iter().map(|node| node.paths.len()).sum();
+            println!("wheel-engine: {paths} directories to re-own");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("wheel-engine: migration refused: {e:#}");
             ExitCode::FAILURE
         }
     }

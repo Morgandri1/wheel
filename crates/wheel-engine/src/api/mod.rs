@@ -16,6 +16,7 @@
 //! ignored everywhere else, so an agent cannot claim to be acting for a person.
 //! See [`actor`].
 
+use crate::cli_socket::PeerUid;
 use std::sync::{Arc, Mutex};
 
 use axum::{
@@ -210,6 +211,85 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// The node-token routes, mounted on the control plane and, under a split, on
+/// the nodes' own socket.
+fn cli_router(state: AppState) -> Router<AppState> {
+    Router::new()
+        .route("/whoami", get(cli_routes::whoami))
+        .route("/connections", get(cli_routes::connections))
+        .route("/ls", get(cli_routes::ls))
+        .route("/list", get(cli_routes::list))
+        .route("/read", get(cli_routes::read))
+        .route("/secret", get(cli_routes::secret_get))
+        .route("/secret/keys", get(cli_routes::secret_keys))
+        .route("/write", post(cli_routes::write))
+        .route("/msg", post(cli_routes::msg))
+        .route("/sent", get(cli_routes::sent))
+        .route("/inbox", get(cli_routes::inbox))
+        .route("/rm", post(cli_routes::rm))
+        .route("/query", post(cli_routes::query))
+        .route(
+            "/tool",
+            get(cli_routes::tool_ls).post(cli_routes::tool_call),
+        )
+        .route("/ctx/clear", post(cli_routes::ctx_clear))
+        .route("/usage", get(cli_routes::usage))
+        .route("/mcp/tools", get(cli_routes::mcp_tools))
+        .route(
+            "/update",
+            get(cli_routes::update_status).post(cli_routes::update_request),
+        )
+        .route_layer(middleware::from_fn_with_state(state, attach_update_notice))
+}
+
+/// All that the nodes' socket serves: `/v1/cli/*`, with the token bound to the
+/// uid on the other end.
+pub fn cli_socket_router(state: AppState) -> Router {
+    let cli = cli_router(state.clone()).route_layer(middleware::from_fn_with_state(
+        state.clone(),
+        token_matches_peer,
+    ));
+    Router::new().nest("/v1/cli", cli).with_state(state)
+}
+
+/// 401 unless the token's node holds the uid that connected. Says nothing about
+/// which of the two was wrong.
+async fn token_matches_peer(
+    axum::extract::State(s): axum::extract::State<AppState>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<PeerUid>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    if peer_holds_token(&s, peer, request.headers()) {
+        return next.run(request).await;
+    }
+    axum::response::IntoResponse::into_response(ApiError::new(
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+        "this token is not this connection's",
+    ))
+}
+
+fn peer_holds_token(s: &AppState, peer: PeerUid, headers: &axum::http::HeaderMap) -> bool {
+    let token = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    let (Some(token), Some(block), Ok(conn)) =
+        (token, wheel_kernel::spawn::uid_block(), s.db.lock())
+    else {
+        return false;
+    };
+    let Ok(Some(node)) = wheel_kernel::db::tokens::resolve(&conn, token) else {
+        return false;
+    };
+    wheel_kernel::db::slots::all(&conn).is_ok_and(|slots| {
+        slots.iter().any(|held| {
+            held.node == node && !held.retired && block.base() + 2 + held.slot == peer.0
+        })
+    })
+}
+
 pub fn router(state: AppState) -> Router {
     let v1 = Router::new()
         .route("/engine", get(engine_routes::engine_info))
@@ -279,35 +359,7 @@ pub fn router(state: AppState) -> Router {
     // the engine-secret route_layer on purpose — a child holding its own token
     // must not be able to reach /v1/board, and the engine secret must not work
     // here either.
-    let cli = Router::new()
-        .route("/whoami", get(cli_routes::whoami))
-        .route("/connections", get(cli_routes::connections))
-        .route("/ls", get(cli_routes::ls))
-        .route("/list", get(cli_routes::list))
-        .route("/read", get(cli_routes::read))
-        .route("/secret", get(cli_routes::secret_get))
-        .route("/secret/keys", get(cli_routes::secret_keys))
-        .route("/write", post(cli_routes::write))
-        .route("/msg", post(cli_routes::msg))
-        .route("/sent", get(cli_routes::sent))
-        .route("/inbox", get(cli_routes::inbox))
-        .route("/rm", post(cli_routes::rm))
-        .route("/query", post(cli_routes::query))
-        .route(
-            "/tool",
-            get(cli_routes::tool_ls).post(cli_routes::tool_call),
-        )
-        .route("/ctx/clear", post(cli_routes::ctx_clear))
-        .route("/usage", get(cli_routes::usage))
-        .route("/mcp/tools", get(cli_routes::mcp_tools))
-        .route(
-            "/update",
-            get(cli_routes::update_status).post(cli_routes::update_request),
-        )
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            attach_update_notice,
-        ));
+    let cli = cli_router(state.clone());
 
     Router::new()
         .route("/healthz", get(healthz))
