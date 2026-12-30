@@ -186,6 +186,123 @@ impl ProcessSandbox {
         ]
     }
 
+    /// `wheel-engine` with its whole environment, dropped to `uid` (the block base) under the
+    /// block's seccomp filter and rlimits as it starts.
+    fn engine_command(
+        &self,
+        id: &Uuid,
+        secrets: &Secrets,
+        socket: &Path,
+        uid: u32,
+    ) -> Result<tokio::process::Command> {
+        let limits = Rlimits::from(&self.cfg);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let filter = crate::host::seccomp::block_filter(uid).map_err(anyhow::Error::msg)?;
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let gid = uid;
+        let mut cmd = tokio::process::Command::new("wheel-engine");
+        cmd.env_clear().kill_on_drop(false);
+        for (k, v) in self.engine_env(id, secrets, socket, uid) {
+            cmd.env(k, v);
+        }
+        restore_tenant_umask(&mut cmd);
+        // SAFETY: the closure runs in the child after fork and before exec, and calls only
+        // async-signal-safe syscalls.
+        unsafe {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            cmd.pre_exec(move || become_engine(uid, &limits, &filter));
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+            cmd.pre_exec(move || drop_privileges(uid, gid, &limits));
+        }
+        Ok(cmd)
+    }
+
+    /// Brings a project dir from before the uid split to its layout, once (finding 070 H5, plan
+    /// Mechanism 11). The engine says which node owns what; root checks that answer, and the
+    /// tree, while nothing of the block is alive. A dir that never had a database has no owners
+    /// to find. A new dir is marked by `provision` and never comes here.
+    #[cfg(target_os = "linux")]
+    async fn migrate_if_needed(&self, id: &Uuid, secrets: &Secrets, uid: u32) -> Result<()> {
+        use crate::host::{layout, migrate};
+        let data = self.project_dir(id);
+        if std::fs::symlink_metadata(&data).is_err() || migrate::is_marked(&data) {
+            return Ok(());
+        }
+        let ids = layout::Ids::for_block(uid);
+        self.ensure_quiet(uid)?;
+        let has_db = std::fs::symlink_metadata(data.join("wheel.db")).is_ok();
+        if has_db {
+            layout::ensure_dir(&self.tmp_dir(id), uid, uid, 0o700)?;
+            self.run_migrate_uids(id, secrets, uid).await?;
+            self.ensure_quiet(uid)?;
+        }
+        let mut owner = migrate::Kernel;
+        let mut mig = migrate::Migration::new(&data, ids, &mut owner)?;
+        let manifest = if has_db {
+            mig.manifest()?
+        } else {
+            migrate::Manifest::empty(uid)
+        };
+        let applied = mig.apply(&manifest);
+        for note in &mig.notes {
+            tracing::warn!(project = %id, "uid split migration: {note}");
+        }
+        applied.context("refusing to start: the uid split migration failed")?;
+        // The old scratch was one uid's; the next provision makes the split one.
+        crate::host::uid_floor::remove(&self.scratch_dir(uid))
+            .with_context(|| format!("clearing {}", self.scratch_dir(uid).display()))?;
+        tracing::warn!(
+            project = %id,
+            "migrated to the uid split: every agent could read every other agent's credentials \
+             before it, so re-issue the OAuth and API credentials in creds/ and rotate vault values"
+        );
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn migrate_if_needed(&self, _: &Uuid, _: &Secrets, _: u32) -> Result<()> {
+        Ok(())
+    }
+
+    /// Nothing of the block is alive, by any of its uids (plan U1a). `reap_leftovers` has already
+    /// stopped what it could; anything left refuses the migration.
+    #[cfg(target_os = "linux")]
+    fn ensure_quiet(&self, base: u32) -> Result<()> {
+        match crate::host::migrate::block_process(&self.proc_root, base, self.cfg.uid_stride) {
+            None => Ok(()),
+            Some(pid) => {
+                bail!("refusing to migrate: pid {pid} still runs in the project's uid block")
+            }
+        }
+    }
+
+    /// The engine, once, with `--migrate-uids`: it checkpoints its database, writes the manifest
+    /// into `engine-tmp/` and exits.
+    #[cfg(target_os = "linux")]
+    async fn run_migrate_uids(&self, id: &Uuid, secrets: &Secrets, uid: u32) -> Result<()> {
+        let socket = self.socket_path(id);
+        let mut cmd = self.engine_command(id, secrets, &socket, uid)?;
+        cmd.arg("--migrate-uids").kill_on_drop(true);
+        let out = tokio::time::timeout(
+            Duration::from_secs(self.cfg.start_timeout_secs.max(60)),
+            cmd.output(),
+        )
+        .await
+        .context("refusing to start: wheel-engine --migrate-uids did not finish")?
+        .context("spawning wheel-engine --migrate-uids")?;
+        if !out.status.success() {
+            bail!(
+                "refusing to start: wheel-engine --migrate-uids exited with {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+                    .lines()
+                    .last()
+                    .unwrap_or("")
+            );
+        }
+        Ok(())
+    }
+
     pub fn project_dir(&self, id: &Uuid) -> PathBuf {
         PathBuf::from(&self.cfg.data_dir)
             .join("projects")
@@ -467,9 +584,25 @@ impl Sandbox for ProcessSandbox {
 
         let uid = self.uid_for(id).await?;
         let ids = crate::host::layout::Ids::for_block(uid);
+        let data = self.project_dir(id);
+        #[cfg(target_os = "linux")]
+        if std::fs::symlink_metadata(&data).is_ok() && !crate::host::migrate::is_marked(&data) {
+            // From before the uid split: the next start migrates it, once it has stopped
+            // everything the project runs.
+            return Ok(());
+        }
 
         crate::host::create_passable(&PathBuf::from(&self.cfg.data_dir).join("projects"))?;
-        crate::host::layout::ensure(&self.project_dir(id), ids)?;
+        crate::host::layout::ensure(&data, ids)?;
+        #[cfg(target_os = "linux")]
+        if !crate::host::migrate::is_marked(&data) {
+            let fd = crate::host::migrate::open_dir(&data)?;
+            crate::host::migrate::write_marker(
+                std::os::fd::AsFd::as_fd(&fd),
+                &mut crate::host::migrate::Kernel,
+                ids,
+            )?;
+        }
         // 0700 and engine-only: the control socket inside is the engine's alone (070 criterion 8).
         make_owned_dir(&self.run_dir(id), ids.engine_uid, ids.engine_gid, 0o700)?;
         // SAFETY: geteuid takes no arguments and cannot fail.
@@ -497,34 +630,13 @@ impl Sandbox for ProcessSandbox {
         }
         // Leftovers first: nothing of an earlier run may be alive while the layout is checked.
         self.reap_leftovers(id, uid).await?;
+        self.migrate_if_needed(id, secrets, uid).await?;
         self.provision(id, secrets).await?;
 
         let socket = self.socket_path(id);
         // A stale socket from an unclean shutdown would make bind fail.
         let _ = std::fs::remove_file(&socket);
-
-        let limits = Rlimits::from(&self.cfg);
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let filter = crate::host::seccomp::block_filter(uid).map_err(anyhow::Error::msg)?;
-        let mut cmd = tokio::process::Command::new("wheel-engine");
-        cmd.env_clear().kill_on_drop(false);
-        for (k, v) in self.engine_env(id, secrets, &socket, uid) {
-            cmd.env(k, v);
-        }
-
-        restore_tenant_umask(&mut cmd);
-        #[cfg(unix)]
-        {
-            // `tokio::process::Command` exposes `pre_exec` directly on unix.
-            // SAFETY: the closure runs in the child after fork and before exec, and calls only
-            // async-signal-safe syscalls.
-            unsafe {
-                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                cmd.pre_exec(move || become_engine(uid, &limits, &filter));
-                #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-                cmd.pre_exec(move || drop_privileges(uid, gid, &limits));
-            }
-        }
+        let mut cmd = self.engine_command(id, secrets, &socket, uid)?;
 
         // Record the uid we are dropping to. This is the line that proves per-project isolation is
         // actually happening in an environment where nobody can attach a shell — without it, the
@@ -897,6 +1009,41 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A project dir from before the uid split is left for its next start, which stops the
+    /// project and migrates it; provision must neither refuse it nor change it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn provision_leaves_a_pre_split_dir_for_the_start_to_migrate() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir();
+        let mut cfg = Config::for_tests(&dir.display().to_string());
+        // A short socket dir: the test TMPDIR alone can pass the sockaddr_un limit.
+        let run = std::path::PathBuf::from(format!(
+            "/tmp/wr-{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ));
+        cfg.run_dir = run.display().to_string();
+        let store = Arc::new(Store::open(&dir.join("host.db").display().to_string()).unwrap());
+        let sb = ProcessSandbox::new(cfg, store);
+        let id = Uuid::new_v4();
+        sb.store.upsert(&id, "s", "k").await.unwrap();
+        let creds = sb.project_dir(&id).join("creds");
+        std::fs::create_dir_all(&creds).unwrap();
+        std::fs::set_permissions(&creds, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let secrets = Secrets {
+            engine_secret: "s".into(),
+            vault_key: "k".into(),
+        };
+        sb.provision(&id, &secrets).await.unwrap();
+        assert_eq!(
+            std::fs::metadata(&creds).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        assert!(!crate::host::migrate::is_marked(&sb.project_dir(&id)));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&run).ok();
+    }
+
     /// The layout the supervisor puts under the directory this names, `tmp/<12 hex>`, and a
     /// tool's socket name still have to fit in a socket path.
     #[test]
@@ -1098,10 +1245,10 @@ mod tests {
                 "WHEEL_LOG",
                 "WHEEL_PROJECT_ID",
                 "WHEEL_ROLE",
-                "WHEEL_SANDBOX_BACKEND",
+                wheel_kernel::config::ENV_SANDBOX_BACKEND,
                 "WHEEL_SCRATCH_DIR",
-                "WHEEL_UID_BASE",
-                "WHEEL_UID_STRIDE",
+                wheel_kernel::config::ENV_UID_BASE,
+                wheel_kernel::config::ENV_UID_STRIDE,
                 "WHEEL_VAULT_KEY",
             ]
         );
@@ -1126,9 +1273,9 @@ mod tests {
             )
             .into_iter()
             .collect();
-        assert_eq!(env["WHEEL_SANDBOX_BACKEND"], "process");
-        assert_eq!(env["WHEEL_UID_BASE"], "20128");
-        assert_eq!(env["WHEEL_UID_STRIDE"], "64");
+        assert_eq!(env[wheel_kernel::config::ENV_SANDBOX_BACKEND], "process");
+        assert_eq!(env[wheel_kernel::config::ENV_UID_BASE], "20128");
+        assert_eq!(env[wheel_kernel::config::ENV_UID_STRIDE], "64");
         assert!(!env.contains_key("WHEEL_ISOLATION"));
     }
 

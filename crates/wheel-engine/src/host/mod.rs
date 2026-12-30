@@ -21,6 +21,8 @@ pub mod engine_drop;
 pub mod kernel;
 #[cfg(unix)]
 pub mod layout;
+#[cfg(target_os = "linux")]
+pub mod migrate;
 pub mod proxy;
 pub mod sandbox;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
