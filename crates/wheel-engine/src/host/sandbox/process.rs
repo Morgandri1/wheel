@@ -780,6 +780,17 @@ impl Sandbox for ProcessSandbox {
         // block is alive (sdk d8a824f7).
         let base = self.store.get(id).await?.and_then(|r| r.uid_base);
         let blocks: Vec<(u32, u32)> = base.map(|b| (b, self.cfg.uid_stride)).into_iter().collect();
+        // `stop` ends only the engine. A node process that outlived it (setsid, or an engine
+        // killed before it signalled its children) would still be writing the tree root deletes
+        // (adversary D-1): the whole block is ended first, and if anything survives nothing goes.
+        if let Some(uid) = base {
+            self.reap_leftovers(id, uid).await.with_context(|| {
+                format!(
+                    "not deleting the project's dirs while its uid block {uid} is alive; \
+                     remove them by hand once it is not"
+                )
+            })?;
+        }
         if let Some(uid) = base {
             let scratch = self.scratch_dir(uid);
             crate::host::migrate::remove_held(&scratch, &self.proc_root, &blocks)
@@ -1798,6 +1809,45 @@ mod tests {
             !exited.success(),
             "the victim should have died by signal, not exited cleanly: {exited:?}"
         );
+    }
+
+    /// Adversary D-1: a node process that outlived its engine and will not die keeps every one of
+    /// the project's dirs from root's rm.
+    #[tokio::test]
+    async fn destroy_deletes_nothing_while_a_process_of_the_block_survives() {
+        let proc = fake_proc(&[]);
+        let base = 3_000_000_000;
+        let sb = reaper(proc.clone(), base);
+        let id = Uuid::new_v4();
+        sb.store.upsert(&id, "s", "k").await.unwrap();
+        assert_eq!(sb.uid_for(&id).await.unwrap(), base);
+        let (data, scratch) = (sb.project_dir(&id), sb.scratch_dir(base));
+        for d in [&data, &scratch] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("x"), "x").unwrap();
+        }
+        // No such pid exists, so the signals land nowhere and it never leaves the table.
+        let ghost = proc.join("2147483000");
+        std::fs::create_dir_all(&ghost).unwrap();
+        std::fs::write(ghost.join("status"), status_for(base)).unwrap();
+
+        let e = format!("{:#}", sb.destroy(&id).await.unwrap_err());
+        assert!(e.contains("not deleting"), "{e}");
+        assert!(
+            data.join("x").exists() && scratch.join("x").exists(),
+            "nothing deleted"
+        );
+        let left: Vec<_> = std::fs::read_dir(scratch.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(
+            !left
+                .iter()
+                .any(|n| n.to_string_lossy().starts_with(".remove-")),
+            "nothing even set aside: {left:?}"
+        );
+        std::fs::remove_dir_all(&proc).ok();
     }
 
     fn reaper(proc: PathBuf, uid: u32) -> ProcessSandbox {

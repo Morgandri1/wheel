@@ -475,12 +475,33 @@ impl<'a> Migration<'a> {
     }
 
     /// Deletes `rel` under the data dir as the engine uid, which owns every pre-split tree, never as
-    /// root (plan, adversary Q6): `rm` neither follows a link nor leaves the filesystem.
+    /// root (plan, adversary Q6): `rm` neither follows a link nor leaves the filesystem. Each
+    /// directory on the way is opened without following a link, and rm is given the leaf only
+    /// (adversary RM-L1): a planted `run` link cannot aim it elsewhere.
     fn remove_as_engine(&self, rel: &str) -> Result<()> {
-        let data = open_dir(self.data_dir)?;
+        let mut dir = open_dir(self.data_dir)?;
+        let mut parts: Vec<&str> = rel.split('/').collect();
+        let leaf = parts.pop().unwrap_or_default();
+        anyhow::ensure!(
+            component_ok(leaf) && parts.iter().all(|p| component_ok(p)),
+            "{rel} is not a plain relative path"
+        );
+        for part in parts {
+            dir = match open_dir_at(dir.as_fd(), &cstr(part)?) {
+                Ok(fd) => fd,
+                // Missing, or not a real directory (a link, a file): nothing of ours is under it.
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        || matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) =>
+                {
+                    return Ok(())
+                }
+                Err(e) => return Err(e).with_context(|| format!("opening {part} of {rel}")),
+            };
+        }
         rm_at(
-            data.as_fd(),
-            &cstr(rel)?,
+            dir.as_fd(),
+            &cstr(leaf)?,
             Some((self.ids.engine_uid, self.ids.engine_gid)),
         )
         .context("as the engine uid")
@@ -1097,11 +1118,19 @@ pub(crate) fn rm_at(dir: BorrowedFd, name: &CStr, owner: Option<(u32, u32)>) -> 
             )
         })?;
     let stderr = String::from_utf8_lossy(&out.stderr);
+    // rm names paths a tenant chose; they reach the log and the project's status (RM-L2).
+    let last: String = stderr
+        .lines()
+        .last()
+        .unwrap_or("")
+        .chars()
+        .take(512)
+        .flat_map(char::escape_default)
+        .collect();
     anyhow::ensure!(
         out.status.success(),
-        "deleting {shown}: rm exited with {}: {}",
-        out.status,
-        stderr.lines().last().unwrap_or("")
+        "deleting {shown}: rm exited with {}: {last}",
+        out.status
     );
     Ok(())
 }
@@ -2673,6 +2702,47 @@ mod tests {
         assert!(!root.join(".reset-deep").exists());
         assert!(clear_reset(&root, "../etc").is_err(), "only a reset dir");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Adversary RM-L1: a planted `run` link never aims the engine-uid rm elsewhere.
+    #[test]
+    fn a_multi_part_delete_never_follows_a_planted_parent() {
+        let data = tempdir();
+        let outside = tempdir();
+        write(&outside.join(OLD_BUILDER).join("token"), "x");
+        std::os::unix::fs::symlink(&outside, data.join("run")).unwrap();
+        let mut rec = Recorder::default();
+        let m = Migration::new(&data, ids(), &mut rec).unwrap();
+        m.remove_as_engine(&format!("run/{OLD_BUILDER}")).unwrap();
+        assert!(outside.join(OLD_BUILDER).join("token").exists());
+        assert!(m.remove_as_engine("../x").is_err());
+
+        std::fs::remove_file(data.join("run")).unwrap();
+        write(&data.join("run").join(OLD_BUILDER).join("token"), "x");
+        m.remove_as_engine(&format!("run/{OLD_BUILDER}")).unwrap();
+        assert!(!data.join("run").join(OLD_BUILDER).exists());
+        assert!(data.join("run").exists(), "only the leaf goes");
+        for d in [data, outside] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    #[test]
+    fn rm_reports_tenant_names_escaped() {
+        let dir = tempdir();
+        let fd = open_dir(&dir).unwrap();
+        // rm cannot delete what is under a dir it may not write; the name it prints is the tenant's.
+        write(&dir.join("t/a\x1b[2J\nb"), "x");
+        std::fs::set_permissions(dir.join("t"), std::fs::Permissions::from_mode(0o500)).unwrap();
+        // SAFETY: no arguments, cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            let e = rm_at(fd.as_fd(), &cstr("t").unwrap(), None)
+                .unwrap_err()
+                .to_string();
+            assert!(!e.chars().any(char::is_control), "{e:?}");
+        }
+        std::fs::set_permissions(dir.join("t"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A /proc with one live process under `uid`.
