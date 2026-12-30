@@ -638,8 +638,9 @@ wheel extension revoke <id>@<sha256>           emergency: disable everywhere and
   carries `id@manifest_sha256@digest_list_sha256`; the engine verifies the list against that hash, then every file
   against the list, at every load.
 - **Load precondition (adversary C1).** The store, every file and every ancestor directory are root-owned and not
-  writable by the engine uid or any project uid (in docker mode, where the engine is container root, a read-only mount
-  provides this). Otherwise the engine refuses the extension with a named reason. That is what makes "verify at load,
+  writable by the engine uid or any project uid. In docker mode the engine is container root, so this is a read-only
+  mount, and the engine **checks it** at load: `statvfs` of the store reports `ST_RDONLY`, and neither its effective nor
+  its bounding capability set holds `CAP_SYS_ADMIN` (with it, root could remount the store or mount over it). Otherwise the engine refuses the extension with a named reason. That is what makes "verify at load,
   exec at spawn" safe.
 - **Single-uid wheeld (C1). Open with Morgan; exactly one branch is kept:**
   - **Branch A, detect-only opt-in (PM recommends):** the host operator sets `WHEEL_EXTENSIONS_UNSEPARATED=detect` in the
@@ -710,7 +711,8 @@ Wrong manifest or artifact hash stores nothing; each unpack refusal; tampered in
 provider ids refused; node token gets 404 on every extension route and exit 3 from the CLI; admin cannot enable a non-installed
 hash; no Claude subscription credential reaches a non-built-in agent by env, `secret get`, fallback or tool fill, over a
 `read` wire too, including renamed by `inject` (`CLAUDE_CODE_OAUTH_TOKEN` as `ACME_API_KEY`) and an OAuth token stored
-as `MY_TOKEN` (C4); an extension's `engine_env` does not remove a built-in agent's vault key (C3); a manifest with `probe` is refused; the extension child's env equals the built-in child's env shape (no engine variables); no install script runs.
+as `MY_TOKEN` (C4); an extension's `engine_env` does not remove a built-in agent's vault key (C3); a manifest with `probe` is refused; the extension child's env equals the built-in child's env shape (no engine variables); no install script runs; in docker mode a writable store mount, or an engine holding `CAP_SYS_ADMIN`, refuses the
+extension with a named reason (C1).
 Languages: task 30's R1 to R7 tests run against an installed language of each shape; a WASM module cannot open a file
 outside its run dir, reach the network or read the token; `wheel.call` is refused where the node has no wire.
 
@@ -723,7 +725,7 @@ Either of these would turn "no objection" into an objection:
 
 | Id | Condition | Milestone | Section |
 |---|---|---|---|
-| C1 | Digest-list hash in `WHEEL_EXTENSIONS`; root-owned, unwritable store or refuse; no installed extensions without uid separation (unless Q15's branch A is chosen) | M2, M3 | §5, §7.2, §8.1 |
+| C1 | Digest-list hash in `WHEEL_EXTENSIONS`; root-owned, unwritable store or refuse (docker: `ST_RDONLY` and no `CAP_SYS_ADMIN`, checked); no installed extensions without uid separation (unless Q15's branch A is chosen) | M2, M3 | §5, §7.2, §8.1 |
 | C2 | Unpack in an unprivileged, secret-free child | M3 | §8.1 |
 | C3 | `engine_env` and `config_dir_env` reserved for that provider's agents only | M2 | §4.3, §4.5 |
 | C4 | Claude subscription credentials withheld by vault key and by token shape | M2 | §8.3, §8.5 |
