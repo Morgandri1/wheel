@@ -1,0 +1,10 @@
+[package]
+name = "objscript-ext"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+objscript = { version = "1.3.0", git = "https://github.com/Morgandri1/objscript" }
+wheel-core = { path = "../wheel-core" }
