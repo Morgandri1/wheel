@@ -33,7 +33,7 @@ migration (U1e), and a test enumerates a real data dir against it.
 | `chest/` | engine : engine | 0700 |
 | `scripts/` | engine : engine | 0711 (traverse only, so a script node's uid reaches its run dir but cannot list or write) |
 | `scripts/<id>/` (per script node) | engine : engine | 0711 (traverse only: sibling node uids cannot list run uuids) |
-| `scripts/<id>/<run uuid>/` run dirs and files | engine : engine | run dirs 0755, files 0644, set explicitly; never writable by any node uid |
+| `scripts/<id>/<run uuid>/` run dirs and files | engine : engine | run dirs 0711, files 0644, set explicitly; never writable by any node uid (S3 review L3: a sibling that knows a run path still cannot list the run dir) |
 
 Residual (Low, adversary): script source and run files are readable by other node uids that know the
 path (the agent group shares `base + 1`, and the path can show in a live `/proc/<pid>/cmdline` without
@@ -46,7 +46,7 @@ trusted-script gate (7afce48c `script_gate`) expects `scripts/` 0711 engine-owne
 | `ws/`, `repos/` | engine : agent group | 1730 (sticky) |
 | `ws/<workspace>` used by ONE node (the default), `repos/<node>` (that node's own git object store and common git dir: config, hooks)| node uid : agent group | 0700 (V1: private) |
 | `sock/` | engine : agent group | 0750, not setgid (`cli.sock` 0666 inside; access is bounded by this dir and the peer-uid check) |
-| `mirror/` (the git mirror, borrowed read-only through git alternates; `hooks/` empty) | fetch uid `base + 61` : its own gid `base + 61` | 0755 dirs, 0644 files (read-only to nodes); the dir itself created by the host's root step |
+| `mirror/` (the git mirror, borrowed read-only through git alternates; `hooks/` empty) | fetch uid `base + 61` : its own gid `base + 61` | `mirror/` itself 0711 (no listing); each mirror's dirs 0755 and files 0644 (read-only to nodes); the dir itself created by the host's root step |
 | `/tmp/wheel-scratch` (the root of every project's scratch) | root : root | 0711, created by the host as root at boot |
 | scratch root `S = /tmp/wheel-scratch/<P>`, where `<P>` is the project's base uid `WHEEL_UID_BASE` (short, for the `sockaddr_un` budget of sockets under it; a block is never given to another project) (off `/data`, on the container's large ephemeral disk) | engine : agent group | 1730 (sticky), created by the host as root at each project start |
 | `S/<node>/` holding `cargo/` (`CARGO_HOME`: that node's own registry and git caches), `target/` (`CARGO_TARGET_DIR`) and `tmp/` (`TMPDIR`) | node uid : agent group | 0700 (V1: private) |
@@ -64,7 +64,10 @@ copied per node. Each node's new objects go into its own `repos/<node>`. The mir
   can change an agent's `workspaces`, and if one is ever added it must refuse `git.url`/`vault_ref` changes
   (gate test). Each URL is canonicalised and must be `https://`, with no userinfo, query or fragment, and pass
   the §3d SSRF policy, else that workspace refuses with `workspace_url_refused`. One mirror per canonical
-  URL at `mirror/<first 16 hex of sha256(canonical url)>/`. The `vault_ref` token is offered by askpass only
+  URL at `mirror/<first 32 hex of HMAC-SHA256(mirror salt, canonical url)>/`, where the mirror salt is 32 random bytes
+  the engine creates once in `engine-tmp/` (0600). Since `mirror/` is 0711, a node finds only the mirrors its own
+  gitdir's `objects/info/alternates` names, so a node with no workspace on a private repo cannot read its objects
+  (S3 review note; residual: the path can show in a live fetch's `/proc/<pid>/cmdline` without `hidepid`). The `vault_ref` token is offered by askpass only
   for that URL's host. Nothing a node can write (its repo's `remote.*`, its files, its env) is ever read to
   pick a URL.
   Conditions (adversary U1–U3): U1 the fetch pins DNS, `-c http.curloptResolve=<host>:443:<the IP the
@@ -754,3 +757,36 @@ QA 1 day. About 3–4 working days to a reviewed range, plus about 1 day for per
 
 Trusted script mode waits behind this on every engine. The rest of task 31 (inject) can still be reviewed
 in parallel, but it means little until this lands.
+
+## S3 review rulings (adversary, on sdk-runtime/uid-split-engine 7edede60)
+
+- **E1 (High), planted stores.** Before the split no `repos/<uuid>` can exist legitimately (the node id is
+  appended only under a split). Migration therefore quarantines every pre-existing `repos/<uuid>` whole, with
+  the rest of the old store: it is never claimed, merged or chowned. The engine renames a staged copy into
+  `repos/<key>` only if the target is absent (`RENAME_NOREPLACE`); never merges. The manifest lists
+  `repos/<key>` only for stores this run created, and the host chowns only those, refusing a manifest
+  entry whose path existed before the engine's run (it checks the staged inode the engine recorded). Gate
+  test: a planted `repos/<victim>/hooks/*`, `config` or `objects/info/alternates` never reaches the victim's
+  uid, and the victim's first fetch runs no planted hook.
+- **E2, MCP transport.** The MCP config carries `WHEEL_ENGINE_URL` (the node's unix socket), and the CLI/MCP
+  client refuses any non-unix engine target whenever `WHEEL_UID_BASE` is set (`engine_url_refused`). Both.
+- **E3, script isolation before spawn.** A script run refuses BEFORE spawning when there is no uid block or
+  no node uid; the post-spawn `/proc` and slot-table check stays as the second gate. `ScriptProgram` (the
+  extension script path) goes through the same gate.
+- **E4, script leftovers.** Runs of one script node are serialised (a per-script-node lock; other scripts run
+  concurrently, and the project's concurrency cap counts them). Every run, including timeout and refusal,
+  ends with the group kill then `signal_all` as the script's uid while holding that lock, so no leftover
+  outlives its run or sees the next one.
+- **E5, the R2 gate test.** QA's root job: a `setsid`'d, SIGTERM-ignoring, double-forking grandchild is gone
+  after every stop path, checked in `/proc` by uid, with another node's processes surviving; and the
+  replacement child after clear/restart/interrupt survives. Plus sdk-runtime's non-root ordering test.
+- **L1** split with a TCP listen refuses at boot. **L2** a node whose provisioning fails does not start
+  (no best-effort). **L4** scratch is measured per owner uid across all of `S`, and `S/.quarantine-*` is
+  removed as its owner's uid at the next start. **L5** a failed `kill_left_behind` (other than ESRCH)
+  leaves the agent in `error` with the reason, and delete kills before it retires the slot. **L6** the
+  set-aside event names the squatting uid (done).
+- Boot also checks the engine's own supplementary groups (exactly the expected set, cf. L9), and
+  `/v1/engine` reports isolation as measured by those boot checks, not as configured.
+- A sign-in in progress runs as the node uid: stop, delete, recycle and shutdown end it; self-exit, park,
+  env-park, interrupt, clear and restart skip `signal_all` while a sign-in is active for that node (the
+  harness's own group is still killed).
