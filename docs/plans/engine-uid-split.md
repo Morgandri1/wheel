@@ -406,8 +406,12 @@ script run dir.
    Every failure is returned as an error and NEVER read as "absent". An unreadable credential refuses the
    spawn; it does not pass a gate (sdk-harness audit item 4). `kill_on_drop` is not used for node
    children. Every stop, interrupt, park, budget stop, timeout and shutdown path calls `signal_group`
-   through the helper and then waits. Gate test: with split uids, stopping an agent leaves no process in
-   its group.
+   through the helper and then waits. A grandchild that calls `setsid` leaves the group, so under the
+   split each of those paths then calls `signal_all` (kill(-1)) as the node's own uid, which reaches
+   exactly that node's processes. Never in `shared_uid` mode, where it would hit the engine; there the
+   setsid escape is a documented residual. Gate test: with split uids, stopping, parking or
+   interrupting an agent whose tool started a setsid'd, SIGTERM-ignoring, double-forked grandchild
+   leaves no process of that node's uid.
 8. **The working directory.** Rust std calls `chdir` before `pre_exec` closures run, so a cwd in a 0700
    node-owned workspace fails. `child_command(program, run_as)` therefore takes the cwd itself and
    `chdir`s inside the closure, after `setuid`. `Command::current_dir` is not used for node children; the
