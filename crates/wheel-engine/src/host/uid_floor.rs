@@ -115,17 +115,10 @@ pub(crate) fn sweep_scratch(scratch_root: &Path, uids: &Range<u32>, bases: &[u32
     }
 }
 
-/// Remove whatever is at `path`, without following it if it is a link. Nothing there is fine.
-/// On Linux by `rm` in a child ([`crate::host::migrate::rm_at`], adversary M2): no tree, however
-/// deep, is walked by the host. Root runs it, a named M2 exception: the callers delete a whole
-/// project (files of every uid in its block) or names a new block must not inherit, which have no
-/// one owner to run as.
-#[cfg(target_os = "linux")]
-pub(crate) fn remove(path: &Path) -> std::io::Result<()> {
-    remove_as(path, None)
-}
-
-/// [`remove`], run as `owner` when the host is root and one is given.
+/// Remove whatever is at `path` as `owner` (when the host is root), without following it if it
+/// is a link. Nothing there is fine. On Linux by `rm` in a child
+/// ([`crate::host::migrate::rm_at`], adversary M2): no tree, however deep, is walked by the host.
+/// Root's own deletes, with no one owner, go through [`crate::host::migrate::remove_held`].
 #[cfg(target_os = "linux")]
 pub(crate) fn remove_as(path: &Path, owner: Option<(u32, u32)>) -> std::io::Result<()> {
     use std::os::fd::AsFd;

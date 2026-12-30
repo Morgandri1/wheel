@@ -1333,17 +1333,149 @@ fn is_own_reset(dir: BorrowedFd, name: &CStr, root_uid: u32) -> Result<bool> {
 /// Prefix of the holding dirs [`reset_project_scratches`] makes.
 pub const RESET_PREFIX: &str = ".reset-";
 
-/// Removes a holding dir made by [`reset_project_scratches`], or one an earlier boot left, with
-/// [`rm_at`]. It runs as root: the scratches inside belong to many uids (each project's engine,
-/// and each node's 0700 dir under it), so no one owner could. The holding dir is root's 0700, so
-/// nothing a project runs can reach it by path.
-pub fn remove_reset(root: &Path, hold: &str) -> Result<()> {
+/// The entries of a holding dir made by [`reset_project_scratches`] (or left by an earlier boot)
+/// that root may delete now: nothing is alive in the block an entry's name gives (a base uid)
+/// nor under the uid that owns it (sdk d8a824f7, condition 2). Run while the holding dir is
+/// already root's 0700, so passing once is passing for good: the tree is reachable only through
+/// an fd opened before, and no process that could hold one is left. Must run at boot before any
+/// project starts. What fails stays in the holding dir and is logged by name.
+pub fn quiet_reset_entries(
+    root: &Path,
+    hold: &str,
+    proc_root: &Path,
+    stride: u32,
+) -> Result<Vec<CString>> {
+    let hold_fd = open_reset(root, hold)?;
+    let mut quiet = Vec::new();
+    for name in names(hold_fd.as_fd()).context("listing a holding dir")? {
+        let Some(st) = lstat_at(hold_fd.as_fd(), &name)? else {
+            continue;
+        };
+        let mut blocks = vec![(st.st_uid, 1)];
+        if let Ok(base) = name.to_string_lossy().parse::<u32>() {
+            blocks.push((base, stride));
+        }
+        match alive_in(proc_root, &blocks)? {
+            None => quiet.push(name),
+            Some(pid) => tracing::error!(
+                held = %hold,
+                entry = %name.to_string_lossy(),
+                pid,
+                "a process of its uid block is alive; left in the holding dir"
+            ),
+        }
+    }
+    Ok(quiet)
+}
+
+/// Deletes `entries` of a holding dir with [`rm_at`], each starting from the holding dir's own fd
+/// (sdk d8a824f7, condition 1), then the dir itself once empty. Root runs it, a named M2
+/// exception: the scratches belong to many uids, so no one owner could. `entries` are what
+/// [`quiet_reset_entries`] passed.
+pub fn remove_reset(root: &Path, hold: &str, entries: &[CString]) -> Result<()> {
+    let hold_fd = open_reset(root, hold)?;
+    for entry in entries {
+        rm_at(hold_fd.as_fd(), entry, None)?;
+    }
+    let kept = names(hold_fd.as_fd()).context("listing a holding dir")?;
+    anyhow::ensure!(
+        kept.is_empty(),
+        "{} entries stay in {hold}: a process of their uid block was alive",
+        kept.len()
+    );
+    let root_fd = open_dir(root)?;
+    // SAFETY: valid fd and name; removes an empty dir, follows nothing.
+    if unsafe {
+        libc::unlinkat(
+            root_fd.as_raw_fd(),
+            cstr(hold)?.as_ptr(),
+            libc::AT_REMOVEDIR,
+        )
+    } != 0
+    {
+        return Err(last_os(format!("removing {hold}")));
+    }
+    Ok(())
+}
+
+fn open_reset(root: &Path, hold: &str) -> Result<OwnedFd> {
     anyhow::ensure!(
         hold.starts_with(RESET_PREFIX) && component_ok(hold),
         "{hold} is not a reset dir"
     );
     let root_fd = open_dir(root)?;
-    rm_at(root_fd.as_fd(), &cstr(hold)?, None)
+    open_dir_at(root_fd.as_fd(), &cstr(hold)?).with_context(|| format!("opening {hold}"))
+}
+
+/// The first process alive in any of `blocks` (`(first uid, count)`), uid 0 never counted.
+fn alive_in(proc_root: &Path, blocks: &[(u32, u32)]) -> Result<Option<i32>> {
+    for &(first, count) in blocks {
+        let (first, count) = if first == 0 {
+            (1, count.saturating_sub(1))
+        } else {
+            (first, count)
+        };
+        if count == 0 {
+            continue;
+        }
+        if let Some(pid) = block_process(proc_root, first, count)? {
+            return Ok(Some(pid));
+        }
+    }
+    Ok(None)
+}
+
+/// Prefix of the holding dir [`remove_held`] makes beside what it deletes.
+pub const REMOVE_PREFIX: &str = ".remove-";
+
+/// Root's own delete of a tree no one uid owns (the named M2 exceptions: a destroyed project,
+/// what a new block must not inherit), on sdk's two conditions (d8a824f7). The tree is first
+/// renamed into a fresh root 0700 holding dir beside it, so [`rm_at`] starts from that dir's fd
+/// and root resolves nothing a tenant can reach. Then nothing of `blocks` may be alive: checked
+/// after the rename, passing once is passing for good. A live process refuses, and the tree
+/// stays in the holding dir, named in the error. A missing tree is nothing to do.
+pub fn remove_held(path: &Path, proc_root: &Path, blocks: &[(u32, u32)]) -> Result<()> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        bail!("{} has no parent", path.display());
+    };
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("looking at {}", path.display())),
+        Ok(_) => {}
+    }
+    let parent_fd = open_dir(parent)?;
+    let name = CString::new(name.as_encoded_bytes()).context("a nul in the name")?;
+    let hold = format!("{REMOVE_PREFIX}{}", uuid::Uuid::new_v4().simple());
+    let hold_c = cstr(&hold)?;
+    // SAFETY: valid fd and name.
+    if unsafe { libc::mkdirat(parent_fd.as_raw_fd(), hold_c.as_ptr(), 0o700) } != 0 {
+        return Err(last_os(format!("making {hold}")));
+    }
+    let hold_fd =
+        open_dir_at(parent_fd.as_fd(), &hold_c).with_context(|| format!("opening {hold}"))?;
+    fchmod(hold_fd.as_fd(), 0o700)?;
+    let held = parent.join(&hold);
+    if let Err(e) = move_noreplace(parent_fd.as_fd(), &name, hold_fd.as_fd()) {
+        // SAFETY: valid fd and name; the dir is still empty.
+        unsafe { libc::unlinkat(parent_fd.as_raw_fd(), hold_c.as_ptr(), libc::AT_REMOVEDIR) };
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        return Err(e).with_context(|| format!("setting {} aside", path.display()));
+    }
+    if let Some(pid) = alive_in(proc_root, blocks)? {
+        bail!(
+            "refusing to delete {}: pid {pid} of its uid block is alive; it stays in {}",
+            path.display(),
+            held.display()
+        );
+    }
+    rm_at(hold_fd.as_fd(), &name, None)?;
+    // SAFETY: valid fd and name; removes the now empty dir, follows nothing.
+    if unsafe { libc::unlinkat(parent_fd.as_raw_fd(), hold_c.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+        return Err(last_os(format!("removing {}", held.display())));
+    }
+    Ok(())
 }
 
 /// Holding dirs an earlier boot did not finish removing: only root's own 0700 `.reset-*` dirs.
@@ -2328,7 +2460,7 @@ mod tests {
             "a later boot that moves it"
         );
 
-        remove_reset(&root, &hold).unwrap();
+        clear_reset(&root, &hold).unwrap();
         assert!(!root.join(&hold).exists(), "the hold is removed");
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -2379,10 +2511,10 @@ mod tests {
         let mut want = vec![hold.clone(), stale.to_string()];
         want.sort();
         assert_eq!(left, want);
-        remove_reset(&root, stale).unwrap();
-        remove_reset(&root, &hold).unwrap();
+        clear_reset(&root, stale).unwrap();
+        clear_reset(&root, &hold).unwrap();
         assert!(!root.join(&hold).exists());
-        assert!(remove_reset(&root, "../etc").is_err(), "only a reset dir");
+        assert!(clear_reset(&root, "../etc").is_err(), "only a reset dir");
         assert!(
             outside.join("keep").exists(),
             "a link is removed, never followed"
@@ -2537,10 +2669,87 @@ mod tests {
         assert!(!root.join("scripts").exists());
 
         deep_chain(&root, ".reset-deep", 100_000);
-        remove_reset(&root, ".reset-deep").unwrap();
+        clear_reset(&root, ".reset-deep").unwrap();
         assert!(!root.join(".reset-deep").exists());
-        assert!(remove_reset(&root, "../etc").is_err(), "only a reset dir");
+        assert!(clear_reset(&root, "../etc").is_err(), "only a reset dir");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A /proc with one live process under `uid`.
+    fn proc_with(uid: u32) -> std::path::PathBuf {
+        let proc_root = tempdir();
+        write(
+            &proc_root.join("4242/status"),
+            &format!("Name:\tx\nState:\tS (sleeping)\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+        );
+        proc_root
+    }
+
+    /// A boot reset's holding dir checked against a /proc with nothing alive, then removed.
+    fn clear_reset(root: &Path, hold: &str) -> Result<()> {
+        let proc_root = tempdir();
+        let quiet = quiet_reset_entries(root, hold, &proc_root, 64);
+        std::fs::remove_dir_all(proc_root).unwrap();
+        remove_reset(root, hold, &quiet?)
+    }
+
+    /// sdk d8a824f7: root deletes a tree no one uid owns only once it sits in root's own 0700
+    /// holding dir, and only while nothing of its block is alive; otherwise it stays held.
+    #[test]
+    fn root_deletes_a_tree_only_from_its_own_holding_dir_and_only_with_the_block_quiet() {
+        let parent = tempdir();
+        let outside = tempdir();
+        write(&outside.join("keep"), "x");
+        write(&parent.join("20000/target/x"), "x");
+        std::os::unix::fs::symlink(&outside, parent.join("20000/out")).unwrap();
+        let quiet = tempdir();
+        remove_held(&parent.join("20000"), &quiet, &[(20_000, 64)]).unwrap();
+        assert_eq!(
+            std::fs::read_dir(&parent).unwrap().count(),
+            0,
+            "the tree and its holding dir are gone"
+        );
+        assert!(outside.join("keep").exists(), "a link is never followed");
+        remove_held(&parent.join("20000"), &quiet, &[(20_000, 64)]).unwrap();
+
+        write(&parent.join("20000/x"), "x");
+        let busy = proc_with(20_063);
+        let e = remove_held(&parent.join("20000"), &busy, &[(20_000, 64)]).unwrap_err();
+        assert!(e.to_string().contains("pid 4242"), "{e}");
+        assert!(
+            std::fs::symlink_metadata(parent.join("20000")).is_err(),
+            "set aside all the same"
+        );
+        let held: Vec<_> = std::fs::read_dir(&parent)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .collect();
+        assert_eq!(held.len(), 1);
+        let name = held[0].file_name().into_string().unwrap();
+        assert!(name.starts_with(REMOVE_PREFIX), "{name}");
+        assert_eq!(held[0].metadata().unwrap().mode() & 0o7777, 0o700);
+        assert!(held[0].path().join("20000/x").exists(), "kept, not deleted");
+        for d in [parent, outside, quiet, busy] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_boot_reset_entry_whose_block_is_alive_stays_held_and_the_rest_go() {
+        let root = tempdir();
+        let hold = ".reset-0123456789abcdef0123456789abcdef";
+        write(&root.join(hold).join("20000/x"), "x");
+        write(&root.join(hold).join("20064/x"), "x");
+        let busy = proc_with(20_070);
+        let quiet = quiet_reset_entries(&root, hold, &busy, 64).unwrap();
+        assert_eq!(quiet, [cstr("20000").unwrap()]);
+        let e = remove_reset(&root, hold, &quiet).unwrap_err();
+        assert!(e.to_string().contains("1 entries stay"), "{e}");
+        assert!(!root.join(hold).join("20000").exists());
+        assert!(root.join(hold).join("20064/x").exists());
+        for d in [root, busy] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
     }
 
     #[test]

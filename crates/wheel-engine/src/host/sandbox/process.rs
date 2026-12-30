@@ -378,8 +378,12 @@ impl ProcessSandbox {
     async fn uid_for(&self, id: &Uuid) -> Result<u32> {
         let clear = |uid| {
             for dir in [self.scratch_dir(uid), self.run_dir(id)] {
-                crate::host::uid_floor::remove(&dir)
-                    .with_context(|| format!("clearing {}", dir.display()))?;
+                crate::host::migrate::remove_held(
+                    &dir,
+                    &self.proc_root,
+                    &[(uid, self.cfg.uid_stride)],
+                )
+                .with_context(|| format!("clearing {}", dir.display()))?;
             }
             Ok(())
         };
@@ -771,16 +775,20 @@ impl Sandbox for ProcessSandbox {
     async fn destroy(&self, id: &Uuid) -> Result<()> {
         self.stop(id).await?;
         // rm in a child, never a walk by the host, and it follows no link (adversary M2): a
-        // tenant can neither aim this elsewhere nor take the host down with a deep tree.
-        if let Some(uid) = self.store.get(id).await?.and_then(|r| r.uid_base) {
+        // tenant can neither aim this elsewhere nor take the host down with a deep tree. Each
+        // tree is set aside in root's own 0700 dir first, and goes only once nothing of the
+        // block is alive (sdk d8a824f7).
+        let base = self.store.get(id).await?.and_then(|r| r.uid_base);
+        let blocks: Vec<(u32, u32)> = base.map(|b| (b, self.cfg.uid_stride)).into_iter().collect();
+        if let Some(uid) = base {
             let scratch = self.scratch_dir(uid);
-            crate::host::uid_floor::remove(&scratch)
+            crate::host::migrate::remove_held(&scratch, &self.proc_root, &blocks)
                 .with_context(|| format!("removing {}", scratch.display()))?;
         }
         // The uid allocation deliberately survives in the store: see `Store::allocate_uid`, a
         // recycled uid would inherit any file this project left behind.
         for dir in [self.project_dir(id), self.run_dir(id)] {
-            if let Err(e) = crate::host::uid_floor::remove(&dir) {
+            if let Err(e) = crate::host::migrate::remove_held(&dir, &self.proc_root, &blocks) {
                 tracing::error!(project = %id, path = %dir.display(), error = %e, "could not remove it");
             }
         }

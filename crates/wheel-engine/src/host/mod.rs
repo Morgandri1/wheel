@@ -551,17 +551,25 @@ fn reset_scratch_root(root: &std::path::Path, bases: Vec<u32>, stride: u32) {
             if let Some(hold) = &reset.hold {
                 tracing::info!(held = %hold, "set every project scratch aside; each start makes it anew");
             }
-            remove_in_background(root, reset.hold.into_iter().chain(unfinished).collect());
+            remove_in_background(
+                root,
+                reset.hold.into_iter().chain(unfinished).collect(),
+                stride,
+            );
         }
         Ok(reset) => {
             migrate::record_scratch_reset(Err(()));
-            remove_in_background(root, reset.hold.into_iter().chain(unfinished).collect());
+            remove_in_background(
+                root,
+                reset.hold.into_iter().chain(unfinished).collect(),
+                stride,
+            );
         }
         Err(e) => {
             migrate::record_scratch_reset(Err(()));
             tracing::error!(error = ?e, "could not set project scratch aside; every start is refused this boot");
             // Earlier boots' holding dirs are still removed (adversary nit on d7032d38).
-            remove_in_background(root, unfinished);
+            remove_in_background(root, unfinished, stride);
         }
     }
 }
@@ -620,14 +628,28 @@ pub(crate) fn block_owner(uid: u32, bases: &[u32], stride: u32) -> Option<(u32, 
 }
 
 #[cfg(target_os = "linux")]
-fn remove_in_background(root: &std::path::Path, holds: Vec<String>) {
-    if holds.is_empty() {
+fn remove_in_background(root: &std::path::Path, holds: Vec<String>, stride: u32) {
+    // Which entries are quiet is decided here, at boot before any project starts (sdk
+    // d8a824f7); only the deleting runs in the background.
+    let checked: Vec<_> = holds
+        .into_iter()
+        .filter_map(|hold| {
+            match migrate::quiet_reset_entries(root, &hold, std::path::Path::new("/proc"), stride) {
+                Ok(quiet) => Some((hold, quiet)),
+                Err(e) => {
+                    tracing::error!(error = ?e, held = %hold, "could not check old project scratch is unreachable; left in root's 0700 holding dir");
+                    None
+                }
+            }
+        })
+        .collect();
+    if checked.is_empty() {
         return;
     }
     let root = root.to_path_buf();
     std::thread::spawn(move || {
-        for hold in holds {
-            if let Err(e) = migrate::remove_reset(&root, &hold) {
+        for (hold, quiet) in checked {
+            if let Err(e) = migrate::remove_reset(&root, &hold, &quiet) {
                 tracing::error!(error = ?e, held = %hold, "could not remove old project scratch; root's 0700, delete it by hand");
             }
         }
