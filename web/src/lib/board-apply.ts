@@ -25,6 +25,10 @@ export interface DeleteNode {
   wires: PlanWire[];
 }
 
+/** A value the API redacted for this reader. Shown as "hidden", never as empty. */
+export const HIDDEN = { hidden: true } as const;
+export type WorkspaceGitValue = string | null | typeof HIDDEN;
+
 /**
  * One workspace source an apply would set or change: a repository URL, or the vault that holds its
  * clone token. `old: null` is a source that does not exist yet (a new agent or workspace), `new: null`
@@ -34,8 +38,8 @@ export interface WorkspaceGitChange {
   node: string;
   path: string;
   field: "url" | "vault_ref";
-  old: string | null;
-  new: string | null;
+  old: WorkspaceGitValue;
+  new: WorkspaceGitValue;
 }
 
 export interface ApplyPlan {
@@ -47,6 +51,8 @@ export interface ApplyPlan {
   delete_nodes: DeleteNode[];
   /** Absent from an older API; read as "nothing to show", never as "nothing changes". */
   workspace_git: WorkspaceGitChange[];
+  /** Entries the plan lists that can't be shown faithfully. Consent covers them, so they are counted, not hidden. */
+  workspace_git_unreadable: number;
 }
 
 /** What the user is being asked to allow, ready-made by the server rather than derived here. */
@@ -160,7 +166,7 @@ const normalisePlan = (p: ApplyPlan): ApplyPlan => ({
   patch_details: p.patch_details ?? [],
   delete_wires: (p.delete_wires ?? []).filter(isWire),
   delete_nodes: p.delete_nodes ?? [],
-  workspace_git: (p.workspace_git ?? []).filter(isWorkspaceGitChange),
+  ...normaliseWorkspaceGit(p.workspace_git),
 });
 
 const normaliseReport = (r: ApplyReport | undefined): ApplyReport => ({
@@ -197,19 +203,40 @@ function isWire(w: unknown): w is PlanWire {
   return !!c && typeof c.from === "string" && typeof c.to === "string" && typeof c.type === "string";
 }
 
-function isWorkspaceGitChange(c: unknown): c is WorkspaceGitChange {
-  const w = c as WorkspaceGitChange;
-  const text = (v: unknown) => v === null || typeof v === "string";
-  return (
-    !!w &&
-    typeof w.node === "string" &&
-    typeof w.path === "string" &&
-    (w.field === "url" || w.field === "vault_ref") &&
-    text(w.old) &&
-    text(w.new) &&
-    w.old !== w.new
-  );
+function normaliseWorkspaceGit(raw: unknown): Pick<ApplyPlan, "workspace_git" | "workspace_git_unreadable"> {
+  const rows: unknown[] = Array.isArray(raw) ? raw : [];
+  const workspace_git = rows.flatMap((r) => {
+    const c = readWorkspaceGitChange(r);
+    return c ? [c] : [];
+  });
+  const unchanged = rows.filter(isUnchangedSource).length;
+  return { workspace_git, workspace_git_unreadable: rows.length - workspace_git.length - unchanged };
 }
+
+/** A string or null is itself; any other present value is a redaction marker. Missing is unreadable. */
+function readValue(v: unknown): WorkspaceGitValue | undefined {
+  if (v === undefined) return undefined;
+  if (v === null || typeof v === "string") return v;
+  return HIDDEN;
+}
+
+function readWorkspaceGitChange(r: unknown): WorkspaceGitChange | null {
+  const w = (r ?? {}) as Record<string, unknown>;
+  const before = readValue(w.old);
+  const after = readValue(w.new);
+  if (typeof w.node !== "string" || typeof w.path !== "string") return null;
+  if (w.field !== "url" && w.field !== "vault_ref") return null;
+  if (before === undefined || after === undefined || isUnchangedSource(r)) return null;
+  return { node: w.node, path: w.path, field: w.field, old: before, new: after };
+}
+
+/** Same plain value on both sides: not a change, so there is nothing to show or count. */
+function isUnchangedSource(r: unknown): boolean {
+  const w = (r ?? {}) as Record<string, unknown>;
+  return (typeof w.old === "string" || w.old === null) && w.old === w.new;
+}
+
+const shown = (v: WorkspaceGitValue) => (v === null ? "none" : typeof v === "string" ? v : "hidden");
 
 /**
  * One workspace source change, old → new, so a swapped repository or token vault is read before
@@ -218,13 +245,13 @@ function isWorkspaceGitChange(c: unknown): c is WorkspaceGitChange {
 export function workspaceGitLine(c: WorkspaceGitChange): string {
   const where = `${c.node} ${c.path}`;
   if (c.field === "url") {
-    if (c.old === null) return `${where}: clones ${c.new}`;
-    if (c.new === null) return `${where}: no longer clones ${c.old}`;
-    return `${where}: repository ${c.old} → ${c.new}`;
+    if (c.old === null) return `${where}: clones ${shown(c.new)}`;
+    if (c.new === null) return `${where}: no longer clones ${shown(c.old)}`;
+    return `${where}: repository ${shown(c.old)} → ${shown(c.new)}`;
   }
-  if (c.old === null) return `${where}: clone token from vault ${c.new}`;
-  if (c.new === null) return `${where}: no clone token (was vault ${c.old})`;
-  return `${where}: token vault changed: ${c.old} → ${c.new}`;
+  if (c.old === null) return `${where}: clone token from vault ${shown(c.new)}`;
+  if (c.new === null) return `${where}: no clone token (was vault ${shown(c.old)})`;
+  return `${where}: token vault changed: ${shown(c.old)} → ${shown(c.new)}`;
 }
 
 /** What the plan will change, in one sentence, for the confirm button's own label. */

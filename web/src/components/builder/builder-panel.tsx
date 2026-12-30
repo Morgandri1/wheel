@@ -430,7 +430,7 @@ function Outcome({
 
 /** Where each agent's workspace is cloned from, per row, because a swapped URL is what consent is for. */
 function WorkspaceSources({ plan }: { plan: ApplyPlan }) {
-  if (plan.workspace_git.length === 0) return null;
+  if (plan.workspace_git.length === 0 && plan.workspace_git_unreadable === 0) return null;
   return (
     <div className="mt-1 border-l-2 border-[var(--wire-write)] pl-2" data-testid="builder-plan-workspace-git">
       <p className="text-micro text-ink">Workspace sources this sets:</p>
@@ -439,6 +439,13 @@ function WorkspaceSources({ plan }: { plan: ApplyPlan }) {
           {workspaceGitLine(c)}
         </p>
       ))}
+      {plan.workspace_git_unreadable > 0 ? (
+        <p className="text-micro text-[var(--danger)]" data-testid="builder-plan-workspace-git-unreadable">
+          {plan.workspace_git_unreadable} more workspace source change
+          {plan.workspace_git_unreadable === 1 ? " is" : "s are"} in this plan but can’t be shown here. Applying
+          consents to {plan.workspace_git_unreadable === 1 ? "it" : "them"} too.
+        </p>
+      ) : null}
     </div>
   );
 }
