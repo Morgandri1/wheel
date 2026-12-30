@@ -284,6 +284,11 @@ async fn bollard_connects_to_the_socket_docker_host_names() {
 async fn docker_mode_refuses_the_daemons_own_socket_and_an_unset_host() {
     let _guard = env_lock().lock().await;
     std::env::remove_var(wheeld::docker_arm::ENV_ALLOW_RAW_SOCKET);
+    // An unset DOCKER_HOST means this socket too, so both cases need it to be there.
+    assert!(
+        std::path::Path::new("/var/run/docker.sock").exists(),
+        "this test needs /var/run/docker.sock"
+    );
     for host in [
         None,
         Some("unix:///var/run/docker.sock"),
