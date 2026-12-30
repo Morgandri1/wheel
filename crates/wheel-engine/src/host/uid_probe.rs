@@ -176,6 +176,7 @@ fn from_host(base: u32) -> Vec<Line> {
             return lines;
         }
     };
+    lines.push(block_namespace(base));
     let mut cmd = Command::new(exe);
     cmd.args([SUBCOMMAND, AS_ENGINE, &base.to_string()])
         .env_clear();
@@ -243,6 +244,7 @@ const KNOWN: &[&str] = &[
     "clone3",
     "i386 setuid32",
     "setresuid(slot)",
+    "userns block map (G1 option 1)",
 ];
 
 fn errno() -> i32 {
@@ -378,6 +380,84 @@ fn inside_engine(base: u32) -> Vec<Line> {
         },
     );
     lines
+}
+
+/// Plan G1 option 1: can root put a child in a user namespace whose uid and gid maps hold only the
+/// project's block? If so, the kernel refuses any id outside it, supplementary groups included.
+/// Informational: it chooses between G1's options, it does not decide the split.
+fn block_namespace(base: u32) -> Line {
+    const NAME: &str = "userns block map (G1 option 1)";
+    let (mut ready, mut mapped) = ([0; 2], [0; 2]);
+    // SAFETY: two pipes for the handshake with the child below.
+    if unsafe { libc::pipe(ready.as_mut_ptr()) != 0 || libc::pipe(mapped.as_mut_ptr()) != 0 } {
+        return info(NAME, "not tested: pipe failed");
+    }
+    // SAFETY: the child makes raw syscalls only and leaves with `_exit`.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        let code = unsafe {
+            if libc::unshare(libc::CLONE_NEWUSER) != 0 {
+                libc::write(ready[1], b"E".as_ptr().cast(), 1);
+                libc::_exit(10)
+            }
+            libc::write(ready[1], b"R".as_ptr().cast(), 1);
+            let mut b = [0u8; 1];
+            if libc::read(mapped[0], b.as_mut_ptr().cast(), 1) != 1 || b[0] != b'M' {
+                libc::_exit(11)
+            }
+            let mut code = 0;
+            let inside = [base + 1];
+            if libc::setgroups(1, inside.as_ptr()) != 0 {
+                code |= 1;
+            }
+            let outside = [base + seccomp::BLOCK];
+            if libc::setgroups(1, outside.as_ptr()) == 0 {
+                code |= 2;
+            }
+            if libc::setresuid(0, 0, 0) == 0 {
+                code |= 4;
+            }
+            if libc::setresuid(base + 2, base + 2, base + 2) != 0 {
+                code |= 8;
+            }
+            code
+        };
+        unsafe { libc::_exit(code) };
+    }
+    let mut b = [0u8; 1];
+    // SAFETY: reads one byte from the pipe this process owns.
+    let got = unsafe { libc::read(ready[0], b.as_mut_ptr().cast(), 1) };
+    let map = format!("{base} {base} {}\n", seccomp::BLOCK);
+    let written = got == 1
+        && b[0] == b'R'
+        && ["uid_map", "gid_map"]
+            .iter()
+            .all(|f| std::fs::write(format!("/proc/{pid}/{f}"), &map).is_ok());
+    // SAFETY: tells the child to go on (or, without the byte, to stop).
+    unsafe {
+        if written {
+            libc::write(mapped[1], b"M".as_ptr().cast(), 1);
+        }
+        libc::close(mapped[1]);
+    }
+    let mut status = 0;
+    // SAFETY: waits for the child forked above.
+    unsafe { libc::waitpid(pid, &mut status, 0) };
+    let code = if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
+    } else {
+        -1
+    };
+    let detail = match (code, written) {
+        (0, true) => "available: ids outside the block are refused by the kernel".to_string(),
+        (10, _) => "unavailable: root cannot create a user namespace here".to_string(),
+        (_, false) => "unavailable: root could not write the block's uid/gid map".to_string(),
+        (bits, true) => format!(
+            "unexpected: bits {bits} (1 own group refused, 2 foreign group allowed, 4 uid 0 \
+             allowed, 8 slot refused)"
+        ),
+    };
+    info(NAME, detail)
 }
 
 #[cfg(test)]
