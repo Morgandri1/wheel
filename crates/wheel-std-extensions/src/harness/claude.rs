@@ -940,37 +940,75 @@ mod driver_tests {
         }
     }
 
-    #[tokio::test]
-    async fn dropping_a_session_kills_what_its_child_started() {
-        let dir = scratch("drop-group");
-        let program = dir.join("spawns-a-child.sh");
-        let pid_file = dir.join("grandchild");
+    /// A shell that leaves a double-forked grandchild ignoring SIGTERM behind,
+    /// writes its pid to `grandchild`, and then stays up.
+    fn leaves_a_grandchild(dir: &std::path::Path) -> String {
+        let program = dir.join("leaves-a-grandchild.sh");
         std::fs::write(
             &program,
             format!(
-                "#!/bin/sh\nsleep 60 &\necho $! > {0}.tmp\nmv {0}.tmp {0}\nwait\n",
-                pid_file.display()
+                "#!/bin/sh\n(trap '' TERM; sleep 60 & echo $! > {0}.tmp)\n\
+                 mv {0}.tmp {0}\nexec sleep 60\n",
+                dir.join("grandchild").display()
             ),
         )
         .unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let program = program.display().to_string();
+        program.display().to_string()
+    }
 
-        let spec = spec(&dir);
-        let command = crate::supervisor::child_command(&program, spec.run_as, &spec.cwd);
-        let session = ProgramDriver(program).launch(command, &spec).await.unwrap();
-        let pid = until(|| std::fs::read_to_string(&pid_file).ok()).await;
-        let stat = format!("/proc/{}/stat", pid.trim());
+    /// Both ways a session is stopped, for one kind of session.
+    async fn assert_stopping_leaves_the_group_empty(
+        driver: impl Fn(String) -> Box<dyn HarnessDriver>,
+    ) {
+        for interrupt in [true, false] {
+            let dir = scratch("stop-group");
+            let spec = spec(&dir);
+            let program = leaves_a_grandchild(&dir);
+            let command = crate::supervisor::child_command(&program, spec.run_as, &spec.cwd);
+            let mut session = driver(program).launch(command, &spec).await.unwrap();
+            let pid_file = dir.join("grandchild");
+            let pid = until(|| std::fs::read_to_string(&pid_file).ok()).await;
+            let stat = format!("/proc/{}/stat", pid.trim());
 
-        drop(session);
+            if interrupt {
+                session.interrupt().await;
+            } else {
+                drop(session);
+            }
 
-        // Gone, or a zombie waiting for whoever adopted it.
-        until(|| match std::fs::read_to_string(&stat) {
-            Ok(line) => line.contains(") Z ").then_some(()),
-            Err(_) => Some(()),
+            // Gone, or a zombie waiting for whoever adopted it.
+            until(|| match std::fs::read_to_string(&stat) {
+                Ok(line) => line.contains(") Z ").then_some(()),
+                Err(_) => Some(()),
+            })
+            .await;
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_a_claude_session_empties_its_group() {
+        assert_stopping_leaves_the_group_empty(|p| Box::new(ProgramDriver(p))).await;
+    }
+
+    #[tokio::test]
+    async fn stopping_a_line_session_empties_its_group() {
+        assert_stopping_leaves_the_group_empty(|p| {
+            let harness = std::sync::Arc::new(ProgramDriver(p));
+            Box::new(crate::harness::driver::HarnessDriverAdapter::new(harness))
         })
         .await;
-        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "harness-acp")]
+    #[tokio::test]
+    async fn stopping_an_acp_session_empties_its_group() {
+        use crate::harness::acp::{AcpAdapter, AcpDriver};
+        assert_stopping_leaves_the_group_empty(|p| {
+            Box::new(AcpDriver::with_program(AcpAdapter::Claude, p, Vec::new()))
+        })
+        .await;
     }
 
     async fn until<T>(mut ready: impl FnMut() -> Option<T>) -> T {
