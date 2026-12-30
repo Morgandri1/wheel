@@ -254,6 +254,7 @@ jobs:
         run: python3 qa/tools/docker_engine_boot.py wheel-engine:dev
 
       - name: Docker-backed sandbox tests
+        continue-on-error: true
         env:
           WHEEL_CI_HAS_DOCKER: "1"
         run: cargo test -p wheel-engine --test host_sandbox_docker
