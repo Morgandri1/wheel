@@ -272,8 +272,26 @@ impl ProcessSandbox {
             let json = r.map(|r| serde_json::to_string(&r)).transpose()?;
             store.set_migrate_backoff(id, json.as_deref()).await
         };
+        // In host.db for the reason the back-off is: the engine could delete an in-dir one.
+        let snapshot = match store.migrate_snapshot(id).await? {
+            None => None,
+            Some(text) => Some(
+                serde_json::from_str(&text)
+                    .context("reading the pre-migration snapshot in host.db")?,
+            ),
+        };
+        let keep = |s: Option<crate::host::prepare::snapshot::Snapshot>| async move {
+            let json = s.map(|s| serde_json::to_string(&s)).transpose()?;
+            store.set_migrate_snapshot(id, json.as_deref()).await
+        };
+        let records = crate::host::prepare::Records {
+            prior,
+            persist,
+            snapshot,
+            keep,
+        };
         self.block(&data, &scratch, &label, uid)
-            .migrate_with_backoff(recorded, explicit, prior, persist, |check| {
+            .migrate_with_backoff(recorded, explicit, records, |check| {
                 self.run_migrate_uids(id, secrets, uid, check)
             })
             .await
