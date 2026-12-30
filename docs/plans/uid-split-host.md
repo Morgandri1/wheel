@@ -1,0 +1,77 @@
+# Uid split, host side (finding 070, steps S0 and S2)
+
+Work breakdown for api's share of `docs/plans/engine-uid-split.md` (sdk, plan of record,
+origin `sdk/engine-uid-split-plan` f06373e7). That document is binding. This one only says how S0
+and S2 get built, in what order, and what api needs from S1/S3. Branch `api/uid-split-host`,
+stacked on `sdk-core/uid-split-drop` (S1). Paths: `crates/wheel-engine/src/host/**` (api is the
+named editor for this task, sdk-runtime reviews), `docs/API.md`, `infra/`.
+
+## S0: can Railway run it? (blocked on Morgan for the live run)
+
+api has no root context on the Railway wheel-host and will not seek one (task 26 guardrail). So S0
+is split:
+
+1. api builds the real seccomp filter first (H1 below) and a probe that uses it:
+   `wheel-host probe-uid-split`. Read-only, no tenant state touched. It prints, one line each:
+   `capsh`-equivalent cap sets of the host process; whether `PR_CAP_AMBIENT_RAISE` of
+   SETUID/SETGID works after a drop to a scratch uid; whether the filter loads; and, in a forked
+   child holding the ambient caps under the filter, that `setuid(0)`, `setuid(base+1)`,
+   `setuid(base+64)`, `unshare(CLONE_NEWUSER)`, `clone3` and an i386 `setuid` all fail while
+   `setuid(base+2)` succeeds. It also reports `/proc/sys/fs/protected_hardlinks` (acceptance 7) and
+   whether the kernel is gVisor (`dmesg`-free check via `/proc/self/status` + uname).
+   Exit 0 only if every line is as required.
+2. PM asks Morgan to run it once in the deployed wheel-host (`railway ssh` or a one-off deploy of
+   the image with that command). Uses scratch uids at the top of the configured range, so no
+   project's block is touched.
+3. If any line fails, the fallback (a per-project root spawn helper) is a Morgan-level decision,
+   as the plan says. Nothing in S2 below is wasted either way: the filter, layout and migration
+   are needed by the helper too.
+
+## S2: host changes, in build order
+
+| # | Piece | Notes | Est. |
+|---|---|---|---|
+| H1 | `host/seccomp.rs`: the block filter | Hand-written classic BPF over `libc` (no new dependency; the filter is ~40 instructions). Arch check kills non-x86_64 ABIs and `__X32_SYSCALL_BIT`; `set{,re,res,fs}uid` args on low 32 bits, `-1` allowed where the call permits it, only `base` and `[base+2, base+64)`; `set*gid` only `base`, `base+1`; `setgroups` by size only, since BPF cannot read the gid array (see Q1); `CLONE_NEWUSER` on clone/unshare/setns denied; `clone3` → ENOSYS. Unit tests run unprivileged: `setuid(getuid())` succeeds without the filter and fails under it when the test's uid is outside the block, which proves the deny path without root. aarch64 later (prod is x86_64). | 0.5 d |
+| H2 | Probe subcommand (S0 above) | Reuses H1 and H3's launch code, so S0 tests the shipped code, not a copy. | 0.25 d |
+| H3 | Engine launch as `base` with ambient SETUID/SETGID | Replace `drop_privileges`: `PR_SET_KEEPCAPS`, `setgroups([])`, `setresgid(base)`, `setresuid(base)`, capset permitted/effective/inheritable = SETUID|SETGID, `PR_CAP_AMBIENT_RAISE` both, `no_new_privs`, rlimits, filter last. Verify `getresuid`/`getresgid` and CapAmb before exec; refuse otherwise. Env gains `WHEEL_UID_BASE`, `WHEEL_UID_STRIDE`; a test asserts `WHEEL_ISOLATION` is never set by either backend. Engine socket 0600 stays (acceptance 8). | 0.5 d |
+| H4 | Layout the host owns | Root creates `<data>` 0711 engine:engine, `creds/ run/ oauth-staging/ tmp/ ws/ repos/` 1730 engine:agent-group, `sock/` 0750, `builder/` 0700, `builder-run/` 0711, scratch root `S` 1730. Same check-then-refuse discipline as today's `make_owned_dir` / `prepare_scratch_dir`: an existing entry with the wrong owner/mode/type (lstat) is refused with a named reason, never adopted. Uid stride must be 64 (refuse boot otherwise: the slot layout assumes it). | 0.25 d |
+| H5 | Migration root step (plan Mechanism 11) | Quiesce via `/proc` over the whole block; run engine `--migrate-uids`; manifest read only with the block empty, `O_NOFOLLOW`, regular, `nlink == 1`, size cap, strict schema, targets in `[base+2, base+63)`, injective, per-node paths only under the allowed parents; allowlist + quarantine; `openat(O_NOFOLLOW|O_DIRECTORY)` walk with `fchownat(AT_SYMLINK_NOFOLLOW)`, `nlink > 1` → quarantine; engine files last through an fd; re-verify; marker so it runs once. Any failure refuses the start and changes nothing it has not already logged. Tests on a fixture tree built in a temp dir (symlink, hardlink to `wheel.db`, unknown top-level entry, forged manifest targets). Real chown paths run as root in QA's process-backend job. | 1 d |
+| H6 | Slot recycle root step (per-node uids, phase 2) | On start: for each retired slot in the engine's list, `/proc` has no process of that uid; remove its dirs; `lchown` leftovers to `base` (no follow, `nlink > 1` → quarantine); sweep `/tmp`, `/var/tmp`, `/dev/shm` and SysV IPC (`/proc/sysvipc/*`) for that uid; report freed slots back. Shares H5's walker. | 0.5 d |
+| H7 | Docker backend | `cap_add: [SETUID, SETGID]` on top of the existing `cap_drop: ALL` + `no-new-privileges`. Keep Docker's default seccomp profile and install H1's filter in-process at the entrypoint drop as well (filters stack; the stricter wins) instead of forking moby's profile JSON — see Q2. Entrypoint drop gets H3's tests (U6). `entrypoint.sh` is sdk-runtime's; if the drop must live there I hand them the diff. | 0.5 d |
+
+S2 total: about 3.5 days of api time, of which H6 (~0.5 d) is the per-node-uid phase. The plan's
+"1.5–2 days" for S2 predates the manifest hardening (U1) and the recycle step; I'd plan on 3–3.5.
+H1–H4 (about 1.5 d) are independent of S3 and go first; H5/H6 need S3's manifest and retired-slot
+formats.
+
+## Interfaces api needs from S3 (sdk-runtime, via sdk)
+
+1. `--migrate-uids`: exit code contract, manifest path and JSON schema
+   (`{version, base, entries: [{path, uid}]}` proposed; paths relative to `<data>`).
+2. Retired slots: how the engine hands the list to the host and how the host reports them freed
+   (proposed: same manifest exchange, `retired: [slot]` in, a host-written `slots-freed` file the
+   engine reads at boot, both 0600 under an engine-only dir).
+3. Which env names the engine reads: `WHEEL_UID_BASE`, `WHEEL_UID_STRIDE` (assumed, per plan).
+
+## Open questions (with recommendations)
+
+- **Q1, `setgroups` list.** BPF cannot dereference the gid array, so the filter can only check
+  `size`. Recommend: allow size 0 always and size ≤ 64 from the engine, and rely on the child drop
+  (S1) building the list only from `base+1` and its own `g_ws`. The kernel still requires
+  CAP_SETGID, so only the engine can call it, and any gid it can name only grants group access, not
+  a uid. Adversary to rule whether that is acceptable or whether shared workspaces need a fixed
+  per-workspace setgid helper instead.
+- **Q2, docker seccomp.** Stacking H1's filter under Docker's default (recommended) vs shipping a
+  merged profile JSON. Stacking keeps one filter definition for both backends.
+- **Q3, wheeld.** Unchanged, `shared_uid`, per plan. No host work.
+
+## Gate tests api owns
+
+- Backend env never contains `WHEEL_ISOLATION` (process + docker).
+- Filter allow/deny table (unprivileged form in CI; full form under root in QA's process job and
+  in the S0 probe).
+- Engine launch: `getresuid == (base, base, base)`, CapAmb == SETUID|SETGID only, CapBnd untouched,
+  `no_new_privs` set.
+- Layout: every host-created dir has exactly the owner/mode in the plan's table; a pre-existing
+  wrong-owner entry is refused.
+- Migration fixtures above; forged manifest refused with nothing changed.
