@@ -324,9 +324,13 @@ e. Moving claude/codex token classification (kernel auth.rs matches on Harness) 
    ancestor, and that config can run programs (credential providers, `git-fetch-with-cli`) or replace sources. Run every
    Cargo command from a fresh per-install work directory outside the checkout, with `--manifest-path`, a root-owned
    `CARGO_HOME` config, and the toolchain's own binaries with `RUSTUP_TOOLCHAIN` pinned.
-4. `cargo fetch --locked` against **the crate's committed `Cargo.lock`**, then `cargo vendor --locked --versioned-dirs`.
-   The host never resolves versions here: otherwise the operator's commit would pin the crate but not the code that runs.
-   A missing or stale lock is refused. Any failure stores nothing.
+4. **Point `wheel-core` at Wheel's own copy first:** a `[patch]` to the engine's bundled source, so Wheel's repository is
+   never fetched. A patch changes `wheel-core`'s lock entry, and `--locked` then refuses (checked with cargo 1.101), so the
+   host adjusts a **copy** of the committed `Cargo.lock` offline. Every entry in the copy is either unchanged from the
+   committed lock or, for `wheel-core` and what it needs, taken from Wheel's `Cargo.lock`; anything else refuses the
+   install. Then `cargo fetch --locked` and `cargo vendor --locked --versioned-dirs` against the copy. The host never
+   picks a version itself: otherwise the operator's commit would pin the crate but not the code that runs. A missing or
+   stale committed lock is refused. Any failure stores nothing.
 5. Vendored crates that ship such files are **not** refused: Cargo reads config only from its working directory's ancestors
    and `CARGO_HOME`, never from a dependency's directory, and the pinned `RUSTUP_TOOLCHAIN` overrides a toolchain file. So
    every `cargo`, `rustc` and `rustup` call runs outside the checkout and vendor trees with `--manifest-path`. Test: a
@@ -379,8 +383,8 @@ fn main() -> std::process::ExitCode {
 - **Self-check, run as the build uid:** the new binary runs `--check-extensions` (register, freeze, provider checks, exit).
   A duplicate name fails the build here, not at a project's start. Root never executes crate code.
 - **Root installs the output:** after killing the build uid's processes, it copies the one regular file (`O_NOFOLLOW`) to
-  `<store>/bin/<key>/wheel-engine`, root-owned 0755, and records its sha256, **checked before every exec** (K3). A later build of the same key is compared and both digests
-  are recorded; builds are not assumed reproducible. That hash says the
+  `<store>/bin/<key>/wheel-engine`, root-owned 0755, and records its sha256, **checked before every exec** (K3). **Every rebuild** records `digest` (sha256 of the built engine) and
+  `previous_digest` in `extension_audit`; builds are not assumed reproducible. That hash says the
   file has not changed **since install**; with no reproducible build it cannot say the build was honest.
 - **No shared writable target directory (R2; replaces the earlier persistent one).** A warm base is built with no
   extensions, then made root-owned, and **copied** for each set's build. Otherwise one crate's `build.rs` could poison
@@ -389,8 +393,17 @@ fn main() -> std::process::ExitCode {
 
 ### 5.3 Scheduling
 
-- One host-wide build slot: one build at a time, nice'd, bounded jobs, a build timeout and memory cap, LRU cleanup under a
-  disk cap that never removes a binary in use.
+- One host-wide build slot: one build at a time, nice'd, with LRU cleanup of the store under a disk cap that never removes a
+  binary in use.
+- **Build caps (K2)** are host config. Over any cap the build is killed, the old binary stays, and the audit records
+  `build_capped:<which>`.
+
+  | Key | Default |
+  |---|---|
+  | `extensions.build.timeout_secs` | 1800 |
+  | `extensions.build.memory_bytes` | 8 GiB |
+  | `extensions.build.jobs` | 4 |
+  | `extensions.build.disk_bytes` (per build directory) | 20 GiB |
 - Enable saves, the project shows `building` (skipped on a cache hit), then one drain-restart onto the new binary.
 - **A failed build keeps the old binary** and shows `extension_build_failed` with the end of the compiler log, to the
   operator and project admins only.
@@ -641,6 +654,11 @@ wheel extension rm <id>@<commit>            refused while any project enables it
 ```
 
 - `--rev` is required. The operator's choice of commit is the trust decision.
+- **K4 is said on three surfaces**, one text check each: `docs/EXTENSIONS.md`, the confirmation text of `install`, and the
+  web enable dialog. Each says that an extension can read everything the engine can, the vault included.
+- **K5 test list.** None of these triggers, steers or selects a fetch or build: a node token on any `/v1/admin/extensions*`
+  or `/v1/projects/:id/extensions*` route; the CLI with only `WHEEL_TOKEN_FILE` (exit 3); MCP tools; board apply, import
+  and templates; `place` and `grant`; the engine proxy to `/host/v1/extensions*`.
 - Operator commands never use the node token: `--api-url` / `WHEEL_API_URL` and `--token-file` / `WHEEL_API_TOKEN_FILE`;
   `install`, `rm`, `enable` and `disable` on hosted use the Session from `wheel login` (E1, K5). With `WHEEL_TOKEN_FILE` set and no operator token the
   command refuses with exit 3 before any request.
@@ -696,7 +714,7 @@ Changed by the new format:
 | `manifest_sha256`, `digest_list_sha256` | `commit`, `lock_sha256` |
 | `PUT /v1/projects/:id/extensions/{id} {manifest_sha256}` | `{commit}` |
 | `restart`: `none \| pending \| done \| failed` | adds `building` and `build_failed`, with the build key |
-| Artifact size and archive checks | Caps on checkout and vendor size (proposed 256 MiB and 50,000 files), fetch timeout 180 s |
+| Artifact size and archive checks | Caps on checkout and vendor size (256 MiB and 50,000 files), fetch timeout 180 s |
 | Errors `hash_mismatch`, `bad_archive`, `bad_manifest`, `no_artifact_for_platform` | `rev_not_found`, `not_a_crate`, `no_lockfile`, `wheel_core_mismatch`, `lock_conflict`, `source_refused` |
 | `WHEEL_EXTENSIONS` in the spawn env | The host picks the binary for the set; no extension env is passed |
 | Audit actions | adds `build`, with the key and outcome |
@@ -947,15 +965,19 @@ Built-in script and tool nodes keep today's rules.
 
 **Config (N4).** Create and PATCH validate `settings` against the schema with the built-in size limits (400 with a JSON
 pointer), then the handler's `validate`. `extension`, `kind` and `version` are fixed at creation; settings are at most
-64 KiB and show as `{}` to guests. Schema keywords that fetch or execute (a `$ref` to a URL and the like) are refused at
-registration. **A credential-bearing field is a vault reference, never an inline value.** The schema marks it, the engine
+64 KiB and show as `{}` to guests. Schema keywords are an **allowlist**, the validation and annotation keywords of JSON
+Schema 2020-12: `type`, `properties`, `required`, `items`, `prefixItems`, `enum`, `const`, `minimum`, `maximum`,
+`exclusiveMinimum`, `exclusiveMaximum`, `minLength`, `maxLength`, `pattern`, `minItems`, `maxItems`, `uniqueItems`,
+`additionalProperties`, `format` (annotation only), `title`, `description`, `default`, `examples`, `oneOf`, `anyOf`,
+`allOf`, `not`; `$ref` only to a local `#/...` pointer; and Wheel's marker `x-wheel-vault-ref`. Anything else is refused at
+registration. **A credential-bearing field is a vault reference, never an inline value.** The schema marks it with `x-wheel-vault-ref: true`, the engine
 resolves it at call time only over the node's own `inject` wire, and `/v1/board` never resolves it. A reference naming a
 vault, or a key, that the wire does not select is refused at PATCH and again at resolve. The engine can only guard
 fields the schema marks. This changes main's rule that settings hold no vault references (`extension.rs`).
 
 **Storage.** The node is a row like any other. Handler data goes only through the engine's per-node store: a key and JSON
 value space (the proposal's `extension_state`) and a blob area, both engine-owned. No paths and no database handle.
-Proposed limits: 1 MiB per value, 50 MiB per blob, a per-node total. It is deleted with the node and, like table rows, is
+Limits: 1 MiB per value, 50 MiB per blob, 512 MiB per node in total. It is deleted with the node and, like table rows, is
 not part of an export.
 
 **Verbs (N6).** The engine authenticates the node token and checks the wire **before** the handler is called. The handler
@@ -973,7 +995,7 @@ sees only requests that passed, and gets the caller's identity and wire type fro
 - The caller's identity comes from the engine. A handler cannot set `from`: what it sends is a message from its own node, on
   its own `send` wire, through the one delivery queue, with the engine's limits (one queued message per node and agent,
   budget, size). Envelope escaping is unchanged.
-- §3c size limits apply to inputs and replies. Calls have a timeout, a panic is caught and returns an error, and no handler
+- §3c size limits apply to inputs and replies. Calls time out after 30 s by default, as tool calls do, configurable per type up to 300 s; a panic is caught and returns an error, and no handler
   runs under the database lock across an await.
 
 **The store trait is synchronous; methods that may start a child are not** (ruled). `wheel-core` defines the store trait,
@@ -990,7 +1012,8 @@ given those transactions, and the exact signatures, are sdk-core's. A timeout ca
 abandon its result.
 
 **Events (N8).** State and events go through the engine's event path with the same redaction. `board.changed` is the
-engine's. A handler publishes `node.state` for its own node only, bounded in size; it cannot emit `node.state` or message
+engine's. A handler publishes `node.state` for its own node only, at most 64 KiB serialized (a larger update is refused,
+`state_too_large`); it cannot emit `node.state` or message
 events for a node of another type. Every verb call and wire change on an extension node is logged with the caller, the type and the
 outcome.
 
@@ -1010,7 +1033,8 @@ Enabling a different version re-validates every existing wire against the new ce
 (N5). Older engines, like engines without the extension, treat unknown types and their wires as deny.
 
 The node, its wires, its settings verbatim and its stored data persist. New wires and config patches are refused; rename,
-move, export and an explicit user delete work. Queued messages **from** it are cancelled, visibly, as in the proposal.
+move, export and an explicit user delete work. Queued messages **from** it become `consumed` with `error=true` and `last_error`
+`sender_disabled`; there is no new state.
 Re-enabling restores it after revalidation. Nothing is deleted silently.
 
 **Older binaries.** Engines with the `extension` type (main 257b727a) already load an unknown kind. Older ones cannot parse
