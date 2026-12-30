@@ -327,8 +327,9 @@ e. Moving claude/codex token classification (kernel auth.rs matches on Harness) 
 4. **Point `wheel-core` at Wheel's own copy first:** a `[patch]` to the engine's bundled source, so Wheel's repository is
    never fetched. A patch changes `wheel-core`'s lock entry, and `--locked` then refuses (checked with cargo 1.101), so the
    host adjusts a **copy** of the committed `Cargo.lock` offline. Every entry in the copy is either unchanged from the
-   committed lock, byte for byte, or, for `wheel-core` and its dependency closure, taken from Wheel's `Cargo.lock`; anything
-   else refuses the install. A registry entry whose checksum differs from the committed lock refuses, and the newer value
+   committed lock, byte for byte, or belongs to `wheel-core` plus **exactly its transitive dependency set in Wheel's
+   `Cargo.lock`** and is taken from there; anything else refuses the install. Test: a lock that differs from the committed one
+   in an entry outside that set is refused. A registry entry whose checksum differs from the committed lock refuses, and the newer value
    is never taken. Then `cargo fetch --locked` and `cargo vendor --locked --versioned-dirs` against the copy. The host never
    picks a version itself: otherwise the operator's commit would pin the crate but not the code that runs. A missing or
    stale committed lock is refused. Any failure stores nothing. The local check behind the cargo 1.101 note used one git
@@ -702,8 +703,12 @@ proxied call, and drops any such claim a client sends (api to confirm the mechan
 older than 1 h, get 403 on each of the three, each with its own test: creating the inject wire, widening its keys, and the
 agent `write` wire; a fresh Session succeeds; a node token stays refused.
 
-**wheeld.** The Session-only rule for the consent wires is for hosted. wheeld has one local owner whose only credential is a
-token, so that token creates them (board apply still never does). Residual: on wheeld, an owner token placed in a vault can
+**wheeld.** The Session-only rule for the consent wires has one exemption, and it keys on **the caller**, never on the
+deployment type: the token-only owner, as api's `is_token_only_principal` decides it (the `!token-only` account `wheeld`
+creates, proved by a credential this deployment issued). wheeld's one local owner holds only a token, so that token creates
+them (board apply still never does). Any other ApiToken is refused, on `wheeld` too. Tests: on hosted, an operator's
+ApiToken with a matching `consent` object is refused; on `wheeld`, a token of any account but the token-only owner is
+refused. Residual: on wheeld, an owner token placed in a vault can
 create these wires.
 
 Unchanged from api's design: the `Operator` and `ProjectAdmin` extractors with 404 on refusal; E1; the dedicated
@@ -957,7 +962,7 @@ carries `consent: {vault: "<vault node name>", keys: [..]}`.
 - The consent is stored with the vault's **id**, so renaming the vault does not invalidate it.
 - Widening the keys takes a new `consent` object, checked the same way against the new selection.
 - It does not replace the tier: on hosted the request needs an interactive Session with `auth_time` at most 1 h old (E1,
-  §7.4). On `wheeld` the owner token makes the request, with the same object and checks.
+  §7.4). The one exemption is the token-only owner's credential (§7.4), with the same object and checks.
 
 **Secrets: inject only (ruled: Morgan, PM).**
 
@@ -1017,7 +1022,13 @@ Schema 2020-12: `type`, `properties`, `required`, `items`, `prefixItems`, `enum`
 `additionalProperties`, `format` (annotation only), `title`, `description`, `default`, `examples`, `oneOf`, `anyOf`,
 `allOf`, `not`, `$defs`, `definitions` (draft-07 generator output), `$schema` (accepted as a string and never dereferenced),
 `$ref`, and Wheel's marker `x-wheel-vault-ref`. A `$ref` is local only: `#`, `#/$defs/…` or `#/definitions/…`; a remote or
-relative-file one is refused. Anything else is refused at registration. **A credential-bearing field is a vault reference, never an inline value.** The schema marks it with `x-wheel-vault-ref: true`, the engine
+relative-file one is refused. Anything else is refused at registration.
+Validation work is bounded, which the 64 KiB schema cap alone does not do:
+
+- `pattern` is evaluated by a linear-time engine (Rust `regex`, never `fancy-regex` or PCRE), and is at most 1,024 bytes;
+- a local `$ref` is followed cycle-safely (`{"$ref":"#"}` cannot recurse without end);
+- nesting, counted through `$ref`, `oneOf`, `anyOf`, `allOf` and `not`, is at most 32 deep. A schema or value over a
+  bound is refused. **A credential-bearing field is a vault reference, never an inline value.** The schema marks it with `x-wheel-vault-ref: true`, the engine
 resolves it at call time only over the node's own `inject` wire, and `/v1/board` never resolves it. A reference naming a
 vault, or a key, that the wire does not select is refused at PATCH and again at resolve. The engine can only guard
 fields the schema marks. This changes main's rule that settings hold no vault references (`extension.rs`).
@@ -1134,7 +1145,8 @@ succeeds; a matching object sent with an ApiToken, or with a Session older than 
 Schema (§12.3): `$defs`, `definitions` and a string `$schema` register, a local `$ref` into each resolves, `$schema` causes
 no fetch, and a remote or relative-file `$ref` is refused. Build and store (§5): a changed registry checksum is refused and
 the committed one is not replaced; the store evicts least-recently-used to the cap, never the binary in use, and a binary
-over the cap is refused with the old one kept.
+over the cap is refused with the old one kept. A lock differing outside `wheel-core`'s transitive set is refused (§5.1).
+A `pattern` over 1,024 bytes, a self-referencing `$ref` and nesting past 32 each end in a refusal, not a hang.
 
 Milestone **M1c**, after M1a: sdk-core (types, matrix, floor), sdk-runtime (verbs, store, events), sdk-extensions (decl,
 `wheel.std` as the first user), web later.
