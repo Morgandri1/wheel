@@ -2483,6 +2483,85 @@ pub(crate) mod tests {
         }
     }
 
+    /// A host stop between the engine's step and root's, and the stored snapshot is gone (the
+    /// engine deleted docker's in-dir record; a process host has no row): prepare's retake
+    /// ([`crate::host::prepare::Block::snapshot`] given nothing stored) counts the store run 1 made
+    /// as already there. That fails closed: the store is quarantined whole, never handed over, and
+    /// so is the plant; the agent re-clones (runbook).
+    #[test]
+    fn after_a_crash_a_lost_snapshot_is_retaken_and_quarantines_run_ones_store_and_adopts_nothing()
+    {
+        use crate::host::prepare::{snapshot, Block};
+        let text = format!(
+            r#"{{"version":1,"base":{b},"nodes":[
+            {{"node":"{}","key":"a","scratch_key":"0123456789ab","uid":{},"paths":["creds/a","repos/a"]}},
+            {{"node":"{}","key":"p","scratch_key":"0123456789ac","uid":{},"paths":["creds/p","repos/p"]}}]}}"#,
+            Uuid::new_v4(),
+            me() + 2,
+            Uuid::new_v4(),
+            me() + 3,
+            b = me()
+        );
+        let data = pre_split();
+        write(&data.join("repos/p/hooks/post-checkout"), "evil");
+        // Root stores the snapshot, run 1 of the engine makes its store and its manifest, the host
+        // stops, and the stored record is deleted before the retry.
+        snapshot::write(&data, &snapshot::Snapshot::take(&data).unwrap()).unwrap();
+        write(&data.join("repos/a/HEAD"), "ref: refs/heads/main");
+        write_manifest(&data, &text);
+        std::fs::remove_file(data.join(snapshot::RECORD)).unwrap();
+        let block = Block {
+            data: &data,
+            scratch: &data,
+            proc_root: &data,
+            base: me(),
+            stride: 64,
+            label: "t",
+        };
+        let kept = std::cell::RefCell::new(Vec::new());
+        let keep = |s: Option<snapshot::Snapshot>| {
+            kept.borrow_mut().push(s);
+            async { Ok(()) }
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let retaken = rt
+            .block_on(block.snapshot(snapshot::read(&data), &keep))
+            .unwrap();
+        assert_eq!(
+            kept.borrow().len(),
+            1,
+            "nothing stored was found, so it was retaken and stored"
+        );
+        let (repos, quarantines) = retaken.sets();
+        let mut rec = Recorder::default();
+        let mut mig = Migration::new(&data, ids(), &mut rec)
+            .unwrap()
+            .with_repos_before(repos)
+            .with_quarantines_before(quarantines);
+        let m = mig.manifest().unwrap();
+        mig.apply(&m).unwrap();
+        drop(mig);
+        let handed = |key: &str| {
+            rec.0
+                .iter()
+                .any(|(p, ..)| p.starts_with(data.join("repos").join(key)))
+        };
+        for key in ["a", "p"] {
+            assert!(
+                !handed(key),
+                "repos/{key} never chowned to a node: {:?}",
+                rec.0
+            );
+            assert!(
+                !data.join("repos").join(key).exists(),
+                "repos/{key} moved aside"
+            );
+        }
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
     #[test]
     fn a_node_cannot_claim_the_old_builder_name() {
         let m = manifest(vec![node("builder", BASE + 2, &["creds/builder"])]);
