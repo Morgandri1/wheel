@@ -51,9 +51,6 @@ struct Manifest {
     version: u32,
     base: u32,
     nodes: Vec<NodeEntry>,
-    /// Uids of deleted nodes, not to be given out until the host has cleaned up after them.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    retired: Vec<u32>,
 }
 
 /// A real directory, not a link to one.
@@ -198,11 +195,6 @@ pub fn migrate_uids(data_dir: &Path, block: UidBlock) -> Result<Vec<NodeEntry>> 
         version: 1,
         base: block.base(),
         nodes: entries,
-        retired: slots::all(&conn)?
-            .into_iter()
-            .filter(|slot| slot.retired)
-            .map(|slot| block.base() + 2 + slot.slot)
-            .collect(),
     };
     write_private(
         &data_dir.join(layout::ENGINE_TMP.name).join(MANIFEST),
