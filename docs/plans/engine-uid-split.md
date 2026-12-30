@@ -61,9 +61,10 @@ optimisation. If it is ever built, adversary's D1–D3 and Q1 apply: written onl
 Today's per-PROJECT shared `S/cargo-target` goes away: a target dir that one node writes and another
 executes (build scripts, test binaries) is a cross-node poisoning channel. Each node gets its own
 `S/<node>/target/`. The old shared
-`.cargo/` and the old contents of `repos/` go to quarantine; they are NOT copied or reused, because
-they may already be poisoned. The quarantine for these two is `S/.quarantine-<ts>` (off `/data`), so
-moving them frees `/data`. The fetch uid fills `mirror/` with a fresh fetch from the configured origin. Per-node caches start empty and refill on the next fetch or build (a one-time
+`.cargo/` and the old contents of `repos/` are DELETED in place, never copied or reused, because they may
+already be poisoned (adversary Q6: a cross-filesystem copy of a poisoned tree, as root, could follow
+planted links). The delete is an `unlinkat` walk that never follows a symlink and never crosses a
+device. It runs as the engine uid, which owns these pre-split trees, never as root, and frees `/data`. The fetch uid fills `mirror/` with a fresh fetch from the configured origin. Per-node caches start empty and refill on the next fetch or build (a one-time
 cost). Old shared entries in `S` (such as `cargo-target`, and loose files) are removed at migration, and
 `S` is recreated with the modes above. Workspace paths (`ws/<workspace>`) do not change, so resume keeps working. A shared `CARGO_HOME` or object store would let one node plant a `config.toml` runner or a
 rewritten object that another node then executes as itself.
@@ -97,11 +98,10 @@ mirror replaces `repos/` (about 50 MiB, the same); minus 624 MiB because `.cargo
 about 570–600 MiB freed.
 
 **Pre-migration free-space check.** Before quiescing, the host computes what the migration needs on
-`/data`: the mirror (the current `repos/` size), plus 8 MiB per node, plus a 256 MiB margin. On `S` it
-needs the size of the old `.cargo/` and `repos/`, which are copied there for quarantine and then deleted
-from `/data` once each copy is verified (file count and byte total). If either disk is short, it refuses
-with `migration_disk_low`, naming the disk and the bytes needed and free, and changes nothing. The
-quarantine is deleted after 7 days or on operator command. Gate test: on a data dir with less free space than needed, migration refuses with that
+`/data`: the mirror (the current `repos/` size), plus 8 MiB per node, plus a 256 MiB margin. The old
+`.cargo/` and `repos/` are deleted before the mirror is fetched, but the check does not count that space.
+If `/data` is short, it refuses
+with `migration_disk_low`, naming the bytes needed and free, and changes nothing. Gate test: on a data dir with less free space than needed, migration refuses with that
 reason and leaves the tree untouched.
 
 **The scratch root is shared across projects (adversary Q2).** `/tmp` is the container's 1777 `/tmp`,
