@@ -72,7 +72,7 @@ component drops the candidate.
 |---|---|---|
 | Transcript | `projects/<cwd>/<id>.jsonl` | `sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl` |
 | Sidecars | `projects/<cwd>/<id>/`, `session-env/<id>`, `file-history/<id>` | index rows in `state_*.sqlite` |
-| Caches | `plugins/*cache*`, `.cache/` | `.tmp/`, `tmp/` |
+| Caches | `plugins/*cache*`, `.cache/`, `.tmp/` | `.tmp/`, `tmp/` |
 | Never | `projects/<cwd>/memory/`, login and settings files | `auth.json`, `config.toml`, the sqlite files |
 
 The Claude transcript and sidecar directory were seen on 2.1.358. **The Codex column is UNVERIFIED**: it
@@ -100,6 +100,12 @@ Tests: both drivers send the value; image test of owner and modes; a nested `cla
 transcript although the node's `settings.json`, and a `.claude/settings.local.json` written by another
 node in a shared workspace, ask for 1 day. The shared case is the cross-node one: without the managed
 file, node A could make node B's nested `claude` delete B's parked transcript. Verify on the CLI bundled with the pinned ACP adapter, not only the system one.
+
+**Temp directories of OAuth children.** Login and renewal runs of the harness CLI get
+`TMPDIR=<creds dir>/.tmp`, both under `creds/<node>` and under `oauth-refresh/<uuid>`. Both are cache
+rows: the sweep empties the directory's contents and keeps the directory. Without a row they would pile
+up under rule 3. `oauth-refresh/<uuid>` belongs to the system uid, not to a node, so it is emptied
+through `as_node` as that uid, and only while no login or renewal is running in it.
 
 ## 5. What is removed, and when
 
@@ -156,6 +162,8 @@ the agent's own account. The numbers are `u64` and are never summed into a proje
 - A node lying about its size changes nothing in another node.
 - A symlinked `projects/<cwd>` directory is not followed, and hostile component names compose no path.
 - An engine without the uid split removes nothing.
+- `.tmp/` under a node and under `oauth-refresh/<uuid>` is emptied, and left alone while a login or
+  renewal runs.
 - Spend is the same before and after a sweep.
 - The history stays within 256 rows under repeated clears.
 - Cache removal does not start while a process of the node uid is alive.
