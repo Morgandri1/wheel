@@ -4,6 +4,9 @@
 
 //! Vault routes. Values go IN through here and never come back out.
 
+use std::sync::{Arc, Mutex};
+
+use crate::supervisor::Supervisor;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -29,6 +32,26 @@ pub async fn put_value(
     Json(body): Json<PutValue>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let key = key.trim().to_string();
+    let warning = write_value(&s.supervisor, &s.db, id, &key, &body.value).await?;
+
+    let mut out = serde_json::json!({ "key": key, "stored": true });
+    if let Some(w) = warning {
+        out["warning"] = serde_json::json!(w);
+    }
+    Ok(Json(out))
+}
+
+/// The one path for a value given from outside, whether by the route or by the
+/// engine's `SecretStore`: what may be stored, the write, and telling the agents
+/// whose environment it changes. `Ok(Some(warning))` as for [`store_in_vault`].
+pub(crate) async fn write_value(
+    supervisor: &Arc<Supervisor>,
+    db: &Mutex<rusqlite::Connection>,
+    id: Uuid,
+    key: &str,
+    value: &str,
+) -> ApiResult<Option<String>> {
+    let key = key.trim();
     if key.is_empty() {
         return Err(ApiError::invalid("a vault key cannot be empty"));
     }
@@ -42,7 +65,7 @@ pub async fn put_value(
             "a vault key may contain only letters, digits, '_', '-' and '.'",
         ));
     }
-    if body.value.is_empty() {
+    if value.is_empty() {
         // An empty secret reads as "configured" everywhere and authenticates
         // nothing, which is the worst of both.
         return Err(ApiError::invalid("an empty value is not a secret"));
@@ -66,27 +89,44 @@ pub async fn put_value(
     // Claude or codex -- but the `sk-ant-oat` prefix is unambiguous regardless
     // of who eventually reads the key, so `Harness::Claude` here is a
     // deliberate constant for the shape check, not a claim about the reader.
-    if s.cfg.harness_auth == crate::config::HarnessAuthPolicy::ApiKeyOnly
-        && crate::auth::classify_token(&body.value, wheel_board::Harness::Claude)
+    if supervisor.harness_auth() == crate::config::HarnessAuthPolicy::ApiKeyOnly
+        && crate::auth::classify_token(value, wheel_board::Harness::Claude)
             == wheel_board::CredentialKind::OauthToken
     {
         return Err(ApiError::policy_denied("an OAuth token"));
     }
 
     let warning = {
-        let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
-        store_in_vault(&s, &conn, id, &key, &body.value)?
+        let conn = db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
+        store_in_vault(supervisor, &conn, id, key, value)?
     };
-    s.supervisor.vault_env_changed().await;
+    changed(supervisor).await;
+    Ok(warning)
+}
 
-    s.events.publish(wheel_board::Event::BoardChanged {
-        at: wheel_board::Timestamp::now(),
-    });
-    let mut out = serde_json::json!({ "key": key, "stored": true });
-    if let Some(w) = warning {
-        out["warning"] = serde_json::json!(w);
-    }
-    Ok(Json(out))
+/// [`write_value`]'s counterpart. Returns whether there was a value to remove.
+pub(crate) async fn erase_value(
+    supervisor: &Arc<Supervisor>,
+    db: &Mutex<rusqlite::Connection>,
+    id: Uuid,
+    key: &str,
+) -> ApiResult<bool> {
+    let removed = {
+        let conn = db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
+        remove_from_vault(&conn, id, key)?
+    };
+    changed(supervisor).await;
+    Ok(removed)
+}
+
+/// After a vault write, with the database let go.
+async fn changed(supervisor: &Arc<Supervisor>) {
+    supervisor.vault_env_changed().await;
+    supervisor
+        .events()
+        .publish(wheel_board::Event::BoardChanged {
+            at: wheel_board::Timestamp::now(),
+        });
 }
 
 /// Store one value in a vault: the ambiguity check, the encrypted write, and
@@ -100,13 +140,13 @@ pub async fn put_value(
 /// attention (028 face 5: another vault merely DECLARES this key) — not an
 /// error, and must not be treated as one.
 pub(crate) fn store_in_vault(
-    s: &AppState,
+    supervisor: &Supervisor,
     conn: &rusqlite::Connection,
     vault: Uuid,
     key: &str,
     value: &str,
 ) -> ApiResult<Option<String>> {
-    store_in_vault_until(s, conn, vault, key, value, None)
+    store_in_vault_until(supervisor, conn, vault, key, value, None)
 }
 
 /// As above, recording when the value stops working.
@@ -115,14 +155,14 @@ pub(crate) fn store_in_vault(
 /// warn before it lapses if the expiry is stored beside the value it belongs
 /// to.
 pub(crate) fn store_in_vault_until(
-    s: &AppState,
+    supervisor: &Supervisor,
     conn: &rusqlite::Connection,
     vault: Uuid,
     key: &str,
     value: &str,
     expires_at: Option<wheel_board::Timestamp>,
 ) -> ApiResult<Option<String>> {
-    let vk = s.supervisor.require_vault_key().map_err(ApiError::config)?;
+    let vk = supervisor.require_vault_key().map_err(ApiError::config)?;
 
     let node = board::get(conn, vault)
         .map_err(|e| ApiError::internal(e.to_string()))?
@@ -240,14 +280,7 @@ pub async fn delete_value(
     State(s): State<AppState>,
     Path((id, key)): Path<(Uuid, String)>,
 ) -> ApiResult<StatusCode> {
-    {
-        let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
-        remove_from_vault(&conn, id, &key)?;
-    }
-    s.supervisor.vault_env_changed().await;
-    s.events.publish(wheel_board::Event::BoardChanged {
-        at: wheel_board::Timestamp::now(),
-    });
+    erase_value(&s.supervisor, &s.db, id, &key).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -257,7 +290,7 @@ pub(crate) fn remove_from_vault(
     conn: &rusqlite::Connection,
     vault: Uuid,
     key: &str,
-) -> ApiResult<()> {
+) -> ApiResult<bool> {
     let node = board::get(conn, vault)
         .map_err(|e| ApiError::internal(e.to_string()))?
         .ok_or_else(|| ApiError::not_found(vault.to_string()))?;
@@ -265,12 +298,13 @@ pub(crate) fn remove_from_vault(
         wheel_board::NodeConfig::Vault(v) => v,
         _ => return Err(ApiError::invalid("not a vault node")),
     };
-    crate::vault::delete(conn, vault, key).map_err(|e| ApiError::internal(e.to_string()))?;
+    let removed =
+        crate::vault::delete(conn, vault, key).map_err(|e| ApiError::internal(e.to_string()))?;
     cfg.keys.retain(|k| k != key);
     let mut updated = node.clone();
     updated.config = wheel_board::NodeConfig::Vault(cfg);
     board::update(conn, &updated).map_err(ApiError::from)?;
-    Ok(())
+    Ok(removed)
 }
 
 /// `GET /v1/vault/:id` — key NAMES only.

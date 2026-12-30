@@ -539,6 +539,10 @@ impl Supervisor {
     }
 
     /// The project's vault key, if it has a usable one.
+    pub fn harness_auth(&self) -> wheel_kernel::config::HarnessAuthPolicy {
+        self.cfg.harness_auth
+    }
+
     pub fn vault_key(&self) -> Option<&wheel_kernel::vault::VaultKey> {
         self.vault_key.as_ref()
     }

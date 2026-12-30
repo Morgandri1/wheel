@@ -1016,7 +1016,7 @@ fn save_session_to_vault(
         .expires_at()
         .and_then(crate::vault::millis_to_timestamp);
     let declared_overlap = crate::api::vault_routes::store_in_vault_until(
-        s,
+        &s.supervisor,
         &conn,
         vault.id,
         KEY,
@@ -1131,7 +1131,7 @@ fn save_credential_to_vault(
     // API is RFC3339 UTC, and the UI renders this one directly.
     let expires_at = found.expires_at.and_then(crate::vault::millis_to_timestamp);
     let declared_overlap = crate::api::vault_routes::store_in_vault_until(
-        s,
+        &s.supervisor,
         &conn,
         vault.id,
         key,
@@ -2454,7 +2454,7 @@ mod tests {
         {
             let conn = rig.state.db.lock().unwrap();
             crate::api::vault_routes::store_in_vault(
-                &rig.state,
+                &rig.state.supervisor,
                 &conn,
                 rig.vault,
                 "CLAUDE_CODE_OAUTH_TOKEN",

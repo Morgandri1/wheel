@@ -13,6 +13,7 @@ use wheel_board::{
     AgentConfig, Event, Node, NodeConfig, Position, ScriptConfig, ScriptLanguage, VaultConfig,
     WireType,
 };
+use wheel_core::derived::SecretError;
 
 use super::AppState;
 use crate::db::board;
@@ -294,26 +295,99 @@ fn parked(state: &AppState, agent: Uuid) -> bool {
     board::agent_state(&conn, agent).unwrap().status == wheel_board::AgentStatus::Parked
 }
 
-/// The store handed to extensions writes the same vault the routes do, so it
-/// parks the same agents.
+/// The operator's store writes the same vault the routes do, so an agent in a
+/// turn is marked and then parked.
 #[tokio::test]
-async fn a_secret_store_write_parks_the_agent_whose_environment_it_changes() {
+async fn a_secret_store_write_marks_a_busy_agent_and_parks_it_after_its_turn() {
     let state = running_state();
     let worker = agent(&state);
     let store = vault(&state, "store", &["TOKEN"]);
     let wire = json!({ "from": worker, "to": store, "type": "read" });
     operator(&state, "POST", "/v1/wires", wire).await;
-    let secrets = state.components.secrets.get(store, worker).unwrap();
+    let secrets = state.components.secrets.for_operator(store).unwrap();
 
-    state.supervisor.start(worker).await.unwrap();
-    assert!(!parked(&state, worker));
+    let busy = || async {
+        let turn = json!({ "body": "<<FAKE:SLEEP=3>>" });
+        let uri = format!("/v1/agents/{worker}/send");
+        operator(&state, "POST", &uri, turn).await;
+        until(&state, worker, |s| {
+            s.status == wheel_board::AgentStatus::Running
+        })
+        .await;
+    };
+    let marked_then_parked = || async {
+        let during = board::agent_state(&state.db.lock().unwrap(), worker).unwrap();
+        assert!(during.env_pending, "shown until the park");
+        assert_eq!(during.status, wheel_board::AgentStatus::Running);
+        until(&state, worker, |s| {
+            s.status == wheel_board::AgentStatus::Parked
+        })
+        .await;
+    };
+
+    busy().await;
     secrets.put("TOKEN", "rotated").await.unwrap();
-    assert!(parked(&state, worker), "a put");
+    marked_then_parked().await;
 
-    state.supervisor.start(worker).await.unwrap();
-    assert!(!parked(&state, worker));
+    busy().await;
     assert!(secrets.delete("TOKEN").await.unwrap());
-    assert!(parked(&state, worker), "a delete");
+    marked_then_parked().await;
+}
+
+/// No wire lets a node write a vault: a node's store refuses before anything changes.
+#[tokio::test]
+async fn a_node_cannot_write_a_vault_through_its_secret_store() {
+    let state = running_state();
+    let worker = agent(&state);
+    let store = vault(&state, "store", &["TOKEN"]);
+    let unwired = state.components.secrets.get(store, worker).unwrap();
+    let wire = json!({ "from": worker, "to": store, "type": "read" });
+    let refused = |e: SecretError| matches!(e, SecretError::ContextForbidden { .. });
+
+    assert!(refused(unwired.put("TOKEN", "taken").await.unwrap_err()));
+    operator(&state, "POST", "/v1/wires", wire).await;
+    let reader = state.components.secrets.get(store, worker).unwrap();
+    assert!(refused(reader.put("NEW", "taken").await.unwrap_err()));
+    assert!(refused(reader.delete("TOKEN").await.unwrap_err()));
+
+    let conn = state.db.lock().unwrap();
+    let vk = state.supervisor.vault_key().unwrap();
+    assert_eq!(crate::vault::list_keys(&conn, store).unwrap(), ["TOKEN"]);
+    let value = crate::vault::get(&conn, vk, store, "TOKEN").unwrap();
+    assert_eq!(value.as_deref(), Some("the-value"));
+}
+
+#[tokio::test]
+async fn a_secret_store_write_that_would_be_ambiguous_is_refused_as_the_route_refuses_it() {
+    let state = running_state();
+    let worker = agent(&state);
+    let held = vault(&state, "held", &["TOKEN"]);
+    let other = vault(&state, "other", &[]);
+    for to in [held, other] {
+        let wire = json!({ "from": worker, "to": to, "type": "read" });
+        operator(&state, "POST", "/v1/wires", wire).await;
+    }
+
+    let secrets = state.components.secrets.for_operator(other).unwrap();
+    let why = secrets
+        .put("TOKEN", "second")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("409 ambiguous_credential"), "{why}");
+    assert!(why.contains("held") && why.contains("other"), "{why}");
+    let conn = state.db.lock().unwrap();
+    assert!(crate::vault::list_keys(&conn, other).unwrap().is_empty());
+}
+
+async fn until(state: &AppState, agent: Uuid, done: impl Fn(&wheel_board::AgentState) -> bool) {
+    for _ in 0..200 {
+        if done(&board::agent_state(&state.db.lock().unwrap(), agent).unwrap()) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("the agent never got there");
 }
 
 /// Every operator route that can change what a running agent's vaults give it

@@ -83,6 +83,10 @@ pub struct AppState {
 pub struct ApiError(StatusCode, &'static str, String);
 
 impl ApiError {
+    /// `status code: message`, for a caller inside the engine.
+    pub(crate) fn describe(&self) -> String {
+        format!("{} {}: {}", self.0.as_u16(), self.1, self.2)
+    }
     pub fn new(status: StatusCode, code: &'static str, msg: impl Into<String>) -> Self {
         Self(status, code, msg.into())
     }
