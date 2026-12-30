@@ -635,7 +635,10 @@ fn block_namespace_with(
     const NAME: &str = "userns block map (G1 option 1)";
     let (mut ready, mut mapped) = ([0; 2], [0; 2]);
     // SAFETY: two pipes for the handshake with the child below.
-    if unsafe { libc::pipe(ready.as_mut_ptr()) != 0 || libc::pipe(mapped.as_mut_ptr()) != 0 } {
+    if unsafe {
+        libc::pipe2(ready.as_mut_ptr(), libc::O_CLOEXEC) != 0
+            || libc::pipe2(mapped.as_mut_ptr(), libc::O_CLOEXEC) != 0
+    } {
         return info(NAME, "not tested: pipe failed");
     }
     // The child makes raw syscalls only and leaves with `_exit`.
