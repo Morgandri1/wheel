@@ -517,3 +517,19 @@ fn denial_messages_use_the_right_article() {
         assert_eq!(t.article(), expected, "article for {t}");
     }
 }
+
+#[test]
+fn may_write_scripts_is_off_and_omitted_unless_set() {
+    let stored = json!({"harness": "claude", "system_prompt": ""});
+    let absent: AgentConfig = serde_json::from_value(stored).unwrap();
+    assert!(!absent.may_write_scripts);
+    let shown = serde_json::to_value(&absent).unwrap();
+    assert_eq!(shown.get("may_write_scripts"), None);
+
+    let stored = json!({"harness": "claude", "system_prompt": "", "may_write_scripts": true});
+    let set: AgentConfig = serde_json::from_value(stored).unwrap();
+    assert!(set.may_write_scripts);
+    let shown = serde_json::to_value(&set).unwrap();
+    assert_eq!(shown["may_write_scripts"], json!(true));
+    assert_eq!(serde_json::from_value::<AgentConfig>(shown).unwrap(), set);
+}
