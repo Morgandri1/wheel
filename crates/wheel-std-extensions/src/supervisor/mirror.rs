@@ -1,6 +1,7 @@
 //! The git mirror's fetch, run as the fetch uid (finding 070, D1 and D4). Nodes borrow its
 //! objects read-only, so nothing a node can write may decide what it runs or where it fetches from.
 
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -9,28 +10,107 @@ use uuid::Uuid;
 use wheel_kernel::as_node::{self, KillGuard};
 use wheel_kernel::spawn::{NodeUid, SystemUid};
 
-use super::{child_command, git_creds, workspace};
+use super::child_command;
 
 /// Root-owned in the image, so nothing can replace what git runs for a password.
 const ASKPASS: &str = "/usr/local/libexec/wheel-git-askpass";
 const ENV_ASKPASS_FILE: &str = "WHEEL_ASKPASS_FILE";
+/// The only host askpass answers for.
+const ENV_ASKPASS_HOST: &str = "WHEEL_ASKPASS_HOST";
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// On the command line, where no config file or environment variable can undo them.
-const POLICY: [&str; 8] = [
+const POLICY: [&str; 10] = [
     "-c",
     "protocol.allow=never",
     "-c",
     "protocol.https.allow=always",
     "-c",
     "credential.helper=",
+    // A redirect would pick an address the policy never saw.
+    "-c",
+    "http.followRedirects=false",
     // Never pruned or repacked: a node's clone may be all that refers to an object.
     "-c",
     "gc.auto=0",
 ];
 
-fn fetch_args(repo: &Path, url: &str) -> Vec<String> {
+/// One spelling of a remote, used for the policy check, the mirror's key, the
+/// pinned address, askpass and git alike.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Remote {
+    host: String,
+    url: String,
+}
+
+/// Only `https://host[:443]/path`. What could be read two ways is refused rather
+/// than rewritten: user info, another port, an IP address, a non-ASCII host
+/// (write it as punycode), escapes, queries, fragments and dot segments.
+fn canonical(url: &str) -> Result<Remote> {
+    let refuse = |why: &str| anyhow::anyhow!("the mirror's remote URL {why}");
+    if !url
+        .bytes()
+        .all(|b| b.is_ascii_graphic() && !b"%?#\\@".contains(&b))
+    {
+        return Err(refuse(
+            "has user info, an escape, a query or a character outside plain ASCII",
+        ));
+    }
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| refuse("is not https"))?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return Err(refuse("is not https"));
+    }
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = authority.strip_suffix(":443").unwrap_or(authority);
+    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    let label =
+        |l: &str| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    // A last label of digits is how every spelling of an IPv4 address ends.
+    let numeric = host
+        .rsplit('.')
+        .next()
+        .is_some_and(|l| l.starts_with("0x") || l.bytes().all(|b| b.is_ascii_digit()));
+    if !host.split('.').all(label) || numeric {
+        return Err(refuse("does not name a host, on port 443"));
+    }
+    let path = path.trim_end_matches('/');
+    if path.is_empty() || path.split('/').any(|s| matches!(s, "" | "." | "..")) {
+        return Err(refuse("has no plain repository path"));
+    }
+    let url = format!("https://{host}/{path}");
+    Ok(Remote { host, url })
+}
+
+/// The address to connect to: refused if any the name has is not public.
+async fn approve(host: &str) -> Result<IpAddr> {
+    if wheel_board::tool::host_is_denied(host) {
+        bail!("the mirror's remote host {host} is not allowed");
+    }
+    let found: Vec<IpAddr> = tokio::net::lookup_host((host, 443))
+        .await
+        .with_context(|| format!("resolving {host}"))?
+        .map(|addr| addr.ip())
+        .collect();
+    if found.iter().any(|ip| wheel_board::tool::ip_is_denied(*ip)) {
+        bail!("the mirror's remote host {host} has an address that is not public");
+    }
+    found
+        .first()
+        .copied()
+        .with_context(|| format!("{host} has no address"))
+}
+
+/// git resolves nothing itself: the name is pinned to the approved address.
+fn fetch_args(repo: &Path, remote: &Remote, address: IpAddr) -> Vec<String> {
     let mut args: Vec<String> = POLICY.iter().map(|s| s.to_string()).collect();
+    let address = match address {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+    };
+    args.push("-c".into());
+    args.push(format!("http.curloptResolve={}:443:{address}", remote.host));
     args.push("-C".into());
     args.push(repo.display().to_string());
     args.extend(
@@ -38,7 +118,7 @@ fn fetch_args(repo: &Path, url: &str) -> Vec<String> {
             "fetch",
             "--no-write-fetch-head",
             "--end-of-options",
-            url,
+            &remote.url,
             "+refs/heads/*:refs/heads/*",
             "+refs/tags/*:refs/tags/*",
         ]
@@ -48,16 +128,17 @@ fn fetch_args(repo: &Path, url: &str) -> Vec<String> {
 }
 
 /// Set over a cleared environment. `token_file` is a path; the token is only ever in the file.
-fn fetch_env(home: &Path, token_file: Option<&Path>) -> Vec<(&'static str, String)> {
+fn fetch_env(home: &Path, token: Option<(&Path, &str)>) -> Vec<(&'static str, String)> {
     let mut env = vec![
         ("GIT_CONFIG_NOSYSTEM", "1".to_string()),
         ("GIT_CONFIG_GLOBAL", "/dev/null".to_string()),
         ("GIT_TERMINAL_PROMPT", "0".to_string()),
         ("HOME", home.display().to_string()),
     ];
-    if let Some(file) = token_file {
+    if let Some((file, host)) = token {
         env.push(("GIT_ASKPASS", ASKPASS.to_string()));
         env.push((ENV_ASKPASS_FILE, file.display().to_string()));
+        env.push((ENV_ASKPASS_HOST, host.to_string()));
     }
     env
 }
@@ -95,13 +176,29 @@ pub async fn fetch(
     url: &str,
     token: Option<&str>,
 ) -> Result<PathBuf> {
-    if git_creds::strip_credentials(url).is_some() {
-        bail!("the mirror's remote URL carries a credential; name it in a vault instead");
-    }
+    let remote = canonical(url)?;
+    let address = approve(&remote.host).await?;
+    fetch_from(mirror, fetch_run, &remote, address, token).await
+}
+
+/// Where `remote` is mirrored: the first 16 hex of its canonical URL's sha256.
+fn mirror_of(mirror: &Path, remote: &Remote) -> PathBuf {
+    mirror.join(&wheel_board::sha256_hex(remote.url.as_bytes())[..16])
+}
+
+/// [`fetch`] once the address has been approved.
+async fn fetch_from(
+    mirror: &Path,
+    fetch_run: &Path,
+    remote: &Remote,
+    address: IpAddr,
+    token: Option<&str>,
+) -> Result<PathBuf> {
     let run_as = NodeUid::system(SystemUid::Fetch);
-    let repo = workspace::store_dir(mirror, url);
+    let repo = mirror_of(mirror, remote);
     let run = fetch_run.join(Uuid::new_v4().simple().to_string());
-    let fetched = fetch_in(run_as, &repo, &run, url, token).await;
+    let args = fetch_args(&repo, remote, address);
+    let fetched = fetch_in(run_as, &repo, &run, &remote.host, &args, token).await;
     if let Err(e) = as_node::remove_tree(run_as, &run).await {
         tracing::error!(run = %run.display(), error = %e, "could not remove a fetch's run directory");
     }
@@ -112,6 +209,7 @@ pub async fn fetch(
 async fn stage(
     run_as: NodeUid,
     run: &Path,
+    host: &str,
     token: Option<&str>,
 ) -> Result<Vec<(&'static str, String)>> {
     let home = run.join("home");
@@ -128,17 +226,21 @@ async fn stage(
         }
         None => None,
     };
-    Ok(fetch_env(&home, token_file.as_deref()))
+    Ok(fetch_env(
+        &home,
+        token_file.as_deref().map(|file| (file, host)),
+    ))
 }
 
 async fn fetch_in(
     run_as: NodeUid,
     repo: &Path,
     run: &Path,
-    url: &str,
+    host: &str,
+    args: &[String],
     token: Option<&str>,
 ) -> Result<()> {
-    let env = stage(run_as, run, token).await?;
+    let env = stage(run_as, run, host, token).await?;
     // Readable by every node whatever the engine's umask, writable by the fetch uid alone. The
     // empty template leaves no hooks. Safe to repeat.
     let init = ["init", "--quiet", "--bare", "--shared=0644", "--template="]
@@ -147,21 +249,69 @@ async fn fetch_in(
         .chain([repo.display().to_string()])
         .collect::<Vec<_>>();
     git(run_as, run, &init, &env).await?;
-    git(run_as, run, &fetch_args(repo, url), &env).await
+    git(run_as, run, args, &env).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn remote() -> Remote {
+        canonical("https://example.invalid/o/r.git").unwrap()
+    }
+
+    #[test]
+    fn every_spelling_of_a_remote_has_one_key_and_the_ambiguous_ones_are_refused() {
+        for spelling in [
+            "HTTPS://Example.Invalid/o/r.git",
+            "https://example.invalid./o/r.git",
+            "https://example.invalid:443/o/r.git",
+            "https://example.invalid/o/r.git/",
+        ] {
+            let same = canonical(spelling).unwrap();
+            assert_eq!(same, remote(), "{spelling}");
+        }
+        assert_eq!(
+            mirror_of(Path::new("/m"), &remote()).as_os_str().len(),
+            "/m/".len() + 16
+        );
+        for refused in [
+            "http://example.invalid/r",
+            "file:///srv/r",
+            "/srv/r",
+            "https://x:s3cret@example.invalid/r",
+            "https://example.invalid:8443/r",
+            "https://127.0.0.1/r",
+            "https://127.1/r",
+            "https://0x7f000001/r",
+            "https://[::1]/r",
+            "https://ex\u{e4}mple.invalid/r",
+            "https://example.invalid/a/../r",
+            "https://example.invalid/%2e%2e/r",
+            "https://example.invalid/r?x=1",
+            "https://example.invalid",
+            "https:///r",
+        ] {
+            assert!(canonical(refused).is_err(), "{refused}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_address_that_is_not_public_is_never_approved() {
+        assert!(approve("localhost").await.is_err());
+    }
+
     #[tokio::test]
     async fn the_fetch_states_its_policy_on_the_command_line_and_carries_no_secret() {
-        let args = fetch_args(Path::new("/d/mirror/r"), "https://example.invalid/r.git");
+        let address = "2001:db8::1".parse().unwrap();
+        let args = fetch_args(Path::new("/d/mirror/r"), &remote(), address);
         for setting in [
             "protocol.allow=never",
             "protocol.https.allow=always",
             // Empty: no helper, so nothing caches the token.
             "credential.helper=",
+            "http.followRedirects=false",
+            "http.curloptResolve=example.invalid:443:[2001:db8::1]",
         ] {
             let at = args.iter().position(|a| a == setting).unwrap();
             assert_eq!(args[at - 1], "-c");
@@ -170,13 +320,16 @@ mod tests {
 
         let run = std::env::temp_dir().join(format!("wheel-mirror-{}", Uuid::new_v4()));
         let run_as = NodeUid::system(SystemUid::Fetch);
-        let env = stage(run_as, &run, Some("s3cret-fixture")).await.unwrap();
+        let env = stage(run_as, &run, "example.invalid", Some("s3cret-fixture"))
+            .await
+            .unwrap();
         let token_file = run.join("token");
         assert_eq!(
             std::fs::read_to_string(&token_file).unwrap(),
             "s3cret-fixture"
         );
         assert!(env.contains(&(ENV_ASKPASS_FILE, token_file.display().to_string())));
+        assert!(env.contains(&(ENV_ASKPASS_HOST, "example.invalid".into())));
         assert!(env.contains(&("GIT_TERMINAL_PROMPT", "0".into())));
         assert!(env.contains(&("GIT_CONFIG_NOSYSTEM", "1".into())));
         assert!(env.contains(&("GIT_CONFIG_GLOBAL", "/dev/null".into())));
@@ -187,27 +340,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_remote_that_is_not_https_is_refused_and_the_token_does_not_outlive_the_fetch() {
+    async fn git_connects_to_the_pinned_address_and_the_token_does_not_outlive_the_fetch() {
         let root = std::env::temp_dir().join(format!("wheel-mirror-{}", Uuid::new_v4()));
-        let (mirror, runs, origin) = (root.join("mirror"), root.join("run"), root.join("origin"));
-        for dir in [&mirror, &runs, &origin] {
+        let (mirror, runs) = (root.join("mirror"), root.join("run"));
+        for dir in [&mirror, &runs] {
             std::fs::create_dir_all(dir).unwrap();
         }
-        let why = fetch(
+        // The name does not resolve, so only the pin can get git as far as connecting.
+        let why = fetch_from(
             &mirror,
             &runs,
-            origin.to_str().unwrap(),
+            &remote(),
+            "127.0.0.1".parse().unwrap(),
             Some("s3cret-fixture"),
         )
         .await
         .unwrap_err()
         .to_string();
-        assert!(why.contains("not allowed"), "{why}");
+        assert!(!why.contains("resolve host"), "{why}");
         assert!(!why.contains("s3cret-fixture"), "{why}");
         assert_eq!(std::fs::read_dir(&runs).unwrap().count(), 0);
-
-        let with_token = "https://x:s3cret-fixture@example.invalid/r.git";
-        assert!(fetch(&mirror, &runs, with_token, None).await.is_err());
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
