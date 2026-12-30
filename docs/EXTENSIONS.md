@@ -1,0 +1,407 @@
+# Writing a Wheel extension
+
+> **Not built yet.** Nothing on this page works on a released engine. It
+> describes the design in the model-providers plan so that authors can start
+> building against it. Each section names the milestone that delivers it.
+> Where the plan leaves a detail undefined, this page says **open** or
+> **proposed**; do not rely on those.
+
+| Milestone | What you get |
+|---|---|
+| M1a | Script-node languages compiled into the engine; scripts can call the board |
+| M2 | Installed extensions: languages (both shapes), then providers; verified loading |
+| M3 | Fetch, the `wheel extension` commands, API routes, web UI, revocation |
+| M4 | Codecs |
+| M5 | Dialers and listeners |
+
+## 1. What an extension is (M2)
+
+> Not built yet.
+
+A Wheel project is a **board** of **nodes** joined by **wires**. Some nodes are
+agents; a **Script node** holds a program that the engine runs on demand. A wire
+is a permission: a node can act only on what it is wired to. Each project has
+its own **engine**, run by a host that an **operator** administers.
+
+An **installed extension** is a manifest plus one or more archives, each pinned
+by SHA-256. It can add:
+
+- **languages** for Script nodes, and
+- **model providers**, which run agents.
+
+It is never native code inside the engine. Your files run as a child process
+(or as a WASM module in a runner process). The engine reads extensions only when
+it starts, so installing, enabling or removing one takes one engine restart.
+
+## 2. The manifest (M2)
+
+> Not built yet.
+
+A manifest is a JSON file. Unknown fields are refused.
+
+```json
+{
+  "manifest_version": 1,
+  "id": "acme-models",
+  "version": "1.2.0",
+  "artifacts": [{
+    "platform": "linux-x86_64",
+    "url": "https://example.com/acme-1.2.0-linux-x86_64.tar.gz",
+    "sha256": "<64 hex characters>",
+    "size": 1048576,
+    "runtime": "binary",
+    "entrypoint": "bin/acme-acp"
+  }],
+  "providers": [{
+    "id": "acme",
+    "label": "Acme",
+    "default_agent": "default",
+    "agents": [{ "id": "default", "protocol": "acp", "args": [] }],
+    "config_dir_env": "ACME_HOME",
+    "credential_keys": [{ "env": "ACME_API_KEY", "kind": "api_key" }],
+    "engine_env": ["ACME_TRACE"],
+    "models": [{ "id": "acme-large", "label": "Acme Large" }]
+  }]
+}
+```
+
+**Ids.** Extension, provider and agent ids match `^[a-z][a-z0-9-]{0,62}$`.
+
+### 2.1 Top level
+
+| Field | Type | Rules |
+|---|---|---|
+| `manifest_version` | integer | `1`. Checked first, so a newer manifest reports its version rather than an unknown field. |
+| `id` | string | The extension id. |
+| `version` | string | A semantic version. |
+| `artifacts` | array | At least one; one per platform. All share the same entrypoint. |
+| `languages` | array | Default empty. See 2.3. |
+| `providers` | array | See 2.4. **Open:** whether a languages-only manifest may omit it. The examples omit it. |
+| `codecs`, `dialers`, `listeners` | array | Forward keys. A non-empty one is refused in v1, naming the key and saying it needs a newer engine. |
+
+### 2.2 `artifacts[]`
+
+| Field | Type | Rules |
+|---|---|---|
+| `platform` | string | For example `linux-x86_64`. `any` for `wasm`. |
+| `url` | string | `https` only. Private, loopback and link-local addresses are refused. |
+| `sha256` | string | Of the archive, hex. |
+| `size` | integer | Of the archive, in bytes. |
+| `runtime` | string | `node`, `binary` or `wasm`. |
+| `entrypoint` | string | A relative path inside the archive: no `..`, not absolute, not a link. |
+
+| `runtime` | How it starts |
+|---|---|
+| `node` | The engine's own `node`, with your entrypoint as its first argument. |
+| `binary` | Your entrypoint is executed directly. A file starting `#!` is refused. |
+| `wasm` | The engine's WASM runner loads your module. |
+
+A shebang line never chooses the interpreter.
+
+### 2.3 `languages[]`
+
+| Field | Type | Rules |
+|---|---|---|
+| `id` | string | What a Script node stores as its `language`. It must not be `python`, `js`, `ts` or another extension's; a duplicate refuses the extension. |
+| `label` | string | Shown in the UI. |
+| `main_file` | string | The file name your source is saved as. A bare name: no `/` or `..`, not hidden, at most 64 bytes, no NUL or control characters, not empty, not a name the engine reserves. |
+| `argv_before_file` | array of strings | Fixed arguments before the file. |
+| `argv_after_file` | array of strings | Fixed arguments after the file. |
+
+The two lists must end your interpreter's option parsing at or before the file
+(usually with `--`), so that a caller's argument can never be read as an option.
+There is no templating, and a manifest cannot set environment variables.
+
+### 2.4 `providers[]`
+
+A provider runs agents over [ACP](https://agentclientprotocol.com).
+
+| Field | Type | Rules |
+|---|---|---|
+| `id` | string | `claude` and `codex` are taken. |
+| `label` | string | Shown in the UI. |
+| `agents` | array | Not empty. Ids are unique within the provider. |
+| `agents[].id` | string | |
+| `agents[].protocol` | string | `acp`. `stream-json` is refused for installed extensions. |
+| `agents[].args` | array of strings | Appended to the entrypoint. No shell, no placeholders. |
+| `default_agent` | string | One of the agent ids. v1 always runs this one. |
+| `config_dir_env` | string | Required. The variable the engine sets to the agent's private config directory. A valid name, not a credential name, not reserved (`CLAUDE_CONFIG_DIR` and `CODEX_HOME` are allowed). |
+| `credential_keys` | array | `{ "env": name, "kind": kind }`, `kind` for example `api_key`. |
+| `engine_env` | array of strings | Other variables your code relies on. They are reserved for your provider's agents; the engine gives them no value. Must not name any provider's credential. |
+| `models` | array | `{ "id", "label" }`. Shown only; never used to validate. |
+
+- `probe` is not supported in v1 and is refused if present. An agent counts as
+  authenticated when an accepted credential is wired to it.
+- You cannot declare `CLAUDE_OAUTH_SESSION` or `CLAUDE_CODE_OAUTH_TOKEN`. The
+  engine never gives a Claude subscription credential to an installed provider,
+  under any variable name, including an OAuth token stored under another key.
+- Login flows and fallback credentials are not available. Credentials come from
+  vaults wired to the agent.
+
+**Reserved variable names.** These cannot be used as a credential name,
+`engine_env` or `config_dir_env` (apart from the two exceptions above):
+
+- what the engine sets, such as `PATH`, `HOME`, `USER`, `SHELL`, `TMPDIR`,
+  `LANG`, `LC_ALL`, `TZ`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `IS_SANDBOX`,
+  `CARGO_HOME` and every `WHEEL_*`;
+- what changes program loading, such as `LD_*`, `DYLD_*`, `NODE_*`, `PYTHON*`,
+  `PERL5*`, `GIT_*`, `SSH_*`, `MALLOC_*`, `BASH_ENV`, `ENV`, `IFS`;
+- what redirects traffic: `SSL_CERT_*`, `*_PROXY`, `ANTHROPIC_BASE_URL`,
+  `OPENAI_BASE_URL`.
+
+**What your provider must do over ACP.** Protocol version 1 and the system
+prompt capability are required; without them the agent fails to start, because
+it would run with none of the board's instructions. Without `session/load`, a
+resumed agent starts fresh and says so. Cost, usage and limits you report are
+displayed but not trusted, and a spending budget cannot be enforced on you.
+
+## 3. Packaging and hashing (M2)
+
+> Not built yet. The commands below work today; nothing consumes their output.
+
+An artifact is a `.tar.gz` that is complete in itself. Bundle your
+dependencies: nothing is installed or run when it is fetched.
+
+The archive is refused if it has symlinks, hard links, device files, absolute
+or `..` paths, setuid or setgid bits, duplicate entries, or exceeds the size or
+file-count caps (sparse files count at their full size). The caps' values are
+**open**. Installed files become root-owned, mode `0755` or `0644`.
+
+```sh
+tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+    -cf - bin/ | gzip -n > my-ext-1.0.0.tar.gz   # GNU tar
+sha256sum my-ext-1.0.0.tar.gz                    # artifacts[].sha256
+wc -c < my-ext-1.0.0.tar.gz                      # artifacts[].size
+sha256sum manifest.json                          # what you give the operator
+```
+
+Hash `manifest.json` last, and serve the exact bytes you hashed. The operator
+types that hash, and it is the whole trust decision: there are no signatures in
+v1. Both examples have a `pack.sh` that does all of this.
+
+## 4. Install, enable, disable, revoke (M2 on a single machine, M3 in full)
+
+> Not built yet.
+
+| Who | May |
+|---|---|
+| Deployment operator | install (fetch), remove, revoke |
+| Project admin | enable and disable extensions the host already has |
+| Agents, scripts, node tokens | nothing: no route, command or tool |
+
+Importing a board never installs or enables anything.
+
+### 4.1 Commands (M3)
+
+```
+wheel extension ls [--project <id>]
+wheel extension show <id>[@<sha256>]          manifest and file list, to review first
+wheel extension fetch <manifest url> --sha256 <hex>
+wheel extension enable  <id>@<sha256> --project <id>
+wheel extension disable <id> --project <id>
+wheel extension rm <id>@<sha256>              refused while any project enables it
+wheel extension revoke <id>@<sha256>          emergency: disable everywhere, stop now
+```
+
+They use an operator or admin API token, given as `--api-url` /
+`WHEEL_API_URL` and `--token-file` / `WHEEL_API_TOKEN_FILE`, never on the
+command line. Exit codes: 3 denied, 4 not found, 1 other. Inside a node, without
+an operator token file, the command refuses with exit 3.
+
+| API route | Purpose |
+|---|---|
+| `GET`, `POST`, `DELETE /v1/admin/extensions` | list, fetch, remove |
+| `POST /v1/admin/extensions/:extension/revoke` `{manifest_sha256}` | revoke |
+| `GET /v1/projects/:id/extensions` | what a project has |
+| `PUT`, `DELETE /v1/projects/:id/extensions/:extension` `{manifest_sha256}` | enable, disable |
+
+### 4.2 What happens on a change
+
+- **Enable and disable** are saved at once. The engine finishes the running
+  turn, then restarts once. Queued messages stay queued.
+- **Disable** of a provider in use leaves those agents unable to start. Nothing
+  is deleted.
+- **Revoke** refuses that hash from the next start of any process, disables it
+  in every project and stops its running processes without waiting.
+- **Upgrade:** each version is a different `id@sha256`, and two can be
+  installed together. Install the new one, then move each project to it.
+  **Open:** whether `enable` of a new hash replaces the old one or needs a
+  `disable` first.
+
+### 4.3 A single-user machine running `wheeld` (M2)
+
+`wheeld` run as your own user cannot protect files that the same user can
+write, and your agents run as that user. So install extensions as root, like a
+system package:
+
+```sh
+sudo wheeld extension install <manifest url> --sha256 <hex>
+sudo wheeld extension remove <id>@<sha256>    # exact arguments: open
+```
+
+- Run it only from a `wheeld` binary owned by root. `sudo` on a binary an agent
+  can write would run the agent's code as root.
+- The store is then root-owned. Fetch and `rm` through the API or CLI answer
+  with an error that says to use `sudo`; enable, disable and revoke work.
+- The store path must come from root-owned configuration.
+- Agents can still switch between or disable the installed versions, because the
+  daemon's own records are yours to write. They cannot add code to the store.
+
+A store owned by your user is **refused** unless the daemon's environment has
+`WHEEL_EXTENSIONS_UNSEPARATED=detect`. In that mode files are checked before
+every start, but **tampering is not prevented and may not be detected**. A store
+with mixed ownership is always refused.
+
+In containers, the store must be a read-only mount, and the engine must not hold
+`CAP_SYS_ADMIN`.
+
+## 5. How a script runs (M1a; installed languages M2)
+
+> Not built yet. In addition, **no Script node runs at all on current engines**
+> when scripts would share the engine's user id. Running them needs the
+> script sandbox work (task 26), and `WHEEL_SCRIPT_EXEC` set by the operator.
+
+The command is:
+
+```
+<program> <argv_before_file...> <file> <argv_after_file...> <caller args...>
+```
+
+For `runtime: node` the program is `node <entrypoint>`.
+
+| | |
+|---|---|
+| stdin | closed |
+| working directory | a directory made for this run; do not write to it |
+| environment | cleared to a short allowlist such as `PATH`, `LANG`, `LC_ALL`, `TZ`, `TMPDIR` and certificate paths; nothing from your manifest |
+| `HOME` | a per-run directory you cannot write |
+| time limit | the node's `timeout_secs`, default 60, at most 300; the whole process group is killed |
+| output | stdout and stderr, 1,000,000 bytes each, then truncated |
+
+The caller receives:
+
+```json
+{ "stdout": "...", "stderr": "...", "exit_code": 0, "timed_out": false,
+  "stdout_truncated": false, "stderr_truncated": false }
+```
+
+`exit_code` is `null` if the process was killed. Use exit codes as you would in
+any CLI, and write one clear line to stderr when you fail.
+
+### 5.1 Calling the board from a script (M1a)
+
+> Not built yet: today a script is given no token and no engine address.
+
+Each run gets a token limited to **its Script node's wires**. It dies when the
+run ends and cannot be reused. It is a file readable only by the run, never an
+argument or an environment value. The environment carries only its path
+(`WHEEL_TOKEN_FILE`) and the engine address (`WHEEL_ENGINE_URL`).
+
+The easiest way to use both is the `wheel` command, which reads them itself:
+
+```sh
+printf '%s' 'build finished' | wheel msg planner --stdin
+wheel read notes
+```
+
+A call with no wire for it exits 3. Calls that start more runs are limited:
+call depth (default 4) and concurrent runs per project. Both refuse with a
+reason; the error names are **open**.
+
+## 6. WASM modules (M2)
+
+> Not built yet.
+
+Build a WASI preview 1 **command** module (`wasm32-wasip1`, entry `_start`).
+
+| | |
+|---|---|
+| arguments | WASI argv: your fixed lists, the file, then the caller's arguments. **Open:** what `argv[0]` holds. |
+| files | only the run's directory, **read-only**. **Open:** the path it appears at inside the module; use the file argument as given. |
+| environment | nothing from the host |
+| network | none: no sockets |
+| limits | the script time limit, plus fuel and memory caps (values **open**) |
+| exit | your `proc_exit` code; a trap is a failed run with one line on stderr |
+
+The module is compiled from your `.wasm` on every run; keep it small.
+
+### 6.1 `wheel.call` (proposed)
+
+A host import is the module's only way to the board. The runner makes the
+request with the run's token; the module never sees the token. It reaches only
+`/v1/cli/*`, under the Script node's wires.
+
+The plan does not define the signature. This is the **proposed** one, used by
+`greet-wasm`, and it may change:
+
+```
+module "wheel", function "call"
+  (request_ptr, request_len, response_ptr, response_cap, response_len_ptr) -> i32
+
+request:  {"method": "POST", "path": "/v1/cli/msg",
+           "body": {"to": "planner", "body": "hello"}}
+result:   the HTTP status, or a negative number if no call was made
+```
+
+## 7. What an extension can and cannot reach (M2)
+
+> Not built yet.
+
+**Enabling an installed provider trusts this provider with every credential and
+file of the project.**
+
+That is meant literally. Today the security boundary is the project, not the
+node: a provider process can read what any process in the project can read,
+including other agents' credential directories. On a single-user `wheeld`
+without user separation it can reach the user's own files.
+
+A provider **gets**: the same kind of process an agent of a built-in provider
+gets, its own node's token and therefore its node's wires, vault values wired to
+that node, the network as agents have it, and the prompts and conversation of
+every agent that uses it.
+
+It **does not get**: the engine's secrets or vault key, the host, other
+projects, Claude subscription credentials, or any way to change the one-process
+per-agent rule, message framing or wire checks.
+
+A **language** runs with its Script node's wires only. A native interpreter
+runs under the same script sandbox as `python`. A WASM module is narrower still:
+no network, no environment, one read-only directory. A flaw in the WASM runtime
+would give code in it the project's files.
+
+## 8. When something is refused (M2 and M3)
+
+> Not built yet. Only the codes shown in `code` are fixed by the plan.
+
+| What you see | Cause | What to do |
+|---|---|---|
+| Manifest refused, unknown field | A misspelled or unsupported field | Compare with section 2 |
+| Refused, "needs a newer engine" | A non-empty `codecs`, `dialers` or `listeners`, or a `probe` | Remove it |
+| Refused, reserved or already claimed name | A variable name, provider id or language id is taken | Choose another |
+| Fetch stores nothing | A hash or size differs from the manifest or from `--sha256` | Re-hash the exact bytes you serve |
+| Unpack refused | Links, device files, unsafe paths, setuid bits, duplicates or caps (section 3) | Rebuild the archive |
+| Skipped at engine start | Missing or changed files, or a store that is writable, mixed, or user-owned without the opt-in | Reinstall; fix ownership (4.3). The engine info and the board give the reason |
+| `409` on `rm` | Still enabled somewhere | Disable it, or revoke |
+| `409 provider_unavailable` | The agent's provider is disabled, revoked or failed to load | Enable it, or read the load reason |
+| `400 unknown_provider` | No such provider on this engine | Check the id and that it is enabled |
+| `409 language_unavailable` | A stored Script node's language is not loaded | Enable the extension |
+| `400 unknown_language` | Creating a Script node with a language the engine lacks | Check the id and that it is enabled |
+| `502 spawn_failed` | The program did not start | Check `runtime`, `entrypoint`, `platform` |
+| Exit 3 | No wire, or not allowed | Wire the node, or use an operator token |
+| Exit 4 | Not found | Check the name |
+
+## 9. Codecs, dialers, listeners (M4, M5)
+
+> Not built yet, and the formats are not defined. Do not put these keys in a
+> manifest.
+
+Codecs will be WASM modules with no imports (M4). Dialers and listeners will be
+separate processes speaking to the engine (M5). Both start only when a real use
+needs them.
+
+## 10. Examples
+
+- [`examples/extensions/greet-cli`](../examples/extensions/greet-cli/): a
+  language as an interpreter CLI, run by `node`.
+- [`examples/extensions/greet-wasm`](../examples/extensions/greet-wasm/): the
+  same language as a WASM module.

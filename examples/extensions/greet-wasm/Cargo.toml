@@ -1,0 +1,17 @@
+[package]
+name = "greet-wasm"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "greet"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+
+# Keeps this example out of the repository's workspace.
+[workspace]

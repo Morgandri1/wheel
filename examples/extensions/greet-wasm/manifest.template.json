@@ -1,0 +1,24 @@
+{
+  "manifest_version": 1,
+  "id": "greet-wasm",
+  "version": "0.1.0",
+  "artifacts": [
+    {
+      "platform": "any",
+      "url": "@URL@",
+      "sha256": "@SHA256@",
+      "size": "@SIZE@",
+      "runtime": "wasm",
+      "entrypoint": "greet.wasm"
+    }
+  ],
+  "languages": [
+    {
+      "id": "greet-wasm",
+      "label": "Greet (WASM)",
+      "main_file": "main.greet",
+      "argv_before_file": ["--"],
+      "argv_after_file": []
+    }
+  ]
+}
