@@ -694,19 +694,21 @@ wheel extension rm <id>@<commit>            refused while any project enables it
 
 **E1, bounded age (adversary; M3).** The Session that hosted install, remove, enable and disable accept (they fetch or
 build) must have authenticated within the last hour: if `auth_time` is older than 1 h the user logs in again, so a Session
-pasted into a vault ages out. A token refresh does not move `auth_time`. A stale Session, one older than 1 h or without the
-claim, gets **`401 {code: "reauth_required"}`**. The role check comes first, so only a caller who would otherwise be
+pasted into a vault ages out. A token refresh does not move `auth_time`. A stale Session, one older than 1 h, gets
+**`401 {code: "reauth_required"}`**. A Session that has no `auth_time` at all (`external` mode, or a `jwks` token without the
+claim) gets **`403 {code: "auth_time_unavailable"}`**: logging in again cannot fix it, and the docs tell the operator to use
+`local` auth or an identity provider that emits `auth_time`. The role check comes first, so only a caller who would otherwise be
 allowed sees that code: a non-operator on install or remove, or a non-admin on enable or disable, still gets 404 (no
 enumeration). Test matrix, on all four routes: non-operator (or non-admin) 404; ApiToken 404; stale Session of an operator
-(or project admin) `401 reauth_required`, a missing claim included; fresh Session 2xx.
+(or project admin) `401 reauth_required`; their Session with no `auth_time` `403 auth_time_unavailable`; fresh Session 2xx.
 
 **Where `auth_time` comes from, per auth mode** (api; to go into `API.md`):
 
 | Mode | `auth_time` |
 |---|---|
 | `local` | `sessions.created_at`, the login, read server-side and never from the JWT. A refresh does not change it; a new login makes a new row |
-| `jwks` | The standard OIDC `auth_time` claim, required. A token without it is refused, so **these routes need an identity provider configured to emit `auth_time`, or they stay closed** (Clerk's session JWTs carry `iat`, not `auth_time`, by default) |
-| `external` | No login time exists: refused, with a named reason (api to name it) |
+| `jwks` | The standard OIDC `auth_time` claim, required. A token without it is refused (`auth_time_unavailable`), so **these routes need an identity provider configured to emit `auth_time`, or they stay closed** (Clerk's session JWTs carry `iat`, not `auth_time`, by default) |
+| `external` | No login time exists: `403 auth_time_unavailable` |
 
 **E1, no ApiToken (api, adversary).** On hosted, `POST /v1/admin/extensions` and `DELETE /v1/admin/extensions/{id}@{commit}` accept only an interactive operator
 Session. An operator ApiToken or WsTicket gets 404, the same answer as a non-operator: operator tokens end up in board vaults
@@ -727,30 +729,32 @@ Session reaches them; a project ApiToken gets 404 on enable and disable.
 Board apply never creates an extension's vault or agent `write` wire, whatever the credential and whether `allow_wire` is set: it accepts ApiTokens, so
 `allow_wire` is not a user's consent (§12.2).
 
-The API owns the policy and the clock, and the engine knows the cell. The proxy strips the client's whole `x-wheel-*`
-namespace and stamps `x-wheel-actor-credential` (`session | api_token | external | ws_ticket`) and, only for a Session with
-`auth_time` within the hour, `x-wheel-actor-fresh: 1`. The engine never compares times. On a consent wire it answers:
+Whoever fronts the engine (api on hosted, `wheeld`'s own front on `wheeld`) owns the policy and the clock; the engine knows
+the cell. The front strips the client's whole `x-wheel-*` namespace and stamps `x-wheel-actor-credential`
+(`session | api_token | external | ws_ticket`) and `x-wheel-actor-may-consent: 1`. It stamps the second **only** for an
+interactive Session with `auth_time` at most 1 h old, or for a caller that passes `is_token_only_principal`. The engine
+never compares times or principals. On a consent wire it answers:
 
 | Headers | Answer |
 |---|---|
-| `session` with `fresh` | allowed |
-| `session` without `fresh` | `401 {code: "reauth_required"}`; web signs the user in again and reopens the dialog |
-| any other credential | 403 |
+| `may-consent` present | allowed |
+| no `may-consent`, credential `session` | `401 {code: "reauth_required"}`; web signs the user in again and reopens the dialog |
+| anything else | 403 |
 
-Board apply never carries `fresh`. Test: each row on each of the three, with its own test: creating the inject wire,
-widening its keys, and the agent `write` wire. A node token stays refused.
+Board apply never carries `may-consent`. Test: each row on each of the three, with its own test: creating the inject wire,
+widening its keys, and the agent `write` wire; a client-sent `may-consent` is stripped. A node token stays refused.
+
+**Open (for sdk and api):** a `jwks` Session without `auth_time` reaches a consent wire as `session` without `may-consent`,
+so it gets `401 reauth_required`, which logging in again cannot fix. The engine cannot tell it from a stale one. Recommended:
+the front marks it (`x-wheel-actor-may-consent: unavailable`) and the engine answers `403 auth_time_unavailable`.
 
 **wheeld.** The Session-only rule for the consent wires has one exemption, and it keys on **the caller**, never on the
 deployment type: the token-only owner, as api's `is_token_only_principal` decides it (the `!token-only` account `wheeld`
 creates, proved by a credential this deployment issued). wheeld's one local owner holds only a token, so that token creates
 them (board apply still never does). Any other ApiToken is refused, on `wheeld` too. Tests: on hosted, an operator's
 ApiToken with a matching `consent` object is refused; on `wheeld`, a token of any account but the token-only owner is
-refused. Residual: on wheeld, an owner token placed in a vault can
-create these wires.
-
-**Open: the headers above cannot yet express this exemption.** The owner's token arrives as `api_token`, which the engine
-refuses. Recommended (for sdk, api and sdk-runtime): the API also sends `x-wheel-actor-fresh: 1` for a caller that passes
-`is_token_only_principal`, and the engine allows any request carrying it, so the decision stays in the API.
+refused. The exemption reaches the engine as `may-consent`, stamped by `wheeld`'s front. Residual: on wheeld, an owner
+token placed in a vault can create these wires.
 
 Unchanged from api's design: the `Operator` and `ProjectAdmin` extractors with 404 on refusal; E1; the dedicated
 per-project route under F4's push protocol (`extensions:<project>` layer, generation counter, echo, restore/`resolve`); the
@@ -1187,8 +1191,8 @@ templates refuse extension nodes until the engine has a validate-only route.
   types, using `read`, `write` or `send`; it can never change a built-in cell, join two built-ins or touch another
   extension's type.
 - **Runtime state:** adds `extension_disabled` and `config_invalid`.
-- **Errors:** adds `409 node_type_unavailable`, `405 verb_not_supported` and `401 reauth_required` (a stale interactive
-  Session, §7.4).
+- **Errors:** adds `409 node_type_unavailable`, `405 verb_not_supported`, `401 reauth_required` (a stale interactive
+  Session) and `403 auth_time_unavailable` (a Session with no login time), both §7.4.
 - **Envelope (N7):** `type` gains `extension`, with the node's type in a separate attribute:
   `<AgentPrompt id="…" from="jobs" type="extension" node_type="acme.queue">`. The engine generates every attribute; an
   extension node's message is never `user`, `system` or `agent`. Escaping stays in the engine.
