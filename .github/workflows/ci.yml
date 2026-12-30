@@ -330,9 +330,11 @@ jobs:
             "$(command -v cargo)" test --locked -p wheel-engine --lib -- --exact \
               host::engine_drop::tests::g1_residual_the_engine_can_still_join_another_projects_group \
               host::layout::tests::as_root_the_entries_get_the_blocks_ids \
+              host::layout::tests::as_root_a_node_cannot_list_the_mirrors_but_can_open_one_by_key \
+              host::sandbox::process::tests::provision_refuses_a_split_project_whose_database_has_a_second_link \
             | tee "$RUNNER_TEMP/uid-split-lib-root.log"
-          grep -Eq "test result: ok\. 2 passed; 0 failed" "$RUNNER_TEMP/uid-split-lib-root.log" \
-            || { echo "::error::uid-split engine lib: expected 2 root tests to pass, 0 failed"; exit 1; }
+          grep -Eq "test result: ok\. 4 passed; 0 failed" "$RUNNER_TEMP/uid-split-lib-root.log" \
+            || { echo "::error::uid-split engine lib: expected 4 root tests to pass, 0 failed"; exit 1; }
 
   integration:
     name: integration (docker + fake harness)
