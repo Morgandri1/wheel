@@ -763,8 +763,18 @@ never compares times or principals. On a consent wire it answers:
 | no `may-consent`, credential `session` | `401 {code: "reauth_required"}`; web signs the user in again and reopens the dialog |
 | anything else | 403 |
 
-Board apply never carries `may-consent`. Test: each row on each of the three, with its own test: creating the inject wire,
-widening its keys, and the agent `write` wire; a client-sent `may-consent` is stripped. A node token stays refused.
+Test: each row on each of the three, with its own test: creating the inject wire, widening its keys, and the agent `write`
+wire; a client-sent `may-consent` is stripped. A node token stays refused.
+
+**Where the headers count (adversary F1).** The engine believes `x-wheel-actor-*` **only on a request authenticated with the
+engine secret** (the path from the host and the API). On node-token requests (`/v1/cli`, `cli.sock`, MCP) and on ingress it
+ignores the whole `x-wheel-*` namespace. The host relays `x-wheel-*` only from the API's bearer-authenticated calls and
+strips it from public `/p/` ingress. Test: an agent's CLI request creating a consent wire, carrying
+`x-wheel-actor-credential: session` and `x-wheel-actor-may-consent: 1`, is refused.
+
+**Board apply, both sides (adversary F2).** The API never stamps `may-consent` on the apply route, **and** the engine's apply
+path ignores it even when present. Engine test: an apply sent with the engine secret and `may-consent: 1` that carries a
+consent wire is refused whole.
 
 **Open (for sdk and api):** a `jwks` Session without `auth_time` reaches a consent wire as `session` without `may-consent`,
 so it gets `401 reauth_required`, which logging in again cannot fix. The engine cannot tell it from a stale one. Recommended:
