@@ -37,8 +37,7 @@ migration (U1e), and a test enumerates a real data dir against it.
 | `mirror/` (the git mirror, borrowed read-only through git alternates; `hooks/` empty) | fetch uid `base + 61` : its own gid `base + 61` | 0755 dirs, 0644 files (read-only to nodes); the dir itself created by the host's root step |
 | `/tmp/wheel-scratch` (the root of every project's scratch) | root : root | 0711, created by the host as root at boot |
 | scratch root `S = /tmp/wheel-scratch/<P>` (off `/data`, on the container's large ephemeral disk) | engine : agent group | 1730 (sticky), created by the host as root at each project start |
-| `S/<node>/` holding `cargo/` (`CARGO_HOME`: small mutable state only, under 1 MiB: `config.toml`, cargo's lock files), `target/` (`CARGO_TARGET_DIR`) and `tmp/` (`TMPDIR`) | node uid : agent group | 0700 (V1: private) |
-| `S/crates/` (the shared crate store: one copy of every crate source the project's lockfiles name) | fetch uid `base + 61` : its own gid `base + 61` | 0755 dirs, 0644 files (read-only to nodes); the dir itself created by the host's root step |
+| `S/<node>/` holding `cargo/` (`CARGO_HOME`: that node's own registry and git caches), `target/` (`CARGO_TARGET_DIR`) and `tmp/` (`TMPDIR`) | node uid : agent group | 0700 (V1: private) |
 | `ws/<workspace>` the operator configured on SEVERAL nodes | first user's uid : that workspace's gid `g_ws` | 2770 (setgid; only the sharing nodes hold `g_ws`) |
 
 Toolchains: `RUSTUP_HOME` and the cargo/rustc proxies stay in the image's root-owned, read-only
@@ -54,32 +53,11 @@ copied per node. Each node's new objects go into its own `repos/<node>`. The mir
   `protocol.allow=never` with `protocol.https.allow=always`, and no credential in the URL.
 - It is never pruned: an object referenced only by a node's clone would vanish.
 - No group-writable git config or hooks exist anywhere.
-Crates (PM disk ruling, mandatory): one shared, read-only crate store `S/crates/`, written only by
-the dedicated fetch uid `base + 61`. Each node's `S/<node>/cargo/config.toml` replaces crates.io with that
-store (`[source.crates-io] replace-with`, a `directory` source), so its `CARGO_HOME` holds no registry or
-git cache. The store is filled by the engine, never by a node:
-- Trigger: at workspace materialisation from that workspace's `Cargo.lock`, and on request through the
-  new verb `wheel crates fetch` (rate-limited, one fetch per project at a time). The engine reads the
-  requesting node's `Cargo.lock` with as_node `read(run_as = X, max_bytes = 1 MiB)`.
-- The lockfile is untrusted input (AN2). It gets a strict TOML parse with at most 2,000 packages, names and
-  versions matched against cargo's own grammar, and only the source
-  `registry+https://github.com/rust-lang/crates.io-index` with a `checksum`. Any other source (git, path,
-  another registry) is refused with a named error. Wheel's own lockfile has none today.
-- Adversary D2 asks that cargo run with no agent-influenced config. This design is stricter: the fetch runs
-  no cargo and no git at all, so no cargo config, credential provider, runner or ancestor
-  `.cargo/config.toml` is ever read. The fetch runs `<engine binary> __fetch-crates` through
-  `child_command(run_as = fetch uid)` with `env_clear`, in a fresh fetcher-owned temp dir, holding
-  only the parsed lockfile entries. It holds no
-  secrets and has no project access. It downloads each missing `.crate` only from the fixed host
-  `static.crates.io` over https, and checks sha256 against the lock's checksum before unpacking.
-- It unpacks into a staging dir: regular files and dirs only, no absolute paths, no `..`, no links, at
-  most 50 MiB per crate. It writes cargo's `.cargo-checksum.json`, then renames the dir into place as
-  `<name>-<version>`. The store is append-only; at its cap (2 GiB, env) the engine rebuilds it from the
-  union of the lockfiles last fetched.
-- A crate missing from the store makes cargo fail offline, naming the crate; the agent runs
-  `wheel crates fetch` and retries.
-- Owners: the kernel uid and `__fetch-crates` are sdk-core's; trigger and rate limit are sdk-runtime's;
-  the verb is sdk-extensions'.
+Crates (PM 4d21a58b, superseding the earlier shared-store ruling): each node keeps its OWN cargo registry
+and git caches in `S/<node>/cargo` (`CARGO_HOME`), which is private (0700) and off `/data`. A node writes
+only its own cache, so no node can poison another's. A shared read-only crate store is an optional later
+optimisation. If it is ever built, adversary's D1–D3 and Q1 apply: written only by the fetcher uid
+`base + 61`, fed by strictly parsed lockfiles (crates.io with checksums only), and never run as `base`.
 Today's per-PROJECT shared `S/cargo-target` goes away: a target dir that one node writes and another
 executes (build scripts, test binaries) is a cross-node poisoning channel. Each node gets its own
 `S/<node>/target/`. The old shared
@@ -100,7 +78,7 @@ checkout is 12–14 MiB; `creds/` (harness transcripts) is 2.2 GiB. No workspace
 | Per node | Where | Cost | Policy |
 |---|---|---|---|
 | git: own gitdir (index, refs, config, hooks, own new objects) plus checkout; objects through `mirror/` alternates | `/data` | 2–5 MiB more than today's worktree (12–14 MiB checkout, unchanged) | kept |
-| `CARGO_HOME` | `S/<node>/cargo` | under 1 MiB, not on `/data`; the registry is the shared `S/crates/` (about 0.6 GiB once per project, also off `/data`) | kept |
+| `CARGO_HOME` | `S/<node>/cargo` | about 0.6 GiB per node, on `S`, not on `/data` | kept; never trimmed for a running node |
 | `CARGO_TARGET_DIR` | `S/<node>/target` | 2–6 GiB for a wheel workspace build | capped |
 | `TMPDIR` | `S/<node>/tmp` | small | emptied at each park |
 
@@ -131,8 +109,7 @@ shared by every project's engine in the process backend. Today `/tmp/wheel-scrat
 project uid created it first (live: owned by this project's engine uid, mode 0755). One project's agent
 could pre-create another project's `S/<P>`, or the root itself, and plant build output there. So:
 - The host, as root at boot, creates `/tmp/wheel-scratch` as root:root 0711. At each project start it
-  creates `S = /tmp/wheel-scratch/<P>` as that project's engine : agent group 1730, and `S/crates/` as
-  the fetch uid.
+  creates `S = /tmp/wheel-scratch/<P>` as that project's engine : agent group 1730,; `mirror/` as the fetch uid.
 - Before every use, the engine `lstat`-verifies owner, mode and not-a-symlink at both levels (the root
   and `S`) and at `S/<node>`. Anything wrong refuses with `scratch_root_untrusted`, naming the path; it
   is never adopted.
@@ -143,10 +120,10 @@ could pre-create another project's `S/<P>`, or the root itself, and plant build 
   uses that instead; S0 reports which.
 
 **`S` is ephemeral (PM).** `S` is the container overlay, so every engine or host redeploy wipes every
-node's targets and the shared crate store. The first build after a deploy is cold: about 20–40 minutes
-for a wheel workspace. Warm-up order after a deploy: the engine refills `S/crates/` once from each
-materialised workspace's lockfile at boot (one fetch, before any node builds). Each node then builds on
-demand, with no pre-build. Targets are never persisted back onto `/data`.
+node's targets and cargo caches. The first build after a deploy is cold: about 20–40 minutes for a wheel
+workspace, plus a registry download of about 0.6 GiB per node. Warm-up order after a deploy: nothing is
+pre-built or pre-fetched; each node fetches and builds on demand. The git mirror lives on `/data` and
+survives. Targets are never persisted back onto `/data`.
 
 `/data` guard. Before a spawn, a clone or a workspace materialisation, the engine checks the free space
 on `/data`. Below 256 MiB (env) it refuses with `data_disk_low`, naming the free bytes, instead of
@@ -186,7 +163,7 @@ that uid, 0700):
   hostile input, refresh holds a vault refresh token, and the Builder holds the operator's credential. On a
   shared uid, a compromised one could read another's `/proc/<pid>/environ`. A new system job gets a new
   reserved uid, which lowers the node cap.
-- The system uids `base + 61` (crate fetch), `base + 62` (vault credentials: OAuth refresh and vault-bound login, below) and `base + 63` (Builder) are excluded from
+- The system uids `base + 61` (git mirror fetch), `base + 62` (vault credentials: OAuth refresh and vault-bound login, below) and `base + 63` (Builder) are excluded from
   slot allocation, from slot recycling and from the migration manifest, and cli.sock refuses them by
   name. They stay inside the seccomp `set*uid` range only so the engine can drop to them. Node cap: 59
   (slots 0..58). Gate test: cli.sock refuses peers with uid `base + 61`, `base + 62` and `base + 63`, and
@@ -212,7 +189,7 @@ that uid, 0700):
 refuses any symlinked component), then creates every engine-owned parent in the layout table (`creds/`, `run/`,
 `oauth-staging/`, `tmp/`, `ws/`, `repos/`, `sock/`, `builder/`) with the modes above, BEFORE spawning
 any child. The parents owned by a system uid or by root (`builder-run/`, `oauth-refresh/`, `mirror/`,
-`/tmp/wheel-scratch`, `S`, `S/crates/`) are created by the host's root step at each project start, because
+`/tmp/wheel-scratch`, `S`) are created by the host's root step at each project start, because
 the engine cannot create a directory owned by another uid. The engine verifies them with `lstat`. A parent that exists with the wrong
 owner or mode refuses boot. Without this order, the first child to need a parent would own it.
 
@@ -461,7 +438,7 @@ script run dir.
   expected list refuses to exec. It allows `setuid(base + 2)` as the control. A node child (no caps)
   cannot `setuid` to a sibling slot.
 - End to end under the split (adversary M1): a Builder turn, a vault OAuth refresh, a `save_to_vault`
-  login, a crate fetch and a mirror fetch each actually run and complete. Each system uid creates its
+  login and a mirror fetch each actually run and complete. Each system uid creates its
   per-run dir inside its host-created parent, and nothing fails with EACCES.
 - System children: a Builder, vault-credential or fetch child reports its own uid and gid (`base + 61`
   to `base + 63`), an empty `Groups:` line and `CapEff == 0`, and gets EACCES creating anything in
@@ -508,7 +485,7 @@ choice that merges the sharers' trust domains.
 |---|---|
 | `base` (uid and gid) | the engine |
 | gid `base + 1` | the project's agent group; no process runs with uid `base + 1` |
-| uid `base + 61` (system: crate fetch) | `__fetch-crates` and mirror fetches: writes `S/crates/` and `mirror/` only; network, no secrets; never assigned to a node |
+| uid `base + 61` (system: fetch) | git mirror fetches: writes `mirror/` only; network, no secrets; never assigned to a node |
 | uid `base + 62` (system: vault credentials) | the harness CLI for vault OAuth refresh and for `save_to_vault` logins; never an LLM turn; never assigned to a node |
 | uid `base + 63` (system: Builder) | Builder turns; never assigned to a node |
 | uid `base + 2 + slot`, gid `base + 1`, slot 0..58 | each node that spawns children: agents, and script nodes for their runs. MCP and tool children run as their agent's uid |
