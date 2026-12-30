@@ -4,7 +4,8 @@ Primary editor: sdk-extensions. Status: **draft for adversary review. No code.**
 Base: `main` 9da695c. Builds on task 30 (`sdk/script-languages-plan` fa5f2bd, `sdk-core/t30-m0` c3f3f75,
 `sdk-runtime/t30-m0` a973422), task 31 (`sdk/vault-broker-plan` 0f26981) and task 28 (`sdk/releases-flags-plan`).
 
-§4 is sdk-core's text and §6.1 to §6.4 are sdk-harness's, both as sent; §6.0 and §6.5 are the editor's. The
+§4 is sdk-core's text with its later changes, and §6.1 to §6.4 are sdk-harness's; both carry sdk's rulings (§6.5),
+edited into the text. §6.0 and §6.5 are the editor's. The
 load-order and storage parts of §5 and §7, and the API parts of §7, belong to sdk-runtime and api. Those are drafted
 here from the code; **their own text has not been received yet** and replaces the draft when it arrives.
 
