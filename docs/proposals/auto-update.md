@@ -196,16 +196,51 @@ pointer, so §3e's grammar stays available (R3).
   configuration or its migrations are touched — each of which can fail on a bad build, and none of
   which could then reach a rollback. The residual is a build that crashes in argument parsing itself,
   which the smoke test (`wheeld --version` on the new binary) already exercises before any swap; past
-  that, systemd's `StartLimitBurst` stops the flapping and `install.sh --rollback` is the operator's
-  recovery.
+  that, systemd's `StartLimitBurst` stops the flapping and the operator restores the previous
+  binaries by hand (below).
 - **Circuit breaker**: three failed attempts (any SHA) in 24 h suspend `auto` and agent requests until the
   operator runs `wheeld update`.
+
+### Restoring the previous binaries by hand
+
+For the systemd install made with `install.sh --updatable`, when wheeld will not stay up and has not
+rolled itself back. Neither wheeld nor `install.sh` has a command for this.
+
+```sh
+sudo systemctl stop wheeld
+ls /opt/wheel/bin/wheeld.prev      # absent: nothing to restore; reinstall with install.sh --ref <commit>
+/opt/wheel/bin/wheeld.prev --features
+```
+
+A hand restore skips the rollback floor (below). If that last command does not print `inject-wires`,
+list what the older build would widen before going on:
+
+```sh
+sudo -u wheel /opt/wheel/bin/wheeld update --override-rollback-floor --data-dir /var/lib/wheel
+```
+
+It changes no board. If it lists wires, the older build gives each of those nodes its whole vault;
+remove the wires or accept that first. Then:
+
+```sh
+for b in wheeld wheel; do
+  sudo test -f /opt/wheel/bin/$b.prev && sudo mv -f /opt/wheel/bin/$b.prev /opt/wheel/bin/$b
+done
+```
+
+The restored build does not know the other one was bad, so under `WHEEL_AUTO_UPDATE=auto` it would
+apply it again. Put `WHEEL_AUTO_UPDATE=prompt` in `/etc/wheel/wheeld.local.env`, then:
+
+```sh
+sudo systemctl reset-failed wheeld
+sudo systemctl start wheeld
+```
 
 ### Rollback floor (task 31)
 
 A build from before `inject` reads every vault wire as `read`: the whole vault in the environment, plus
 `secret get`. So the newer binary, which is the one rolling back, asks `wheeld.prev --features` before
-restoring it. A build that does not answer `inject-wires` is below the floor, and is not restored while any
+restoring it (a probe rather than a version number, since every build reports 0.1.0). A build that does not answer `inject-wires` is below the floor, and is not restored while any
 project under the data directory has an `inject` wire, or a database that cannot be read. The refusal names
 the target and, per project, the wires (names only). The refused build keeps running.
 
