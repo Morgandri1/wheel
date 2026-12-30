@@ -1191,8 +1191,9 @@ to `objects/pack-quarantine` (`pack_quarantined`).
 Named residual: **a mirror's path is a bearer capability to that repository's future objects for any node in
 the project that learns it; revoking a credential wire stops new fetches by that agent but does not retract a
 mirror already handed out.** Rotating the credential's value does not help, because the mirror is keyed by the
-credential's name. Pointing the workspace at a different vault/key name starts a new mirror, but the engine
-keeps lending the old one to stores that borrowed from it. Only deleting `mirror/<key>` on the host (as the
+credential's name. Pointing the workspace at a different vault/key name starts a new mirror; the old one stops
+updating only once no workspace in the project uses that url and name, and the engine keeps lending it to
+stores that borrowed from it. Only deleting `mirror/<key>` on the host (as the
 fetch uid, while no holder runs) ends it.
 
 **Scripts.** `WHEEL_SCRIPT_EXEC=trusted` runs a script as its node's uid and is refused unless a uid split is in

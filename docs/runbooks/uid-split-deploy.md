@@ -86,7 +86,8 @@ A node that has borrowed from a git mirror keeps reading it: the mirror's path i
 that repository's future objects for any node in the project that learns it. Removing the agent's vault
 wire stops its fetches only. Rotating the credential's value does not help, since the mirror is keyed by
 the credential's name. To end access, either point the workspace at a different vault/key name (a new
-mirror; the old one stops updating, but nodes that borrowed it keep what it holds), or delete
+mirror; the old one stops updating only once no workspace in the project uses that url and vault/key
+name, and nodes that borrowed it keep what it holds), or delete
 `mirror/<key>` as the fetch uid while no node that borrows from it is running.
 
 ## Release steps
@@ -104,7 +105,7 @@ mirror; the old one stops updating, but nodes that borrowed it keep what it hold
    project), and run it again until every line is PASS. Without the preflight, the deploy still
    refuses each such project at its start and leaves it untouched (see "Held"), but the release
    gate is the preflight.
-   - **A `--check` on a running project is advisory only.** Run `--check` with the project stopped:
+   - **Run `--check` with the project stopped:**
      the engine and every agent down, and the host reporting `stopped`. On a running project,
      `--check` is advisory only. Before the split an agent shares the engine's uid and can change the
      database or its log between the check and the migration, so a clean `--check` proves nothing
