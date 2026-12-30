@@ -228,11 +228,15 @@ fn hand_to_engine(
     let dev = fstat(data)?.st_dev;
     let top = open_dir_at(data, &cstr(".")?)?;
     walk(top, "the data dir", |dir, entry, st, depth| {
-        // A quarantine, the engine's or the host's, stays as it was moved: engine-only 0700.
+        // A quarantine the migration made or attributed (an engine-only 0700 dir) stays as it
+        // was moved. Any other entry of that name gets no exemption (adversary M1).
         if depth == 0
             && entry
                 .to_bytes()
                 .starts_with(super::migrate::QUARANTINE_PREFIX.as_bytes())
+            && kind(st) == libc::S_IFDIR
+            && st.st_uid == ids.engine_uid
+            && st.st_mode & 0o7777 == 0o700
         {
             return Ok(false);
         }
@@ -590,6 +594,11 @@ mod tests {
         write(&tmp.join("gone-socket-dir/s"), "x");
         write(&data.join("wheel.db"), "db");
         write(&data.join(".quarantine-1/repos/old/HEAD"), "x");
+        std::fs::set_permissions(
+            data.join(".quarantine-1"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
         std::fs::hard_link(
             data.join("ws/team/left-behind"),
             data.join("ws/team/second-name"),
@@ -644,10 +653,12 @@ mod tests {
             .0
             .contains(&(data.join("ws/team"), ids.engine_uid, ids.engine_gid)));
         assert!(
-            !rec.0
-                .iter()
-                .any(|(p, ..)| p.starts_with(data.join(".quarantine-1"))),
-            "a quarantine is never chowned: {:?}",
+            rec.0.contains(&(
+                data.join(".quarantine-1/repos/old/HEAD"),
+                ids.engine_uid,
+                ids.engine_gid
+            )),
+            "a quarantine name the retired slot owns is no exemption: {:?}",
             rec.0
         );
         let written: serde_json::Value =

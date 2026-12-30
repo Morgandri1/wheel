@@ -84,14 +84,16 @@ impl Block<'_> {
         }
         self.ensure_quiet()?;
         let repos_before = migrate::repos_snapshot(data)?;
+        let quarantines_before = migrate::quarantines_snapshot(data)?;
         if has_db {
             layout::ensure_dir(&self.engine_tmp(), self.base, self.base, 0o700)?;
             run_migrate_uids(false).await.map_err(backed_off)?;
             self.ensure_quiet()?;
         }
         let mut owner = migrate::Kernel;
-        let mut mig =
-            migrate::Migration::new(data, self.ids(), &mut owner)?.with_repos_before(repos_before);
+        let mut mig = migrate::Migration::new(data, self.ids(), &mut owner)?
+            .with_repos_before(repos_before)
+            .with_quarantines_before(quarantines_before);
         let manifest = if has_db {
             mig.manifest()?
         } else {

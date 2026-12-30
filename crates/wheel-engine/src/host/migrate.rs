@@ -28,7 +28,8 @@ pub const MANIFEST: &str = "uid-manifest.json";
 /// Written last, so a migration that did not finish runs again.
 pub const MARKER: &str = ".uid-split";
 const MANIFEST_MAX: u64 = 1 << 20;
-/// Any top-level entry named so is a quarantine, the engine's or the host's: neither touches it.
+/// Top-level quarantines. The migration keeps only the ones it can attribute (its own, and the
+/// engine's from this run); one that predates the run is itself quarantined (adversary M1).
 pub(crate) const QUARANTINE_PREFIX: &str = ".quarantine-";
 const DB: &str = "wheel.db";
 /// A rollback journal is part of the database: kept, and the engine's like the file itself.
@@ -384,6 +385,8 @@ pub struct Migration<'a> {
     pub notes: Vec<String>,
     /// `repos/` children that existed before the engine's migration run, by (dev, ino).
     repos_before: HashSet<(u64, u64)>,
+    /// Top-level `.quarantine-*` entries that existed before the engine's run, by (dev, ino).
+    quarantines_before: HashSet<(u64, u64)>,
 }
 
 impl<'a> Migration<'a> {
@@ -395,11 +398,21 @@ impl<'a> Migration<'a> {
             owner,
             quarantine: None,
             // Unguessable, so nothing can be planted under the name beforehand (adversary M1).
-            quarantine_name: format!("{QUARANTINE_PREFIX}host-{}", Uuid::new_v4().simple()),
+            quarantine_name: host_quarantine_name(),
             moved: 0,
             notes: Vec::new(),
             repos_before: HashSet::new(),
+            quarantines_before: HashSet::new(),
         })
+    }
+
+    /// The top-level `.quarantine-*` entries that existed before the engine's migration run
+    /// ([`quarantines_snapshot`]). Before the split every agent ran as the engine uid, so such a
+    /// name proves nothing about who made it: it is quarantined itself, never left as an exempt
+    /// tree. One made during the run (when no agent ran) is the engine's.
+    pub fn with_quarantines_before(mut self, before: HashSet<(u64, u64)>) -> Self {
+        self.quarantines_before = before;
+        self
     }
 
     /// The `repos/` children that existed before the engine's migration run ([`repos_snapshot`]).
@@ -426,7 +439,6 @@ impl<'a> Migration<'a> {
         if self.quarantine.is_none() {
             // The engine moves the old shared `repos/` into a `.quarantine-<ts>` of its own before it
             // writes the manifest; the host's name is random, and a taken name is never adopted.
-            let base = self.quarantine_name.clone();
             let mut n = 0;
             let name = loop {
                 let name = cstr(&self.quarantine_name)?;
@@ -441,7 +453,7 @@ impl<'a> Migration<'a> {
                     );
                 }
                 n += 1;
-                self.quarantine_name = format!("{base}-{n}");
+                self.quarantine_name = host_quarantine_name();
             };
             let fd = open_dir_at(self.data.as_fd(), &name)?;
             self.owner
@@ -498,8 +510,9 @@ impl<'a> Migration<'a> {
     /// system-uid dirs, the marker) was planted by an agent that was then the engine uid, so it is
     /// quarantined and the layout step makes a fresh one (adversary B3). `engine-tmp/` held the
     /// manifest, already read, and may hold a planted retired list: it goes too. A `.quarantine-*`
-    /// may be the engine's or a plant; it is made the engine's and 0700, so it can be neither a
-    /// drop box nor a hiding place for anything an agent could later reach (adversary M1).
+    /// is kept as it is only when attributable: this migration's own, or one the engine made
+    /// during its run (an engine-owned 0700 dir that was not there before). Any other is a
+    /// possible plant and is moved into this migration's quarantine (adversary M1).
     fn allowlist(&mut self) -> Result<()> {
         let known: HashSet<&str> = PRE_SPLIT_ENTRIES
             .iter()
@@ -511,7 +524,7 @@ impl<'a> Migration<'a> {
             let s = name.to_string_lossy().into_owned();
             let data = self.data.try_clone()?;
             if s.starts_with(QUARANTINE_PREFIX) {
-                self.seal_quarantine(data.as_fd(), &name)?;
+                self.attribute_quarantine(data.as_fd(), &name, &s)?;
             } else if known.contains(s.as_str()) {
                 continue;
             } else if OLD_CACHES.contains(&s.as_str()) {
@@ -523,17 +536,24 @@ impl<'a> Migration<'a> {
         Ok(())
     }
 
-    /// An existing `.quarantine-*`: a directory becomes engine:engine 0700 through a no-follow fd;
-    /// anything else is moved into this migration's own quarantine.
-    fn seal_quarantine(&mut self, data: BorrowedFd, name: &CStr) -> Result<()> {
-        match open_dir_at(data, name) {
-            Ok(fd) => {
-                self.owner
-                    .chown(fd.as_fd(), None, self.ids.engine_uid, self.ids.engine_gid)?;
-                fchmod(fd.as_fd(), 0o700)
-            }
-            Err(_) => self.quarantine(data, name, "a quarantine name that is not a directory"),
+    fn attribute_quarantine(&mut self, data: BorrowedFd, name: &CStr, shown: &str) -> Result<()> {
+        if shown == self.quarantine_name {
+            return Ok(());
         }
+        let Some(st) = lstat_at(data, name)? else {
+            return Ok(());
+        };
+        let engines = kind(&st) == libc::S_IFDIR
+            && st.st_uid == self.ids.engine_uid
+            && st.st_mode & 0o7777 == 0o700;
+        if engines
+            && !self
+                .quarantines_before
+                .contains(&(st.st_dev as u64, st.st_ino as u64))
+        {
+            return Ok(());
+        }
+        self.quarantine(data, name, "a quarantine this migration cannot attribute")
     }
 
     /// Deletes `name` as the engine uid (never root), and if that fails, quarantines it instead:
@@ -846,6 +866,26 @@ pub fn repos_snapshot(data_dir: &Path) -> Result<HashSet<(u64, u64)>> {
         }
     }
     Ok(out)
+}
+
+/// The top-level `.quarantine-*` entries of `data_dir`, by (dev, ino), taken by root before the
+/// engine's migration run.
+pub fn quarantines_snapshot(data_dir: &Path) -> Result<HashSet<(u64, u64)>> {
+    let data = open_dir(data_dir)?;
+    let mut out = HashSet::new();
+    for name in names(data.as_fd())? {
+        if name.to_bytes().starts_with(QUARANTINE_PREFIX.as_bytes()) {
+            if let Some(st) = lstat_at(data.as_fd(), &name)? {
+                out.insert((st.st_dev as u64, st.st_ino as u64));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Unguessable, so nothing can be planted under the name beforehand (adversary M1).
+fn host_quarantine_name() -> String {
+    format!("{QUARANTINE_PREFIX}host-{}", Uuid::new_v4().simple())
 }
 
 /// Records that this data dir is in the split layout, so no later start migrates it again.
@@ -1851,30 +1891,49 @@ mod tests {
     }
 
     #[test]
-    fn the_engines_quarantine_is_left_alone_and_the_hosts_never_reuses_a_name() {
+    fn only_a_quarantine_the_migration_can_attribute_is_left_where_it_is() {
         let data = pre_split();
+        write(&data.join(".quarantine-planted/hooks/post-checkout"), "x");
+        let before = quarantines_snapshot(&data).unwrap();
+        // Made "during the engine's run": after the snapshot, engine-owned, 0700.
         write(&data.join(".quarantine-7/repos/wheel.git/HEAD"), "x");
+        std::fs::set_permissions(
+            data.join(".quarantine-7"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        write(&data.join(".quarantine-open/x"), "x");
         let mut rec = Recorder::default();
-        let mut mig = Migration::new(&data, ids(), &mut rec).unwrap();
-        let taken = mig.quarantine_name.clone();
-        write(&data.join(&taken).join("earlier"), "x");
+        let mut mig = Migration::new(&data, ids(), &mut rec)
+            .unwrap()
+            .with_quarantines_before(before);
+        let first = mig.quarantine_name.clone();
+        write(&data.join(&first).join("earlier"), "x");
         let m = mig.manifest().unwrap();
         mig.apply(&m).unwrap();
         let used = mig.quarantine_name.clone();
         drop(mig);
-        assert_eq!(used, format!("{taken}-1"));
-        assert!(std::fs::read_dir(data.join(&used))
+
+        assert_ne!(used, first, "a taken name is never adopted");
+        assert!(
+            used.starts_with(".quarantine-host-") && used.len() > 40,
+            "{used}"
+        );
+        assert!(data.join(".quarantine-7/repos/wheel.git/HEAD").exists());
+        let moved: Vec<String> = std::fs::read_dir(data.join(&used))
             .unwrap()
             .flatten()
-            .any(|e| e.file_name().to_string_lossy().ends_with(".du-report.txt")));
-        assert!(data.join(&taken).join("earlier").exists());
-        assert!(data.join(".quarantine-7/repos/wheel.git/HEAD").exists());
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        for name in [".quarantine-planted", ".quarantine-open", first.as_str()] {
+            assert!(!data.join(name).exists(), "{name} left in place");
+            assert!(moved.iter().any(|m| m.ends_with(name)), "{name}: {moved:?}");
+        }
         assert!(
             !rec.0
                 .iter()
-                .any(|(p, ..)| p.starts_with(data.join(".quarantine-7"))
-                    || p.starts_with(data.join(&taken))),
-            "no quarantine is chowned: {:?}",
+                .any(|(p, ..)| p.starts_with(data.join(".quarantine-7"))),
+            "an attributed quarantine is never chowned: {:?}",
             rec.0
         );
         std::fs::remove_dir_all(&data).unwrap();
