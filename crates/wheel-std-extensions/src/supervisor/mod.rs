@@ -433,6 +433,7 @@ async fn write_mcp_config(
     run_dir: &std::path::Path,
     token_file: &std::path::Path,
     engine_url: &str,
+    tmp_dir: &std::path::Path,
 ) -> Result<(std::path::PathBuf, String)> {
     let path = run_dir.join("mcp.json");
     let mut config = serde_json::json!({
@@ -444,6 +445,7 @@ async fn write_mcp_config(
                 "env": {
                     wheel_board::spawn::ENV_TOKEN_FILE: token_file.display().to_string(),
                     wheel_board::spawn::ENV_ENGINE_URL: engine_url,
+                    "TMPDIR": tmp_dir.display().to_string(),
                 },
             }
         }
@@ -1385,8 +1387,13 @@ impl Supervisor {
         // prompt, so a harness that reads it once at launch gets the current
         // shape -- and so the token file it points at is this run's.
         let engine_url = node_engine_url(&self.cfg);
+        let node_dirs = self.child_dirs(run_as, agent).await?;
+        let tmp_dir = node_dirs
+            .iter()
+            .find_map(|(var, dir)| (*var == "TMPDIR").then_some(dir))
+            .context("every child is given a TMPDIR")?;
         let (mcp_config, mcp_servers) =
-            write_mcp_config(run_as, &run_dir, &token_file, &engine_url).await?;
+            write_mcp_config(run_as, &run_dir, &token_file, &engine_url, tmp_dir).await?;
 
         let spec = SpawnSpec {
             node_id: agent,
@@ -1462,7 +1469,7 @@ impl Supervisor {
         // reasoning M1.6 gives for CARGO_HOME and RUSTUP_HOME.
         // Build output and temp files off the small persistent volume (PM
         // ruling, live ENOSPC + memory-pressure incident on wheel-dev).
-        for (var, dir) in self.child_dirs(run_as, agent).await? {
+        for (var, dir) in node_dirs {
             cmd.env(var, dir);
         }
         // Stored credentials, if any. Absent is not an error: the harness may
@@ -5862,6 +5869,14 @@ done
             env.lines()
                 .any(|l| l == format!("TMPDIR={}", tmp_dir.display())),
             "the child was not given the off-volume TMPDIR:\n{env}"
+        );
+
+        let mcp = std::fs::read_to_string(sup.cfg.node_run_dir(id).join("mcp.json")).unwrap();
+        let mcp: serde_json::Value = serde_json::from_str(&mcp).unwrap();
+        assert_eq!(
+            mcp["mcpServers"]["wheel"]["env"]["TMPDIR"],
+            tmp_dir.display().to_string(),
+            "a harness need not hand its environment on to an MCP server"
         );
 
         std::fs::remove_dir_all(sup.scratch_root()).ok();

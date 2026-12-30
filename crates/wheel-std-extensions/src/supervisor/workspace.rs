@@ -97,6 +97,17 @@ async fn run_capped(
     }
 }
 
+/// git as `run_as`, with its temporary files in the node's own run directory: under a split the
+/// default `TMPDIR` is one nothing can be made in.
+fn git_command(run_as: NodeUid, run_dir: &Path) -> tokio::process::Command {
+    // `child_command`, not a Command of our own: it clears the environment and
+    // re-inherits only the allowlist, and a second env policy for git is
+    // exactly the drift that gate exists to prevent.
+    let mut cmd = super::child_command("git", run_as, run_dir);
+    cmd.env("TMPDIR", run_dir);
+    cmd
+}
+
 /// Run a git command with credentials supplied OUT OF BAND.
 ///
 /// The token reaches git through the askpass helper's environment. Never in the
@@ -104,10 +115,7 @@ async fn run_capped(
 /// argv, which `/proc` publishes to every process of the same uid — which, until
 /// per-node uids land (§3e), is every other agent in the project.
 async fn git(run_as: NodeUid, run_dir: &Path, token: Option<&str>, args: &[&str]) -> Result<()> {
-    // `child_command`, not a Command of our own: it clears the environment and
-    // re-inherits only the allowlist, and a second env policy for git is
-    // exactly the drift that gate exists to prevent.
-    let mut cmd = super::child_command("git", run_as, run_dir);
+    let mut cmd = git_command(run_as, run_dir);
     cmd.args(args);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     if let Some(token) = token {
@@ -157,7 +165,7 @@ async fn ensure_store(
         // hold — but if it ever did not, the agent would silently get somebody
         // else's repository, which is worse than a failed clone. Cheap to check
         // and the failure it prevents is unreadable.
-        let mut probe = super::child_command("git", run_as, run_dir);
+        let mut probe = git_command(run_as, run_dir);
         probe.args([
             "-C",
             &store.to_string_lossy(),
@@ -770,6 +778,23 @@ mod tests {
             msg.contains("sleep 30") && msg.contains("exceeded"),
             "the error must name the command and why it stopped, got: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_workspace_git_childs_tmpdir_is_the_nodes_run_directory() {
+        let run_dir = scratch("git-tmpdir");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        // A git alias run by the shell, so this is what git and its helpers really see.
+        let out = git_command(me(), &run_dir)
+            .args(["-c", r#"alias.tmp=!printf %s "$TMPDIR""#, "tmp"])
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            run_dir.display().to_string()
+        );
+        std::fs::remove_dir_all(&run_dir).ok();
     }
 
     #[tokio::test]

@@ -668,6 +668,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_scripts_tmpdir_is_its_own_runs() {
+        let s = test_state();
+        let cfg = script_cfg(
+            ScriptLanguage::Python,
+            "import os, tempfile\nprint(os.environ['TMPDIR'])\ntempfile.TemporaryFile().close()\n",
+            10,
+        );
+        let id = script_node(&s, cfg.language, &cfg.source, 10);
+        let out = execute(&s, id, &cfg, &[], false).await.unwrap().0;
+        assert_eq!(out["exit_code"], 0, "{out}");
+        let own = s.cfg.data_dir.join("tmp").join(id.to_string());
+        let said = out["stdout"].as_str().unwrap().trim_end();
+        assert_eq!(std::path::Path::new(said).parent(), Some(own.as_path()));
+    }
+
+    #[tokio::test]
     async fn args_reach_the_script() {
         let s = test_state();
         let cfg = script_cfg(

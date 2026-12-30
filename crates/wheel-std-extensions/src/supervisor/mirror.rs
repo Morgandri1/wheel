@@ -140,12 +140,13 @@ fn fetch_args(repo: &Path, remote: &Remote, address: IpAddr) -> Vec<String> {
 }
 
 /// Set over a cleared environment. `token_file` is a path; the token is only ever in the file.
-fn fetch_env(home: &Path, token: Option<(&Path, &str)>) -> Vec<(&'static str, String)> {
+fn fetch_env(home: &Path, tmp: &Path, token: Option<(&Path, &str)>) -> Vec<(&'static str, String)> {
     let mut env = vec![
         ("GIT_CONFIG_NOSYSTEM", "1".to_string()),
         ("GIT_CONFIG_GLOBAL", "/dev/null".to_string()),
         ("GIT_TERMINAL_PROMPT", "0".to_string()),
         ("HOME", home.display().to_string()),
+        ("TMPDIR", tmp.display().to_string()),
     ];
     if let Some((file, host)) = token {
         env.push(("GIT_ASKPASS", ASKPASS.to_string()));
@@ -298,10 +299,12 @@ async fn stage(
     host: &str,
     token: Option<&str>,
 ) -> Result<Vec<(&'static str, String)>> {
-    let home = run.join("home");
-    as_node::mkdir(run_as, &home, 0o700)
-        .await
-        .context("creating the fetch's run directory")?;
+    let (home, tmp) = (run.join("home"), run.join("tmp"));
+    for dir in [&home, &tmp] {
+        as_node::mkdir(run_as, dir, 0o700)
+            .await
+            .context("creating the fetch's run directory")?;
+    }
     let token_file = match token {
         Some(token) => {
             let file = run.join("token");
@@ -314,6 +317,7 @@ async fn stage(
     };
     Ok(fetch_env(
         &home,
+        &tmp,
         token_file.as_deref().map(|file| (file, host)),
     ))
 }
@@ -541,6 +545,22 @@ mod tests {
             .iter()
             .any(|(k, _)| k.contains("ASKPASS") || k.starts_with("GIT_CONFIG_KEY")));
         assert!(env.contains(&("GIT_TERMINAL_PROMPT", "0".into())));
+        std::fs::remove_dir_all(&run).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_fetch_childs_tmpdir_is_a_private_one_in_its_run_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let run = std::env::temp_dir().join(format!("wheel-mirror-{}", Uuid::new_v4()));
+        let run_as = NodeUid::system(SystemUid::Fetch);
+        let env = stage(run_as, &run, "example.invalid", None).await.unwrap();
+        // A git alias run by the shell, so this is what git and its helpers really see.
+        let ask = ["-c", r#"alias.tmp=!printf %s "$TMPDIR""#, "tmp"].map(String::from);
+        let said = git(run_as, &run, &ask, &env).await.unwrap();
+        let tmp = run.join("tmp");
+        assert_eq!(said, tmp.display().to_string());
+        let mode = std::fs::metadata(&tmp).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
         std::fs::remove_dir_all(&run).unwrap();
     }
 

@@ -20,7 +20,8 @@ enum Proof {
     Test(&'static str),
     /// Why the child needs none.
     NoTempFiles(&'static str),
-    /// No such test yet; whose it is to write.
+    /// No such test yet; whose it is to write. Unused while every caller has one.
+    #[allow(dead_code)]
     Todo(&'static str),
 }
 
@@ -31,7 +32,7 @@ const ALLOWED: &[(&str, &str, Proof)] = &[
     (
         "wheel-engine/src/api/script_routes.rs",
         "execute",
-        Todo("sdk-runtime"),
+        Test("wheel-engine/src/api/script_routes.rs::a_scripts_tmpdir_is_its_own_runs"),
     ),
     (
         "wheel-kernel/src/as_node.rs",
@@ -69,7 +70,9 @@ const ALLOWED: &[(&str, &str, Proof)] = &[
     (
         "wheel-std-extensions/src/supervisor/mirror.rs",
         "git",
-        Todo("sdk-runtime"),
+        Test(
+            "wheel-std-extensions/src/supervisor/mirror.rs::a_fetch_childs_tmpdir_is_a_private_one_in_its_run_directory",
+        ),
     ),
     (
         "wheel-std-extensions/src/supervisor/mod.rs",
@@ -80,13 +83,10 @@ const ALLOWED: &[(&str, &str, Proof)] = &[
     ),
     (
         "wheel-std-extensions/src/supervisor/workspace.rs",
-        "ensure_store",
-        Todo("sdk-runtime"),
-    ),
-    (
-        "wheel-std-extensions/src/supervisor/workspace.rs",
-        "git",
-        Todo("sdk-runtime"),
+        "git_command",
+        Test(
+            "wheel-std-extensions/src/supervisor/workspace.rs::a_workspace_git_childs_tmpdir_is_the_nodes_run_directory",
+        ),
     ),
 ];
 
