@@ -275,7 +275,7 @@ wheel extension rm <id>@<commit>                     # operator; refused while e
 
 Agents, scripts and node tokens can do none of this, and importing a board never does.
 
-Enabling and disabling start builds, so on a hosted deployment they also need a `wheel login` session, not an API token.
+Enabling and disabling start builds, so on a hosted deployment they also need a `wheel login` session, not an API token, signed in within the last hour (install and `rm` too).
 On your own machine, a Wheel self-update cannot rebuild by itself: your extensions stay on the old engine until you rebuild
 with `sudo`.
 
