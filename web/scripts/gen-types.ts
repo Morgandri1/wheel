@@ -11,6 +11,8 @@
  * docs/schema is produced by `cargo run -p wheel-core --bin export-schema`, so this is how the
  * board's types follow wheel-core rather than drifting from it. wire-matrix.json is skipped: it
  * is a data document, not a schema, and is consumed directly by the conformance test.
+ * reserved-env.json is data too, but the app needs it at runtime, so its rules are emitted as a
+ * constant here and --check catches drift from the engine's list.
  */
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -18,7 +20,8 @@ import { compile, type JSONSchema } from "json-schema-to-typescript";
 
 const SCHEMA_DIR = resolve(process.cwd(), "../docs/schema");
 const OUT = resolve(process.cwd(), "src/lib/schema/generated.ts");
-const SKIP = new Set(["wire-matrix.json"]);
+const RESERVED_ENV = "reserved-env.json";
+const SKIP = new Set(["wire-matrix.json", RESERVED_ENV]);
 
 const BANNER = `/* eslint-disable */
 /**
@@ -44,7 +47,30 @@ async function render(): Promise<string> {
     );
   }
 
-  return BANNER + dedupe(blocks, files) + "\n";
+  return BANNER + dedupe(blocks, files) + "\n\n" + reservedEnvRules() + "\n";
+}
+
+/** wheel_board::RESERVED_ENV_RULES, as the engine enforces it, for the UI's courtesy checks. */
+function reservedEnvRules(): string {
+  const doc = JSON.parse(readFileSync(resolve(SCHEMA_DIR, RESERVED_ENV), "utf8")) as { rules?: unknown };
+  if (!Array.isArray(doc.rules)) {
+    console.error(`docs/schema/${RESERVED_ENV} has no rules array`);
+    process.exit(1);
+  }
+  return [
+    "/**",
+    " * A name is reserved by the first rule whose names, prefixes or any-case suffixes it matches.",
+    " */",
+    "export interface ReservedEnvRule {",
+    "  id: string;",
+    "  names: readonly string[];",
+    "  prefixes: readonly string[];",
+    "  suffixes_any_case: readonly string[];",
+    "  reason: string;",
+    "}",
+    "",
+    `export const RESERVED_ENV_RULES: readonly ReservedEnvRule[] = ${JSON.stringify(doc.rules, null, 2)};`,
+  ].join("\n");
 }
 
 /**

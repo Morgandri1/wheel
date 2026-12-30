@@ -63,7 +63,7 @@ describe("env var names", () => {
     "PATH", "HOME", "USER", "SHELL", "TMPDIR", "LANG", "LC_ALL", "TZ", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
     "IS_SANDBOX", "CARGO_HOME", "CARGO_TARGET_DIR", "RUSTUP_HOME", "PNPM_HOME", "XDG_DATA_HOME",
     "NPM_CONFIG_CACHE", "PLAYWRIGHT_BROWSERS_PATH", "PUPPETEER_CACHE_DIR", "UV_CACHE_DIR", "PIP_CACHE_DIR",
-    "WHEEL_TOKEN_FILE",
+    "WHEEL_TOKEN_FILE", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "CLAUDE_CODE_OAUTH_SCOPES",
   ])("refuse %s, which the engine sets or relies on", (name) => {
     expect(envNameProblem(name)).toBe(`${name} is reserved: the engine sets or relies on it.`);
   });

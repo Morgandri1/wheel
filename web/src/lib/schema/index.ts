@@ -72,7 +72,10 @@ export type {
   WireDenial,
   WireSpec,
   WireType,
+  ReservedEnvRule,
 } from "./generated";
+
+export { RESERVED_ENV_RULES } from "./generated";
 
 import type {
   Event as GeneratedEvent,

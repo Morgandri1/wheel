@@ -1655,3 +1655,98 @@ export interface WireSpec {
 /**
  * One vault key an `inject` wire selects.
  */
+
+/**
+ * A name is reserved by the first rule whose names, prefixes or any-case suffixes it matches.
+ */
+export interface ReservedEnvRule {
+  id: string;
+  names: readonly string[];
+  prefixes: readonly string[];
+  suffixes_any_case: readonly string[];
+  reason: string;
+}
+
+export const RESERVED_ENV_RULES: readonly ReservedEnvRule[] = [
+  {
+    "id": "engine_set",
+    "names": [
+      "PATH",
+      "HOME",
+      "USER",
+      "SHELL",
+      "TMPDIR",
+      "LANG",
+      "LC_ALL",
+      "TZ",
+      "CLAUDE_CONFIG_DIR",
+      "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+      "CLAUDE_CODE_OAUTH_SCOPES",
+      "CODEX_HOME",
+      "IS_SANDBOX",
+      "CARGO_HOME",
+      "CARGO_TARGET_DIR",
+      "RUSTUP_HOME",
+      "PNPM_HOME",
+      "XDG_DATA_HOME",
+      "NPM_CONFIG_CACHE",
+      "PLAYWRIGHT_BROWSERS_PATH",
+      "PUPPETEER_CACHE_DIR",
+      "UV_CACHE_DIR",
+      "PIP_CACHE_DIR"
+    ],
+    "prefixes": [
+      "WHEEL_"
+    ],
+    "reason": "the engine sets or relies on it",
+    "suffixes_any_case": []
+  },
+  {
+    "id": "loading",
+    "names": [
+      "PERLLIB",
+      "RUBYOPT",
+      "RUBYLIB",
+      "JAVA_TOOL_OPTIONS",
+      "_JAVA_OPTIONS",
+      "BASH_ENV",
+      "ENV",
+      "IFS",
+      "SHELLOPTS",
+      "GLIBC_TUNABLES",
+      "GCONV_PATH",
+      "LOCALDOMAIN",
+      "HOSTALIASES",
+      "RES_OPTIONS"
+    ],
+    "prefixes": [
+      "LD_",
+      "DYLD_",
+      "NODE_",
+      "PYTHON",
+      "PERL5",
+      "GIT_",
+      "SSH_",
+      "MALLOC_"
+    ],
+    "reason": "it changes how a process loads code or configuration",
+    "suffixes_any_case": []
+  },
+  {
+    "id": "routing",
+    "names": [
+      "SSL_CERT_FILE",
+      "SSL_CERT_DIR",
+      "CURL_CA_BUNDLE",
+      "REQUESTS_CA_BUNDLE",
+      "NODE_EXTRA_CA_CERTS",
+      "ANTHROPIC_BASE_URL",
+      "OPENAI_BASE_URL"
+    ],
+    "prefixes": [],
+    "reason": "it changes where traffic goes or what TLS is trusted",
+    "suffixes_any_case": [
+      "_PROXY"
+    ]
+  }
+];

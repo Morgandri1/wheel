@@ -2,7 +2,7 @@
 // Licensed under the PolyForm Noncommercial License 1.0.0.
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
-import type { InjectKey, NodeType, SkippedEnv, WheelNode, Wire, WireType } from "@/lib/schema";
+import { RESERVED_ENV_RULES, type InjectKey, type NodeType, type SkippedEnv, type WheelNode, type Wire, type WireType } from "@/lib/schema";
 
 /**
  * Task 31: a `read` wire to a vault from an agent, script, tool or MCP server has a mode.
@@ -50,22 +50,6 @@ export const INFERENCE_KEYS: readonly string[] = [
 ];
 
 const ENV_NAME = /^[A-Z_][A-Z0-9_]*$/;
-/** Mirrors wheel-board `env_names.rs` (plan §2.2): names the engine sets or relies on. */
-const ENGINE_SET = new Set([
-  "PATH", "HOME", "USER", "SHELL", "TMPDIR", "LANG", "LC_ALL", "TZ", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
-  "IS_SANDBOX", "CARGO_HOME", "CARGO_TARGET_DIR", "RUSTUP_HOME", "PNPM_HOME", "XDG_DATA_HOME",
-  "NPM_CONFIG_CACHE", "PLAYWRIGHT_BROWSERS_PATH", "PUPPETEER_CACHE_DIR", "UV_CACHE_DIR", "PIP_CACHE_DIR",
-]);
-const LOADING = new Set([
-  "PERLLIB", "RUBYOPT", "RUBYLIB", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "BASH_ENV", "ENV", "IFS",
-  "SHELLOPTS", "GLIBC_TUNABLES", "GCONV_PATH", "LOCALDOMAIN", "HOSTALIASES", "RES_OPTIONS",
-]);
-const LOADING_PREFIXES = ["LD_", "DYLD_", "NODE_", "PYTHON", "PERL5", "GIT_", "SSH_", "MALLOC_"];
-const ROUTING = new Set([
-  "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
-  "ANTHROPIC_BASE_URL", "OPENAI_BASE_URL",
-]);
-
 /**
  * Why an env name would be refused, or null. A courtesy that mirrors plan §2.2 so the problem
  * shows while typing; the engine's own refusal is the authority and is shown as it comes.
@@ -81,14 +65,14 @@ export function isReservedEnvName(name: string): boolean {
 }
 
 function reservedReason(name: string): string | null {
-  if (ENGINE_SET.has(name) || name.startsWith("WHEEL_")) return "the engine sets or relies on it";
-  if (LOADING.has(name) || LOADING_PREFIXES.some((p) => name.startsWith(p))) {
-    return "it changes how a process loads code or configuration";
-  }
-  if (ROUTING.has(name) || name.toUpperCase().endsWith("_PROXY")) {
-    return "it changes where traffic goes or what TLS is trusted";
-  }
-  return null;
+  const upper = name.toUpperCase();
+  const rule = RESERVED_ENV_RULES.find(
+    (r) =>
+      r.names.includes(name) ||
+      r.prefixes.some((p) => name.startsWith(p)) ||
+      r.suffixes_any_case.some((suffix) => upper.endsWith(suffix)),
+  );
+  return rule?.reason ?? null;
 }
 
 /** The keys a tool's vault fills name in this vault, so drawing the wire never invalidates the tool. */
