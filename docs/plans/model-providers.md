@@ -213,14 +213,21 @@ e. Moving claude/codex token classification (kernel auth.rs matches on Harness) 
    userinfo in the URL) and the 40-hex commit.
 2. Fetch exactly that commit as the fetch uid, with a cleared environment, its own `CARGO_HOME`, no git config from any
    user, no hooks and no submodules. Verify `HEAD` equals the commit.
-3. `cargo fetch --locked` against **the crate's committed `Cargo.lock`**, then `cargo vendor --locked --versioned-dirs`.
+3. **Refuse the checkout if it holds `.cargo/config`, `.cargo/config.toml`, `rust-toolchain` or `rust-toolchain.toml`**
+   anywhere (`source_refused`), before any Cargo call (R1). Cargo reads config from its working directory and every
+   ancestor, and that config can run programs (credential providers, `git-fetch-with-cli`) or replace sources. Run every
+   Cargo command from a fresh per-install work directory outside the checkout, with `--manifest-path`, a root-owned
+   `CARGO_HOME` config, and the toolchain's own binaries with `RUSTUP_TOOLCHAIN` pinned.
+4. `cargo fetch --locked` against **the crate's committed `Cargo.lock`**, then `cargo vendor --locked --versioned-dirs`.
    The host never resolves versions here: otherwise the operator's commit would pin the crate but not the code that runs.
    A missing or stale lock is refused. Any failure stores nothing.
-4. Check the `wheel-core` rule (§3.1). Record the commit and the lock's sha256 in the audit row.
+5. Apply the same file refusal to every vendored crate. Check the `wheel-core` rule (§3.1). Record the commit and the lock's sha256 in the audit row.
 
-`cargo fetch` and `cargo vendor` run no build scripts. **Proposed:** v1 refuses dependencies from anywhere but
-crates.io, apart from `wheel-core`, so the only operator-chosen network destination is the crate's own URL. Cargo does its
-own networking, so the engine's IP-pinning SSRF guard cannot cover it; that residual is accepted for an operator-only action.
+With that, `cargo fetch` and `cargo vendor` run no crate code. **Dependencies come from crates.io only, apart from
+`wheel-core`** (R4): a git dependency would be a second source nobody reviewed, with no registry checksum, and is refused
+(`source_refused`). The only operator-chosen network destination is then the crate's own URL. Cargo does its own
+networking, so the engine's IP-pinning SSRF guard cannot cover it; that residual is accepted for an operator-only action.
+The working-directory, `CARGO_HOME` and toolchain rules of step 3 apply to the build and the generated crate too.
 
 ### 5.2 Build (one per enabled set)
 
@@ -252,9 +259,11 @@ fn main() -> std::process::ExitCode {
   an allowlist; no read access to `host.db`, any secret or any project data directory. Its own `CARGO_HOME` and target
   directory outside every project tree; a project's agent-owned `.cargo` is never used. One build slot with memory caps.
   Network for the fetch step only.
-- **No network during the build must be enforced by the kernel**, not only by `--offline`, which binds Cargo and not a
-  `build.rs`. A network namespace may not be available (contract §5b spike), so recommended: a seccomp filter denying
-  `AF_INET`/`AF_INET6` sockets, which needs no capability.
+- **No network during the build, enforced by the kernel** (R3), since `--offline` binds Cargo and not a `build.rs`. A
+  seccomp allowlist on `socket()` and `socketpair()` permits `AF_UNIX` only, so `AF_INET`, `AF_INET6`, `AF_NETLINK`,
+  `AF_PACKET` and the rest are denied, with the syscall architecture check (U2 of the uid split). It must also deny
+  `io_uring_setup`, which can create sockets without those calls. It needs no capability.
+- The fetch and build uids are **host** uids outside every project's uid block and group, with no capability.
 - All processes of the build uid are killed when a build ends.
 - **Self-check, run as the build uid:** the new binary runs `--check-extensions` (register, freeze, provider checks, exit).
   A duplicate name fails the build here, not at a project's start. Root never executes crate code.
@@ -262,10 +271,10 @@ fn main() -> std::process::ExitCode {
   `<store>/bin/<key>/wheel-engine`, root-owned 0755, and records its sha256, **checked before every exec** (K3). A later build of the same key is compared and both digests
   are recorded; builds are not assumed reproducible. That hash says the
   file has not changed **since install**; with no reproducible build it cannot say the build was honest.
-- **One weak point to decide.** The ruling keeps a persistent target directory per Wheel version. It is writable by the build
-  uid, so one crate's `build.rs` could alter cached objects that later go into the binary of a project that never enabled
-  it. Proposed: a warm base built with no extensions, root-owned, copied for each set's build. Slower than shared, faster
-  than cold.
+- **No shared writable target directory (R2; replaces the earlier persistent one).** A warm base is built with no
+  extensions, then made root-owned, and **copied** for each set's build. Otherwise one crate's `build.rs` could poison
+  objects that go into another project's binary. Test: a `build.rs` that writes into a target directory path does not
+  affect a later build of a different set.
 
 ### 5.3 Scheduling
 
@@ -579,6 +588,10 @@ by any path; an API token cannot install or remove on hosted.
 | W1, A1, X2 | wheeld: root-owned config, toolchain and command copy | M2 |
 | E1 | Hosted install, remove, enable and disable take an interactive Session only, authenticated within the last hour | M3 |
 | B2 | Build uid isolation: cleared env, no network by kernel rule, no survivors, nothing shared that a build can poison | M2 |
+| R1 | No Cargo or toolchain config from any crate; Cargo run from a fresh work directory with root-owned config | M2 |
+| R2 | Warm base root-owned and copied per build, never a build-writable shared target | M2 |
+| R3 | `AF_UNIX`-only socket allowlist and no io_uring for builds; fetch and build uids outside all project blocks | M2 |
+| R4 | crates.io dependencies only, apart from `wheel-core` | M2 |
 | S1, X1 | Only where a crate spawns a child holding secrets that are not the agent's | with that crate |
 
 `resolve` stays a reserved id. Dropped with revision 1: digest lists, archive unpack rules, the WASM runner and W2 to W4 as
@@ -629,8 +642,6 @@ Open, with recommendations:
 | O1 | `register(&mut Extensions)` rather than `&mut ExtensionsBuilder` (§3.1)? | Yes: it is what compiles against task 30 M0 |
 | O2 | How do agent and program traits get per-node context (§3.4)? | A session context and a source field; sdk-core and sdk-harness before M1 |
 | O3 | wheeld per-project sets (§5.4)? | Child engine process per project with a set |
-| O4 | Shared target directory (§5.2)? | Root-owned warm base, copied per build |
-| O5 | Refuse non-crates.io dependencies (§5.1)? | Yes in v1 |
 | O6 | A Rust toolchain on a user's machine is a new requirement for wheeld extensions | State it at install; root-owned toolchain only |
 | O7 | Store a node type as `type: "extension"` with `{extension, kind}`, not a new type string (§12.1)? | Yes: already on main, no migration, older engines that know `extension` keep loading it |
 | O8 | `NodeTypeHandler` in `wheel-core`, replacing the proposal's `NodeKind` in `wheel-kernel`? | Yes, so a crate has one dependency; sdk-core to confirm |
@@ -638,6 +649,9 @@ Open, with recommendations:
 | Q4, Q9 | Custom base URLs: built into the crate. Resume after a version change: try, surface a failure | |
 
 ## 12. Node types
+
+**Until M1c lands with these rules, the registry has no node-type kind**, so no crate can register one (R6). The rule of
+§12.2 also binds Q11: an extension node that reads a vault (`inject` only) is never placeable or grantable by agents.
 
 Morgan's addition: a crate can also export new node types. The rulings are sdk's; where this section departs from one it
 says so (O7, O8).
