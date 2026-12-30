@@ -534,6 +534,11 @@ fn inside_engine(base: u32) -> Vec<Line> {
 /// project's block? If so, the kernel refuses any id outside it, supplementary groups included.
 /// Informational: it chooses between G1's options, it does not decide the split.
 fn block_namespace(base: u32) -> Line {
+    // SAFETY: fork takes no arguments; the caller handles every return.
+    block_namespace_with(base, || unsafe { libc::fork() })
+}
+
+fn block_namespace_with(base: u32, fork: impl FnOnce() -> libc::pid_t) -> Line {
     const NAME: &str = "userns block map (G1 option 1)";
     let (mut ready, mut mapped) = ([0; 2], [0; 2]);
     // SAFETY: two pipes for the handshake with the child below.
@@ -543,8 +548,8 @@ fn block_namespace(base: u32) -> Line {
     } {
         return info(NAME, "not tested: pipe failed");
     }
-    // SAFETY: the child makes raw syscalls only and leaves with `_exit`.
-    let pid = unsafe { libc::fork() };
+    // The child makes raw syscalls only and leaves with `_exit`.
+    let pid = fork();
     if pid < 0 {
         let e = std::io::Error::last_os_error();
         close_fds(&[ready[0], ready[1], mapped[0], mapped[1]]);
@@ -758,6 +763,31 @@ fn mount_verdict(ended: Ended, leaked: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed fork in the namespace probe reports and returns: no read of the handshake pipe
+    /// (which would hang), no write to /proc/-1, and no waitpid(-1) that could reap another
+    /// child of the host.
+    #[test]
+    fn a_failed_fork_in_the_namespace_probe_is_reported_and_reaps_no_other_child() {
+        let mut other = std::process::Command::new("sleep")
+            .arg("0")
+            .spawn()
+            .expect("spawn");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let failed = || {
+            // SAFETY: sets this thread's errno as a failing fork would.
+            unsafe { *libc::__errno_location() = libc::EAGAIN };
+            -1
+        };
+        let line = block_namespace_with(61_504, failed);
+        assert_eq!(line.verdict, Verdict::Info);
+        assert!(
+            line.detail.starts_with("not tested: fork failed"),
+            "{}",
+            line.detail
+        );
+        assert!(other.wait().expect("still ours to reap").success());
+    }
 
     #[test]
     fn the_cgroup_line_reads_v2_and_the_pids_controller() {
