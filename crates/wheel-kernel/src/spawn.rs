@@ -457,6 +457,11 @@ pub fn child_command(program: impl AsRef<std::ffi::OsStr>, run_as: NodeUid, cwd:
     cmd.env_clear();
     inherit_platform_env(&mut cmd);
     let block = BLOCK.get().copied();
+    if block.is_some() {
+        // The engine's own, which no other uid can write. A caller that needs
+        // one sets it to a directory of the child's.
+        cmd.env_remove("TMPDIR");
+    }
     // Made here: nothing may allocate after the fork.
     let cwd = CString::new(cwd.as_os_str().as_bytes()).ok();
     // SAFETY: `drop_to` is written for exactly this window, and `chdir` is
