@@ -9,14 +9,46 @@
 //! (no libtest), because the program acts as a node by running this same binary.
 
 use std::os::unix::fs::{chown, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use wheel_core::program::{Program, ProgramInput, ProgramSource};
 use wheel_kernel::as_node;
+use wheel_kernel::config::{Config, HarnessAuthPolicy, ScriptExec};
 use wheel_kernel::spawn::{run_children_in, NodeUid, UidBlock};
 use wheel_std_extensions::adapters::program::{CommandProgram, CommandSpec};
+use wheel_std_extensions::supervisor::Supervisor;
 
 const BASE: u32 = 56000;
 const NAME: &str = "a_program_childs_tmpdir_is_its_run_directory_whatever_the_input_says";
+const SWEEP_NAME: &str = "nothing_a_run_left_behind_outlives_it_and_another_uids_process_does";
+
+fn supervisor(data_dir: PathBuf) -> Arc<Supervisor> {
+    let cfg = Arc::new(Config {
+        project_id: uuid::Uuid::new_v4(),
+        engine_secret: "0123456789abcdef".into(),
+        vault_key: None,
+        data_dir,
+        listen: wheel_board::ListenAddr::parse("tcp://127.0.0.1:7999").unwrap(),
+        json_logs: false,
+        tool_allow_hosts: Vec::new(),
+        startup_deadline_secs: wheel_kernel::config::DEFAULT_STARTUP_DEADLINE_SECS,
+        harness_auth: HarnessAuthPolicy::default(),
+        script_execution: ScriptExec::Isolated,
+        ingress_diagnostic_logging: false,
+    });
+    Arc::new(Supervisor::new(
+        cfg,
+        Arc::new(Mutex::new(wheel_kernel::db::open_memory().unwrap())),
+        Arc::new(wheel_kernel::events::Bus::new()),
+    ))
+}
+
+/// Running: neither gone nor a zombie waiting for its parent.
+fn alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.contains(") Z "))
+}
 
 async fn a_program_childs_tmpdir_is_its_run_directory_whatever_the_input_says() {
     run_children_in(UidBlock::new(BASE, 64).unwrap()).unwrap();
@@ -32,6 +64,7 @@ async fn a_program_childs_tmpdir_is_its_run_directory_whatever_the_input_says() 
         "sh",
         "[ \"$TMPDIR\" -ef \"$PWD\" ] && t=own || t=other\necho \"$(id -u) $t\"",
     );
+    let supervisor = supervisor(work.clone());
     let program = CommandProgram::new(
         "sh",
         CommandSpec::new("bash").file("main.sh"),
@@ -39,6 +72,9 @@ async fn a_program_childs_tmpdir_is_its_run_directory_whatever_the_input_says() 
         work.clone(),
         node,
     );
+    let refused = program.run(ProgramInput::empty()).await.unwrap_err();
+    assert!(refused.to_string().contains("script node"), "{refused}");
+    let program = program.with_node_runs(supervisor.clone(), uuid::Uuid::new_v4());
     let mut input = ProgramInput::empty();
     input.env.insert("TMPDIR".into(), serde_json::json!("/tmp"));
 
@@ -52,19 +88,72 @@ async fn a_program_childs_tmpdir_is_its_run_directory_whatever_the_input_says() 
     std::fs::remove_dir_all(&work).unwrap();
 }
 
+async fn run_sweep() {
+    let node = NodeUid::for_slot(0).unwrap();
+    let uid = node.uid().unwrap();
+    let other = NodeUid::for_slot(1).unwrap().uid().unwrap();
+
+    let work = std::env::temp_dir().join(format!("wheel-program-sweep-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&work).unwrap();
+    chown(&work, Some(uid), Some(uid)).unwrap();
+    std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut bystander = std::process::Command::new("sleep")
+        .arg("60")
+        .uid(other)
+        .gid(other)
+        .spawn()
+        .unwrap();
+
+    // A session of its own, out of reach of the group kill, holding none of the pipes.
+    let source = ProgramSource::inline(
+        "sh",
+        "setsid sh -c \"trap '' TERM; echo \\$\\$ >pid; exec sleep 60\" \
+         </dev/null >/dev/null 2>&1 &\n\
+         until [ -s pid ]; do sleep 0.05; done\n\
+         cat pid",
+    );
+    let program = CommandProgram::new(
+        "sh",
+        CommandSpec::new("bash").file("main.sh"),
+        source,
+        work.clone(),
+        node,
+    )
+    .with_node_runs(supervisor(work.clone()), uuid::Uuid::new_v4());
+
+    let outcome = program.run(ProgramInput::empty()).await.unwrap();
+    let left: u32 = outcome.stdout.trim().parse().expect(&outcome.stderr);
+    // SIGKILL is delivered, not waited for.
+    for _ in 0..100 {
+        if !alive(left) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!alive(left), "the grandchild outlived its run");
+    assert!(alive(bystander.id()), "another uid's process was swept");
+    bystander.kill().unwrap();
+    bystander.wait().unwrap();
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
 fn main() {
     let mut args = std::env::args_os().skip(1).peekable();
     if args.next_if(|a| a == as_node::SUBCOMMAND).is_some() {
         std::process::exit(as_node::serve(args));
     }
     if !args.any(|a| a == "--ignored" || a == "--include-ignored") {
-        println!("test {NAME} ... ignored, needs root; QA's process-backend job runs it");
+        for name in [NAME, SWEEP_NAME] {
+            println!("test {name} ... ignored, needs root; QA's process-backend job runs it");
+        }
         return;
     }
     // SAFETY: takes no arguments and cannot fail.
     assert_eq!(unsafe { libc::geteuid() }, 0, "run as root");
-    tokio::runtime::Runtime::new()
-        .unwrap()
-        .block_on(a_program_childs_tmpdir_is_its_run_directory_whatever_the_input_says());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(a_program_childs_tmpdir_is_its_run_directory_whatever_the_input_says());
     println!("test {NAME} ... ok");
+    runtime.block_on(run_sweep());
+    println!("test {SWEEP_NAME} ... ok");
 }

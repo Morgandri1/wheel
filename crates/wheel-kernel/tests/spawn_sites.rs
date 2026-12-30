@@ -54,7 +54,7 @@ const ALLOWED: &[(&str, &str, Proof)] = &[
     ),
     (
         "wheel-std-extensions/src/adapters/program.rs",
-        "run",
+        "execute",
         Test(
             "wheel-std-extensions/tests/uid_split_program.rs::a_program_childs_tmpdir_is_its_run_directory_whatever_the_input_says",
         ),
