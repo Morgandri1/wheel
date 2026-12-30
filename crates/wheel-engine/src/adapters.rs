@@ -103,7 +103,7 @@ impl EngineComponents {
             codecs: self.extensions.codec_names(),
             dialers: vec!["tcp".into(), "unix".into()],
             databases: self.databases.all().len(),
-            secrets: self.secrets.all().len(),
+            secrets: self.secrets.count(),
             contexts: self.contexts.all().len(),
             stores: self.stores.all().len(),
             endpoints: self.endpoints.all().len(),
