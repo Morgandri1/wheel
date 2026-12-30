@@ -8,9 +8,9 @@ version = 2
 yanked = "deny"
 # Each entry: { id = "RUSTSEC-…", reason = "<why it does not apply, and until when (expiry date)>" }.
 ignore = [
-    { id = "RUSTSEC-2023-0071", reason = "rsa is a dev-dependency of wheel-api only (test RS256 signing), in no shipped binary. Review by 2027-06-30." },
+    { id = "RUSTSEC-2023-0071", reason = "rsa is a dev-dependency of wheel-api only (test RS256 signing), and is also in the lock under sqlx-mysql, which no feature enables: `cargo tree -i rsa -e normal --all-features` finds no normal path, so it is in no shipped binary. Review by 2027-06-30." },
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained (informational), no patched version; migration is on the backlog. Review by 2027-03-31." },
-    { id = "RUSTSEC-2026-0459", reason = "libsqlite3-sys < 0.39: fix needs the coordinated rusqlite 0.41 + sqlx bump (sdk, sdk-core, api). Exposure is a writer of wheel.db and its -wal: any agent until the 070 uid split, the engine uid after. Expires 2027-01-31." },
+    { id = "RUSTSEC-2026-0459", reason = "libsqlite3-sys < 0.39: fix needs the coordinated rusqlite 0.41 + sqlx bump (sdk, sdk-core, api). Exposure is a writer of wheel.db and its -wal: any agent until the engine/agent uid split, the engine uid after; the split's one-time migration also opens a -wal written before it, so it must refuse a -wal whose page size differs from the db's. Do not extend past 2027-01-31 without that check. Expires 2027-01-31." },
 ]
 
 [sources]
