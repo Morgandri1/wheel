@@ -276,8 +276,7 @@ In containers, the store must be a read-only mount, and the engine must not hold
 
 > Not built yet. In addition, **no Script node runs at all on current engines**
 > when scripts would share the engine's user id. That needs the script sandbox
-> work (task 26) and `WHEEL_SCRIPT_EXEC` set by the operator, unless the open
-> question in section 7 is decided the other way.
+> work (task 26) and `WHEEL_SCRIPT_EXEC` set by the operator.
 
 The command is:
 
@@ -335,9 +334,9 @@ Build a WASI preview 1 **command** module (`wasm32-wasip1`, entry `_start`).
 | | |
 |---|---|
 | arguments | WASI argv: `argv[0]` is your language id, then `argv_before_file`, the file, `argv_after_file`, the caller's arguments |
-| files | only the run's directory, **read-only**, at `/work`; the file argument is `/work/<main_file>` |
-| environment | nothing from the host |
-| network | none: no sockets; use `wheel.call` |
+| files | the run's directory is at `/work`; the file argument is `/work/<main_file>`. Do not write to it |
+| environment | not part of the v1 contract; do not rely on any |
+| board access | `wheel.call` |
 | limits | 256 MiB of memory; CPU bounded by the script's time limit (`timeout_secs`, default 60, at most 300) |
 | exit | your `proc_exit` code; a trap is a failed run with one line on stderr |
 
@@ -406,10 +405,11 @@ credential directory and environment. Per-node separation is planned (task 26).
 Do not copy an agent's credentials anywhere else, and do not write them to
 files other than the agent's private directory.
 
-A **language** runs source that agents may have written. **Open:** whether such a
-run is limited to its Script node's wires, or has the same reach as your
-interpreter. Write your interpreter so that it gives a script no more than the
-language is meant to offer.
+A **language** runs source in a Script node, and scripts are **trusted**: Wheel
+does not contain a run. Its board token is limited to the Script node's wires,
+as for any node, but the process is not otherwise sandboxed. Whoever can write a
+script's source can do what your interpreter lets the script do, so keep the
+set of agents with that access small.
 
 ## 8. When something is refused (M2 and M3)
 
