@@ -886,6 +886,22 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// L1: a pid /proc lists under a block uid may by now be another tenant's. Here it is this
+    /// test's own process (root under the root CI job): the probe kills only as the block uid,
+    /// which cannot signal us, so we survive and the line names the pid instead.
+    #[test]
+    fn a_listed_pid_that_now_belongs_to_another_uid_is_never_signalled() {
+        let (root, places) = temp_places();
+        let me = std::process::id().to_string();
+        let dir = places.proc_root.join(&me);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("status"), "State:\tS\nUid:\t900\t900\t900\t900\n").unwrap();
+        let l = clear_block(&(900..964), &places);
+        assert_eq!(l.verdict, Verdict::Fail);
+        assert!(l.detail.contains(&me), "{l}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn a_process_that_outlives_sigkill_fails_the_line() {
         let (root, places) = temp_places();
