@@ -586,10 +586,12 @@ script run dir.
 ## Backends
 
 - **Process (prod, first).** As above.
-- **Docker.** The container starts as root with `cap_drop: ALL` and `cap_add: [SETUID, SETGID, CHOWN,
-  DAC_OVERRIDE, FOWNER]` (api H7): the root entry step (`wheel-host engine-entry`: hard-link refusal, scratch
-  reset, migration, layout, recycle) needs CHOWN/DAC_OVERRIDE/FOWNER to create node-owned dirs and traverse
-  0700 node trees on the volume. Before exec, the entry trims the bounding set to SETUID/SETGID, stacks the
+- **Docker.** The container starts as root with `cap_drop: ALL` and `cap_add: [SETUID, SETGID, SETPCAP,
+  CHOWN, DAC_OVERRIDE, FOWNER]` (api H7, adversary D2): the root entry step (`wheel-host engine-entry`: hard-link
+  refusal, scratch reset, migration, layout, recycle) needs CHOWN/DAC_OVERRIDE/FOWNER to create node-owned dirs
+  and traverse 0700 node trees on the volume, and SETPCAP because `PR_CAPBSET_DROP` returns EPERM without it.
+  The image's engine role runs `wheel-host engine-entry` when started as root (`docker/entrypoint.sh`,
+  adversary D1); it never drops to the engine uid itself first. Before exec, the entry trims the bounding set to SETUID/SETGID, stacks the
   block filter under Docker's default profile, keeps no-new-privileges, and execs the engine as `base`; no
   root and no other capability survive the exec, so the engine holds exactly what the process backend's
   does. Gate test: the engine's `/proc/self/status` CapBnd/CapEff/CapAmb show only SETUID/SETGID.
