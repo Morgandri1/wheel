@@ -581,6 +581,7 @@ mod http_tests {
         Engine {
             target: Target::Http(format!("http://127.0.0.1:{port}")),
             token: "test-token".into(),
+            server_uid: None,
         }
     }
 
