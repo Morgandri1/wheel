@@ -57,10 +57,17 @@ async fn once_set_every_child_and_signal_drops_first() {
         assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EINVAL));
     }
 
-    let child = child_command("cat", node, Path::new("/"))
-        .arg("/proc/self/status")
-        .output()
-        .await;
+    let mut cat = child_command("cat", node, Path::new("/"));
+    // SAFETY: runs after the drop, and `setuid` is async-signal-safe.
+    unsafe {
+        cat.pre_exec(move || match libc::setuid(base) {
+            0 => Err(std::io::Error::other(
+                "the child got back to the engine's uid",
+            )),
+            _ => Ok(()),
+        });
+    }
+    let child = cat.arg("/proc/self/status").output().await;
     match child {
         Ok(out) => {
             let status = String::from_utf8(out.stdout).unwrap();

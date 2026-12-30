@@ -250,21 +250,34 @@ unsafe fn drop_to(block: UidBlock, run_as: NodeUid) -> io::Result<()> {
     let Some(uid) = run_as.0 else {
         return Err(io::Error::from_raw_os_error(libc::EPERM));
     };
-    let gid = block.agent_gid();
-    check(libc::setgroups(1, &gid))?;
-    check(libc::setgid(gid))?;
-    check(libc::setuid(uid))?;
-    if libc::getuid() != uid
-        || libc::geteuid() != uid
-        || libc::getgid() != gid
-        || libc::getegid() != gid
-    {
-        return Err(io::Error::from_raw_os_error(libc::EPERM));
-    }
+    become_ids(uid, block.agent_gid())?;
     drop_capabilities()?;
     // Group-writable, so nodes can share a workspace.
     libc::umask(0o007);
     Ok(())
+}
+
+/// All three of real, effective and saved, so there is no saved way back to
+/// the engine's ids.
+#[cfg(target_os = "linux")]
+unsafe fn become_ids(uid: libc::uid_t, gid: libc::gid_t) -> io::Result<()> {
+    check(libc::setgroups(1, &gid))?;
+    check(libc::setresgid(gid, gid, gid))?;
+    check(libc::setresuid(uid, uid, uid))?;
+    let (mut r, mut e, mut s) = (0, 0, 0);
+    check(libc::getresuid(&mut r, &mut e, &mut s))?;
+    let users = [r, e, s];
+    check(libc::getresgid(&mut r, &mut e, &mut s))?;
+    if users != [uid; 3] || [r, e, s] != [gid; 3] {
+        return Err(io::Error::from_raw_os_error(libc::EPERM));
+    }
+    Ok(())
+}
+
+/// A split is a Linux thing; refuse rather than run a child as the engine.
+#[cfg(not(target_os = "linux"))]
+unsafe fn become_ids(_: libc::uid_t, _: libc::gid_t) -> io::Result<()> {
+    Err(io::Error::from_raw_os_error(libc::ENOSYS))
 }
 
 /// Going from one non-zero uid to another keeps every capability, so the
