@@ -295,7 +295,8 @@ jobs:
         run: |
           set -o pipefail
           for target in "wheel-engine uid_split_forge 1" "wheel-engine uid_split_scratch 1" \
-                        "wheel-std-extensions uid_split_builder 8"; do
+                        "wheel-std-extensions uid_split_builder 8" \
+                        "wheel-std-extensions uid_split_program 1"; do
             read -r package name expected <<< "$target"
             sudo env "PATH=$PATH" \
               "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=$RUNNER_TEMP/cargo-home-root" \
