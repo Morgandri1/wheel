@@ -1,486 +1,211 @@
 # Writing a Wheel extension
 
-> **Not built yet.** Nothing on this page works on a released engine. It
-> describes the design in the model-providers plan so that authors can start
-> building against it. Each section names the milestone that delivers it.
-> Where the plan leaves a detail undefined, this page says **open** or
-> **proposed**; do not rely on those.
+> **Not built yet.** No released engine loads extensions. This page describes the design in
+> [the model-providers plan](plans/model-providers.md) so that authors can start. Each part names the milestone that
+> delivers it. Where something is **open** or **proposed**, do not rely on it.
 
 | Milestone | What you get |
 |---|---|
-| M1a | Script-node languages compiled into the engine; scripts can call the board |
-| M2 | Installed extensions: languages (both shapes), then providers; verified loading |
-| M3 | Fetch, the `wheel extension` commands, API routes, web UI, revocation |
-| M4 | Codecs |
-| M5 | Dialers and listeners |
+| M0 | The `register` entry point and the registry |
+| M1a | Script languages (`Program`) actually run |
+| M1b | Agents and model providers actually run |
+| M2 | Install and build on your own machine (`wheeld`) |
+| M3 | Install and build on a hosted deployment; API, CLI and web |
+| M4, M5 | Codecs; dialers and listeners |
 
-## 1. What an extension is (M2)
+## 1. What an extension is
 
-> Not built yet.
+A Wheel project is a **board** of nodes joined by wires. A wire is a permission: a node can act only on what it is wired to.
+Each project has its own **engine**, on a host that an **operator** administers.
 
-A Wheel project is a **board** of **nodes** joined by **wires**. Some nodes are
-agents; a **Script node** holds a program that the engine runs on demand. A wire
-is a permission: a node can act only on what it is wired to. Each project has
-its own **engine**, run by a host that an **operator** administers.
+An extension is a **Rust crate**, installed from a git repository at one commit, and **compiled into the engine** of the
+projects that enable it. Nothing is loaded into a running engine: changing a project's extensions builds an engine binary
+(unless one is cached) and restarts that engine once.
 
-An **installed extension** is a manifest plus one or more archives, each pinned
-by SHA-256. It can add:
+**An extension is trusted like the engine.** Its code runs inside a project's engine with the engine's privileges,
+including that project's vault key, database and agents' messages. Wheel does not contain it. Its `build.rs` and proc
+macros also run on the host while it builds.
 
-- **languages** for Script nodes, and
-- **model providers**, which run agents.
+## 2. The crate
 
-**An extension is trusted code.** The operator who installs it trusts it as they
-trust the engine; Wheel does not try to contain it. Agents are what Wheel treats
-as untrusted.
+- One package with a library target, at the root of the repository.
+- The package name is the extension's id: `^[a-z][a-z0-9-]{0,62}$`, and not `wheel-core`, `wheel-engine`, `wheeld`,
+  `resolve`, `claude` or `codex`.
+- It depends on `wheel-core` like this:
 
-It is never native code inside the engine. Your files run as a child process
-(or as a WASM module in a runner process). The engine reads extensions only when
-it starts, so installing, enabling or removing one takes one engine restart.
+```toml
+[dependencies]
+wheel-core = { git = "https://github.com/Morgandri1/wheel", version = "0.1" }
+```
 
-## 2. The manifest (M2)
+When Wheel builds your crate, it substitutes its own `wheel-core`. If your version requirement does not accept it, the
+build fails with `wheel_core_mismatch` and names both versions. While `wheel-core` is 0.x, a change to its traits raises
+the minor version.
 
-> Not built yet.
+- **Proposed:** every other dependency comes from crates.io.
 
-A manifest is a JSON file. Unknown fields are refused.
+## 3. The entry point (M0)
 
-```json
-{
-  "manifest_version": 1,
-  "id": "acme-models",
-  "version": "1.2.0",
-  "artifacts": [{
-    "platform": "x86_64-unknown-linux-gnu",
-    "url": "https://example.com/acme-1.2.0-x86_64-unknown-linux-gnu.tar.gz",
-    "sha256": "<64 hex characters>",
-    "size": 1048576,
-    "runtime": "binary",
-    "entrypoint": "bin/acme-acp"
-  }],
-  "providers": [{
-    "id": "acme",
-    "label": "Acme",
-    "default_agent": "default",
-    "agents": [{ "id": "default", "protocol": "acp", "args": [] }],
-    "config_dir_env": "ACME_HOME",
-    "credential_keys": [{ "env": "ACME_API_KEY", "kind": "api_key" }],
-    "engine_env": ["ACME_TRACE"],
-    "models": [{ "id": "acme-large", "label": "Acme Large" }]
-  }]
+One public function at the crate root:
+
+```rust
+use std::sync::Arc;
+use wheel_core::{Extensions, RegistryError};
+
+pub fn register(ext: &mut Extensions) -> Result<(), RegistryError> {
+    ext.register_program("greet", Arc::new(Greet))?;
+    Ok(())
 }
 ```
 
-**Ids.** Extension, provider and agent ids match `^[a-z][a-z0-9-]{0,62}$`.
-`resolve` is reserved and cannot be an extension id.
+| Method | Trait | Gives the board | Runs from |
+|---|---|---|---|
+| `register_program` | `Program` | a Script-node language | M1a |
+| `register_agent` | `agent::Agent` | an agent source | M1b |
+| `register_provider` (not defined yet) | `Provider` (not defined yet) | a model provider with its agents | M1b |
+| `register_codec` | `PacketCodec` | a packet codec | M4 |
+| `register_dialer`, `register_listener` | `SocketDialer`, `SocketListener` | a transport | M5 |
 
-### 2.1 Top level
+**A registration does nothing until the engine calls it**, and today it calls none of them.
 
-| Field | Type | Rules |
-|---|---|---|
-| `manifest_version` | integer | `1`. Checked first, so a newer manifest reports its version rather than an unknown field. |
-| `id` | string | The extension id. |
-| `version` | string | A semantic version. |
-| `artifacts` | array | At least one; one per platform, with a shared entrypoint. |
-| `languages` | array | Default empty. See 2.3. |
-| `providers` | array | Default empty. See 2.4. At least one of `languages` and `providers` must be non-empty. |
-| `codecs`, `dialers`, `listeners` | array | Forward keys. A non-empty one is refused in v1, naming the key and saying it needs a newer engine. |
+Rules:
 
-### 2.2 `artifacts[]`
+- A name can be taken once. A clash with a built-in or another extension fails the build and names both.
+- `register` runs when the engine starts, and once during the build as a self-check. Keep it cheap and free of side
+  effects. Return `RegistryError::failed("why")` if you cannot register.
+- You cannot replace the message envelope, wire checks, authentication or redaction. There is no seam for them.
 
-| Field | Type | Rules |
-|---|---|---|
-| `platform` | string | Required. `any` for `node` and `wasm`; a platform triple such as `x86_64-unknown-linux-gnu` for `binary`. |
-| `url` | string | `https` only. Private, loopback and link-local addresses are refused. |
-| `sha256` | string | Of the archive, hex. |
-| `size` | integer | Of the archive, in bytes. |
-| `runtime` | string | `node`, `binary` or `wasm`. |
-| `entrypoint` | string | A relative path inside the archive: no `..`, not absolute, not a link. |
+## 4. Programs: a Script language
 
-| `runtime` | How it starts |
-|---|---|
-| `node` | The engine's own `node`, with your entrypoint as its first argument. |
-| `binary` | Your entrypoint is executed directly. A file starting `#!` is refused. |
-| `wasm` | The engine's WASM runner loads your module. |
+[`examples/extensions/greet-program`](../examples/extensions/greet-program/) is the smallest one.
 
-A shebang line never chooses the interpreter.
+```rust
+impl Program for Greet {
+    fn language(&self) -> &str { "greet" }
+    fn source(&self) -> Option<&ProgramSource> { None }
+    fn run<'a>(&'a self, input: ProgramInput)
+        -> BoxFuture<'a, Result<ProgramOutcome, ProgramError>> { /* ... */ }
+}
+```
 
-### 2.3 `languages[]`
+One instance serves the whole engine, while source belongs to each Script node.
 
-| Field | Type | Rules |
-|---|---|---|
-| `id` | string | What a Script node stores as its `language`. It must not be `python`, `js`, `ts` or another extension's; a duplicate refuses the extension. |
-| `label` | string | Shown in the UI. |
-| `main_file` | string | The file name your source is saved as. A bare name: no `/` or `..`, not hidden, at most 64 bytes, no NUL or control characters, not empty, not a name the engine reserves. |
-| `argv_before_file` | array of strings | Fixed arguments before the file. |
-| `argv_after_file` | array of strings | Fixed arguments after the file. |
+**Open, and it affects your code:**
 
-The two lists must end your interpreter's option parsing at or before the file
-(usually with `--`), so that a caller's argument can never be read as an option.
-There is no templating, and a manifest cannot set environment variables.
+- **How your program receives a node's source.** The example reads `input.stdin`; expect this to change.
+- **How it calls the board.** A program will get a handle limited to its Script node's wires. It does not exist yet.
 
-### 2.4 `providers[]`
+Script runs are **trusted**. They need the operator's `WHEEL_SCRIPT_EXEC=trusted`, and only agents with
+`may_write_scripts` (operator-set, off by default) may edit source. That source is written by an agent, so treat it as
+hostile to your interpreter:
 
-A provider runs agents over [ACP](https://agentclientprotocol.com).
+- an in-process panic, loop or runaway allocation is the **engine's**, and the vault key is in the same process;
+- so run source in a child process, or in an embedded runtime with memory and time limits;
+- a child you start must get a cleared environment and the agent's user id. **Open:** whether you use
+  `wheel-kernel`'s `child_command` or the engine spawns for you.
 
-| Field | Type | Rules |
-|---|---|---|
-| `id` | string | `claude` and `codex` are taken. |
-| `label` | string | Shown in the UI. |
-| `agents` | array | Not empty. Ids are unique within the provider. |
-| `agents[].id` | string | |
-| `agents[].protocol` | string | `acp`. `stream-json` is refused for installed extensions. |
-| `agents[].args` | array of strings | Appended to the entrypoint. No shell, no placeholders. |
-| `default_agent` | string | One of the agent ids. v1 always runs this one. |
-| `config_dir_env` | string | Required. The variable the engine sets to the agent's private config directory. A valid name, not a credential name, not reserved (`CLAUDE_CONFIG_DIR` and `CODEX_HOME` are allowed). |
-| `credential_keys` | array | `{ "env": name, "kind": kind }`, `kind` for example `api_key`. |
-| `engine_env` | array of strings | Other variables your code relies on. They are reserved for your provider's agents; the engine gives them no value. Must not name any provider's credential. |
-| `models` | array | `{ "id", "label" }`. Shown only; never used to validate. |
+A language that is just a command line (like `python3`) needs no code: task 30's data-only registration covers it.
 
-- `probe` is not supported in v1 and is refused if present. An agent counts as
-  authenticated when an accepted credential is wired to it.
-- You cannot declare `CLAUDE_OAUTH_SESSION` or `CLAUDE_CODE_OAUTH_TOKEN`. The
-  engine never gives a Claude subscription credential to an installed provider,
-  under any variable name, including an OAuth token stored under another key.
-- Login flows and fallback credentials are not available. Credentials come from
-  vaults wired to the agent.
+### 4.1 Embedding a runtime
 
-**Reserved variable names.** These cannot be used as a credential name,
-`engine_env` or `config_dir_env` (apart from the two exceptions above):
+[`examples/extensions/greet-wasm`](../examples/extensions/greet-wasm/) runs a WebAssembly guest on `wasmi` inside the
+program, with no imports, a 64 KiB memory cap and a fuel limit. Wheel has no WASM runner of its own. If your crate lets
+guests call the board, the plan's Appendix A suggests a call shape, so guests can move between such crates.
 
-- what the engine sets, such as `PATH`, `HOME`, `USER`, `SHELL`, `TMPDIR`,
-  `LANG`, `LC_ALL`, `TZ`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `IS_SANDBOX`,
-  `CARGO_HOME` and every `WHEEL_*`;
-- what changes program loading, such as `LD_*`, `DYLD_*`, `NODE_*`, `PYTHON*`,
-  `PERL5*`, `GIT_*`, `SSH_*`, `MALLOC_*`, `BASH_ENV`, `ENV`, `IFS`;
-- what redirects traffic: `SSL_CERT_*`, `*_PROXY`, `ANTHROPIC_BASE_URL`,
-  `OPENAI_BASE_URL`.
+## 5. Agents
 
-**What your provider must do over ACP.** Protocol version 1 and the system
-prompt capability are required; without them the agent fails to start, because
-it would run with none of the board's instructions. Without `session/load`, a
-resumed agent starts fresh and says so. Cost, usage and limits you report are
-displayed but not trusted, and a spending budget cannot be enforced on you.
+[`examples/extensions/greet-agent`](../examples/extensions/greet-agent/) answers every turn itself.
 
-## 3. Packaging and hashing (M2)
+- `Agent::open(resume)` returns an `AgentSession`.
+- `next` returns `Started` first. After `send`, it returns any `Delta` and `ToolCall` events and then `Complete`.
+  `Closed` is last.
+- `ask` comes for free and is a convenient test.
 
-> Not built yet. The commands below work today; nothing consumes their output.
+**Open, and it limits what you can build today:** `open` gets no credential, private directory, system prompt or wired
+context. Until the engine passes a per-agent context, an agent crate cannot use a node's vault values or the board's
+instructions. Do not work around this with your own keys in process-wide state: every agent in the project would share
+them.
 
-An artifact is a `.tar.gz` that is complete in itself. Bundle your
-dependencies: nothing is installed or run when it is fetched.
+**Claude subscription logins are never given to an extension's agents**, under any variable name. Use an API key.
 
-The archive is refused if it has symlinks, hard links, device files, absolute
-or `..` paths, setuid or setgid bits, duplicate entries, or exceeds the size or
-file-count caps (sparse files count at their full size). By default the caps are
-64 MiB for the archive, 256 MiB unpacked and 10,000 files; the operator can
-change them. Installed files become root-owned, mode `0755` or `0644`.
+## 6. Testing locally
+
+The examples need the registry from task 30 M0, which is **not on `main` yet**. With a Wheel checkout that has it:
 
 ```sh
-tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
-    -cf - bin/ | gzip -n > my-ext-1.0.0.tar.gz   # GNU tar
-sha256sum my-ext-1.0.0.tar.gz                    # artifacts[].sha256
-wc -c < my-ext-1.0.0.tar.gz                      # artifacts[].size
-sha256sum manifest.json                          # what you give the operator
+cargo test --config 'patch."https://github.com/Morgandri1/wheel".wheel-core.path="/path/to/wheel/crates/wheel-core"'
 ```
 
-Hash `manifest.json` last, and serve the exact bytes you hashed. The operator
-types that hash, and it is the whole trust decision: there are no signatures in
-v1. Both examples have a `pack.sh` that does all of this.
+Test that `register` succeeds into a fresh registry and that what you registered answers:
 
-## 4. Install, enable, disable, revoke (M2 on a single machine, M3 in full)
-
-> Not built yet.
-
-| Who | May |
-|---|---|
-| Deployment operator | install (fetch), remove |
-| Project admin | enable and disable extensions the host already has |
-| Agents, scripts, node tokens | nothing: no route, command or tool |
-
-Importing a board never installs or enables anything.
-
-### 4.1 Commands (M3)
-
-```
-wheel extension ls [--project <id>]
-wheel extension show <id>[@<sha256>]          manifest and file list, to review first
-wheel extension fetch <manifest url> --sha256 <hex>
-wheel extension enable  <id>@<sha256> --project <id>
-wheel extension disable <id> --project <id>
-wheel extension rm <id>@<sha256>              refused while any project enables it
+```rust
+let mut ext = wheel_core::Extensions::new();
+ext.install("my-crate", register).unwrap();
+assert!(ext.program_for_language("greet").is_some());
 ```
 
-On a single-user `wheeld`, `enable` and `disable` here return an error that
-points to `sudo wheeld extension enable|disable` (4.3).
+To try it inside a real engine, build a binary of your own, as Wheel's build does:
 
-They use an operator or admin API token, given as `--api-url` /
-`WHEEL_API_URL` and `--token-file` / `WHEEL_API_TOKEN_FILE`, never on the
-command line. Exit codes: 3 denied, 4 not found, 1 other. Inside a node, without
-an operator token file, the command refuses with exit 3.
+```rust
+fn main() -> std::process::ExitCode {
+    wheel_engine::EngineBuilder::default()
+        .extension("greet-program", greet_program::register)
+        .run()
+}
+```
 
-On a hosted deployment, `fetch` and `rm` do not accept API tokens, which can
-sit in a vault. The operator signs in with `wheel login` (M3) and runs them with
-that session.
+**The examples have never been compiled.**
 
-| API route | Purpose |
-|---|---|
-| `GET`, `POST`, `DELETE /v1/admin/extensions` | list, fetch, remove |
-| `GET /v1/projects/:id/extensions` | what a project has |
-| `PUT`, `DELETE /v1/projects/:id/extensions/:extension` `{manifest_sha256}` | enable, disable |
+## 7. Publishing and pinning
 
-### 4.2 What happens on a change
+Push your crate to an `https` git URL. The operator installs **one full 40-character commit**, never a branch or tag, and
+that choice is the trust decision. A new version is a new commit to install and enable. Private repositories are not
+supported in v1.
 
-- **Enable and disable** are saved at once. The engine finishes the running
-  turn, then restarts once. Queued messages stay queued.
-- **Disable** of a provider in use leaves those agents unable to start. Nothing
-  is deleted.
-- **Upgrade:** each version is a different `id@sha256`, and two can be
-  installed together. Enabling the new one for a project replaces the old one
-  in a single restart; do not disable first.
+## 8. What the operator runs
 
-### 4.3 A single-user machine running `wheeld` (M2)
-
-`wheeld` run as your own user cannot protect files that the same user can
-write, and your agents run as that user. So install extensions as root, like a
-system package:
+On your own machine (M2):
 
 ```sh
-sudo /usr/local/libexec/wheel/wheeld extension install <manifest url> --sha256 <hex>
-sudo /usr/local/libexec/wheel/wheeld extension enable <id>@<sha256> --project <id>
+sudo /usr/local/libexec/wheel/wheeld extension install <git url> --rev <commit>
+sudo /usr/local/libexec/wheel/wheeld extension enable <id>@<commit> --project <id>
 sudo /usr/local/libexec/wheel/wheeld extension disable <id> --project <id>
-sudo /usr/local/libexec/wheel/wheeld extension remove <id>@<sha256>
+sudo /usr/local/libexec/wheel/wheeld extension remove <id>@<commit>
 ```
 
-- Use the root-owned copy of `wheeld` that the installer places (the path above
-  is an example), not the copy that updates itself. To refresh it, run the
-  installer again as root.
-- As root, these commands refuse to run unless the binary and every directory
-  above it are root-owned and not writable by others: `sudo` on a binary an
-  agent can write would run the agent's code as root.
-- It ignores your user config, `$HOME`, proxy variables and other inherited
-  environment, and writes only to the store or the root config.
-- The store is then root-owned. Fetch and `rm` through the API or CLI answer
-  with an error that says to use `sudo`.
-- The store path is read **only** from a root-owned config file, for example
-  `/etc/wheel/wheeld.toml` (name and keys: open). The file and its parent
-  directories must be root-owned and not writable by your user. Without it, no
-  installed extensions load.
-- The daemon and its engine still belong to your user, and so to your agents,
-  which could run a modified build of them. An agent can then choose among the versions you installed, but cannot add or change
-  extension code.
+- `sudo` is what keeps your agents, which run as you, from editing what gets built and run. Use the root-owned copy of
+  `wheeld` that the installer places (the path is an example).
+- Building needs a Rust toolchain that is **owned by root** and named in the root-owned config. A rustup install in your
+  home directory is refused: your agents can write it.
 
-You enable an installed extension with the command above, at every milestone;
-the config file's name and keys are open.
-`enable` and `disable` tell you to restart `wheeld`; it does not restart
-anything itself. On a hosted deployment the host passes
-the enabled list to the engine. A change applies when the project's engine next
-starts.
-
-**A store owned by your user gives no protection; use the root-owned store.**
-`wheeld` refuses to load from one, and from a store with even one file your user
-can write. The store path is never read from the environment or your user
-config: if it is found in the environment, `wheeld` logs why and loads no
-installed extensions.
-
-In containers, the store must be a read-only mount, and the engine must not hold
-`CAP_SYS_ADMIN`.
-
-## 5. How a script runs (M1a; installed languages M2)
-
-> Not built yet. In addition, **no Script node runs at all on current engines**
-> when scripts would share the engine's user id. A coming change lets the
-> operator turn script runs on with `WHEEL_SCRIPT_EXEC=trusted`, and lets only
-> agents the operator has given `may_write_scripts` (off by default) create or
-> edit script source. The engine will refuse that mode unless agents cannot
-> write its database or script directories, and each agent runs as its own user
-> id. No engine can yet meet that, so the mode is refused for now.
-
-The command is:
-
-```
-<program> <argv_before_file...> <file> <argv_after_file...> <caller args...>
-```
-
-For `runtime: node` the program is `node <entrypoint>`.
-
-| | |
-|---|---|
-| stdin | closed |
-| working directory | a directory made for this run; do not write to it |
-| environment | cleared to a short allowlist such as `PATH`, `LANG`, `LC_ALL`, `TZ`, `TMPDIR` and certificate paths; nothing from your manifest |
-| `HOME` | a per-run directory you cannot write |
-| time limit | the node's `timeout_secs`, default 60, at most 300; the whole process group is killed |
-| output | stdout and stderr, 1,000,000 bytes each, then truncated |
-
-The caller receives:
-
-```json
-{ "stdout": "...", "stderr": "...", "exit_code": 0, "timed_out": false,
-  "stdout_truncated": false, "stderr_truncated": false }
-```
-
-`exit_code` is `null` if the process was killed. Use exit codes as you would in
-any CLI, and write one clear line to stderr when you fail.
-
-### 5.1 Calling the board from a script (M1a)
-
-> Not built yet: today a script is given no token and no engine address.
-
-Each run gets a token limited to **its Script node's wires**. It dies when the
-run ends and cannot be reused. It is never an argument or an environment value.
-A native interpreter gets it as a file: the environment carries only its path
-(`WHEEL_TOKEN_FILE`) and the engine address (`WHEEL_ENGINE_URL`). On a shared
-user id, other agents in the project can read that file while the run lasts; an
-operator who sets `WHEEL_SCRIPT_EXEC=trusted` accepts this. A WASM module never
-holds the token: its runner receives it directly. Other agents cannot read it
-where the runner is installed root-owned and execute-only; otherwise they can.
-
-The easiest way to use both is the `wheel` command, which reads them itself:
+On a hosted deployment (M3):
 
 ```sh
-printf '%s' 'build finished' | wheel msg planner --stdin
-wheel read notes
+wheel extension ls [--project <id>]
+wheel extension show <id>[@<commit>]
+wheel extension install <git url> --rev <commit>     # operator, signed in with `wheel login`
+wheel extension enable  <id>@<commit> --project <id> # project admin
+wheel extension disable <id> --project <id>
+wheel extension rm <id>@<commit>                     # operator; refused while enabled
 ```
 
-A call with no wire for it exits 3. Calls that start more runs are limited:
-call depth (default 4, `script_depth_exceeded`) and concurrent runs per project
-(default 4, `script_concurrency_exceeded`).
+Agents, scripts and node tokens can do none of this, and importing a board never does.
 
-## 6. WASM modules (M2)
+**What happens then.** Install fetches the commit, locks and vendors every dependency; it runs no code. Enable builds the
+engine for the project's set, without network access, as a user with no secrets. The project shows `building`, finishes the
+running turn and restarts once. Projects with the same set share one binary. When Wheel updates, each set is rebuilt.
 
-> Not built yet.
+## 9. When something fails
 
-Build a WASI preview 1 **command** module (`wasm32-wasip1`, entry `_start`).
-
-| | |
-|---|---|
-| arguments | WASI argv: `argv[0]` is your language id, then `argv_before_file`, the file, `argv_after_file`, the caller's arguments |
-| files | the run's directory is at `/work`; the file argument is `/work/<main_file>`. Do not write to it |
-| environment | not part of the v1 contract; do not rely on any |
-| board access | `wheel.call` |
-| limits | 256 MiB of memory (operator-configurable); CPU bounded by the script's time limit (`timeout_secs`, default 60, at most 300) |
-| exit | your `proc_exit` code; a trap is a failed run with one line on stderr |
-
-The module is compiled from your `.wasm` on every run; keep it small.
-
-### 6.1 `wheel.call` (v1 ABI, M2)
-
-A host import is the module's only way to the board. The runner makes the
-request with the run's token; the module never sees the token. It reaches only
-`/v1/cli/*`, under the Script node's wires.
-
-```
-import  "wheel" "call"  (req_ptr, req_len, resp_ptr_out, resp_len_out) -> i32
-export  wheel_alloc     (len) -> ptr
-
-request: {"method": "POST", "path": "/v1/cli/msg",
-          "body": {"to": "planner", "body": "hello"}}
-```
-
-**Your module must export `wheel_alloc`.** During `call`, the runner holds the
-whole response, asks `wheel_alloc` for that many bytes, writes the response body
-there. It then writes that address to `*resp_ptr_out` and the length to
-`*resp_len_out`; both are zero when there is no response.
-
-| Result | Meaning |
-|---|---|
-| 100 and above | the HTTP status |
-| `-1` | refused before sending: bad method or path, request too large, or call depth |
-| `-3` | runner error |
-| `-4` | the response is over 1 MiB. The call is **not** re-sent, and may have taken effect |
-
-A response is never truncated.
-
-**The request.** It has only `method` (`GET` or `POST`), `path` and `body`;
-there are no headers, and the runner adds the token. Before the first `?`, the
-path may hold only letters, digits, `/`, `_` and `-`, has no empty segment, and
-starts with `/v1/cli/`. `#` is refused anywhere. The query may hold
-percent-encoded values (`/v1/cli/read?addr=notes%2Frow`) but no control
-characters, spaces or non-ASCII, so encode those.
-
-Do not call `wheel.call` from inside `wheel_alloc`; it is refused (`-1`).
-
-**Size.** A request over 1 MiB is refused before sending (`-1`). Each route
-keeps its own limit: a message body 256 KiB, a ctx value or table row 1 MiB.
-Chest blobs over 1 MiB cannot go through `wheel.call` in v1, in either
-direction; move them with `wheel write <chest>/<path> --file <file>` and
-`wheel read <chest>/<path> --out <file>` outside the module, which use the chest
-routes.
-
-A pointer or length outside your module's memory traps the module.
-
-## 7. What an extension can and cannot reach (M2)
-
-> Not built yet.
-
-Your extension is trusted code. The limits below protect the project from its
-**agents**, which are not trusted:
-
-- an agent reads secrets only through the vault wires of its own node;
-- an agent cannot change an extension's files.
-
-A **provider** starts the way any agent does: its node's own token and therefore
-its node's wires, vault values wired to that node, and none of the engine's
-secrets. It receives the
-prompts and conversation of every agent that uses it.
-Treat those agents' text as untrusted input.
-
-Where secrets live, and what keeps other agents from them:
-
-| Process | Its secrets | Kept from other agents by |
-|---|---|---|
-| Your provider | its environment and its agent's private directory | **only the project boundary** for now |
-| Your native interpreter | the run's token file | **only the project boundary** for now |
-| The WASM runner, for your module | the run's token, in memory | a root-owned, execute-only runner; without that, **only the project boundary** |
-
-The boundary today is the project, not the node: every agent in a project runs
-as the same user, so one can read what another's process holds, including its
-credential directory and environment. Per-node separation is planned (task 26).
-Do not copy an agent's credentials anywhere else, and do not write them to
-files other than the agent's private directory.
-
-A **language** runs source in a Script node, and scripts are **trusted**: Wheel
-does not contain a run. Its board token is limited to the Script node's wires,
-as for any node, but the process is not otherwise sandboxed. **A script can
-read the project's secrets, and so can any agent allowed to write scripts**
-(`may_write_scripts`).
-
-**A limit you will hit:** an installed provider never receives a Claude
-subscription login (`CLAUDE_OAUTH_SESSION`, `CLAUDE_CODE_OAUTH_TOKEN`, or any
-value shaped like one), even from a vault wired to the agent. Use an API key.
-
-## 8. When something is refused (M2 and M3)
-
-> Not built yet. Only the codes shown in `code` are fixed by the plan.
+Only the codes in `code` are fixed by the plan.
 
 | What you see | Cause | What to do |
 |---|---|---|
-| Manifest refused, unknown field | A misspelled or unsupported field | Compare with section 2 |
-| Refused, "needs a newer engine" | A non-empty `codecs`, `dialers` or `listeners`, or a `probe` | Remove it |
-| `script_depth_exceeded`, `script_concurrency_exceeded` | Too many nested or simultaneous runs | Flatten the call chain, or wait for runs to finish |
-| Refused, reserved or already claimed name | A variable name, provider id or language id is taken | Choose another |
-| Fetch stores nothing | A hash or size differs from the manifest or from `--sha256` | Re-hash the exact bytes you serve |
-| Unpack refused | Links, device files, unsafe paths, setuid bits, duplicates or caps (section 3) | Rebuild the archive |
-| Skipped at engine start | Missing or changed files, or a store that an agent or the daemon can write | Reinstall; fix ownership (4.3). The engine info and the board give the reason |
-| `409` on `rm` | Still enabled somewhere | Disable it |
-| `409 provider_unavailable` | The agent's provider is disabled or failed to load | Enable it, or read the load reason |
-| `400 unknown_provider` | No such provider on this engine | Check the id and that it is enabled |
-| `409 language_unavailable` | A stored Script node's language is not loaded | Enable the extension |
-| `400 unknown_language` | Creating a Script node with a language the engine lacks | Check the id and that it is enabled |
-| `502 spawn_failed` | The program did not start | Check `runtime`, `entrypoint`, `platform` |
-| Exit 3 | No wire, or not allowed | Wire the node, or use an operator token |
-| Exit 4 | Not found | Check the name |
-
-## 9. Codecs, dialers, listeners (M4, M5)
-
-> Not built yet, and the formats are not defined. Do not put these keys in a
-> manifest.
-
-Codecs will be WASM modules (M4). Dialers and listeners will be
-separate processes speaking to the engine (M5). Both start only when a real use
-needs them.
-
-## 10. Examples
-
-- [`examples/extensions/greet-cli`](../examples/extensions/greet-cli/): a
-  language as an interpreter CLI, run by `node`.
-- [`examples/extensions/greet-wasm`](../examples/extensions/greet-wasm/): the
-  same language as a WASM module.
+| `rev_not_found`, `not_a_crate` | Wrong commit, or no package at the root | Check the URL and commit |
+| `wheel_core_mismatch` | Your `wheel-core` requirement does not accept the host's | Update the requirement and code, push, install the new commit |
+| `lock_conflict` | Your dependencies cannot resolve with those already installed | Loosen version requirements |
+| `source_refused` | The URL or a dependency comes from a source that is not allowed | Use `https` and crates.io |
+| `extension_build_failed` | It does not compile, a name is taken, or a limit was hit. The log's end is shown; the old engine keeps running | Fix, push, install the new commit |
+| `extension_engine_stale` | It no longer builds with the updated Wheel; the project stays on the old binary | As above |
+| `409 provider_unavailable` | The agent's provider is not in this engine | Enable the extension |
+| `409 extensions_managed_by_root` | `wheeld` takes these commands only with `sudo` | Use the command named |

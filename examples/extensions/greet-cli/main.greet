@@ -1,4 +1,0 @@
-# The source of a Script node whose language is "greet".
-# "planner" is an agent this node has a send wire to.
-say hello, {name}
-send planner {name} says hello

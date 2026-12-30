@@ -1,17 +1,12 @@
-# greet-wasm: a script language as a WASI module
+# greet-wasm
 
-> **Not loadable yet.** No engine reads extension manifests or runs WASM
-> today (milestone M2). `send` uses the v1 `wheel.call` ABI, which is not
-> implemented yet. This source has not been compiled.
-> See [docs/EXTENSIONS.md](../../../docs/EXTENSIONS.md).
+A program that runs a WebAssembly guest on an embedded runtime (wasmi).
 
-The same toy language as [greet-cli](../greet-cli/), compiled to
-`wasm32-wasip1` and run inside the engine's WASM runner.
+**Never compiled or tested.** It is written against the registry of task 30 M0, which is not on `main`, and the engine
+does not run what it registers yet. To test it against a Wheel checkout that has task 30 M0:
 
 ```sh
-rustup target add wasm32-wasip1
-./pack.sh https://example.com/greet-wasm-0.1.0.tar.gz
+cargo test --config 'patch."https://github.com/Morgandri1/wheel".wheel-core.path="/path/to/wheel/crates/wheel-core"'
 ```
 
-The last line printed is the manifest's SHA-256. Give the operator that hash and
-the URL where you serve `dist/manifest.json`.
+To publish your own copy, put it at the root of its own repository. See [the guide](../../../docs/EXTENSIONS.md).

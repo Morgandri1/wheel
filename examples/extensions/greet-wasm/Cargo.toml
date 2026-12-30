@@ -4,14 +4,10 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
-[[bin]]
-name = "greet"
-path = "src/main.rs"
+[dependencies]
+# Wheel patches this with its own wheel-core when it builds. See README.md.
+wheel-core = { git = "https://github.com/Morgandri1/wheel", version = "0.1" }
+wasmi = "=2.0.6"
 
-[profile.release]
-opt-level = "s"
-lto = true
-strip = true
-
-# Keeps this example out of the repository's workspace.
+# Keeps this example out of the Wheel workspace.
 [workspace]

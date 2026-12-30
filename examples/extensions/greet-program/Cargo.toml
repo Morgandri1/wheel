@@ -1,0 +1,12 @@
+[package]
+name = "greet-program"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+# Wheel patches this with its own wheel-core when it builds. See README.md.
+wheel-core = { git = "https://github.com/Morgandri1/wheel", version = "0.1" }
+
+# Keeps this example out of the Wheel workspace.
+[workspace]
