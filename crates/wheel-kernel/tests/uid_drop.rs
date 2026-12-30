@@ -1,16 +1,67 @@
 //! The drop `child_command` adds once a uid block is set. Its own test binary,
 //! because the block is process-wide and set once.
 
+use std::fs::Permissions;
 use std::io::ErrorKind;
+use std::os::unix::fs::{chown, PermissionsExt};
 use std::os::unix::process::CommandExt;
 
 use std::path::Path;
 
 use wheel_kernel::as_node::signal_group;
+use wheel_kernel::layout::MIRROR;
 use wheel_kernel::spawn::{
     child_command, isolation, run_children_in, Isolation, NodeUid, SystemUid, UidBlock,
     TMPDIR_REQUIRED,
 };
+
+/// A refused drop is only acceptable where there was no privilege to drop with.
+/// As root, or where CI promises root, it means the drop itself is broken.
+fn accept_refusal(refused: std::io::Error) {
+    // SAFETY: cannot fail.
+    let root = unsafe { libc::geteuid() } == 0;
+    assert!(
+        !root && std::env::var_os("WHEEL_CI_HAS_ROOT").is_none(),
+        "root, but the drop was refused: {refused}"
+    );
+    assert_eq!(refused.kind(), ErrorKind::PermissionDenied);
+}
+
+/// What a node may do with `mirror/`. Needs root: the directory belongs to the
+/// fetch uid.
+async fn a_node_opens_a_mirror_by_name_but_lists_none(block: UidBlock, node: NodeUid) {
+    let data = Path::new("/tmp").join(format!("wheel-uid-drop-{}", std::process::id()));
+    let mirrors = data.join(MIRROR.name);
+    let objects = mirrors.join("0123456789abcdef").join("objects");
+    std::fs::create_dir_all(&objects).unwrap();
+    let (uid, gid) = MIRROR.owner.ids(block);
+    for (dir, mode) in [
+        (data.as_path(), 0o711),
+        (objects.as_path(), 0o755),
+        (objects.parent().unwrap(), 0o755),
+        (mirrors.as_path(), MIRROR.mode),
+    ] {
+        std::fs::set_permissions(dir, Permissions::from_mode(mode)).unwrap();
+        if dir != data {
+            chown(dir, Some(uid), Some(gid)).unwrap();
+        }
+    }
+    MIRROR.verify(&data, block).unwrap();
+
+    let ls = |dir: &Path| {
+        let mut cmd = child_command("ls", node, Path::new("/"));
+        cmd.env("LC_ALL", "C").arg(dir);
+        cmd
+    };
+    let listed = ls(&mirrors).output().await.unwrap();
+    let why = String::from_utf8_lossy(&listed.stderr);
+    assert!(!listed.status.success(), "a node listed mirror/");
+    assert!(why.contains("Permission denied"), "{why}");
+    let opened = ls(&objects).output().await.unwrap();
+    assert!(opened.status.success(), "{opened:?}");
+
+    std::fs::remove_dir_all(&data).unwrap();
+}
 
 /// Both halves in one test: the first needs the block not yet set.
 ///
@@ -115,7 +166,7 @@ async fn once_set_every_child_and_signal_drops_first() {
                 assert_eq!(field(caps), ["0000000000000000"], "{caps}");
             }
         }
-        Err(refused) => assert_eq!(refused.kind(), ErrorKind::PermissionDenied),
+        Err(refused) => accept_refusal(refused),
     }
     let system = child_command("cat", NodeUid::system(SystemUid::Fetch), Path::new("/"))
         .arg("/proc/self/status")
@@ -132,7 +183,11 @@ async fn once_set_every_child_and_signal_drops_first() {
             }
             assert_eq!(line("Groups:").split_whitespace().count(), 1);
         }
-        Err(refused) => assert_eq!(refused.kind(), ErrorKind::PermissionDenied),
+        Err(refused) => accept_refusal(refused),
+    }
+    // SAFETY: cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        a_node_opens_a_mirror_by_name_but_lists_none(block, node).await;
     }
     // The sleeper runs as this user, not the node: out of the node's reach
     // unless the engine is the one signalling.

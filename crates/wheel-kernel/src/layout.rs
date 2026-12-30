@@ -79,7 +79,9 @@ pub const OAUTH_REFRESH: HostDir = HostDir::new(
     0o700,
 );
 pub const FETCH_RUN: HostDir = HostDir::new("fetch-run", Owner::System(SystemUid::Fetch), 0o700);
-pub const MIRROR: HostDir = HostDir::new("mirror", Owner::System(SystemUid::Fetch), 0o755);
+/// Passable but not listable: a node opens the mirrors it was given by name and
+/// learns of no other.
+pub const MIRROR: HostDir = HostDir::new("mirror", Owner::System(SystemUid::Fetch), 0o711);
 
 /// Everything under the data dir that the host makes, root-most first.
 pub const HOST_DIRS: [HostDir; 13] = [
@@ -370,7 +372,7 @@ mod tests {
                 ("builder-run", 20_063, 20_063, 0o700),
                 ("oauth-refresh", 20_062, 20_062, 0o700),
                 ("fetch-run", 20_061, 20_061, 0o700),
-                ("mirror", 20_061, 20_061, 0o755),
+                ("mirror", 20_061, 20_061, 0o711),
             ]
         );
     }
