@@ -99,8 +99,12 @@ group-permitted files; containment against that rests on the engine not being co
 pub const NPROC_RESIDUAL: &str = "M3 (low, named): RLIMIT_NPROC counts per uid, so a project's \
 process cap is per node slot and engine, not per project; no cgroup pids.max yet";
 
+/// Plan "L1 scope": the docker engine listens on TCP inside its container, where a unix socket
+/// would need a host-mounted directory.
+pub const DOCKER_TCP_RESIDUAL: &str = "L1 (low, named; docker backend only): the engine listens on tcp://0.0.0.0:7000 in its container, so node children in that container and other projects' containers on the same docker network can reach it; every route needs the engine bearer, which is only in the engine's environment. Local development only; production uses the process backend's unix socket";
+
 /// The residuals this host runs with, for healthz. Only the process backend splits uids, so only
-/// it carries G1.
+/// it carries G1; only the docker backend listens on TCP.
 pub fn residuals(backend: Backend) -> Value {
     match backend {
         Backend::Process => {
@@ -108,6 +112,9 @@ pub fn residuals(backend: Backend) -> Value {
                 { "id": "G1", "severity": "medium", "detail": G1_RESIDUAL },
                 { "id": "M3", "severity": "low", "detail": NPROC_RESIDUAL },
             ])
+        }
+        Backend::Docker => {
+            serde_json::json!([{ "id": "L1", "severity": "low", "detail": DOCKER_TCP_RESIDUAL }])
         }
         _ => serde_json::json!([]),
     }
@@ -119,6 +126,12 @@ pub fn spawn(backend: Backend) {
         tracing::warn!(
             residual = G1_RESIDUAL,
             "uid split runs with a named residual"
+        );
+    }
+    if backend == Backend::Docker {
+        tracing::warn!(
+            residual = DOCKER_TCP_RESIDUAL,
+            "docker engines listen on tcp in their containers"
         );
     }
     // SAFETY: no arguments, cannot fail.
@@ -183,7 +196,13 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("other projects' agent"));
-        assert_eq!(residuals(Backend::Docker), serde_json::json!([]));
+        let docker = residuals(Backend::Docker);
+        assert_eq!(docker[0]["id"], "L1");
+        assert!(docker[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("0.0.0.0:7000"));
+        assert_eq!(residuals(Backend::External), serde_json::json!([]));
     }
 
     #[test]

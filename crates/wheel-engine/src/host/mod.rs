@@ -538,6 +538,26 @@ fn reset_scratch_root(root: &std::path::Path, bases: Vec<u32>, stride: u32) {
             tracing::error!(error = ?e, "could not make the scratch root the host's own")
         }
     }
+    // A pre-split scratch's holding dir whose delete was cut short is the engine's, not root's:
+    // emptied as that engine, then removed (sdk 823bbf99). Any other `.reset-*` stays, named.
+    match migrate::engine_resets(root, 0, &bases) {
+        Ok((engine, other)) => {
+            for name in other {
+                tracing::warn!(held = %name, "a .reset-* at the scratch root that is neither root's nor an engine's holding dir; left in place");
+            }
+            if !engine.is_empty() {
+                let root = root.to_path_buf();
+                std::thread::spawn(move || {
+                    for (hold, base) in engine {
+                        if let Err(e) = migrate::remove_engine_reset(&root, &hold, base) {
+                            tracing::error!(error = ?e, held = %hold, "could not finish an old scratch's delete");
+                        }
+                    }
+                });
+            }
+        }
+        Err(e) => tracing::error!(error = ?e, "could not list engine holding dirs"),
+    }
     // This boot's quarantine and every earlier one's, so none leaks disk (sdk on 98102a3f).
     if let (Some(parent), Some(name)) = (root.parent(), root.file_name().and_then(|n| n.to_str())) {
         match migrate::leftover_quarantines(parent, name, 0) {

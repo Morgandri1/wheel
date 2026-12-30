@@ -464,7 +464,7 @@ impl<'a> Migration<'a> {
     fn quarantine(&mut self, dir: BorrowedFd, name: &CStr, why: &str) -> Result<()> {
         self.moved += 1;
         let shown = name.to_string_lossy().into_owned();
-        let to = quarantine_entry_name(u32::try_from(self.moved)?, name);
+        let to = quarantine_entry_name(self.moved, name);
         let q = self.quarantine_dir()?.as_raw_fd();
         // SAFETY: valid fds and names; rename never follows the link it moves.
         if unsafe { libc::renameat(dir.as_raw_fd(), name.as_ptr(), q, to.as_ptr()) } != 0 {
@@ -1526,6 +1526,66 @@ pub fn leftover_resets(root: &Path, root_uid: u32) -> Result<Vec<String>> {
         }
     }
     Ok(out)
+}
+
+/// Engine holding dirs with their base, and the look-alikes only to be named.
+pub type EngineResets = (Vec<(String, u32)>, Vec<String>);
+
+/// The `.reset-*` entries at the scratch root that are not root's own holding dirs: an
+/// engine-owned 0700 dir (not a link) whose owner is a block base is a pre-split scratch's holding
+/// dir whose delete was cut short (prepare's `retire_old_scratch`), returned with that base; every
+/// other such name is only reported.
+pub fn engine_resets(root: &Path, root_uid: u32, bases: &[u32]) -> Result<EngineResets> {
+    let root_fd = open_dir(root)?;
+    let (mut engine, mut other) = (Vec::new(), Vec::new());
+    for n in names(root_fd.as_fd())? {
+        if !n.to_bytes().starts_with(RESET_PREFIX.as_bytes())
+            || is_own_reset(root_fd.as_fd(), &n, root_uid)?
+        {
+            continue;
+        }
+        let st = lstat_at(root_fd.as_fd(), &n)?;
+        let Ok(shown) = n.into_string() else {
+            continue;
+        };
+        match st {
+            Some(st)
+                if kind(&st) == libc::S_IFDIR
+                    && st.st_mode & 0o7777 == 0o700
+                    && bases.contains(&st.st_uid) =>
+            {
+                engine.push((shown, st.st_uid))
+            }
+            Some(_) => other.push(shown),
+            None => {}
+        }
+    }
+    Ok((engine, other))
+}
+
+/// Empties an engine-owned holding dir by `rm` as that engine (each entry, never root's walk),
+/// then root removes the empty dir. Its owner and mode are checked again on the opened fd.
+pub fn remove_engine_reset(root: &Path, hold: &str, base: u32) -> Result<()> {
+    let root_fd = open_dir(root)?;
+    let hold_c = cstr(hold)?;
+    anyhow::ensure!(
+        hold.starts_with(RESET_PREFIX) && component_ok(hold),
+        "{hold} is not a holding dir"
+    );
+    let hold_fd = open_dir_at(root_fd.as_fd(), &hold_c)?;
+    let st = fstat(hold_fd.as_fd())?;
+    anyhow::ensure!(
+        st.st_uid == base && st.st_mode & 0o7777 == 0o700,
+        "{hold} changed: no longer the engine's 0700 holding dir"
+    );
+    for entry in names(hold_fd.as_fd())? {
+        rm_at(hold_fd.as_fd(), &entry, Some((base, base)))?;
+    }
+    // SAFETY: valid fd and name; removes only an empty dir, follows nothing.
+    if unsafe { libc::unlinkat(root_fd.as_raw_fd(), hold_c.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+        return Err(last_os(format!("removing {hold}")));
+    }
+    Ok(())
 }
 
 /// Project scratches the last boot could not set aside: `None` = every one could be, `Some(None)`
@@ -2856,6 +2916,48 @@ pub(crate) mod tests {
         let quiet = quiet_reset_entries(root, hold, &proc_root, 64);
         std::fs::remove_dir_all(proc_root).unwrap();
         remove_reset(root, hold, &quiet?)
+    }
+
+    /// sdk 823bbf99: a pre-split scratch's holding dir left by a cut-short delete is the
+    /// engine's; the next boot empties it as that engine and removes it. A look-alike that is not
+    /// a block base's 0700 dir, or is a link, stays where it is and is only named.
+    #[test]
+    fn an_engine_owned_holding_dir_is_finished_and_look_alikes_are_left() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempdir();
+        let outside = tempdir();
+        write(&outside.join("keep"), "x");
+        let hold = ".reset-00112233445566778899aabbccddeeff";
+        write(&root.join(hold).join("7").join("target/deep/x"), "x");
+        std::os::unix::fs::symlink(&outside, root.join(hold).join("7/out")).unwrap();
+        std::fs::set_permissions(root.join(hold), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::create_dir(root.join(".reset-open")).unwrap();
+        std::fs::set_permissions(
+            root.join(".reset-open"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(".reset-link")).unwrap();
+
+        let not_root = me() + 1;
+        let (engine, mut other) = engine_resets(&root, not_root, &[me()]).unwrap();
+        other.sort();
+        assert_eq!(engine, [(hold.to_string(), me())]);
+        assert_eq!(other, [".reset-link", ".reset-open"]);
+        let (engine, _) = engine_resets(&root, not_root, &[me() + 64]).unwrap();
+        assert!(engine.is_empty(), "only a block base's holding dir");
+
+        remove_engine_reset(&root, hold, me()).unwrap();
+        assert!(!root.join(hold).exists());
+        assert!(outside.join("keep").exists(), "a link is never followed");
+        assert!(root.join(".reset-open").exists() && root.join(".reset-link").exists());
+        assert!(
+            remove_engine_reset(&root, ".reset-open", me()).is_err(),
+            "not 0700"
+        );
+        assert!(remove_engine_reset(&root, "../x", me()).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
     }
 
     /// sdk d8a824f7: root deletes a tree no one uid owns only once it sits in root's own 0700
