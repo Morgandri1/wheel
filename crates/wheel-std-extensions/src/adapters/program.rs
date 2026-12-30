@@ -21,7 +21,11 @@ use tokio::io::AsyncReadExt;
 
 use wheel_core::program::{Program, ProgramError, ProgramInput, ProgramOutcome, ProgramSource};
 use wheel_core::BoxFuture;
-use wheel_kernel::{as_node, spawn::NodeUid};
+use wheel_kernel::{
+    as_node,
+    config::ENV_UID_BASE,
+    spawn::{uid_block, NodeUid, UidBlock},
+};
 
 /// How a language is turned into a command.
 #[derive(Debug, Clone)]
@@ -144,6 +148,13 @@ impl CommandProgram {
     }
 }
 
+/// What the CLI checks the other end of the engine's socket against (finding 070).
+fn name_uid_base(cmd: &mut tokio::process::Command, block: Option<UidBlock>) {
+    if let Some(block) = block {
+        cmd.env(ENV_UID_BASE, block.base().to_string());
+    }
+}
+
 impl Program for CommandProgram {
     fn language(&self) -> &str {
         &self.language
@@ -206,6 +217,8 @@ impl Program for CommandProgram {
                     cmd.env(k, v.to_string());
                 }
             }
+            // After the input's environment, which must not replace it.
+            name_uid_base(&mut cmd, uid_block());
             cmd.args(&self.spec.args);
             if let Some(name) = &self.spec.file_name {
                 cmd.arg(dir.join(name));
@@ -550,5 +563,23 @@ mod tests {
         let src = ProgramSource::inline("python", "");
         assert!(CommandProgram::for_language("python", src.clone(), work_root(), uid()).is_some());
         assert!(CommandProgram::for_language("brainfuck", src, work_root(), uid()).is_none());
+    }
+
+    #[test]
+    fn under_a_split_the_child_is_told_the_uid_base_over_whatever_the_input_said() {
+        let named = |block| {
+            let mut cmd = tokio::process::Command::new("true");
+            cmd.env(ENV_UID_BASE, "1");
+            name_uid_base(&mut cmd, block);
+            let value = cmd
+                .as_std()
+                .get_envs()
+                .find(|(k, _)| *k == ENV_UID_BASE)
+                .and_then(|(_, v)| v.map(|v| v.to_os_string()));
+            value
+        };
+
+        assert_eq!(named(UidBlock::new(20_000, 64)), Some("20000".into()));
+        assert_eq!(named(None), Some("1".into()));
     }
 }
