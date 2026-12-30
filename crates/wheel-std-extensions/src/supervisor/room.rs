@@ -18,6 +18,26 @@ use wheel_kernel::{
 use super::workspace::Mirrors;
 use super::{mirror, Supervisor};
 
+/// `current`, then each other recorded mirror that is still a directory under `root`, owned as
+/// `root` is: by the fetch uid.
+fn lenders(root: &Path, current: PathBuf, recorded: &[String]) -> Vec<PathBuf> {
+    let owner = std::fs::symlink_metadata(root).map(|m| m.uid()).ok();
+    let kept = |name: &&String| {
+        let hex = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+        name.len() == 32
+            && name.bytes().all(hex)
+            && std::fs::symlink_metadata(root.join(name))
+                .is_ok_and(|m| m.is_dir() && Some(m.uid()) == owner)
+    };
+    let earlier: Vec<_> = recorded
+        .iter()
+        .filter(kept)
+        .map(|name| root.join(name))
+        .filter(|mirror| *mirror != current)
+        .collect();
+    std::iter::once(current).chain(earlier).collect()
+}
+
 /// What the node's scratch occupies. Anything that cannot be counted is over every cap.
 async fn measure(run_as: NodeUid, dir: &Path) -> u64 {
     match as_node::usage(run_as, dir).await {
@@ -160,9 +180,24 @@ impl Supervisor {
                 continue;
             }
             let fetched = self.mirrored(agent, &src.url, src.vault_ref.as_deref());
-            mirrors.insert(wanted, fetched.await.map_err(|e| format!("{e:#}")));
+            let lent = fetched
+                .await
+                .and_then(|current| self.borrow(agent, &src.url, current));
+            mirrors.insert(wanted, lent.map_err(|e| format!("{e:#}")));
         }
         mirrors
+    }
+
+    /// Every mirror the agent's store of `url` is to borrow from, `current` first.
+    fn borrow(&self, agent: Uuid, url: &str, current: PathBuf) -> anyhow::Result<Vec<PathBuf>> {
+        let name = current
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("a mirror has a name")?;
+        let recorded = board::record_borrow(&self.db.lock().unwrap(), agent, url, name)
+            .context("recording which mirror a store borrows from")?;
+        let root = self.cfg.data_dir.join(layout::MIRROR.name);
+        Ok(lenders(&root, current, &recorded))
     }
 
     pub(super) async fn mirrored(
@@ -417,6 +452,21 @@ mod tests {
         assert!(std::fs::symlink_metadata(&own).is_err());
         assert!(target.join("kept").exists());
 
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn only_a_recorded_directory_under_the_mirror_root_lends() {
+        let root = std::env::temp_dir().join(format!("wheel-lenders-{}", Uuid::new_v4()));
+        let [current, old, linked, gone] = ["a", "b", "c", "d"].map(|c| c.repeat(32));
+        std::fs::create_dir_all(root.join(&current)).unwrap();
+        std::fs::create_dir(root.join(&old)).unwrap();
+        std::os::unix::fs::symlink(&root, root.join(&linked)).unwrap();
+        let recorded = [current.clone(), old.clone(), linked, gone, "..".into()];
+        assert_eq!(
+            lenders(&root, root.join(&current), &recorded),
+            [root.join(&current), root.join(&old)]
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

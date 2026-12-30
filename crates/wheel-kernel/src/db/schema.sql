@@ -99,6 +99,15 @@ CREATE TABLE IF NOT EXISTS chest_index (
     PRIMARY KEY (node_id, key)
 ) STRICT;
 
+-- Every mirror a node's git store has borrowed objects from. Its alternates are written from this,
+-- never from what the file holds, so an earlier credential's mirror stays reachable.
+CREATE TABLE IF NOT EXISTS mirror_borrows (
+    node_id    TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    url        TEXT NOT NULL,
+    mirror     TEXT NOT NULL,           -- the directory's name under mirror/
+    PRIMARY KEY (node_id, url, mirror)
+) STRICT;
+
 -- The uid slot each node's children run under. No foreign key: a deleted
 -- node's slot stays taken (retired) until the host has swept its uid.
 CREATE TABLE IF NOT EXISTS node_slots (

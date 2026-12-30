@@ -971,6 +971,25 @@ mod fallback_tests {
     }
 }
 
+/// Record that `node`'s store of `url` borrows from `mirror`, and return every mirror it ever has.
+pub fn record_borrow(
+    conn: &Connection,
+    node: Uuid,
+    url: &str,
+    mirror: &str,
+) -> rusqlite::Result<Vec<String>> {
+    let node = node.to_string();
+    conn.execute(
+        "INSERT OR IGNORE INTO mirror_borrows (node_id, url, mirror) VALUES (?1, ?2, ?3)",
+        [&node, url, mirror],
+    )?;
+    conn.prepare(
+        "SELECT mirror FROM mirror_borrows WHERE node_id = ?1 AND url = ?2 ORDER BY mirror",
+    )?
+    .query_map([&node, url], |row| row.get(0))?
+    .collect()
+}
+
 #[cfg(test)]
 mod tests {
     /// BUG-031: one unparseable node id turned `GET /v1/board` into a 500.
@@ -1054,6 +1073,18 @@ mod tests {
 
     fn mem() -> Connection {
         crate::db::open_memory().unwrap()
+    }
+
+    #[test]
+    fn every_mirror_a_store_borrowed_from_is_kept() {
+        let conn = mem();
+        let a = agent("a");
+        create(&conn, &a).unwrap();
+        let borrow = |url, mirror| record_borrow(&conn, a.id, url, mirror).unwrap();
+        assert_eq!(borrow("u", "bb"), ["bb"]);
+        assert_eq!(borrow("u", "aa"), ["aa", "bb"]);
+        assert_eq!(borrow("u", "aa"), ["aa", "bb"]);
+        assert_eq!(borrow("v", "cc"), ["cc"]);
     }
 
     fn node(name: &str, config: NodeConfig) -> Node {

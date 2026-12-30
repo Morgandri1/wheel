@@ -221,8 +221,9 @@ async fn ensure_store(
     Ok(store)
 }
 
-/// Keyed by a workspace's remote and `vault_ref`: the mirror fetched for it, or why none was.
-pub type Mirrors = HashMap<(String, Option<String>), std::result::Result<PathBuf, String>>;
+/// Keyed by a workspace's remote and `vault_ref`: the mirrors to borrow from, the one just
+/// fetched first, or why none was.
+pub type Mirrors = HashMap<(String, Option<String>), std::result::Result<Vec<PathBuf>, String>>;
 
 /// Where a checkout's objects and refs come from.
 #[derive(Clone, Copy)]
@@ -294,9 +295,12 @@ async fn ensure_borrowing_store(
     stores: &Path,
     run_dir: &Path,
     url: &str,
-    mirror: &Path,
+    lenders: &[PathBuf],
     quarantined: &mut Vec<String>,
 ) -> Result<PathBuf> {
+    let mirror = lenders
+        .first()
+        .context("a store borrows from some mirror")?;
     let store = store_dir(stores, url);
     let (at, from) = (store.to_string_lossy(), mirror.to_string_lossy());
     // The mirror belongs to the fetch uid, which git otherwise refuses to read.
@@ -335,8 +339,11 @@ async fn ensure_borrowing_store(
         Err(e) => return Err(e).context("inspecting a store's alternates"),
     }
     // Written whole: nothing already in the file is kept.
-    let lender = format!("{}\n", mirror.join("objects").display());
-    as_node::write(run_as, &file, 0o600, lender.as_bytes())
+    let lines: String = lenders
+        .iter()
+        .map(|lender| format!("{}\n", lender.join("objects").display()))
+        .collect();
+    as_node::write(run_as, &file, 0o600, lines.as_bytes())
         .await
         .with_context(|| format!("borrowing from the mirror in {}", store.display()))?;
     if cloned {
@@ -388,13 +395,13 @@ async fn materialise_one(
             token,
         ),
         Source::Mirrored(mirrors) => {
-            let mirror = match mirrors.get(&(src.url.clone(), src.vault_ref.clone())) {
-                Some(Ok(mirror)) => mirror,
+            let lenders = match mirrors.get(&(src.url.clone(), src.vault_ref.clone())) {
+                Some(Ok(lenders)) => lenders,
                 Some(Err(why)) => bail!("{why}"),
                 None => bail!("no mirror was fetched for {}", src.url),
             };
             let store =
-                ensure_borrowing_store(run_as, stores, run_dir, &src.url, mirror, quarantined)
+                ensure_borrowing_store(run_as, stores, run_dir, &src.url, lenders, quarantined)
                     .await?;
             (store, None)
         }
@@ -759,6 +766,8 @@ mod tests {
         url: String,
         store: PathBuf,
         mirror: PathBuf,
+        /// A mirror borrowed from under an earlier credential.
+        earlier: Option<PathBuf>,
     }
 
     impl Migrated {
@@ -783,6 +792,7 @@ mod tests {
                 url,
                 store,
                 mirror,
+                earlier: None,
             }
         }
 
@@ -803,7 +813,9 @@ mod tests {
                     vault_ref: None,
                 }),
             }];
-            let mirrors = Mirrors::from([((self.url.clone(), None), Ok(self.mirror.clone()))]);
+            let lenders = std::iter::once(self.mirror.clone()).chain(self.earlier.clone());
+            let lenders = lenders.collect::<Vec<_>>();
+            let mirrors = Mirrors::from([((self.url.clone(), None), Ok(lenders))]);
             materialise(
                 me(),
                 &self.root.join("repos"),
@@ -836,6 +848,19 @@ mod tests {
         // Only the mirror ever had this commit, so reading it proves the borrow.
         let readme = out.cwd.unwrap().join("README");
         assert_eq!(std::fs::read_to_string(readme).unwrap(), "newer");
+    }
+
+    #[tokio::test]
+    async fn a_changed_credential_keeps_borrowing_from_the_old_mirror() {
+        let mut m = Migrated::new("alternates-two");
+        let old = m.root.join("old-mirror");
+        let at = old.to_str().unwrap();
+        git_in(&m.root, &["clone", "-q", "--bare", &m.url, at]);
+        m.earlier = Some(old.clone());
+        let out = m.checkout().await;
+        assert!(out.failures.is_empty(), "{:?}", out.failures);
+        let both = format!("{}{}\n", m.lender(), old.join("objects").display());
+        assert_eq!(std::fs::read_to_string(m.alternates()).unwrap(), both);
     }
 
     #[tokio::test]

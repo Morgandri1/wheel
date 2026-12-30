@@ -4745,7 +4745,7 @@ done
         let ws_root = dir.join("ws-b");
 
         let theirs = sup.mirror_workspaces(wired, &ws_root, &workspaces).await;
-        assert_eq!(theirs[&wanted], Ok(repo));
+        assert_eq!(theirs[&wanted], Ok(vec![repo]));
 
         let mirrors = sup
             .mirror_workspaces(unwired.id, &ws_root, &workspaces)
