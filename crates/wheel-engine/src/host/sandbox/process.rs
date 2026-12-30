@@ -836,6 +836,13 @@ impl Sandbox for ProcessSandbox {
             .insert(*id);
     }
 
+    fn start_returned(&self, id: &Uuid) {
+        self.explicit
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
+    }
+
     fn engine_base(&self, id: &Uuid) -> String {
         // Carries the socket path rather than a host:port. The proxy dials the socket directly;
         // there is no TCP endpoint to address, by design.
@@ -1848,6 +1855,21 @@ mod tests {
             "nothing even set aside: {left:?}"
         );
         std::fs::remove_dir_all(&proc).ok();
+    }
+
+    /// Adversary U4-L3: a start that returns without reaching the migration leaves no mark that
+    /// would make the next reconcile count as asked for.
+    #[test]
+    fn an_unused_explicit_mark_is_dropped_when_its_start_returns() {
+        let dir = tempdir();
+        let sb = sandbox_in(&dir);
+        let id = Uuid::new_v4();
+        let marked = |sb: &ProcessSandbox| sb.explicit.lock().unwrap().contains(&id);
+        sb.asked_to_start(&id);
+        assert!(marked(&sb));
+        sb.start_returned(&id);
+        assert!(!marked(&sb));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn reaper(proc: PathBuf, uid: u32) -> ProcessSandbox {

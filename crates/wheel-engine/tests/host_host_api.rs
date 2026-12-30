@@ -39,6 +39,8 @@ struct Calls {
     start_vault_keys: Vec<String>,
     /// Starts someone asked for, the only kind that retries a held migration (U4).
     asked: Vec<Uuid>,
+    /// Those starts having returned, so an unused mark is dropped (U4-L3).
+    returned: Vec<Uuid>,
 }
 
 #[derive(Clone)]
@@ -130,6 +132,9 @@ impl Sandbox for FakeSandbox {
     }
     fn asked_to_start(&self, id: &Uuid) {
         self.calls.lock().unwrap().asked.push(*id);
+    }
+    fn start_returned(&self, id: &Uuid) {
+        self.calls.lock().unwrap().returned.push(*id);
     }
 }
 
@@ -881,6 +886,11 @@ async fn only_the_start_and_restart_routes_ask_for_a_start_never_a_reconcile() {
         assert_eq!(status, StatusCode::OK, "{route}");
     }
     assert_eq!(calls.lock().unwrap().asked, [id, id]);
+    assert_eq!(
+        calls.lock().unwrap().returned,
+        [id, id],
+        "each mark is dropped once its start returns"
+    );
 }
 
 /// The boot path, driven over a real socket.

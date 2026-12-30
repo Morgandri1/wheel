@@ -283,6 +283,7 @@ pub(crate) mod backoff {
     /// What the host says when the migration ran past its timeout and was killed.
     pub const TIMED_OUT: &str = "migration_timeout";
     pub const DEBOUNCE_SECS: u64 = 30;
+    pub const RETRY_DEBOUNCE_SECS: u64 = 300;
     const REASON_MAX: usize = 2048;
     const RECORD_MAX: i64 = 8192;
 
@@ -368,10 +369,22 @@ pub(crate) mod backoff {
         holds_in(read(data).as_ref(), explicit, now)
     }
 
+    /// How long after a refusal an explicit start is still held: [`DEBOUNCE_SECS`] after the
+    /// first, so a double submit does not re-copy every store; [`RETRY_DEBOUNCE_SECS`] after any
+    /// later one, so a tenant scripting the start route cannot make the shared host re-copy them
+    /// twice a minute (adversary U4-L4).
+    pub fn debounce(refusals: u32) -> u64 {
+        if refusals <= 1 {
+            DEBOUNCE_SECS
+        } else {
+            RETRY_DEBOUNCE_SECS
+        }
+    }
+
     /// [`holds`], for a record kept anywhere.
     pub fn holds_in(prior: Option<&Record>, explicit: bool, now: u64) -> Option<Record> {
         prior
-            .filter(|r| !explicit || now < r.at.saturating_add(DEBOUNCE_SECS))
+            .filter(|r| !explicit || now < r.at.saturating_add(debounce(r.refusals)))
             .cloned()
     }
 
@@ -917,6 +930,11 @@ mod quarantine_tests {
         );
         assert!(format!("{e:#}").contains("held"));
         assert_eq!(backoff::read(&data).unwrap().refusals, 2);
+        assert!(
+            backoff::holds(&data, true, later + backoff::DEBOUNCE_SECS).is_some(),
+            "after a second refusal, a scripted start within minutes is still held"
+        );
+        assert!(backoff::holds(&data, true, later + backoff::RETRY_DEBOUNCE_SECS).is_none());
 
         backoff::clear(&data);
         assert!(backoff::read(&data).is_none());

@@ -927,7 +927,9 @@ pub async fn start(State(state): State<HostState>, Path(id): Path<Uuid>) -> Resp
         vault_key: rec.vault_key,
     };
     state.sandbox.asked_to_start(&id);
-    match state.sandbox.start(&id, &secrets).await {
+    let started = state.sandbox.start(&id, &secrets).await;
+    state.sandbox.start_returned(&id);
+    match started {
         Ok(()) => {
             // Record intent only after the sandbox is actually up, so a failed start does not make
             // us try to resurrect a broken project on every future boot.
@@ -969,7 +971,9 @@ pub async fn restart(State(state): State<HostState>, Path(id): Path<Uuid>) -> Re
         vault_key: rec.vault_key,
     };
     state.sandbox.asked_to_start(&id);
-    match state.sandbox.restart(&id, &secrets).await {
+    let restarted = state.sandbox.restart(&id, &secrets).await;
+    state.sandbox.start_returned(&id);
+    match restarted {
         Ok(()) => (StatusCode::OK, Json(json!({"status": "running"}))).into_response(),
         Err(e) => internal(e, "restarting sandbox"),
     }

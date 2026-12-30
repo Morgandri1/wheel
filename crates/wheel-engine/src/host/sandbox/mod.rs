@@ -62,6 +62,9 @@ pub trait Sandbox: Send + Sync {
     /// The next start of this project is one someone asked for (the host's start or restart
     /// route), not a reconcile: only such a start retries a held migration (plan U4).
     fn asked_to_start(&self, _id: &Uuid) {}
+    /// That start has returned: a mark it never used (already running, refused early) must not
+    /// make a later reconcile count as asked for (adversary U4-L3).
+    fn start_returned(&self, _id: &Uuid) {}
 }
 
 #[cfg(test)]
