@@ -1290,7 +1290,9 @@ fn retry_others(state: &AppState) {
 }
 
 /// Returns once no background retry this process spawned is still running, so what the host
-/// has seen is final for every write made before the call.
+/// has seen is final for every write made before the call. For tests only: it polls, which no
+/// production path may (contract §2e).
+#[doc(hidden)]
 pub async fn retries_settled(state: &AppState) {
     while state.flags().retries.load(Ordering::SeqCst) > 0 {
         tokio::time::sleep(Duration::from_millis(5)).await;
