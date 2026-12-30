@@ -108,7 +108,24 @@ that store. Deleting it destroys them and leaves `ws/<…>/.git` dangling. Migra
    other worktree's metadata are NOT copied. It writes a fresh minimal config (no hooks, the fixed
    credential-free origin URL, `objects/info/alternates` → `mirror/`) and repoints `ws/<…>/.git` at it. The
    host's root step chowns it to the node uid through the manifest. Nothing is hard-linked (nlink > 1 is
-   quarantined anyway).
+   quarantined anyway). The copy rules (adversary M1–M6):
+   - M1: from `worktrees/<wt>/` only `HEAD`, `index` and `logs/`; never `config.worktree` (it can set
+     `core.hooksPath`/`core.fsmonitor`), and `gitdir`/`commondir` are written fresh, never copied.
+   - M2: from `objects/` only loose objects and `pack/*.pack`/`*.idx`; never `objects/info/alternates` or
+     `http-alternates` (the fresh alternates → `mirror/` is written by the engine), and `*.keep`,
+     `*.promisor`, `commit-graph` and `multi-pack-index` are skipped (regenerated).
+   - M3: regular files and directories only; a symlink, FIFO, socket, device or nlink > 1 entry fails the
+     node. Bytes are copied, never linked. Loose object names must match `[0-9a-f]{2}/[0-9a-f]{38}`; ref names
+     must pass check-ref-format rules (no `..`, no leading `-`); a symbolic `HEAD` or ref must point under
+     `refs/`, else it is reset to its target commit or the node fails.
+   - M4: the root chown is per entry over exactly the manifest's paths, `fchownat(AT_SYMLINK_NOFOLLOW)` or
+     `fchown` on an `O_NOFOLLOW` fd, refusing nlink > 1 (U1); never a recursive chown by path.
+   - M5: each node's copy is capped in total bytes and file count (sized by the disk preflight); a cap hit is
+     that node's failure (step 3).
+   - M6: `ws/<…>/.git` must be a regular FILE (`gitdir: …`); it is rewritten, never followed. A `.git` that is
+     a directory or a symlink fails the node.
+   No `git fsck` as the node uid is needed: after the chown the copy holds only that node's data and git reads
+   it under the fresh config.
 2. Moves the old store whole, by rename, to `<data>/.quarantine-<ts>/repos/` (engine : engine 0700, no node
    uid can reach it), emits an event naming it, and keeps it until the operator removes it.
 3. If any step fails for a node, that node's workspace is left exactly as it was, the node refuses to start
@@ -119,7 +136,9 @@ on; it does not retroactively separate what was shared before it.
 Gate test: a worktree with an unpushed commit on a local branch, a modified tracked file, an untracked file
 and a stash migrates. As the node uid afterwards, `git log --all`, `git status --porcelain` and
 `git stash list` are identical to before, `.git` resolves inside `repos/<key>`, no old hook or config
-setting survives, and the old store is under `.quarantine-<ts>/` and unreadable by every node uid. The fetch uid fills `mirror/` with a fresh fetch from the configured origin. Per-node caches start empty and refill on the next fetch or build (a one-time
+setting survives (no `config.worktree`, no copied `objects/info/alternates`), and the old store is under
+`.quarantine-<ts>/` and unreadable by every node uid. Plus one failing case per M3/M6 type (a symlinked
+object, a FIFO, a bad ref name, a `.git` directory). The fetch uid fills `mirror/` with a fresh fetch from the configured origin. Per-node caches start empty and refill on the next fetch or build (a one-time
 cost). Old shared entries in `S` (such as `cargo-target`, and loose files) are removed at migration, and
 `S` is recreated with the modes above. Workspace paths (`ws/<workspace>`) do not change, so resume keeps working. A shared `CARGO_HOME` or object store would let one node plant a `config.toml` runner or a
 rewritten object that another node then executes as itself.
