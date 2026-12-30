@@ -880,8 +880,32 @@ async fn apply_carries_a_vault_wires_mode_through_to_the_engine() {
         "a refused board changes nothing"
     );
 
+    // Consent is not enough: a mode change narrows or widens a capability, so like a removal it
+    // must confirm the plan it was shown, even with nothing removed.
     let mut allowed = board(Some(serde_json::Value::Null));
     allowed["allow_wire"] = json!(true);
+    let (status, body) = apply(&app, &token, &id, allowed.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "plan_confirmation_required", "{body}");
+    let digest = body["plan_digest"].as_str().expect("a digest").to_string();
+    let mut stale = allowed.clone();
+    stale["expect_plan"] =
+        json!("0000000000000000000000000000000000000000000000000000000000000000");
+    let (status, body) = apply(&app, &token, &id, stale).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "plan_changed", "{body}");
+    let mut other_mode = board(Some(json!([{"key": "ANTHROPIC_API_KEY"}])));
+    other_mode["allow_wire"] = json!(true);
+    other_mode["expect_plan"] = json!(digest);
+    let (status, body) = apply(&app, &token, &id, other_mode).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body["code"], "plan_changed",
+        "a different mode is a different plan: {body}"
+    );
+    assert_eq!(read_board().await["inject"], keys, "nothing changed yet");
+
+    allowed["expect_plan"] = json!(digest);
     let (status, body) = apply(&app, &token, &id, allowed).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
@@ -893,4 +917,10 @@ async fn apply_carries_a_vault_wires_mode_through_to_the_engine() {
         "now read: {}",
         read_board().await
     );
+    // Widening back to inject is gated the same way.
+    let mut widen = board(Some(keys.clone()));
+    widen["allow_wire"] = json!(true);
+    let (status, body) = apply(&app, &token, &id, widen).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "plan_confirmation_required", "{body}");
 }

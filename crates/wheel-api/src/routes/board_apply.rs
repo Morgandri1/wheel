@@ -630,9 +630,10 @@ pub async fn apply_board(
         ));
     }
 
-    // Destroying anything takes the plan the user SAW, not whatever this recomputed. A board that
-    // moved underneath is answered with the new plan and nothing applied.
-    if plan.destroys() {
+    // Destroying anything, or changing a wire's mode, takes the plan the user SAW, not whatever
+    // this recomputed. A board that moved underneath is answered with the new plan and nothing
+    // applied.
+    if plan.needs_confirmation() {
         match req.expect_plan.as_deref() {
             None => {
                 return Ok((
@@ -640,8 +641,9 @@ pub async fn apply_board(
                     Json(serde_json::json!({
                         "applied": false,
                         "code": "plan_confirmation_required",
-                        "message": "this apply removes things, so it must confirm the plan it was \
-                                    shown; re-check the plan and send its plan_digest",
+                        "message": "this apply removes things or changes a wire's mode, so it must \
+                                    confirm the plan it was shown; re-check the plan and send \
+                                    its plan_digest",
                         "plan": PlanPreview::from(&plan),
                         "plan_digest": digest,
                     })),

@@ -926,7 +926,10 @@ engine checks it, refused with `invalid_inject` and the reason. One wire given t
 Changing an existing wire's mode is a change to an existing capability. It needs `allow_wire`; without it the
 board is refused with `wire_mode_not_permitted`, and `consent.would_change_mode` names the wires. The plan
 lists new `inject` wires in `create_wire_modes` and mode changes in `mode_wires` (`inject: null` is to
-`read`), and both count toward the plan digest that `expect_plan` confirms. The report lists
+`read`), and both count toward the plan digest. A mode change, like a removal, must also confirm that
+digest: without `expect_plan` the apply answers `409 plan_confirmation_required` with the plan and its
+`plan_digest`, and a digest from any other plan is `409 plan_changed`. Narrowing and widening both change
+a capability, so both are gated, even when nothing is removed. The report lists
 `changed_wire_modes`. A new wire is created with `POST /v1/wires` carrying its mode, and a mode change is
 `PATCH /v1/wires {from, to, type, inject}`.
 

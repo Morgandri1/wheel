@@ -494,6 +494,12 @@ impl Plan {
         !self.delete_nodes.is_empty() || !self.delete_wires.is_empty()
     }
 
+    /// Whether applying must confirm the digest of the plan the user saw: anything removed, and
+    /// any existing wire's mode changed, since narrowing and widening both change a capability.
+    pub fn needs_confirmation(&self) -> bool {
+        self.destroys() || !self.mode_wires.is_empty()
+    }
+
     /// A fingerprint of exactly what this plan would do, so consent can be bound to it.
     ///
     /// The board can change between the preview a user approved and the apply they pressed — by
