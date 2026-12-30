@@ -23,6 +23,9 @@ path, exploit or affected configuration. The release PR adds the detail when it 
 - `UID_RANGE_END` bounds the process backend's project uids (default 2^30). The host warns when 80 % of the range is used.
 - CI checks that every crate and tag carries the workspace version, and that a PR changing `crates/` or `web/` adds a line here (or is labelled `no-changelog`).
 
+### Changed
+- The Workflow Builder's stored credential may not carry over in this release. If the Builder says it has none, store it again.
+
 ### Fixed
 - An agent's `TMPDIR` is now short enough for unix sockets (ssh-agent, gpg-agent, tmux, test runners) to bind under it.
 - A failed agent start, restart or context clear now says why (a missing program or working directory names it), without quoting stored configuration.
