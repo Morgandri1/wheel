@@ -51,7 +51,9 @@ copied per node. Each node's new objects go into its own `repos/<node>`. The mir
 - Its `hooks/` is empty and its config is fetcher-owned. It fetches only from a fixed remote URL in
   engine config, never from a URL a node supplies, with `env_clear`, no global or system git config
   (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`), `HOME` set to an empty fetcher-owned dir,
-  `protocol.allow=never` with `protocol.https.allow=always`, and no credential in the URL.
+  `protocol.allow=never` with `protocol.https.allow=always`, and no credential in the URL. The two
+  `protocol.*` settings are passed as `-c` on the git command line (fixed constants, no secret), never
+  through env. `GIT_TERMINAL_PROMPT=0` is set, so a 401 fails the fetch instead of waiting for input.
 - A private remote (D4 follow-up): the token comes from the vault the workspace config names. The engine
   writes it with as_node `write` as the fetch uid to `fetch-run/<uuid>/token` (0600). `GIT_ASKPASS`
   points at a fixed root-owned helper in the image that prints that file. The run dir is removed with
