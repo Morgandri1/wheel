@@ -14,7 +14,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 use wheel_board::{
     check_inject, check_wire, AgentState, EndpointAuth, InjectChange, InjectKey, Node, NodeConfig,
-    NodeName, NodeType, Position, Timestamp, Wire, WireType,
+    NodeName, NodeType, Position, SkippedEnv, Timestamp, Wire, WireType,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -1083,7 +1083,8 @@ pub fn agent_state(conn: &Connection, node_id: Uuid) -> Result<AgentState> {
     let s = conn
         .prepare(
             "SELECT status, session_id, last_activity, last_error, hosted_on, turns, usd,
-                    resets_at, resume_at, quota, fallback_until
+                    resets_at, resume_at, quota, fallback_until, skipped_env,
+                    env_pending
              FROM agent_state WHERE node_id = ?1",
         )?
         .query_row(params![node_id.to_string()], |r| {
@@ -1112,6 +1113,11 @@ pub fn agent_state(conn: &Connection, node_id: Uuid) -> Result<AgentState> {
                     .get::<_, Option<String>>(9)?
                     .and_then(|q| serde_json::from_str(&q).ok()),
                 fallback_until: at(10)?,
+                skipped_env: r
+                    .get::<_, Option<String>>(11)?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default(),
+                env_pending: r.get(12)?,
             })
         })
         .optional()?;
@@ -1158,6 +1164,24 @@ pub fn set_fallback_until(conn: &Connection, node: Uuid, until: Option<Timestamp
     let _ = conn.execute(
         "UPDATE agent_state SET fallback_until = ?2 WHERE node_id = ?1",
         params![node.to_string(), until.map(|t| t.to_rfc3339())],
+    );
+}
+
+/// Replace the list with this spawn's; a spawn that skipped nothing clears it.
+pub fn set_skipped_env(conn: &Connection, node: Uuid, skipped: &[SkippedEnv]) {
+    let _ = conn.execute(
+        "UPDATE agent_state SET skipped_env = ?2 WHERE node_id = ?1",
+        params![
+            node.to_string(),
+            serde_json::to_string(skipped).expect("names serialize")
+        ],
+    );
+}
+
+pub fn set_env_pending(conn: &Connection, node: Uuid, pending: bool) {
+    let _ = conn.execute(
+        "UPDATE agent_state SET env_pending = ?2 WHERE node_id = ?1",
+        params![node.to_string(), pending],
     );
 }
 
@@ -1392,6 +1416,48 @@ mod tests {
             vec!["after", "before"],
             "every readable node must still be served; only the unreadable row is left out"
         );
+    }
+
+    #[test]
+    fn skipped_env_is_what_the_last_spawn_left_out() {
+        use wheel_board::SkipReason;
+        let conn = mem();
+        let a = agent("skipping");
+        create(&conn, &a).unwrap();
+        let listed = || agent_state(&conn, a.id).unwrap().skipped_env;
+        assert_eq!(listed(), []);
+
+        let skipped = [SkippedEnv {
+            vault: "v".into(),
+            key: "PATH".into(),
+            reason: SkipReason::Reserved,
+        }];
+        set_skipped_env(&conn, a.id, &skipped);
+        assert_eq!(listed(), skipped);
+        let shown = serde_json::to_value(agent_state(&conn, a.id).unwrap()).unwrap();
+        assert_eq!(
+            shown["skipped_env"],
+            serde_json::json!([{"vault": "v", "key": "PATH", "reason": "reserved"}])
+        );
+
+        set_skipped_env(&conn, a.id, &[]);
+        assert_eq!(listed(), []);
+    }
+
+    #[test]
+    fn env_pending_is_false_until_set_and_clears() {
+        let conn = mem();
+        let a = agent("stale");
+        create(&conn, &a).unwrap();
+        let pending = || agent_state(&conn, a.id).unwrap().env_pending;
+        let shown = || serde_json::to_value(agent_state(&conn, a.id).unwrap()).unwrap();
+        assert!(!pending());
+        assert_eq!(shown().get("env_pending"), None);
+        set_env_pending(&conn, a.id, true);
+        assert!(pending());
+        assert_eq!(shown()["env_pending"], true);
+        set_env_pending(&conn, a.id, false);
+        assert!(!pending());
     }
 
     #[test]

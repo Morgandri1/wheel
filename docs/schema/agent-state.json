@@ -18,6 +18,10 @@
         }
       ]
     },
+    "env_pending": {
+      "description": "The vault environment changed after this process started, so it still holds the old one until it next spawns.",
+      "type": "boolean"
+    },
     "fallback_until": {
       "description": "Spawns use the agent's `fallback_vault` credential until this moment, because the primary credential's window is closed until then.",
       "anyOf": [
@@ -99,6 +103,14 @@
         "string",
         "null"
       ]
+    },
+    "skipped_env": {
+      "description": "Vault keys the last spawn left out of the environment.",
+      "default": [],
+      "type": "array",
+      "items": {
+        "$ref": "#/definitions/SkippedEnv"
+      }
     },
     "spend": {
       "description": "Observed spend, from the harness's usage events. Drives `budget`.",
@@ -258,6 +270,45 @@
             "string",
             "null"
           ]
+        }
+      }
+    },
+    "SkipReason": {
+      "oneOf": [
+        {
+          "description": "The variable's name is one a vault may not set.",
+          "type": "string",
+          "enum": [
+            "reserved"
+          ]
+        },
+        {
+          "description": "The wire selects a key the vault does not hold.",
+          "type": "string",
+          "enum": [
+            "missing"
+          ]
+        }
+      ]
+    },
+    "SkippedEnv": {
+      "description": "One vault key a child was not given. Names only, never the value.",
+      "type": "object",
+      "required": [
+        "key",
+        "reason",
+        "vault"
+      ],
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/definitions/SkipReason"
+        },
+        "vault": {
+          "description": "The vault node's name.",
+          "type": "string"
         }
       }
     },

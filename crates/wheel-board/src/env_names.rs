@@ -67,19 +67,55 @@ const ROUTING: &[&str] = &[
     "OPENAI_BASE_URL",
 ];
 
+/// One reason names are reserved, and every way a name can match it.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct ReservedRule {
+    pub id: &'static str,
+    pub reason: &'static str,
+    pub names: &'static [&'static str],
+    pub prefixes: &'static [&'static str],
+    /// Matched whatever the case: programs honour `http_proxy` as readily as
+    /// `HTTP_PROXY`.
+    pub suffixes_any_case: &'static [&'static str],
+}
+
+/// The whole reserved list, in the order it is judged. Exported to
+/// `docs/schema/reserved-env.json` for the web client.
+pub const RESERVED_ENV_RULES: [ReservedRule; 3] = [
+    ReservedRule {
+        id: "engine_set",
+        reason: "the engine sets or relies on it",
+        names: ENGINE_SET,
+        prefixes: &["WHEEL_"],
+        suffixes_any_case: &[],
+    },
+    ReservedRule {
+        id: "loading",
+        reason: "it changes how a process loads code or configuration",
+        names: LOADING,
+        prefixes: LOADING_PREFIXES,
+        suffixes_any_case: &[],
+    },
+    ReservedRule {
+        id: "routing",
+        reason: "it changes where traffic goes or what TLS is trusted",
+        names: ROUTING,
+        prefixes: &[],
+        suffixes_any_case: &["_PROXY"],
+    },
+];
+
 /// Why no vault may supply `name`, in a `read` or an `inject` wire.
 pub fn reserved_env_name(name: &str) -> Option<&'static str> {
-    if ENGINE_SET.contains(&name) || name.starts_with("WHEEL_") {
-        return Some("the engine sets or relies on it");
-    }
-    if LOADING.contains(&name) || LOADING_PREFIXES.iter().any(|p| name.starts_with(p)) {
-        return Some("it changes how a process loads code or configuration");
-    }
-    // Either case: programs honour `http_proxy` as readily as `HTTP_PROXY`.
-    if ROUTING.contains(&name) || name.to_ascii_uppercase().ends_with("_PROXY") {
-        return Some("it changes where traffic goes or what TLS is trusted");
-    }
-    None
+    let upper = name.to_ascii_uppercase();
+    RESERVED_ENV_RULES
+        .iter()
+        .find(|rule| {
+            rule.names.contains(&name)
+                || rule.prefixes.iter().any(|p| name.starts_with(p))
+                || rule.suffixes_any_case.iter().any(|s| upper.ends_with(s))
+        })
+        .map(|rule| rule.reason)
 }
 
 /// Whether `name` is a well-formed injected variable name:
