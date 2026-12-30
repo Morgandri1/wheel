@@ -177,7 +177,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
       - name: crates.io only, no unignored advisories
-        run: cargo deny --locked check sources advisories
+        run: cargo deny --locked check sources advisories bans
 
   # QA-wheeld-headless-smoke. infra/tests/wheeld-headless-smoke.sh walks the README quickstart
   # against a real release wheeld (operator token 0600, apply, vault, start, send, reply, revoke,

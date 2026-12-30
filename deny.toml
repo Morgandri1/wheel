@@ -1,5 +1,6 @@
-# Supply-chain gate (qa). Only `sources` and `advisories` are checked: every crate must come from
-# crates.io, and no crate in the lockfile may carry an unignored RustSec advisory.
+# Supply-chain gate (qa). `sources`, `advisories` and `bans` are checked: every crate must come from
+# crates.io, no crate in the lockfile may carry an unignored RustSec advisory, and no banned crate
+# may be in the resolved graph.
 [graph]
 all-features = true
 
@@ -18,3 +19,13 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = []
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+# Each entry names a crate a human must look at before it enters the graph. The ban follows feature
+# resolution, so it fires only when something actually enables the crate.
+deny = [
+    { crate = "sirocco", reason = "flate2 >= 1.2 optional backend: young, single owner. Review it before enabling that backend." },
+    { crate = "adler32furious", reason = "flate2 >= 1.2 optional backend: young, single owner. Review it before enabling that backend." },
+]
