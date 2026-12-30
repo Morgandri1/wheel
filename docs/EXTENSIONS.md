@@ -386,7 +386,12 @@ start with `/v1/cli/` and be ASCII with no `%`, no `.` or `..` segment, no empty
 segment and no backslash. A fragment is refused. The query may hold
 percent-encoded values: `/v1/cli/read?addr=notes%2Frow`.
 
-A request body over 256 KiB is refused. A
+**Size.** A request over 1 MiB is refused before sending (`-1`). Each route
+keeps its own limit: a message body 256 KiB, a ctx value or table row 1 MiB.
+Chest blobs over 1 MiB cannot go through `wheel.call` in v1, in either
+direction; move them with `wheel write <chest>/<path> --file <file>` and
+`wheel read <chest>/<path> --out <file>` outside the module, which use the chest
+routes. A
 pointer or length outside your module's memory traps the module.
 
 ## 7. What an extension can and cannot reach (M2)
