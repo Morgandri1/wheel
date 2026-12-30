@@ -365,6 +365,23 @@ mod tests {
         d
     }
 
+    /// Written by a child, not by this process. A writable descriptor held here
+    /// is inherited by whatever another test forks meanwhile, and until that
+    /// execs, running the stub fails with "Text file busy".
+    fn write_stub(path: &std::path::Path, body: &str) {
+        use std::io::Write as _;
+        let mut writer = std::process::Command::new("sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = writer.stdin.take().unwrap();
+        input.write_all(body.as_bytes()).unwrap();
+        drop(input);
+        assert!(writer.wait().unwrap().success());
+    }
+
     /// A `HarnessAgent` driving one of the QA fake binaries, spawn-built the
     /// way the supervisor builds a child (`child_command` + the harness's
     /// argv/env), so this exercises the real spawn path.
@@ -457,12 +474,7 @@ mod tests {
     async fn a_child_that_exits_at_once_is_reported_as_closed() {
         let dir = scratch("early-exit");
         let program = dir.join("exit-now.sh");
-        std::fs::write(&program, "#!/bin/sh\nexit 1\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        write_stub(&program, "#!/bin/sh\nexit 1\n");
         let agent = agent_over(program.display().to_string(), spec_for(&dir));
         let mut session = agent.open(None).await.unwrap();
         // The first event is Closed (with a reason, since it exited non-zero),
