@@ -211,8 +211,17 @@ function normaliseWorkspaceGit(raw: unknown): Pick<ApplyPlan, "workspace_git" | 
     const c = readWorkspaceGitChange(r);
     return c ? [c] : [];
   });
-  const unparseable = workspace_git.filter(hasUnparseableUrl).length;
-  return { workspace_git, workspace_git_unreadable: raw.length - workspace_git.length + unparseable };
+  const unshowable = workspace_git.filter((c) => hasUnparseableUrl(c) || hasNonPrintable(c)).length;
+  return { workspace_git, workspace_git_unreadable: raw.length - workspace_git.length + unshowable };
+}
+
+/**
+ * Any character outside printable ASCII blocks Apply. A bidi override, a zero-width space or a
+ * lookalike letter can make a hostile source read as a trusted one, and an escape is easy to skim
+ * past. The row is still listed, escaped, so the user can see which one it is.
+ */
+function hasNonPrintable(c: WorkspaceGitChange): boolean {
+  return [c.node, c.path, c.old, c.new].some((v) => v !== null && /[^\x20-\x7e]/.test(v));
 }
 
 /** Shown, so the user sees which entry it is, but counted as unshowable: its host can't be named. */

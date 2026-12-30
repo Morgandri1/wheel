@@ -259,6 +259,29 @@ describe("workspace sources in the plan (finding 070)", () => {
     expect(workspaceGitHost({ ...change, field: "vault_ref", old: "a/T", new: "b/T" })).toBeNull();
   });
 
+  it.each([
+    ["the bidi example", { field: "url", new: "https://evil.test/\u202Etig.leehw/1irdnagroM/moc.buhtig//" }],
+    ["a zero-width host", { field: "url", new: "https://github.com\u200B.evil.test/acme/app" }],
+    ["a lookalike host", { field: "url", new: "https://gіthub.com/acme/app" }],
+    ["a bidi isolate in a ref", { field: "ref", new: "main\u2066evil" }],
+    ["a BOM in a vault_ref", { field: "vault_ref", new: "gh\uFEFF/T" }],
+    ["a control char in the old value", { field: "url", old: "https://github.com/a\u0085" }],
+    ["a zero-width char in the path", { path: "re\u200Dpo" }],
+    ["a non-ASCII node name", { node: "wörker" }],
+    ["a C0 control in a ref", { field: "ref", new: "main\u0007" }],
+    ["DEL in a ref", { field: "ref", new: "main\u007F" }],
+  ])("blocks Apply on any character outside printable ASCII: %s", (_, over) => {
+    const row = { node: "worker", path: "repo", field: "url", old: null, new: "https://github.com/acme/app", ...over };
+    const o = readOutcome(200, { plan: { workspace_git: [row] } });
+    expect(o.kind === "plan" && [o.plan.workspace_git.length, planHasUnshowable(o.plan)]).toEqual([1, true]);
+  });
+
+  it("keeps Apply open for plain printable ASCII, space and tilde included", () => {
+    const row = { node: "worker", path: "my repo~1", field: "ref", old: null, new: "release/v1 ~x" };
+    const o = readOutcome(200, { plan: { workspace_git: [row] } });
+    expect(o.kind === "plan" && planHasUnshowable(o.plan)).toBe(false);
+  });
+
   it.each(["not a url", "file:///etc/passwd", "https://"])("shows a URL with no host as unparseable and fails closed: %s", (url) => {
     const o = readOutcome(200, { plan: { workspace_git: [{ ...change, field: "url", old: "https://github.com/a", new: url }] } });
     expect(o.kind === "plan" && planHasUnshowable(o.plan)).toBe(true);

@@ -315,7 +315,7 @@ describe("BuilderPanel — plan, confirm, then apply", () => {
     expect((screen.getByTestId("btn-builder-apply") as HTMLButtonElement).disabled).toBe(false);
   });
 
-  it("names the host before the URL and escapes a bidi override, so the URL can't pass as another", async () => {
+  it("names the host, escapes a bidi override and disables Apply, so the URL can't pass as another", async () => {
     const outcome = readOutcome(200, {
       plan: {
         patch_nodes: ["worker"],
@@ -331,6 +331,8 @@ describe("BuilderPanel — plan, confirm, then apply", () => {
     expect(block.textContent).not.toContain("\u202E");
     expect(screen.getByTestId("builder-plan-workspace-git-row").textContent).toContain("⟨U+202E⟩");
     expect(block.textContent!.indexOf("repository host:")).toBeLessThan(block.textContent!.indexOf("https://"));
+    expect(screen.getByTestId("builder-plan-unshowable")).toBeDefined();
+    expect((screen.getByTestId("btn-builder-apply") as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("shows an unparseable URL as such and disables Apply", async () => {
