@@ -56,11 +56,23 @@ fn writable(owner: u32, mode: u32, engine: u32, block: UidBlock) -> bool {
 /// and also looking along the path as written. What does not exist yet is judged
 /// by the directories that would hold it.
 fn first_writable(path: &Path, engine: u32, block: UidBlock) -> Result<Option<PathBuf>, String> {
+    first_writable_by(path, engine, block, |step| {
+        std::fs::metadata(step).map(|m| (m.uid(), m.mode()))
+    })
+}
+
+/// [`first_writable`] with the owner and mode of each step read by `stat`.
+fn first_writable_by(
+    path: &Path,
+    engine: u32,
+    block: UidBlock,
+    stat: impl Fn(&Path) -> std::io::Result<(u32, u32)>,
+) -> Result<Option<PathBuf>, String> {
     let resolved = path.canonicalize().ok();
     for chain in std::iter::once(path).chain(resolved.as_deref()) {
         for step in chain.ancestors().filter(|p| !p.as_os_str().is_empty()) {
-            match std::fs::metadata(step) {
-                Ok(m) if writable(m.uid(), m.mode(), engine, block) => {
+            match stat(step) {
+                Ok((owner, mode)) if writable(owner, mode, engine, block) => {
                     return Ok(Some(step.to_path_buf()))
                 }
                 Ok(_) => {}
@@ -190,16 +202,32 @@ pub(crate) fn trusted_refusal(cfg: &Config, block: Option<UidBlock>) -> Option<S
                 .into(),
         );
     };
-    let engine = engine_uid();
     let path_var = std::env::var_os("PATH").unwrap_or_default();
-    refusal_over(&read_by_a_run(cfg, &path_var), engine, block)
+    refusal_of(
+        &read_by_a_run(cfg, &path_var),
+        &private(cfg),
+        &cfg.scripts_dir(),
+        engine_uid(),
+        block,
+    )
+}
+
+/// Every check [`trusted_refusal`] makes under a split, over what it is given.
+fn refusal_of(
+    read: &[PathBuf],
+    private: &[(PathBuf, u32)],
+    scripts: &Path,
+    engine: u32,
+    block: UidBlock,
+) -> Option<String> {
+    refusal_over(read, engine, block)
         .or_else(|| {
-            private(cfg)
+            private
                 .iter()
                 .find_map(|(path, mode)| wrong_mode(path, *mode))
         })
-        .or_else(|| scripts_untrusted(&cfg.scripts_dir(), engine))
-        .or_else(|| loadable_above(&cfg.scripts_dir()))
+        .or_else(|| scripts_untrusted(scripts, engine))
+        .or_else(|| loadable_above(scripts))
 }
 
 fn refusal_over(paths: &[PathBuf], engine: u32, block: UidBlock) -> Option<String> {
@@ -410,5 +438,75 @@ mod tests {
         ] {
             assert!(paths.contains(&want), "{want:?} in {paths:?}");
         }
+    }
+
+    fn a_block() -> UidBlock {
+        UidBlock::new(20000, 64).unwrap()
+    }
+
+    fn fresh(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("wheel-gate-{name}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    /// Only the link's target is writable here, so nothing but the resolved chain can find it.
+    #[test]
+    fn what_a_link_points_into_is_checked_too() {
+        let dir = fresh("link");
+        let (target, link) = (dir.join("open"), dir.join("link"));
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let found = first_writable_by(&link.join("python3"), 1, a_block(), |step| {
+            Ok((0, if step == target { 0o777 } else { 0o755 }))
+        });
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, Ok(Some(target)));
+    }
+
+    #[test]
+    fn an_ancestor_that_cannot_be_read_refuses() {
+        let why = first_writable_by(Path::new("/shut/python3"), 1, a_block(), |step| {
+            if step == Path::new("/shut") {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            Ok((0, 0o755))
+        })
+        .unwrap_err();
+        assert!(why.starts_with("/shut cannot be checked"), "{why}");
+    }
+
+    /// With nothing a child can write, the board's mode and the scripts' are still judged.
+    #[test]
+    fn an_open_board_or_open_scripts_refuse_on_their_own() {
+        let dir = fresh("modes");
+        let (db, scripts) = (dir.join("wheel.db"), dir.join("scripts"));
+        std::fs::write(&db, "x").unwrap();
+        std::fs::create_dir(&scripts).unwrap();
+        let mode = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let why = || {
+            refusal_of(
+                &[],
+                &[(db.clone(), 0o600)],
+                &scripts,
+                engine_uid(),
+                a_block(),
+            )
+        };
+
+        mode(&db, 0o644);
+        mode(&scripts, 0o700);
+        let open_board = why().unwrap();
+        mode(&db, 0o600);
+        mode(&scripts, 0o755);
+        let open_scripts = why().unwrap();
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(open_board.contains("is mode 0644"), "{open_board}");
+        assert!(open_scripts.contains("mode 0755"), "{open_scripts}");
     }
 }
