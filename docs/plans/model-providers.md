@@ -213,7 +213,7 @@ e. Moving claude/codex token classification (kernel auth.rs matches on Harness) 
    userinfo in the URL) and the 40-hex commit.
 2. Fetch exactly that commit as the fetch uid, with a cleared environment, its own `CARGO_HOME`, no git config from any
    user, no hooks and no submodules. Verify `HEAD` equals the commit.
-3. **Refuse the checkout if it holds `.cargo/config`, `.cargo/config.toml`, `rust-toolchain` or `rust-toolchain.toml`**
+3. **Refuse the crate's own checkout if it holds `.cargo/config`, `.cargo/config.toml`, `rust-toolchain` or `rust-toolchain.toml`**
    anywhere (`source_refused`), before any Cargo call (R1). Cargo reads config from its working directory and every
    ancestor, and that config can run programs (credential providers, `git-fetch-with-cli`) or replace sources. Run every
    Cargo command from a fresh per-install work directory outside the checkout, with `--manifest-path`, a root-owned
@@ -221,7 +221,10 @@ e. Moving claude/codex token classification (kernel auth.rs matches on Harness) 
 4. `cargo fetch --locked` against **the crate's committed `Cargo.lock`**, then `cargo vendor --locked --versioned-dirs`.
    The host never resolves versions here: otherwise the operator's commit would pin the crate but not the code that runs.
    A missing or stale lock is refused. Any failure stores nothing.
-5. Apply the same file refusal to every vendored crate. Check the `wheel-core` rule (§3.1). Record the commit and the lock's sha256 in the audit row.
+5. Vendored crates that ship such files are **not** refused: Cargo reads config only from its working directory's ancestors
+   and `CARGO_HOME`, never from a dependency's directory, and the pinned `RUSTUP_TOOLCHAIN` overrides a toolchain file. So
+   every `cargo`, `rustc` and `rustup` call runs outside the checkout and vendor trees with `--manifest-path`. Test: a
+   vendored crate ships a `.cargo/config.toml` with a credential provider or alias, and none of it is honoured. Check the `wheel-core` rule (§3.1). Record the commit and the lock's sha256 in the audit row.
 
 With that, `cargo fetch` and `cargo vendor` run no crate code. **Dependencies come from crates.io only, apart from
 `wheel-core`** (R4): a git dependency would be a second source nobody reviewed, with no registry checksum, and is refused
@@ -592,7 +595,7 @@ by any path; an API token cannot install or remove on hosted.
 | W1, A1, X2 | wheeld: root-owned config, toolchain and command copy | M2 |
 | E1 | Hosted install, remove, enable and disable take an interactive Session only, authenticated within the last hour | M3 |
 | B2 | Build uid isolation: cleared env, no network by kernel rule, no survivors, nothing shared that a build can poison | M2 |
-| R1 | No Cargo or toolchain config from any crate; Cargo run from a fresh work directory with root-owned config | M2 |
+| R1 | No Cargo or toolchain config in the crate's own repo, none honoured from dependencies; Cargo run from a fresh work directory with root-owned config and a pinned toolchain | M2 |
 | R2 | Warm base root-owned and copied per build, never a build-writable shared target | M2 |
 | R3 | `AF_UNIX`-only socket allowlist and no io_uring for builds; fetch and build uids outside all project blocks | M2 |
 | R4 | crates.io dependencies only, apart from `wheel-core` | M2 |
