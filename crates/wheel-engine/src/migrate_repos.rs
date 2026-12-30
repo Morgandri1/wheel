@@ -10,7 +10,7 @@
 //! alternates stay behind. `--check` walks a live board, so every component is opened without
 //! following a link and judged on the descriptor that is then read.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{CString, OsStr};
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
@@ -24,6 +24,7 @@ use uuid::Uuid;
 use wheel_std_extensions::supervisor::workspace::store_dir;
 
 use crate::host::migrate::rm_at;
+use crate::migrate::write_private;
 
 pub struct Agent {
     pub node: Uuid,
@@ -226,11 +227,45 @@ pub fn unfinished(data_dir: &Path, agents: &[Agent]) -> Result<Vec<String>> {
     Ok(lines)
 }
 
-/// A node's `repos/` directory is only ever one this run made: whatever is there already could
+/// The (dev, ino) of each `repos/<node>` a run of this migration renamed into place, recorded
+/// before the rename so that a run killed after it can be repeated.
+type Journal = BTreeMap<Uuid, (u64, u64)>;
+
+const JOURNAL: &str = "repos-journal.json";
+
+fn journal_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("engine-tmp").join(JOURNAL)
+}
+
+fn read_journal(data_dir: &Path) -> Result<Journal> {
+    let path = journal_path(data_dir);
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).with_context(|| format!("reading {}", path.display()))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Journal::new()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// The nodes whose `repos/` directory is the very one the journal names, and not a link to it.
+fn ours(data_dir: &Path, journal: &Journal) -> HashSet<Uuid> {
+    journal
+        .iter()
+        .filter(|(node, id)| {
+            std::fs::symlink_metadata(data_dir.join("repos").join(node.to_string()))
+                .is_ok_and(|m| m.is_dir() && (m.dev(), m.ino()) == **id)
+        })
+        .map(|(node, _)| *node)
+        .collect()
+}
+
+/// A node's `repos/` directory is only ever one this migration made: anything else there could
 /// have been planted, and nothing is merged into it.
-fn taken(data_dir: &Path, found: &[Worktree]) -> Vec<String> {
+fn taken(data_dir: &Path, found: &[Worktree], ours: &HashSet<Uuid>) -> Vec<String> {
     let mut lines: Vec<_> = found
         .iter()
+        .filter(|wt| !ours.contains(&wt.node))
         .filter_map(|wt| wt.private.parent())
         .filter(|node| std::fs::symlink_metadata(node).is_ok())
         .map(|node| {
@@ -246,7 +281,8 @@ fn taken(data_dir: &Path, found: &[Worktree]) -> Vec<String> {
 /// Every rule [`privatise`] applies, writing nothing.
 pub fn check(data_dir: &Path, agents: &[Agent]) -> Result<()> {
     let (found, mut failed) = worktrees(data_dir, agents)?;
-    failed.extend(taken(data_dir, &found));
+    let ours = ours(data_dir, &read_journal(data_dir)?);
+    failed.extend(taken(data_dir, &found, &ours));
     for wt in &found {
         if let Err(e) = copy_store(wt, None) {
             failed.push(failure(wt, &e));
@@ -257,15 +293,25 @@ pub fn check(data_dir: &Path, agents: &[Agent]) -> Result<()> {
 
 /// Either every agent's worktrees are copied and then repointed, or nothing is written: copies are
 /// staged in `engine-tmp/` and renamed into place only once all of them have passed. Returns the
-/// nodes whose `repos/` directory this call made.
+/// nodes whose `repos/` directory this migration made, in this run or an interrupted one.
 pub fn privatise(data_dir: &Path, agents: &[Agent]) -> Result<HashSet<Uuid>> {
     let (found, mut failed) = worktrees(data_dir, agents)?;
-    failed.extend(taken(data_dir, &found));
+    let mut journal = read_journal(data_dir)?;
+    let mut ours = ours(data_dir, &journal);
+    failed.extend(taken(data_dir, &found, &ours));
     let repos = data_dir.join("repos");
     let staging = data_dir.join("engine-tmp").join("repos-staging");
     // Whatever an interrupted run left is not trusted.
     remove_staging(&staging)?;
     for wt in &found {
+        if ours.contains(&wt.node) {
+            let gitdir = wt.private.join("worktrees").join(&wt.entry);
+            if !gitdir.is_dir() {
+                let why = anyhow::anyhow!("the earlier copy does not hold this worktree");
+                failed.push(failure(wt, &why));
+            }
+            continue;
+        }
         let into = staging.join(wt.private.strip_prefix(&repos)?);
         if let Err(e) = copy_store(wt, Some(&into)) {
             failed.push(failure(wt, &e));
@@ -278,12 +324,25 @@ pub fn privatise(data_dir: &Path, agents: &[Agent]) -> Result<HashSet<Uuid>> {
         }
         return refuse(&failed).map(|()| HashSet::new());
     }
-    let mut nodes: Vec<_> = found.iter().filter_map(|wt| wt.private.parent()).collect();
+    let mut nodes: Vec<_> = found
+        .iter()
+        .filter(|wt| !ours.contains(&wt.node))
+        .map(|wt| wt.node)
+        .collect();
     nodes.sort();
     nodes.dedup();
+    if !nodes.is_empty() {
+        for node in &nodes {
+            let made = std::fs::symlink_metadata(staging.join(node.to_string()))?;
+            journal.insert(*node, (made.dev(), made.ino()));
+        }
+        write_private(&journal_path(data_dir), &serde_json::to_vec(&journal)?)?;
+    }
     for node in nodes {
-        rename_new(&staging.join(node.strip_prefix(&repos)?), node)
-            .with_context(|| format!("moving into {}", node.display()))?;
+        let into = repos.join(node.to_string());
+        rename_new(&staging.join(node.to_string()), &into)
+            .with_context(|| format!("moving into {}", into.display()))?;
+        ours.insert(node);
     }
     for wt in &found {
         let gitdir = wt.private.join("worktrees").join(&wt.entry);
@@ -291,7 +350,7 @@ pub fn privatise(data_dir: &Path, agents: &[Agent]) -> Result<HashSet<Uuid>> {
             .with_context(|| format!("repointing {}", wt.pointer.display()))?;
     }
     remove_staging(&staging)?;
-    Ok(found.iter().map(|wt| wt.node).collect())
+    Ok(ours)
 }
 
 /// Replaces the pointer through its directory's descriptor, reached without following a link.

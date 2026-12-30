@@ -118,6 +118,50 @@ fn a_worktree_keeps_its_work_after_the_shared_store_is_gone() {
     assert_eq!(git(&f.ws, &["remote", "get-url", "origin"]).trim_end(), URL);
 }
 
+/// A run killed after the rename, before or after the repoint, is finished by the next one.
+#[test]
+fn a_run_killed_after_the_rename_completes_on_retry() {
+    let f = fixture();
+    let agents = std::slice::from_ref(&f.agent);
+    let shared = std::fs::read_to_string(f.ws.join(".git")).unwrap();
+    let log = git(&f.ws, &["log", "--all", "--format=%H %s"]);
+    privatise(&f.data, agents).unwrap();
+    let private = std::fs::read_to_string(f.ws.join(".git")).unwrap();
+
+    std::fs::write(f.ws.join(".git"), &shared).unwrap();
+    check(&f.data, agents).unwrap();
+    for _ in 0..2 {
+        let made = privatise(&f.data, agents).unwrap();
+        assert!(made.contains(&f.agent.node), "it would be left unclaimed");
+        assert_eq!(std::fs::read_to_string(f.ws.join(".git")).unwrap(), private);
+    }
+    assert_eq!(git(&f.ws, &["log", "--all", "--format=%H %s"]), log);
+}
+
+/// Only the directory the journal names is taken back, and not through a link.
+#[test]
+fn a_directory_in_place_of_the_journaled_one_is_refused() {
+    let f = fixture();
+    let agents = std::slice::from_ref(&f.agent);
+    let shared = std::fs::read_to_string(f.ws.join(".git")).unwrap();
+    privatise(&f.data, agents).unwrap();
+    std::fs::write(f.ws.join(".git"), &shared).unwrap();
+    let node = f.data.join("repos").join(f.agent.node.to_string());
+    let moved = f.data.join("moved");
+    std::fs::rename(&node, &moved).unwrap();
+
+    let refused = || {
+        let why = privatise(&f.data, agents).unwrap_err().to_string();
+        assert!(why.contains("is already there"), "{why}");
+        assert_eq!(std::fs::read_to_string(f.ws.join(".git")).unwrap(), shared);
+    };
+    std::os::unix::fs::symlink(&moved, &node).unwrap();
+    refused();
+    std::fs::remove_file(&node).unwrap();
+    std::fs::create_dir(&node).unwrap();
+    refused();
+}
+
 #[test]
 fn a_store_that_cannot_be_copied_whole_repoints_nothing() {
     let f = fixture();
