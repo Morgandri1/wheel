@@ -14,7 +14,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends pkg-config && r
 #
 # The stub sources exist so cargo can resolve the graph before any real code is here. `-p wheel-api`
 # picks one member, but cargo still reads every member's manifest, and a declared target whose file
-# is missing is an error.
+# is missing is an error. stub-targets.sh derives the stubs from each manifest's declared targets.
 COPY Cargo.toml Cargo.lock ./
 COPY crates/wheel-api/Cargo.toml crates/wheel-api/
 COPY crates/wheel-cli/Cargo.toml crates/wheel-cli/
@@ -25,14 +25,9 @@ COPY crates/wheel-std-extensions/Cargo.toml crates/wheel-std-extensions/
 COPY crates/wheel-board/Cargo.toml crates/wheel-board/
 COPY crates/wheel-sqlite/Cargo.toml crates/wheel-sqlite/
 COPY crates/wheeld/Cargo.toml crates/wheeld/
+COPY docker/stub-targets.sh /usr/local/bin/stub-targets
 RUN set -eu; \
-    for d in crates/*/; do \
-        mkdir -p "$d/src/bin"; \
-        : > "$d/src/lib.rs"; \
-        echo 'fn main() {}' > "$d/src/main.rs"; \
-        echo 'fn main() {}' > "$d/src/host_main.rs"; \
-        echo 'fn main() {}' > "$d/src/bin/export_schema.rs"; \
-    done; \
+    sh /usr/local/bin/stub-targets; \
     cargo build --release --locked -p wheel-api --no-default-features --features postgres; \
     rm -rf crates
 
