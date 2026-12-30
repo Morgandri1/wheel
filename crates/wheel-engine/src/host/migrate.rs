@@ -28,7 +28,8 @@ pub const MANIFEST: &str = "uid-manifest.json";
 /// Written last, so a migration that did not finish runs again.
 pub const MARKER: &str = ".uid-split";
 const MANIFEST_MAX: u64 = 1 << 20;
-const QUARANTINE_PREFIX: &str = ".quarantine-";
+/// Any top-level entry named so is a quarantine, the engine's or the host's: neither touches it.
+pub(crate) const QUARANTINE_PREFIX: &str = ".quarantine-";
 const DB: &str = "wheel.db";
 /// Top-level entries the engine owns and the host does not create.
 const ENGINE_DIRS: [&str; 3] = ["chest", "scripts", "builder"];
@@ -347,7 +348,7 @@ impl<'a> Migration<'a> {
             ids,
             owner,
             quarantine: None,
-            quarantine_name: format!("{QUARANTINE_PREFIX}{stamp}"),
+            quarantine_name: format!("{QUARANTINE_PREFIX}{stamp}-host"),
             moved: 0,
             notes: Vec::new(),
         })
@@ -366,11 +367,25 @@ impl<'a> Migration<'a> {
 
     fn quarantine_dir(&mut self) -> Result<BorrowedFd<'_>> {
         if self.quarantine.is_none() {
-            let name = cstr(&self.quarantine_name)?;
-            // SAFETY: valid fd and name.
-            if unsafe { libc::mkdirat(self.data.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
-                return Err(last_os(format_args!("creating {}", self.quarantine_name)));
-            }
+            // The engine moves the old shared `repos/` into a `.quarantine-<ts>` of its own before it
+            // writes the manifest; the host's carries `-host`, and a taken name is never adopted.
+            let base = self.quarantine_name.clone();
+            let mut n = 0;
+            let name = loop {
+                let name = cstr(&self.quarantine_name)?;
+                // SAFETY: valid fd and name.
+                if unsafe { libc::mkdirat(self.data.as_raw_fd(), name.as_ptr(), 0o700) } == 0 {
+                    break name;
+                }
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::AlreadyExists || n == 100 {
+                    return Err(
+                        anyhow::Error::new(e).context(format!("creating {}", self.quarantine_name))
+                    );
+                }
+                n += 1;
+                self.quarantine_name = format!("{base}-{n}");
+            };
             let fd = open_dir_at(self.data.as_fd(), &name)?;
             self.owner
                 .chown(fd.as_fd(), None, self.ids.engine_uid, self.ids.engine_gid)?;
@@ -1343,6 +1358,36 @@ mod tests {
         assert!(
             !quarantined(".rustup"),
             "a cache is deleted, not kept: {notes:?}"
+        );
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn the_engines_quarantine_is_left_alone_and_the_hosts_never_reuses_a_name() {
+        let data = pre_split();
+        write(&data.join(".quarantine-7/repos/wheel.git/HEAD"), "x");
+        let mut rec = Recorder::default();
+        let mut mig = Migration::new(&data, ids(), &mut rec).unwrap();
+        let taken = mig.quarantine_name.clone();
+        write(&data.join(&taken).join("earlier"), "x");
+        let m = mig.manifest().unwrap();
+        mig.apply(&m).unwrap();
+        let used = mig.quarantine_name.clone();
+        drop(mig);
+        assert_eq!(used, format!("{taken}-1"));
+        assert!(std::fs::read_dir(data.join(&used))
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".du-report.txt")));
+        assert!(data.join(&taken).join("earlier").exists());
+        assert!(data.join(".quarantine-7/repos/wheel.git/HEAD").exists());
+        assert!(
+            !rec.0
+                .iter()
+                .any(|(p, ..)| p.starts_with(data.join(".quarantine-7"))
+                    || p.starts_with(data.join(&taken))),
+            "no quarantine is chowned: {:?}",
+            rec.0
         );
         std::fs::remove_dir_all(&data).unwrap();
     }

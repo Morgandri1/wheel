@@ -158,9 +158,17 @@ fn hand_to_engine(
     notes: &mut Vec<String>,
 ) -> Result<()> {
     let dev = fstat(data)?.st_dev;
-    let mut stack = vec![open_dir_at(data, &cstr(".")?)?];
-    while let Some(dir) = stack.pop() {
+    let mut stack = vec![(open_dir_at(data, &cstr(".")?)?, true)];
+    while let Some((dir, at_top)) = stack.pop() {
         for entry in names(dir.as_fd())? {
+            // A quarantine, the engine's or the host's, stays as it was moved: engine-only 0700.
+            if at_top
+                && entry
+                    .to_bytes()
+                    .starts_with(super::migrate::QUARANTINE_PREFIX.as_bytes())
+            {
+                continue;
+            }
             let Some(st) = lstat_at(dir.as_fd(), &entry)? else {
                 continue;
             };
@@ -172,7 +180,7 @@ fn hand_to_engine(
                     if mine {
                         owner.chown(sub.as_fd(), None, ids.engine_uid, ids.engine_gid)?;
                     }
-                    stack.push(sub);
+                    stack.push((sub, false));
                 }
                 libc::S_IFREG if mine && st.st_nlink > 1 => {
                     // SAFETY: valid fd and name; unlink does not follow a link.
@@ -403,6 +411,7 @@ mod tests {
         write(&scratch.join("gone/target/debug/x"), "x");
         write(&tmp.join("gone-socket-dir/s"), "x");
         write(&data.join("wheel.db"), "db");
+        write(&data.join(".quarantine-1/repos/old/HEAD"), "x");
         std::fs::hard_link(
             data.join("ws/team/left-behind"),
             data.join("ws/team/second-name"),
@@ -445,6 +454,13 @@ mod tests {
         assert!(rec
             .0
             .contains(&(data.join("ws/team"), ids.engine_uid, ids.engine_gid)));
+        assert!(
+            !rec.0
+                .iter()
+                .any(|(p, ..)| p.starts_with(data.join(".quarantine-1"))),
+            "a quarantine is never chowned: {:?}",
+            rec.0
+        );
         let written: serde_json::Value =
             serde_json::from_slice(&std::fs::read(data.join(ENGINE_TMP).join(RECYCLED)).unwrap())
                 .unwrap();
