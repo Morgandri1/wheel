@@ -28,6 +28,7 @@ mod harden;
 /// [`host::serve`], the same way `src/main.rs` wraps [`serve`].
 pub mod host;
 mod migrate;
+mod migrate_repos;
 mod split;
 
 pub use migrate::migrate_uids;

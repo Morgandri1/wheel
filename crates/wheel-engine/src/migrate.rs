@@ -16,10 +16,12 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde::Serialize;
 use uuid::Uuid;
-use wheel_board::NodeType;
+use wheel_board::{NodeConfig, NodeType};
 use wheel_kernel::db::{self, board, slots};
 use wheel_kernel::layout;
 use wheel_kernel::spawn::UidBlock;
+
+use crate::migrate_repos;
 
 pub const MANIFEST: &str = "uid-manifest.json";
 
@@ -57,11 +59,30 @@ fn is_dir(path: &Path) -> bool {
 /// writes the manifest into `engine-tmp/`, which the host has made. Safe to repeat: a node keeps
 /// the slot it has.
 pub fn migrate_uids(data_dir: &Path, block: UidBlock) -> Result<Vec<NodeEntry>> {
+    // Git records real paths, and the workspaces' pointers are matched against them.
+    let data_dir = &std::fs::canonicalize(data_dir)?;
     let conn = db::open(&data_dir.join("wheel.db"))?;
     let mut entries = Vec::new();
     let mut nodes = board::list(&conn)?;
     // So a board that does not fit is refused at the same node every time.
     nodes.sort_by_key(|node| node.id);
+    let agents: Vec<_> = nodes
+        .iter()
+        .filter_map(|node| match &node.config {
+            NodeConfig::Agent(agent) => Some(migrate_repos::Agent {
+                node: node.id,
+                name: node.name.to_string(),
+                urls: agent
+                    .workspaces
+                    .iter()
+                    .filter_map(|ws| ws.git.as_ref().map(|git| git.url.clone()))
+                    .collect(),
+            }),
+            _ => None,
+        })
+        .collect();
+    // Before the listing below, so each node's new store is in the manifest.
+    migrate_repos::privatise(data_dir, &agents)?;
     for node in nodes {
         if !matches!(node.node_type(), NodeType::Agent | NodeType::Script) {
             continue;

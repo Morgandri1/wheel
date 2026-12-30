@@ -40,7 +40,7 @@ use wheel_kernel::spawn::NodeUid;
 /// workspaces naming the same repository must land on the SAME store or the
 /// sharing does not happen, and a name is something two configs can disagree
 /// about while meaning one repo.
-fn store_dir(stores: &Path, url: &str) -> PathBuf {
+pub fn store_dir(stores: &Path, url: &str) -> PathBuf {
     // `wheel_core`'s own sha256, not a new dependency: this is a directory
     // name, and A10 makes a crate a thing somebody has to argue for.
     let hex: String = wheel_board::sha256_hex(url.as_bytes())
