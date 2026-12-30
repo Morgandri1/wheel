@@ -284,11 +284,9 @@ async fn bollard_connects_to_the_socket_docker_host_names() {
 async fn docker_mode_refuses_the_daemons_own_socket_and_an_unset_host() {
     let _guard = env_lock().lock().await;
     std::env::remove_var(wheeld::docker_arm::ENV_ALLOW_RAW_SOCKET);
-    // An unset DOCKER_HOST means this socket too, so both cases need it to be there.
-    assert!(
-        std::path::Path::new("/var/run/docker.sock").exists(),
-        "this test needs /var/run/docker.sock"
-    );
+    // Where the daemon's socket is absent these are refused for that; where it is present, for
+    // being unfiltered. `a_raw_daemon_on_an_innocent_path_is_still_refused` pins the second
+    // everywhere.
     for host in [
         None,
         Some("unix:///var/run/docker.sock"),
@@ -305,6 +303,10 @@ async fn docker_mode_refuses_the_daemons_own_socket_and_an_unset_host() {
             why.contains("refusing to run the docker sandbox"),
             "{host:?}: {why}"
         );
+        let absent = !std::path::Path::new("/var/run/docker.sock").exists();
+        if absent && host.is_none_or(|h| h.starts_with("unix://")) {
+            assert!(why.contains("there is no socket at"), "{host:?}: {why}");
+        }
     }
 }
 

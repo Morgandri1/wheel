@@ -117,6 +117,14 @@ pub async fn connect(mut cfg: Config) -> Result<Arc<DockerSandbox>> {
                  socket (unix:///path)"
             ),
         };
+        // Said here: the client fails on a missing socket without saying what is wrong with it.
+        if !socket.exists() {
+            bail!(
+                "refusing to run the docker sandbox: there is no socket at {}. Point DOCKER_HOST \
+                 at wheel-docker-proxy's socket (unix:///path)",
+                socket.display()
+            );
+        }
         let docker = Docker::connect_with_local_defaults().context("connecting to DOCKER_HOST")?;
         if let Err(why) = prove_filtered(&socket, &docker).await {
             bail!(
