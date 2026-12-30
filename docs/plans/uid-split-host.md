@@ -44,14 +44,60 @@ S2 total: about 3.5 days of api time, of which H6 (~0.5 d) is the per-node-uid p
 H1–H4 (about 1.5 d) are independent of S3 and go first; H5/H6 need S3's manifest and retired-slot
 formats.
 
-## Interfaces api needs from S3 (sdk-runtime, via sdk)
+## Interfaces with S3 (agreed with sdk-runtime; this is what `host/migrate.rs` and `host/recycle.rs` read)
 
-1. `--migrate-uids`: exit code contract, manifest path and JSON schema
-   (`{version, base, entries: [{path, uid}]}` proposed; paths relative to `<data>`).
-2. Retired slots: how the engine hands the list to the host and how the host reports them freed
-   (proposed: same manifest exchange, `retired: [slot]` in, a host-written `slots-freed` file the
-   engine reads at boot, both 0600 under an engine-only dir).
-3. Which env names the engine reads: `WHEEL_UID_BASE`, `WHEEL_UID_STRIDE` (assumed, per plan).
+All files live in `<data>/engine-tmp/` (engine 0700, created by the host's layout step if absent).
+The host never wipes it, except once at migration: a pre-split `engine-tmp` may hold a planted file,
+so it is quarantined after the manifest is read and made fresh (adversary B3). The engine rewrites
+`retired-slots.json` at boot, so that loses nothing. Every engine-written file is read only with the
+block quiet, through `O_NOFOLLOW`, as a regular file owned by the engine uid with one link, under a
+size cap, against a schema with `deny_unknown_fields`. Any failure refuses the start, or for
+recycling keeps that slot retired, and changes nothing.
+
+1. **Migration manifest** `uid-manifest.json`, written by `wheel-engine --migrate-uids` (run as the
+   engine uid):
+   ```json
+   {"version": 1, "base": B,
+    "nodes": [{"node": "<uuid>", "key": "<dir name>", "scratch_key": "<12 lowercase hex>",
+               "uid": U, "paths": ["creds/<key>", "run/<key>", "ws/<workspace>", ...]}],
+    "shared_workspaces": [{"path": "ws/<name>", "uid": U, "gid": G}],
+    "retired": [U, ...]}
+   ```
+   `uid` and `gid` are node slots in `[B+2, B+61)`. `uid`, `node`, `key` and `scratch_key` are each
+   unique. `key` is one path component and never `builder`. Each path is `<parent>/<name>` with
+   `parent` in `creds run oauth-staging tmp ws repos`, and the name is the node's own `key` outside
+   `ws/`. Every path and shared workspace is claimed once. A share is owned by a node's uid.
+   `retired` uids are slots, unique and no live node's; they are only checked here, because nothing
+   before the split ran as a slot. `shared_workspaces` and `retired` default to empty.
+2. **Retired slots** `retired-slots.json`, written by the engine atomically (new file plus rename,
+   0600) at every retire and at boot:
+   `{"version": 1, "base": B, "retired": [{"uid": U, "key": "<dir name>", "scratch_key": "<12 hex>"}]}`.
+   Same uid, key and scratch_key rules as the manifest. The host derives the per-node dirs from
+   `key` (`creds run oauth-staging tmp repos`/`<key>`) and never takes paths from the engine.
+3. **Freed slots** `slots-freed.json`, written by root as a new engine-owned 0600 file under a
+   random name, then renamed into place: `{"version": 1, "base": B, "freed": [U, ...]}`. At boot the
+   engine releases only uids that are in it AND retired in its DB, then deletes the file. When a
+   retired uid is given to a new node, the engine drops it from `retired-slots.json` before that
+   node starts.
+4. **Env** the host passes: `WHEEL_UID_BASE`, `WHEEL_UID_STRIDE` (64), `WHEEL_SCRATCH_DIR`
+   (`/tmp/wheel-scratch/<B>`), `TMPDIR` (`<data>/engine-tmp`), and the disk caps
+   `WHEEL_SCRATCH_NODE_CAP_BYTES`, `WHEEL_SCRATCH_PROJECT_CAP_BYTES`, `WHEEL_DATA_MIN_FREE_BYTES`
+   when set.
+
+Recycling, per retired slot (H6), at project start after the block's leftovers have been reaped:
+1. Keep the slot retired, with a note and nothing touched, if any of these holds: a process still
+   runs as the uid; `/proc` can't be read; the uid owns a per-node dir under a key that isn't its
+   own (the slot is already another node's).
+2. Otherwise:
+   - remove its per-node dirs and `S/<scratch_key>` where the uid owns them;
+   - remove anything else it owns in `S`, and in `/tmp`, `/var/tmp`, `/dev/shm` and `/run/lock` at
+     any depth, without entering the scratch root;
+   - hand what it owns elsewhere under `<data>` to the engine, workspaces included. Handed-over
+     files lose g/o write and set-id bits. Its links, fifos, sockets, devices and multi-link files
+     are removed instead;
+   - remove its SysV IPC objects.
+3. Any error keeps that slot retired. The other slots are still freed, and the project still
+   starts.
 
 ## Open questions (with recommendations)
 

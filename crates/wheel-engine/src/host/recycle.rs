@@ -4,11 +4,11 @@
 
 //! Recycling a deleted node's uid (finding 070 H6, plan "Delete and slot reuse").
 //!
-//! Deleting a node retires its slot; the engine lists retired slots in `engine-tmp/uid-retired.json`.
+//! Deleting a node retires its slot; the engine lists retired slots in `engine-tmp/retired-slots.json`.
 //! At the project's next start, before the engine runs, root removes everything the old node left:
 //! its own dirs, anything else under the data dir it still owns (handed to the engine), its entries
 //! in the shared temp dirs and its SysV IPC objects. Only then is the uid reported free, in
-//! `engine-tmp/uid-recycled.json`, so a new node never inherits an old node's files, processes or IPC.
+//! `engine-tmp/slots-freed.json`, so a new node never inherits an old node's files, processes or IPC.
 
 use std::collections::HashSet;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
@@ -19,15 +19,16 @@ use serde::Deserialize;
 
 use super::layout::{Ids, ENGINE_TMP, NODE_PARENTS};
 use super::migrate::{
-    block_process, check_header, cstr, fstat, kind, last_os, lstat_at, names, open_dir,
-    open_dir_at, read_engine_file, remove_tree, validate_nodes, Chown, NodeEntry, REMOVE_MAX_DEPTH,
-    REMOVE_MAX_ENTRIES,
+    block_process, check_header, component_ok, cstr, fstat, kind, last_os, lstat_at, names,
+    open_dir, open_dir_at, read_engine_file, remove_tree, scratch_key_ok, slots, Chown,
+    OLD_BUILDER, REMOVE_MAX_DEPTH, REMOVE_MAX_ENTRIES,
 };
 
-/// Written by the engine when it retires a slot.
-pub const RETIRED: &str = "uid-retired.json";
-/// Written by root once the slots are clean; the engine frees them and removes the file.
-pub const RECYCLED: &str = "uid-recycled.json";
+/// Written by the engine at every retire and at boot.
+pub const RETIRED: &str = "retired-slots.json";
+/// Written by root once the slots are clean; the engine releases the uids it also holds retired,
+/// then removes the file.
+pub const RECYCLED: &str = "slots-freed.json";
 
 /// Where a retired uid may have left files outside the data dir.
 pub const SHARED_TEMP: [&str; 4] = ["/tmp", "/var/tmp", "/dev/shm", "/run/lock"];
@@ -41,11 +42,31 @@ const SWEEP_SKIP: &str = "wheel-scratch";
 pub struct Retired {
     pub version: u32,
     pub base: u32,
-    pub nodes: Vec<NodeEntry>,
+    pub retired: Vec<Slot>,
 }
 
-/// The engine's list of retired slots, checked like the migration manifest: same file rules, and
-/// each entry a slot uid with only its own per-node paths. `None` when nothing is retired.
+/// One retired slot: the uid, the node's dir name under each per-node parent, and its dir under `S`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Slot {
+    pub uid: u32,
+    pub key: String,
+    pub scratch_key: String,
+}
+
+impl Slot {
+    /// Its per-node dirs, derived from the key here, never named by the engine. `ws/` is not
+    /// among them: a workspace is the user's work and is handed to the engine, not removed.
+    fn paths(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        NODE_PARENTS
+            .iter()
+            .filter(|p| **p != "ws")
+            .map(move |p| (*p, self.key.as_str()))
+    }
+}
+
+/// The engine's list of retired slots, read with the manifest's file rules: one link, a size cap,
+/// a strict schema; each uid a node slot, each uid, key and scratch key once. `None` when absent.
 pub fn read(data_dir: &Path, ids: Ids) -> Result<Option<Retired>> {
     let data = open_dir(data_dir)?;
     let Some(text) = read_engine_file(data.as_fd(), RETIRED, ids.engine_uid)? else {
@@ -53,9 +74,25 @@ pub fn read(data_dir: &Path, ids: Ids) -> Result<Option<Retired>> {
     };
     let r: Retired = serde_json::from_slice(&text).context("parsing the retired slots")?;
     check_header(r.version, r.base, ids.engine_uid)
-        .and_then(|()| validate_nodes(&r.nodes, ids.engine_uid, &mut HashSet::new()))
+        .and_then(|()| validate_slots(&r.retired, ids.engine_uid))
         .map_err(|e| anyhow::anyhow!("retired slots: {e}"))?;
     Ok(Some(r))
+}
+
+fn validate_slots(retired: &[Slot], base: u32) -> Result<(), String> {
+    let (mut uids, mut keys, mut scratch) = (HashSet::new(), HashSet::new(), HashSet::new());
+    for s in retired {
+        if !slots(base).contains(&s.uid) || !uids.insert(s.uid) {
+            return Err(format!("uid {} is not a node slot, or repeats", s.uid));
+        }
+        if !component_ok(&s.key) || s.key == OLD_BUILDER || !keys.insert(s.key.as_str()) {
+            return Err(format!("uid {} has a bad or repeated key", s.uid));
+        }
+        if !scratch_key_ok(&s.scratch_key) || !scratch.insert(s.scratch_key.as_str()) {
+            return Err(format!("uid {} has a bad or repeated scratch_key", s.uid));
+        }
+    }
+    Ok(())
 }
 
 /// What one recycle pass touches, so a test can point it at temp dirs.
@@ -80,7 +117,7 @@ pub fn recycle(
     notes: &mut Vec<String>,
 ) -> Result<Vec<u32>> {
     let mut freed = Vec::new();
-    for node in &retired.nodes {
+    for node in &retired.retired {
         match recycle_slot(places, node, ids, owner, notes) {
             Ok(Some(why)) => notes.push(format!("uid {} kept retired: {why}", node.uid)),
             Ok(None) => freed.push(node.uid),
@@ -94,7 +131,7 @@ pub fn recycle(
 /// `Some(reason)` when the slot must stay retired without anything being touched.
 fn recycle_slot(
     places: &Places,
-    node: &NodeEntry,
+    node: &Slot,
     ids: Ids,
     owner: &mut dyn Chown,
     notes: &mut Vec<String>,
@@ -115,7 +152,7 @@ fn recycle_slot(
 
 /// A per-node dir the retired uid owns under a key other than its own: the slot is already
 /// another node's, and recycling it would take that node's files.
-fn foreign_node_dir(data: BorrowedFd, node: &NodeEntry) -> Result<Option<String>> {
+fn foreign_node_dir(data: BorrowedFd, node: &Slot) -> Result<Option<String>> {
     for parent in NODE_PARENTS.iter().filter(|p| **p != "ws") {
         let dir = match open_dir_at(data, &cstr(parent)?) {
             Ok(d) => d,
@@ -136,14 +173,13 @@ fn foreign_node_dir(data: BorrowedFd, node: &NodeEntry) -> Result<Option<String>
 
 fn recycle_one(
     places: &Places,
-    node: &NodeEntry,
+    node: &Slot,
     ids: Ids,
     owner: &mut dyn Chown,
     notes: &mut Vec<String>,
 ) -> Result<()> {
     let data = open_dir(places.data_dir)?;
-    for path in &node.paths {
-        let (parent, name) = path.split_once('/').expect("validated");
+    for (parent, name) in node.paths() {
         remove_if_owned(data.as_fd(), parent, name, node.uid, notes)?;
     }
     match open_dir(places.scratch) {
@@ -431,37 +467,50 @@ fn remove_ipc(sysvipc: &Path, uid: u32, notes: &mut Vec<String>) -> Result<()> {
     Ok(())
 }
 
-/// Replaces `engine-tmp/uid-recycled.json` with the freed uids, as the engine's 0600 file.
+/// Writes `engine-tmp/slots-freed.json` as a new engine-owned 0600 file under a random name, then
+/// renames it over the old one: the engine never reads a half-written list, and nothing at the
+/// final name is ever written through.
 fn write_recycled(data_dir: &Path, ids: Ids, freed: &[u32], owner: &mut dyn Chown) -> Result<()> {
     let data = open_dir(data_dir)?;
     let tmp = open_dir_at(data.as_fd(), &cstr(ENGINE_TMP)?).context("opening engine-tmp")?;
-    let name = cstr(RECYCLED)?;
-    // SAFETY: valid fd and name; unlink does not follow a link.
-    if unsafe { libc::unlinkat(tmp.as_raw_fd(), name.as_ptr(), 0) } != 0 {
-        let e = std::io::Error::last_os_error();
-        if e.kind() != std::io::ErrorKind::NotFound {
-            return Err(anyhow::Error::new(e).context("replacing the recycled list"));
-        }
-    }
+    let staged = cstr(&format!(".{RECYCLED}.{}", uuid::Uuid::new_v4().simple()))?;
     // SAFETY: valid fd and name; O_EXCL with O_NOFOLLOW never opens anything already there.
     let fd = unsafe {
         libc::openat(
             tmp.as_raw_fd(),
-            name.as_ptr(),
+            staged.as_ptr(),
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             0o600,
         )
     };
     if fd < 0 {
-        return Err(last_os("writing the recycled list"));
+        return Err(last_os("writing the freed slots"));
     }
     // SAFETY: just opened.
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     owner.chown(fd.as_fd(), None, ids.engine_uid, ids.engine_gid)?;
-    let body = serde_json::json!({ "version": 1, "base": ids.engine_uid, "recycled": freed });
+    let body = serde_json::json!({ "version": 1, "base": ids.engine_uid, "freed": freed });
     let file = std::fs::File::from(fd);
     std::io::Write::write_all(&mut &file, body.to_string().as_bytes())?;
     file.sync_all()?;
+    let name = cstr(RECYCLED)?;
+    // SAFETY: valid fd and names; rename replaces a link at the final name, never follows it.
+    if unsafe {
+        libc::renameat(
+            tmp.as_raw_fd(),
+            staged.as_ptr(),
+            tmp.as_raw_fd(),
+            name.as_ptr(),
+        )
+    } != 0
+    {
+        let e = last_os("placing the freed slots");
+        // SAFETY: valid fd and name.
+        unsafe { libc::unlinkat(tmp.as_raw_fd(), staged.as_ptr(), 0) };
+        return Err(e);
+    }
+    // SAFETY: valid fd; makes the rename durable.
+    unsafe { libc::fsync(tmp.as_raw_fd()) };
     Ok(())
 }
 
@@ -514,9 +563,7 @@ mod tests {
 
     fn retired_json(base: u32, uid: u32) -> String {
         format!(
-            r#"{{"version":1,"base":{base},"nodes":[{{"node":"{}","key":"gone","scratch_key":"0123456789ab","uid":{uid},
-                "paths":["creds/gone","run/gone","ws/gone-ws"]}}]}}"#,
-            uuid::Uuid::new_v4()
+            r#"{{"version":1,"base":{base},"retired":[{{"uid":{uid},"key":"gone","scratch_key":"0123456789ab"}}]}}"#
         )
     }
 
@@ -533,14 +580,28 @@ mod tests {
         let path = data.join(ENGINE_TMP).join(RETIRED);
         std::fs::write(&path, retired_json(me(), me() + 2)).unwrap();
         let r = read(&data, Ids::for_block(me())).unwrap().unwrap();
-        assert_eq!(r.nodes[0].key, "gone");
+        assert_eq!(r.retired[0].key, "gone");
 
         for bad in [
             retired_json(me(), me() + 61),
             retired_json(me(), me()),
             retired_json(me() + 64, me() + 66),
-            retired_json(me(), me() + 2).replace("ws/gone-ws", "creds/other"),
-            r#"{"version":1,"base":0,"nodes":[],"extra":1}"#.into(),
+            retired_json(me(), me() + 2).replace("\"gone\"", "\"..\""),
+            retired_json(me(), me() + 2).replace("\"gone\"", "\"builder\""),
+            retired_json(me(), me() + 2).replace("0123456789ab", "ABC"),
+            retired_json(me(), me() + 2).replace("\"key\"", "\"paths\":[],\"key\""),
+            format!(
+                r#"{{"version":1,"base":{b},"retired":[{{"uid":{u},"key":"a","scratch_key":"0123456789ab"}},{{"uid":{u},"key":"b","scratch_key":"0123456789ac"}}]}}"#,
+                b = me(),
+                u = me() + 2
+            ),
+            format!(
+                r#"{{"version":1,"base":{b},"retired":[{{"uid":{},"key":"a","scratch_key":"0123456789ab"}},{{"uid":{},"key":"a","scratch_key":"0123456789ac"}}]}}"#,
+                me() + 2,
+                me() + 3,
+                b = me()
+            ),
+            r#"{"version":1,"base":0,"retired":[],"extra":1}"#.into(),
         ] {
             std::fs::write(&path, &bad).unwrap();
             assert!(read(&data, Ids::for_block(me())).is_err(), "{bad}");
@@ -582,9 +643,16 @@ mod tests {
         let freed = recycle(&places, &retired, ids, &mut rec, &mut notes).unwrap();
         assert_eq!(freed, [slot]);
 
-        for gone in ["creds/gone", "run/gone", "ws/gone-ws"] {
+        for gone in ["creds/gone", "run/gone"] {
             assert!(!data.join(gone).exists(), "{gone} is still there");
         }
+        assert!(
+            data.join("ws/gone-ws/src/lib.rs").exists(),
+            "a workspace is the user's work: handed over, not removed"
+        );
+        assert!(rec
+            .0
+            .contains(&(data.join("ws/gone-ws"), ids.engine_uid, ids.engine_gid)));
         let names_left = ["left-behind", "second-name"]
             .iter()
             .filter(|n| data.join("ws/team").join(n).exists())
@@ -619,7 +687,7 @@ mod tests {
         let written: serde_json::Value =
             serde_json::from_slice(&std::fs::read(data.join(ENGINE_TMP).join(RECYCLED)).unwrap())
                 .unwrap();
-        assert_eq!(written["recycled"], serde_json::json!([slot]));
+        assert_eq!(written["freed"], serde_json::json!([slot]));
         for d in [data, scratch, tmp, proc_root] {
             std::fs::remove_dir_all(d).unwrap();
         }
@@ -689,11 +757,9 @@ mod tests {
         std::fs::create_dir(data.join(ENGINE_TMP)).unwrap();
         write(&data.join("creds/newer/.claude.json"), "x");
         let retired: Retired = serde_json::from_str(&format!(
-            r#"{{"version":1,"base":{b},"nodes":[
-                {{"node":"{}","key":"gone","scratch_key":"0123456789ab","uid":{mine},"paths":["creds/gone"]}},
-                {{"node":"{}","key":"other","scratch_key":"0123456789ac","uid":{free},"paths":["creds/other"]}}]}}"#,
-            uuid::Uuid::new_v4(),
-            uuid::Uuid::new_v4(),
+            r#"{{"version":1,"base":{b},"retired":[
+                {{"uid":{mine},"key":"gone","scratch_key":"0123456789ab"}},
+                {{"uid":{free},"key":"other","scratch_key":"0123456789ac"}}]}}"#,
             b = ids.engine_uid,
             mine = me(),
             free = me() + 1,

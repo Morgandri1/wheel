@@ -52,7 +52,7 @@ const OLD_CACHES: [&str; 8] = [
 ];
 /// The Builder's old token and turn dirs. Not carried over: any agent could have replaced the
 /// token with its own account's (adversary).
-const OLD_BUILDER: &str = "builder";
+pub(crate) const OLD_BUILDER: &str = "builder";
 const MB: u64 = 1 << 20;
 
 #[derive(Debug, Deserialize)]
@@ -63,6 +63,10 @@ pub struct Manifest {
     pub nodes: Vec<NodeEntry>,
     #[serde(default)]
     pub shared_workspaces: Vec<SharedWorkspace>,
+    /// Slots of deleted nodes, not yet free. Nothing before the split ran as a slot, so a retired
+    /// uid owns nothing here; it is checked and left to the recycle step.
+    #[serde(default)]
+    pub retired: Vec<u32>,
 }
 
 impl Manifest {
@@ -73,6 +77,7 @@ impl Manifest {
             base,
             nodes: Vec::new(),
             shared_workspaces: Vec::new(),
+            retired: Vec::new(),
         }
     }
 }
@@ -100,11 +105,11 @@ pub struct SharedWorkspace {
     pub gid: u32,
 }
 
-fn scratch_key_ok(k: &str) -> bool {
+pub(crate) fn scratch_key_ok(k: &str) -> bool {
     k.len() == 12 && k.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn component_ok(c: &str) -> bool {
+pub(crate) fn component_ok(c: &str) -> bool {
     !c.is_empty() && c != "." && c != ".." && c.len() <= 255 && !c.contains(['/', '\0'])
 }
 
@@ -142,6 +147,14 @@ pub fn validate(m: &Manifest, base: u32) -> Result<(), String> {
         }
         if !paths.insert(s.path.clone()) {
             return Err(format!("{:?} is claimed twice", s.path));
+        }
+    }
+    let mut retired = HashSet::new();
+    for uid in &m.retired {
+        if !slots(base).contains(uid) || uids.contains(uid) || !retired.insert(*uid) {
+            return Err(format!(
+                "retired uid {uid} is outside the slots, a live node's or repeated"
+            ));
         }
     }
     Ok(())
@@ -1166,6 +1179,7 @@ mod tests {
             base: BASE,
             nodes,
             shared_workspaces: vec![],
+            retired: vec![],
         }
     }
 
@@ -1185,6 +1199,8 @@ mod tests {
             gid: BASE + 3,
         });
         assert_eq!(validate(&m, BASE), Ok(()));
+        m.retired = vec![BASE + 40, BASE + 41];
+        assert_eq!(validate(&m, BASE), Ok(()), "retired slots of deleted nodes");
     }
 
     #[test]
@@ -1192,6 +1208,12 @@ mod tests {
         type Break = fn(&mut Manifest);
         let cases: &[(&str, Break)] = &[
             ("version", |m| m.version = 2),
+            ("retired engine", |m| m.retired.push(BASE)),
+            ("retired system uid", |m| m.retired.push(BASE + 61)),
+            ("retired live node", |m| m.retired.push(m.nodes[0].uid)),
+            ("retired twice", |m| {
+                m.retired.extend([BASE + 40, BASE + 40])
+            }),
             ("block", |m| m.base += 64),
             ("engine uid", |m| m.nodes[0].uid = BASE),
             ("agent group as uid", |m| m.nodes[0].uid = BASE + 1),
