@@ -860,6 +860,8 @@ pub async fn spawn_turn(
         // No WHEEL_TOKEN_FILE and no WHEEL_ENGINE_URL: the builder has no board to reach.
         .env("HOME", &scratch.path)
         .env("CLAUDE_CONFIG_DIR", &scratch.path)
+        // A split child inherits none, and the fallback, /tmp, is shared.
+        .env("TMPDIR", &scratch.path)
         .env(credential.var, &credential.value)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1824,6 +1826,34 @@ mod tests {
             .unwrap();
         assert!(runs.is_dir() && turn.path.starts_with(&runs));
         turn.remove().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn the_builder_child_keeps_its_temporary_files_in_its_own_run_directory() {
+        let dir = scratch("tmpdir");
+        let cfg = cfg_in(&dir, HarnessAuthPolicy::default());
+        let program = dir.join("fake-claude");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\ncat >/dev/null\n[ \"$TMPDIR\" -ef \"$PWD\" ] && r=own || r=other\nprintf '{\"type\":\"result\",\"is_error\":false,\"result\":\"%s\"}\\n' \"$r\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let builder = Builder::with_program(program.to_str().unwrap(), DEFAULT_TIMEOUT);
+        let mut frames = spawn_turn(
+            &builder,
+            &cfg,
+            builder.try_begin().unwrap(),
+            from_token("sk-ant-api03-key".into()),
+            "hello".into(),
+        )
+        .await
+        .unwrap();
+
+        let last = frames.recv().await.expect("one frame");
+        assert!(last.contains("own") && !last.contains("other"), "{last}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
