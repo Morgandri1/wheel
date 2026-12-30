@@ -24,6 +24,7 @@ Exit 0 when GET /healthz answers 200 within the deadline; 1 otherwise, with the 
 state and logs printed.
 """
 import base64
+import json
 import os
 import re
 import secrets
@@ -148,6 +149,42 @@ def run_args(image: str, name: str, volume: str, settings: dict) -> list[str]:
     return args + [image]
 
 
+# CAP_SETGID is bit 6 and CAP_SETUID bit 7: a split engine keeps exactly these two.
+SPLIT_ENGINE_CAPS = f"{(1 << 6) | (1 << 7):016x}"
+PINNED_CAP_LINES = ("CapEff", "CapBnd", "CapAmb")
+ENGINE_STATUS = (
+    'for p in /proc/[0-9]*; do '
+    '[ "$(cat "$p/comm" 2>/dev/null)" = wheel-engine ] && { echo "pid ${p#/proc/}"; cat "$p/status"; }; '
+    'done'
+)
+
+
+def split_engine_problems(status_text: str, container_env: list[str], block: tuple[int, int]) -> list[str]:
+    """What is wrong with a split engine as /proc shows it; empty when it holds its block's engine uid
+    and exactly SETUID|SETGID, with no WHEEL_ISOLATION anywhere in the container's env."""
+    problems = []
+    pids = [l.split()[1] for l in status_text.splitlines() if l.startswith("pid ")]
+    if len(pids) != 1:
+        return [f"expected one wheel-engine process, found {len(pids)}"]
+    fields = dict(l.split(":", 1) for l in status_text.splitlines() if ":" in l)
+    for name in PINNED_CAP_LINES:
+        got = fields.get(name, "").strip()
+        if got != SPLIT_ENGINE_CAPS:
+            problems.append(f"{name} {got or 'missing'}, want {SPLIT_ENGINE_CAPS} (SETUID|SETGID)")
+    uids = fields.get("Uid", "").split()
+    if uids != [str(block[0])] * 4:
+        problems.append(f"Uid {' '.join(uids) or 'missing'}, want {block[0]} four times (the block's engine uid)")
+    if any(e.startswith("WHEEL_ISOLATION=") for e in container_env):
+        problems.append("the container env carries WHEEL_ISOLATION")
+    return problems
+
+
+def check_split_engine(name: str, block: tuple[int, int]) -> list[str]:
+    status = docker("exec", name, "sh", "-c", ENGINE_STATUS, check=False).stdout
+    env = docker("inspect", "-f", "{{json .Config.Env}}", name, check=False).stdout
+    return split_engine_problems(status, json.loads(env or "[]"), block)
+
+
 def healthz_within(name: str, started: float) -> tuple[bool, str]:
     port = None
     last = "no answer"
@@ -189,8 +226,13 @@ def main() -> int:
             print(f"FAIL BACK-docker-prod-image-boots: docker run failed: {created.stderr.strip()}")
             return 1
         ok, detail = healthz_within(name, started)
+        if ok and settings["block"]:
+            problems = check_split_engine(name, settings["block"])
+            if problems:
+                ok, detail = False, "split engine: " + "; ".join(problems)
         if ok:
-            print(f"PASS BACK-docker-prod-image-boots: /healthz 200 in {time.monotonic() - started:.1f}s")
+            print(f"PASS BACK-docker-prod-image-boots: /healthz 200 in {time.monotonic() - started:.1f}s"
+                  + (f"; engine uid {settings['block'][0]}, CapEff/CapBnd/CapAmb {SPLIT_ENGINE_CAPS}" if settings["block"] else ""))
             return 0
         print(f"FAIL BACK-docker-prod-image-boots: {detail}")
         print("---- container logs ----")
