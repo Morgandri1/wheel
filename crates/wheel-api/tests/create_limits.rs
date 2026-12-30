@@ -214,6 +214,34 @@ async fn the_daily_limit_holds_when_the_hourly_one_has_room() {
     assert!(wait > 3600 && wait <= 86_400, "retry after {wait}s");
 }
 
+/// A creation from earlier in the day still counts against the daily limit: only creations older
+/// than a day are pruned from the ledger.
+#[tokio::test]
+async fn a_creation_from_hours_ago_still_counts_against_the_day() {
+    let url = store();
+    let app = app(cfg(&url, limits(10, 2, 100), 20, None)).await;
+    let (token, id) = signup(&app, "earlier").await;
+    let db = Db::connect(&url).await.expect("connect");
+    let two_hours_ago = chrono::Utc::now().timestamp_millis() - 2 * 60 * 60 * 1000;
+    wheel_api::db_execute!(
+        &db,
+        "INSERT INTO project_creations (owner_id, created_ms) VALUES ($1, $2)",
+        id.as_str(),
+        two_hours_ago
+    )
+    .expect("seed an earlier creation");
+
+    let r = create(&app, &token, "today-1").await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    let r = create(&app, &token, "today-2").await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    let wait = r.retry_after.expect("a Retry-After header");
+    assert!(
+        (22 * 3600 - 60..=22 * 3600).contains(&wait),
+        "frees when the two-hour-old creation turns a day old: {wait}s"
+    );
+}
+
 #[tokio::test]
 async fn the_live_project_cap_still_answers_409() {
     let app = app(cfg(&store(), CreateLimits::DEFAULT, 1, None)).await;
