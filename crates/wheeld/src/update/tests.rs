@@ -1209,6 +1209,7 @@ async fn an_override_lists_the_wires_allows_one_rollback_and_is_recorded() {
 #[tokio::test]
 async fn an_override_does_not_carry_over_to_a_later_update() {
     let f = fixture(Mode::Prompt);
+    let _project = project_with_inject_wires(&f);
     floor::allow_once(&f.dir, &mut Vec::new()).unwrap();
     let ready = f.updater.apply(agent(), &*FakeRuntime::quiet()).await;
     f.updater.install(&ready.expect("a build")).unwrap();
@@ -1352,4 +1353,93 @@ fn each_floor_is_judged_on_its_own_items() {
     let why = floor::refusal(&f.dir, "old", &[failing]).unwrap();
     assert!(why.contains("project p: unreadable: cannot tell"), "{why}");
     assert_eq!(floor::refusal(&f.dir, "old", &[]), None);
+}
+
+#[test]
+fn with_nothing_to_override_no_override_is_left_behind() {
+    let f = fixture(Mode::Prompt);
+    let file = f.dir.join("update/rollback-override");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "an earlier one").unwrap();
+
+    let mut said = Vec::new();
+    floor::allow_once(&f.dir, &mut said).unwrap();
+
+    assert!(!file.exists());
+    let said = String::from_utf8(said).unwrap();
+    assert!(said.contains("needs no override"), "{said}");
+}
+
+#[tokio::test]
+async fn an_override_does_not_cover_wires_it_did_not_list() {
+    let f = fixture(Mode::Prompt);
+    f.driver.previous_is_old.store(true, Ordering::SeqCst);
+    let (conn, agent, _, vault) = project_with_inject_wires(&f);
+    floor::allow_once(&f.dir, &mut Vec::new()).unwrap();
+    wheel_engine::db::board::remove_wire(&conn, agent, vault, wheel_board::WireType::Read).unwrap();
+
+    assert_eq!(
+        f.updater.roll_back(&failed_build()).unwrap(),
+        RollBack::Refused
+    );
+    assert!(!f.dir.join("update/rollback-override").exists());
+}
+
+#[tokio::test]
+async fn an_override_expires() {
+    let f = fixture(Mode::Prompt);
+    f.driver.previous_is_old.store(true, Ordering::SeqCst);
+    let _project = project_with_inject_wires(&f);
+    let file = f.dir.join("update/rollback-override");
+    let aged = |seconds: u64| {
+        floor::allow_once(&f.dir, &mut Vec::new()).unwrap();
+        let given = std::fs::read_to_string(&file).unwrap();
+        let mut lines: Vec<String> = given.lines().map(String::from).collect();
+        lines[1] = (state::now() - seconds).to_string();
+        std::fs::write(&file, lines.join("\n")).unwrap();
+    };
+
+    aged(floor::OVERRIDE_TTL_SECS + 60);
+    assert_eq!(
+        floor::take_override(&f.dir),
+        Some(Err("it is more than an hour old, or undated"))
+    );
+    aged(floor::OVERRIDE_TTL_SECS - 60);
+    assert_eq!(
+        f.updater.roll_back(&failed_build()).unwrap(),
+        RollBack::Done
+    );
+}
+
+#[tokio::test]
+async fn a_symlinked_project_database_is_refused_unread() {
+    let f = fixture(Mode::Prompt);
+    f.driver.previous_is_old.store(true, Ordering::SeqCst);
+    drop(project_with_inject_wires(&f));
+    let projects = f.dir.join("projects");
+    let real = std::fs::read_dir(&projects)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let elsewhere = f.dir.join("elsewhere");
+    std::fs::rename(real.path(), &elsewhere).unwrap();
+    for (name, link, target) in [
+        ("file", "file/wheel.db", elsewhere.join("wheel.db")),
+        ("dir", "dir", elsewhere.clone()),
+    ] {
+        let link = projects.join(link);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, &link).unwrap();
+
+        let why = floor::refusal(&f.dir, "old", floor::FLOORS).unwrap();
+        assert!(
+            why.contains(&format!("project {name}: unreadable")),
+            "{why}"
+        );
+        assert!(!why.contains("worker"), "read through the link: {why}");
+        std::fs::remove_dir_all(projects.join(name))
+            .or_else(|_| std::fs::remove_file(projects.join(name)))
+            .unwrap();
+    }
 }

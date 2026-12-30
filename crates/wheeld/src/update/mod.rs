@@ -663,12 +663,19 @@ impl Updater {
         if !below.is_empty() {
             let data_dir = self.data_dir()?;
             if let Some(why) = floor::refusal(data_dir, target, &below) {
-                let Some(actor) = floor::take_override(data_dir) else {
-                    tracing::error!(
-                        "not rolling back. {why}\nTo roll back anyway, run `{}`, then restart.",
-                        floor::OVERRIDE_COMMAND
-                    );
-                    return Ok(RollBack::Refused);
+                let actor = match floor::take_override(data_dir) {
+                    Some(Ok(actor)) => actor,
+                    other => {
+                        let unused = other.and_then(Result::err).map_or_else(String::new, |e| {
+                            format!("\nThe override on file was not used: {e}.")
+                        });
+                        tracing::error!(
+                            "not rolling back. {why}{unused}\nTo roll back anyway, run `{}`, then \
+                             restart.",
+                            floor::OVERRIDE_COMMAND
+                        );
+                        return Ok(RollBack::Refused);
+                    }
                 };
                 tracing::warn!("rolling back on the operator's override ({actor}). {why}");
                 floor::record(data_dir, &format!("{actor} override used: {why}"))?;
