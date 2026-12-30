@@ -1,6 +1,6 @@
 # Engine uid split (finding 070)
 
-Status: plan, approved by PM including per-node uids in the same batch. Owner: sdk (integration). Top priority for sdk-runtime and api.
+Status: plan rev 3, approved by PM including per-node uids in the same batch. Adversary's 54f1999e review (U1–U6) is folded in. Owner: sdk (integration). Top priority for sdk-runtime and api.
 
 ## Problem
 
@@ -15,15 +15,21 @@ read, and the engine then decrypts the secret for it. Wire enforcement, task 31 
 The engine runs as a uid that no child ever runs as. Each node that spawns children runs them under its
 own uid (see "Per-node uids" below); the nodes share one project agent group.
 
+Every entry of `<data>` that exists today is mapped. Anything not in this table is quarantined by the
+migration (U1e), and a test enumerates a real data dir against it.
+
 | Path | Owner : group | Mode |
 |---|---|---|
 | `<data>` (`/data/projects/<P>`) | engine : engine | 0711 |
-| `wheel.db`, `-wal`, `-shm`, vault material | engine : engine | 0600 (dir 0700) |
-| `scripts/` and each run dir | engine : engine | 0755 dirs, 0644 files, set explicitly (readable by the script, never writable) |
-| `creds/`, `run/`, `oauth-staging/`, `scratch/` | engine : agent group | 1730 (sticky, group may create, nobody lists) |
-| `creds/<node>` (HOME, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`), `run/<node>` (token, prompt.txt, mcp.json, askpass), `oauth-staging/<node>`, `scratch/<node>` (TMPDIR, `CARGO_TARGET_DIR`) | node uid : agent group | 0700 |
+| `wheel.db` | engine : engine | 0600 (`-wal`/`-shm` likewise; db dir 0700) |
+| `chest/`, `oauth-refresh/`, `scripts/` (and run dirs) | engine : engine | 0700, except `scripts/`: run dirs 0755, files 0644, set explicitly |
+| `creds/`, `run/`, `oauth-staging/`, `tmp/` (per-node scratch) | engine : agent group | 1730 (sticky, group may create, nobody lists) |
+| `creds/<node>`, `run/<node>`, `oauth-staging/<node>`, `tmp/<node>` | node uid : agent group | 0700 |
 | `ws/` | engine : agent group | 1770 (sticky) |
-| `ws/<workspace>`, `CARGO_HOME` | creating uid : agent group | 2770 (setgid, shared through the group) |
+| `ws/<workspace>`, `repos/` (shared git object store), `.cargo/` (`CARGO_HOME`) | creating uid, or engine for `repos/` and `.cargo/` : agent group | 2770 (setgid, shared through the group) |
+
+The host-level `host.db`, `master.key`, `sandbox-kind` and `update/` are outside every project's
+`<data>`, are root-owned, and are unchanged.
 
 There is no agent-writable ancestor of anything the engine owns, and no agent-writable ancestor of a
 script run dir.
@@ -43,20 +49,37 @@ script run dir.
      - `set*gid` is allowed only for `base` and `base + 1`;
      - `setgroups` is allowed only with size 0, or with size 1 holding `base + 1`;
      - anything else returns EPERM.
+     - **U2a, user namespaces:** with `CAP_SETUID` in the parent namespace, a `uid_map` write can map any
+       uid, and seccomp cannot filter that write. So `clone`, `unshare` and `setns` carrying
+       `CLONE_NEWUSER` are denied, and `clone3` returns ENOSYS (its flags sit in memory and can't be
+       inspected). This does not depend on the platform's unprivileged-userns setting.
+     - **U2b, architecture:** the filter checks `seccomp_data.arch` and kills i386, x32 and
+       `__X32_SYSCALL_BIT` calls. uid arguments are compared on their low 32 bits, with -1 as
+       `0xffffffff`.
+     - **U2c, credentials over sockets:** `CAP_SETUID` lets the engine send `SCM_CREDENTIALS` with any
+       uid. No host-side component authenticates by `SCM_CREDENTIALS`; the host's peer checks use
+       `SO_PEERCRED`, which the kernel fills in. This stays a rule, with a test that greps for it.
    - The engine cannot become root or another tenant even with a bug. The filter is inherited by every
      child.
    - Fallback, used only if S0 says seccomp is unavailable on Railway: a root helper per project, reached
      over a socketpair, that only ever spawns into the block. That would be a Morgan-level decision, as
-     PM ruled.
+     PM ruled. S0 must actually load the filter on Railway and show these failing: `setuid(0)`, `setuid(base+1)`,
+     `unshare(CLONE_NEWUSER)`, `clone3`, and a 32-bit `setuid`. If Railway runs under gVisor, S0 also
+     checks that it honours ambient caps and seccomp.
 3. **The single drop point.**
    - `wheel_kernel::spawn::child_command(program, run_as)` is already the only way a child is built, and
      a test enforces that. It takes the target node's uid, and there is no default.
    - Its `pre_exec` drop:
      1. `setgroups([agent gid])`;
-     2. `setgid(agent gid)`, then `setuid(node uid)`;
-     3. verify the real and effective ids;
-     4. clear the ambient and permitted caps;
+     2. `setresgid(g, g, g)`, then `setresuid(u, u, u)` (all three ids, so there is no saved way back to
+        `base`);
+     3. verify `getresuid` and `getresgid` are all the node's ids;
+     4. clear the permitted, effective, inheritable and ambient cap sets explicitly, because a
+        nonzero→nonzero setuid does not clear them. The bounding set stays, since the engine has no
+        `CAP_SETPCAP`; with `no_new_privs` that is harmless;
      5. umask 007.
+   - Gate (U3): a child's `/proc/self/status` shows CapPrm, CapEff, CapInh and CapAmb all 0, and
+     `setuid(base)` from the child fails.
    - Without a uid block, which is valid only for single-uid wheeld, the drop is a no-op, and the engine
      reports `isolation: shared_uid` on `/v1/engine`.
 4. **Creation without chown.**
@@ -69,8 +92,22 @@ script run dir.
 5. **Scripts.**
    - A run executes under the script node's own uid.
    - Python runs with `-I`, and node runs without `NODE_PATH`.
-   - `HOME` is a fresh per-run dir owned by that uid, outside `scripts/`, and the cwd is the run dir.
+   - `HOME` is an empty, engine-owned, 0555 per-run dir (U5; task 26 R3b), so nothing can be planted in
+     it during a run. The run gets its own writable `TMPDIR` under `tmp/<script node>`. The cwd is the
+     run dir.
+   - Gate: a planted `$HOME/.node_modules/x` or `$HOME/.node_libraries/x` is not loaded.
    - This is task 26's d54d896 rule, landing here.
+6. **How children reach the engine.** Today a child's `wheel` and mcp-serve reach the engine over the
+   control socket, which admits only the engine's own uid and root (`peercred.rs`). After the split
+   that would shut every node out. So the engine listens on a second, CLI-only socket
+   `run/cli.sock` (engine : agent group, 0660). It serves only `/v1/cli/*`, and its `SO_PEERCRED`
+   admission accepts uids in `[base + 2, base + 64)`.
+   - Every CLI request must carry a node token whose node's slot uid EQUALS the peer uid. A token read
+     from another node is therefore useless, which also closes the token-theft route around
+     `may_write_scripts`.
+   - The control socket keeps admitting only the engine's uid and root.
+   - Docker mode keeps HTTP, so the token is the only identity there. Docker is not the production
+     backend; this is stated in PROTOCOL.md.
 7. **Acting as a node (`wheel_kernel::as_node`).** The engine cannot read, write or signal anything a
    node uid owns: kill(2) needs a matching uid or `CAP_KILL`, and `CAP_KILL` is never granted because it
    reaches other tenants. So every such operation goes through one kernel helper. It runs a short child
@@ -83,6 +120,11 @@ script run dir.
    - `mkdir(path, mode)`;
    - `remove_tree(path)`;
    - `stat(path)`.
+
+   This is also adversary's U4: every engine read or write inside a node-owned tree (OAuth refresh,
+   auth status, prompt and MCP files, token files, workspace clone and materialise) goes through this
+   helper or through `openat` on an engine-held fd. Never as an engine path walk, and never "fixed" by
+   DAC override or chown.
 
    Every failure is returned as an error and NEVER read as "absent". An unreadable credential refuses the
    spawn; it does not pass a gate (sdk-harness audit item 4). `kill_on_drop` is not used for node
@@ -102,25 +144,40 @@ script run dir.
     mcp.json, askpass.sh, codex auth.json/config.toml and claude `.credentials.json`/`.claude.json`.
     The engine's own copy of the token is its database row.
 
-11. **Migration (existing projects).** On the first start after the upgrade:
-   1. The host starts the engine once with `--migrate-uids`. The engine allocates slots for existing
-      nodes and writes a 0600 engine-owned manifest `{path → uid}` covering `creds/<node>` and existing
-      workspaces, then exits.
-   2. The host (root) validates every path. It must be under `<data>/creds`, `<data>/run`, `<data>/oauth-staging`, `<data>/scratch` or `<data>/ws`, reached with
-      `O_NOFOLLOW` component by component.
-   3. The host then `lchown`s the paths recursively without following links, and sets `wheel.db*` to 0600,
-      the db dir to 0700 and `<data>` to 0711.
-   4. The host starts the engine normally.
+11. **Migration (existing projects).** Before the split everything under `<data>` is one uid, so
+    ownership cannot tell an agent's plant from engine state (U1). On the first start after the upgrade:
+    1. **Quiesce (U1a).** The host confirms through `/proc`, not just the project status, that no process
+       runs as the project's uid. Otherwise it refuses with a named reason.
+    2. **Slots.** The host starts the engine once with `--migrate-uids`. The engine checkpoints the
+       database (`PRAGMA wal_checkpoint(TRUNCATE)`), allocates slots for existing nodes, writes a 0600
+       manifest `{path → uid}`, and exits.
+    3. **Allowlist (U1e/f).** The host checks each top-level entry against the layout table. Unknown
+       entries move to `<data>/.quarantine-<ts>` (engine : engine, 0700) and are logged. `scripts/` is
+       wiped and recreated. `wheel.db-wal` and `-shm` are removed after the checkpoint, never chowned.
+    4. **Agent trees (U1b/c).** Each manifest path must lie under `creds/`, `run/`, `oauth-staging/`,
+       `tmp/`, `ws/`, `repos/` or `.cargo/`. The host walks it with
+       `openat(O_NOFOLLOW|O_DIRECTORY)` and `fchownat(AT_SYMLINK_NOFOLLOW)`, and never descends through a
+       symlink. Any regular file with `st_nlink > 1` is moved to quarantine, not chowned, because it may be
+       a hardlink to engine state.
+    5. **Engine files last (U1d).** After the agent-tree pass, the host `lstat`s `wheel.db` and the vault
+       material and requires each to be a regular file with `nlink == 1`. It then `fchown`s and `fchmod`s
+       them to `base` and 0600 through an fd, sets the dir modes, and re-verifies everything. Any mismatch
+       refuses the start.
+    6. The host starts the engine normally.
 
-   The step is idempotent and logged, and any failure refuses the start with a named reason. The rollback
-   floor (task 31 D1) covers downgrade: an older binary would run children as `base` again. The floor's
-   feature probe gains `uid-split`, and a rollback below it needs the logged override.
+    The step is idempotent and logged. Any failure refuses the start with a named reason and leaves the
+    tree as it was. The rollback floor (task 31 D1) covers downgrade: an older binary would run children
+    as `base` again. The floor's feature probe gains `uid-split`, and a rollback below it needs the
+    logged override.
 
 ## Backends
 
 - **Process (prod, first).** As above.
-- **Docker.** The container starts as root with `cap_drop: ALL`, `cap_add: [SETUID, SETGID]` and
-  the same seccomp profile. The entrypoint drops to `base` with ambient caps. The `docker.rs` note
+- **Docker.** The container starts as root with `cap_drop: ALL` and `cap_add: [SETUID, SETGID]`.
+  Its seccomp profile is Docker's DEFAULT profile plus the set*id argument rules, not a replacement;
+  the default already blocks `CLONE_NEWUSER` without `CAP_SYS_ADMIN`. It runs with
+  `--security-opt no-new-privileges`, and the entrypoint drop gets the same tests as the process
+  backend (U6). The entrypoint drops to `base` with ambient caps. The `docker.rs` note
   says to add the grant back in the same commit as the setuid calls, which this is.
 - **wheeld (single uid, no root).** It cannot split, so it stays `isolation: shared_uid`, documented.
   Trusted script mode refuses there.
