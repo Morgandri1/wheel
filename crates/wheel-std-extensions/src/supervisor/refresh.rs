@@ -657,6 +657,7 @@ impl Supervisor {
                     if stale.is_some_and(|r| r.in_flight.is_some()) {
                         let conn = me.db.lock().unwrap();
                         board::set_env_pending(&conn, agent, true);
+                        board::set_env_pending_narrows(&conn, agent);
                         super::publish_state(&me.events, &conn, agent);
                     }
                     stale.is_some_and(|r| r.in_flight.is_none())
@@ -1260,6 +1261,13 @@ mod tests {
             board::agent_state(&conn, agent).unwrap().env_pending
         };
         until("the busy child to be marked", pending).await;
+        let narrows = {
+            let conn = rig.sup.db.lock().unwrap();
+            board::agent_state(&conn, agent)
+                .unwrap()
+                .env_pending_narrows
+        };
+        assert_eq!(narrows, Some(true), "it holds the replaced login");
         until("the long turn to finish", || rig.answered(long)).await;
         until("the mark to clear with the old child", || !pending()).await;
         until("the original token to have expired", || {

@@ -1193,7 +1193,7 @@ pub fn set_env_pending(conn: &Connection, node: Uuid, pending: bool) {
 pub fn set_env_pending_narrows(conn: &Connection, node: Uuid) -> bool {
     conn.execute(
         "UPDATE agent_state SET env_pending_narrows = 1
-         WHERE node_id = ?1 AND env_pending_narrows = 0",
+         WHERE node_id = ?1 AND env_pending = 1 AND env_pending_narrows = 0",
         params![node.to_string()],
     )
     .is_ok_and(|rows| rows > 0)
@@ -1467,6 +1467,7 @@ mod tests {
         let shown = || serde_json::to_value(agent_state(&conn, a.id).unwrap()).unwrap();
         assert!(!pending());
         assert_eq!(shown().get("env_pending"), None);
+        assert!(!set_env_pending_narrows(&conn, a.id), "nothing pending");
         set_env_pending(&conn, a.id, true);
         assert_eq!(shown()["env_pending_narrows"], false, "said, not left out");
         assert!(set_env_pending_narrows(&conn, a.id));
