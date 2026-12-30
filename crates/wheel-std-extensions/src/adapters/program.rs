@@ -64,7 +64,8 @@ impl CommandSpec {
     /// it can actually run.
     pub fn for_language(language: &str) -> Option<Self> {
         match language {
-            "python" | "py" => Some(Self::new("python3").file("main.py")),
+            // `-I`: no user site directory, no `PYTHON*`, nothing from the cwd.
+            "python" | "py" => Some(Self::new("python3").arg("-I").file("main.py")),
             "js" => Some(Self::new("node").file("main.js")),
             // Node 22 strips TypeScript types behind this flag, so no second
             // interpreter is needed in the image.
@@ -95,9 +96,17 @@ pub struct CommandProgram {
     run_as: NodeUid,
     /// The socket a node calls the engine on under a uid split.
     cli_socket: Option<PathBuf>,
-    /// The script node this is, and who takes its runs one at a time.
     #[cfg(feature = "supervisor")]
-    node_runs: Option<(std::sync::Arc<Supervisor>, uuid::Uuid)>,
+    node_runs: Option<NodeRuns>,
+}
+
+/// The script node a program is, who takes its runs one at a time, and the board that says
+/// which uid is the node's.
+#[cfg(feature = "supervisor")]
+struct NodeRuns {
+    supervisor: std::sync::Arc<Supervisor>,
+    db: std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>,
+    node: uuid::Uuid,
 }
 
 impl CommandProgram {
@@ -133,14 +142,20 @@ impl CommandProgram {
     }
 
     /// Run as script node `node`: one run at a time, shared with the engine's script route,
-    /// each ended by killing all its uid owns. A uid split refuses a program without this.
+    /// each ended by killing all its uid owns. A uid split refuses a program without this, and
+    /// one whose `run_as` is not the uid `db` has for `node`.
     #[cfg(feature = "supervisor")]
     pub fn with_node_runs(
         mut self,
         supervisor: std::sync::Arc<Supervisor>,
+        db: std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>,
         node: uuid::Uuid,
     ) -> Self {
-        self.node_runs = Some((supervisor, node));
+        self.node_runs = Some(NodeRuns {
+            supervisor,
+            db,
+            node,
+        });
         self
     }
 
@@ -183,6 +198,32 @@ impl CommandProgram {
 
     fn failed(&self, what: &str, e: std::io::Error) -> ProgramError {
         ProgramError::runtime(&self.language, format!("{what}: {e}"))
+    }
+
+    fn refused(&self, why: impl Into<String>) -> ProgramError {
+        ProgramError::runtime(&self.language, why)
+    }
+
+    /// Under a split the run's sweep kills everything `run_as` owns, so it has to be the uid of
+    /// `node`'s own live slot.
+    #[cfg(feature = "supervisor")]
+    fn require_own_uid(&self, runs: &NodeRuns) -> Result<(), ProgramError> {
+        if uid_block().is_none() {
+            return Ok(());
+        }
+        let slots = {
+            let conn = runs.db.lock().map_err(|_| self.refused("db poisoned"))?;
+            wheel_kernel::db::slots::all(&conn).map_err(|e| self.refused(e.to_string()))?
+        };
+        let own = slots.iter().any(|held| {
+            held.node == runs.node
+                && !held.retired
+                && NodeUid::for_slot(held.slot).is_ok_and(|uid| uid.uid() == self.run_as.uid())
+        });
+        match own && self.run_as.uid().is_some() {
+            true => Ok(()),
+            false => Err(self.refused("the program's uid is not its script node's own")),
+        }
     }
 
     /// Start the program in `dir`, wait for it, and kill its process group however it ended.
@@ -244,6 +285,11 @@ impl CommandProgram {
         let mut guard = as_node::KillGuard::group(&child, self.run_as);
         let pgid = child.id().and_then(|p| libc::pid_t::try_from(p).ok());
 
+        // What the child actually got, before a byte of its output is read.
+        if uid_block().is_some() && child.id().and_then(real_uid_of) != self.run_as.uid() {
+            return Err(self.refused("the child did not start under the script node's uid"));
+        }
+
         let stdout = child.stdout.take().expect("stdout was piped");
         let stderr = child.stderr.take().expect("stderr was piped");
         let cap = self.output_cap;
@@ -288,12 +334,34 @@ impl CommandProgram {
     }
 }
 
+/// The real uid of a process, a zombie's included.
+fn real_uid_of(pid: u32) -> Option<u32> {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
 /// A program that has ended, its output still being drained.
 struct Exited {
     exit_code: i32,
     timed_out: bool,
     stdout: tokio::task::JoinHandle<(Vec<u8>, bool)>,
     stderr: tokio::task::JoinHandle<(Vec<u8>, bool)>,
+}
+
+/// The input variables a split refuses: all of them, since whoever chooses one can choose what
+/// the interpreter loads. `TMPDIR` passes because it is replaced.
+fn refused_env(input_env: &serde_json::Map<String, serde_json::Value>) -> Vec<&str> {
+    input_env
+        .keys()
+        .map(String::as_str)
+        .filter(|name| *name != "TMPDIR")
+        .collect()
 }
 
 /// Where the engine is, and the uid the CLI checks is serving there.
@@ -348,24 +416,34 @@ impl Program for CommandProgram {
 
             // A shared uid cannot be swept after a run without ending another's.
             if uid_block().is_some() && !self.has_node_runs() {
-                return Err(ProgramError::runtime(
-                    &language,
-                    "under a uid split a program runs only as a script node",
-                ));
+                return Err(self.refused("under a uid split a program runs only as a script node"));
+            }
+            let refused = refused_env(&input.env);
+            if uid_block().is_some() && !refused.is_empty() {
+                return Err(self.refused(format!(
+                    "under a uid split a program takes no environment: {}",
+                    refused.join(", ")
+                )));
             }
 
             // Declared before the child's guard in `execute`, so a cancelled run
             // kills the group before this sweeps.
             #[cfg(feature = "supervisor")]
             let mut turn = match &self.node_runs {
-                Some((supervisor, node)) => Some(
-                    supervisor
-                        .begin_script_run(*node, self.run_as)
+                Some(runs) => {
+                    // Before the turn, which may sweep, and again after waiting for
+                    // it, since the node may have been deleted meanwhile.
+                    self.require_own_uid(runs)?;
+                    let turn = runs
+                        .supervisor
+                        .begin_script_run(runs.node, self.run_as)
                         .await
                         .map_err(|e| {
                             self.failed("kill_failed: an earlier run is still running", e)
-                        })?,
-                ),
+                        })?;
+                    self.require_own_uid(runs)?;
+                    Some(turn)
+                }
                 None => None,
             };
 
@@ -464,6 +542,7 @@ mod tests {
                 .as_deref(),
             Some("main.ts")
         );
+        assert_eq!(CommandSpec::for_language("py").unwrap().args, ["-I"]);
         assert!(CommandSpec::for_language("brainfuck").is_none());
     }
 
@@ -730,7 +809,10 @@ mod tests {
     }
 
     #[cfg(feature = "supervisor")]
-    fn supervisor() -> std::sync::Arc<Supervisor> {
+    fn supervisor() -> (
+        std::sync::Arc<Supervisor>,
+        std::sync::Arc<std::sync::Mutex<rusqlite::Connection>>,
+    ) {
         use std::sync::{Arc, Mutex};
         use wheel_kernel::config::{Config, HarnessAuthPolicy, ScriptExec};
         let cfg = Arc::new(Config {
@@ -746,18 +828,16 @@ mod tests {
             script_execution: ScriptExec::Isolated,
             ingress_diagnostic_logging: false,
         });
-        Arc::new(Supervisor::new(
-            cfg,
-            Arc::new(Mutex::new(wheel_kernel::db::open_memory().unwrap())),
-            Arc::new(wheel_kernel::events::Bus::new()),
-        ))
+        let db = Arc::new(Mutex::new(wheel_kernel::db::open_memory().unwrap()));
+        let events = Arc::new(wheel_kernel::events::Bus::new());
+        (Arc::new(Supervisor::new(cfg, db.clone(), events)), db)
     }
 
     /// Each run marks `log` going in and coming out.
     #[cfg(feature = "supervisor")]
     #[tokio::test]
     async fn runs_of_one_script_node_take_turns_and_other_nodes_do_not_wait() {
-        let supervisor = supervisor();
+        let (supervisor, db) = supervisor();
         let root = work_root();
         let program = |node, script: String| {
             CommandProgram::new(
@@ -767,7 +847,7 @@ mod tests {
                 root.clone(),
                 uid(),
             )
-            .with_node_runs(supervisor.clone(), node)
+            .with_node_runs(supervisor.clone(), db.clone(), node)
         };
         let log = root.join("log");
         let log_path = log.display();
