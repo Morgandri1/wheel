@@ -177,7 +177,9 @@ async fn execute(
     }
 
     let (program, mut argv): (&str, Vec<std::ffi::OsString>) = match cfg.language {
-        ScriptLanguage::Python => ("python3", vec![file.clone().into()]),
+        // Isolated: no PYTHON* variables, no user site and nothing importable from beside the
+        // script, all of which another process of this uid can write.
+        ScriptLanguage::Python => ("python3", vec!["-I".into(), file.clone().into()]),
         ScriptLanguage::Js => ("node", vec![file.clone().into()]),
         // Node 22 strips TypeScript types natively behind this flag rather
         // than needing a second interpreter (`ts-node`/`tsx`) in the image.
@@ -205,7 +207,6 @@ async fn execute(
     let mut cmd = crate::supervisor::child_command(program);
     cmd.args(&argv)
         .env("HOME", &home)
-        .env("PYTHONNOUSERSITE", "1")
         .current_dir(&dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -457,7 +458,8 @@ mod tests {
         for (language, source) in [
             (
                 ScriptLanguage::Python,
-                "import os, site\nhome = os.path.expanduser('~')\n\
+                "import os, site, sys\nhome = os.path.expanduser('~')\n\
+                 assert sys.flags.isolated and os.getcwd() not in sys.path and '' not in sys.path\n\
                  print(home.startswith(os.getcwd()), site.ENABLE_USER_SITE, 'NODE_PATH' in os.environ)\n",
             ),
             (
