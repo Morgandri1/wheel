@@ -1225,6 +1225,100 @@ pub fn move_aside(
     Ok(aside)
 }
 
+/// Prefix of the dirs [`clear_quarantine`] hands to one owner for its delete.
+const HANDOFF_PREFIX: &str = ".handoff-";
+
+/// Empties a scratch root [`reset_scratch_root`] moved aside, as far as it safely can (plan M2:
+/// root never walks it, since it was squatted by definition). Only its top-level entries are
+/// looked at. Each one owned by a uid inside a host block (`owner_of` gives that uid's uid and
+/// gid) is renamed into a fresh dir of that owner's and deleted by [`rm_at`] as the owner. Every
+/// other entry (root's, or a uid no block holds) stays where it is. The quarantine itself goes
+/// only once it is empty. Returns what stayed, by name and owner, for the log.
+pub fn clear_quarantine(
+    parent: &Path,
+    aside: &str,
+    owner_of: &dyn Fn(u32) -> Option<(u32, u32)>,
+    owner: &mut dyn Chown,
+) -> Result<Vec<(String, u32)>> {
+    anyhow::ensure!(
+        aside.contains(".quarantine-") && component_ok(aside),
+        "{aside} is not a quarantine"
+    );
+    let parent_fd = open_dir(parent)?;
+    let aside_c = cstr(aside)?;
+    let q = match open_dir_at(parent_fd.as_fd(), &aside_c) {
+        Ok(fd) => fd,
+        // A link moved aside as itself: nothing under it is ours to delete.
+        Err(e)
+            if e.raw_os_error() == Some(libc::ENOTDIR) || e.raw_os_error() == Some(libc::ELOOP) =>
+        {
+            return Ok(Vec::new())
+        }
+        Err(e) => return Err(anyhow::Error::new(e).context(format!("opening {aside}"))),
+    };
+    let mut kept = Vec::new();
+    for name in names(q.as_fd())? {
+        let Some(st) = lstat_at(q.as_fd(), &name)? else {
+            continue;
+        };
+        let shown = name.to_string_lossy().into_owned();
+        let Some((uid, gid)) = owner_of(st.st_uid) else {
+            kept.push((shown, st.st_uid));
+            continue;
+        };
+        if let Err(e) = hand_off_and_remove(q.as_fd(), &name, uid, gid, owner) {
+            tracing::error!(error = ?e, entry = %shown, uid, "could not delete a quarantined scratch entry as its owner; kept");
+            kept.push((shown, st.st_uid));
+        }
+    }
+    if kept.is_empty() {
+        // SAFETY: valid fd and name; rmdir removes only an empty dir.
+        unsafe { libc::unlinkat(parent_fd.as_raw_fd(), aside_c.as_ptr(), libc::AT_REMOVEDIR) };
+    }
+    Ok(kept)
+}
+
+/// Moves `name` into a new 0700 dir owned by `uid`, so a process running as `uid` can reach and
+/// unlink it, has it deleted there as `uid`, then removes the emptied dir.
+fn hand_off_and_remove(
+    q: BorrowedFd,
+    name: &CStr,
+    uid: u32,
+    gid: u32,
+    owner: &mut dyn Chown,
+) -> Result<()> {
+    let hand = cstr(&format!("{HANDOFF_PREFIX}{}", Uuid::new_v4().simple()))?;
+    // SAFETY: valid fd and name.
+    if unsafe { libc::mkdirat(q.as_raw_fd(), hand.as_ptr(), 0o700) } != 0 {
+        return Err(last_os("making a hand-off dir"));
+    }
+    let hand_fd = open_dir_at(q, &hand)?;
+    owner.chown(hand_fd.as_fd(), None, uid, gid)?;
+    fchmod(hand_fd.as_fd(), 0o700)?;
+    // SAFETY: valid fds and names; the rename moves a link as itself, and never replaces.
+    let rc = unsafe {
+        libc::renameat2(
+            q.as_raw_fd(),
+            name.as_ptr(),
+            hand_fd.as_raw_fd(),
+            name.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc != 0 {
+        return Err(last_os(format_args!(
+            "handing {} off",
+            name.to_string_lossy()
+        )));
+    }
+    rm_at(hand_fd.as_fd(), name, Some((uid, gid)))?;
+    // SAFETY: valid fd and name; rmdir removes only an empty dir.
+    if unsafe { libc::unlinkat(q.as_raw_fd(), hand.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+        return Err(last_os("removing the hand-off dir"));
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 struct Claim {
     parent: String,
@@ -1887,6 +1981,39 @@ mod tests {
             .file_type()
             .is_symlink());
         assert!(std::fs::symlink_metadata(&root).unwrap().is_dir());
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn a_quarantined_scratch_root_loses_what_a_block_owns_and_keeps_the_rest() {
+        let parent = tempdir();
+        let root = parent.join("wheel-scratch");
+        write(&root.join("20000/a/b"), "x");
+        std::os::unix::fs::symlink("/etc", root.join("link")).unwrap();
+        let mut rec = Recorder::default();
+        let moved = reset_scratch_root(&root, &mut rec, me()).unwrap().unwrap();
+        let aside = moved.file_name().unwrap().to_str().unwrap().to_string();
+
+        let none = |_: u32| -> Option<(u32, u32)> { None };
+        let kept = clear_quarantine(&parent, &aside, &none, &mut rec).unwrap();
+        let mut names: Vec<_> = kept.iter().map(|(n, u)| (n.as_str(), *u)).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [("20000", me()), ("link", me())],
+            "out of every block: kept, named"
+        );
+        assert!(moved.join("20000/a/b").exists());
+
+        let ours = |u: u32| (u == me()).then_some((me(), me()));
+        let kept = clear_quarantine(&parent, &aside, &ours, &mut rec).unwrap();
+        assert!(kept.is_empty());
+        assert!(!moved.exists(), "an emptied quarantine goes too");
+        assert!(
+            std::path::Path::new("/etc").exists(),
+            "a link is removed as itself"
+        );
+        assert!(clear_quarantine(&parent, "not-one", &ours, &mut rec).is_err());
         std::fs::remove_dir_all(&parent).unwrap();
     }
 
