@@ -160,17 +160,36 @@ fn a_directory_owned_by_another_uid_refuses() {
 }
 
 #[test]
-fn the_database_is_tightened_to_the_engine_alone() {
-    let project = project();
-    for name in ["wheel.db", "wheel.db-wal", "wheel.db-shm"] {
-        let path = project.data.join(name);
+fn every_database_file_must_be_private_to_the_engine() {
+    for name in DATABASE_FILES {
+        let private = project();
+        let path = private.data.join(name);
         std::fs::write(&path, b"").unwrap();
+        set_mode(&path, 0o600);
+        private.prepare().unwrap();
+
+        // Readable by others is enough: nothing is tightened in place.
         set_mode(&path, 0o644);
+        assert_eq!(private.refused_path(), path, "{name}");
+        assert_eq!(mode_of(&path), 0o644, "{name}");
+
+        set_mode(&path, 0o600);
+        std::fs::hard_link(&path, private.data.join("kept-by-someone")).unwrap();
+        assert_eq!(private.refused_path(), path, "{name}");
     }
-    project.prepare().unwrap();
-    for name in ["wheel.db", "wheel.db-wal", "wheel.db-shm"] {
-        assert_eq!(mode_of(&project.data.join(name)), 0o600, "{name}");
+}
+
+#[test]
+fn a_data_directory_that_is_a_link_is_refused_before_it_is_resolved() {
+    let project = project();
+    check_data_dir_is_no_link(&project.data).unwrap();
+    let link = project.scratch.join("data");
+    symlink(&project.data, &link).unwrap();
+    for spelled in [link.clone(), link.join("")] {
+        assert!(check_data_dir_is_no_link(&spelled).is_err(), "{spelled:?}");
     }
+    set_mode(&project.data, 0o755);
+    assert_eq!(project.refused_path(), project.data.join(""));
 }
 
 #[test]

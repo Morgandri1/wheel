@@ -113,6 +113,20 @@ fn a_second_name_for_the_database_is_left_behind() {
 }
 
 #[test]
+fn a_linked_database_file_refuses_the_migration() {
+    for name in ["wheel.db-wal", "wheel.db-journal"] {
+        let data = data();
+        agent(&data, "one");
+        let path = data.0.join(name);
+        let _ = std::fs::remove_file(&path);
+        symlink(data.0.join("elsewhere"), &path).unwrap();
+        let why = format!("{:#}", migrate_uids(&data.0, block()).unwrap_err());
+        assert!(why.contains("database_untrusted"), "{name}: {why}");
+        assert!(!written(&data).exists());
+    }
+}
+
+#[test]
 fn every_node_token_ends_at_migration() {
     let data = data();
     agent(&data, "one");

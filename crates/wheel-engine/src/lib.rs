@@ -147,7 +147,11 @@ pub async fn serve_until_with(
     // Whatever touches a node's own files refuses a path with a link in it, so
     // every path derived from here on starts from the resolved one.
     std::fs::create_dir_all(&cfg.data_dir)
-        .and_then(|()| std::fs::canonicalize(&cfg.data_dir))
+        .with_context(|| format!("creating {}", cfg.data_dir.display()))?;
+    if wheel_kernel::spawn::uid_block().is_some() {
+        split::check_data_dir_is_no_link(&cfg.data_dir)?;
+    }
+    std::fs::canonicalize(&cfg.data_dir)
         .map(|resolved| cfg.data_dir = resolved)
         .with_context(|| format!("resolving {}", cfg.data_dir.display()))?;
     if let Some(block) = wheel_kernel::spawn::uid_block() {

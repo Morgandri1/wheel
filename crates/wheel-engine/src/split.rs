@@ -66,6 +66,25 @@ fn check_scratch_name(block: UidBlock, scratch: &Path) -> Result<(), BootRefusal
     })
 }
 
+/// The database and everything SQLite keeps beside it.
+pub(crate) const DATABASE_FILES: [&str; 4] = [
+    "wheel.db",
+    "wheel.db-wal",
+    "wheel.db-shm",
+    "wheel.db-journal",
+];
+
+/// Run on the path as configured, before it is resolved: resolving would follow the link.
+pub(crate) fn check_data_dir_is_no_link(data_dir: &Path) -> Result<(), BootRefusal> {
+    // A trailing `/` would make lstat follow the last link.
+    let path: PathBuf = data_dir.components().collect();
+    let found = std::fs::symlink_metadata(&path).map_err(unreadable(&path))?;
+    if found.is_symlink() {
+        return Err(LayoutError::Symlink { path }.into());
+    }
+    Ok(())
+}
+
 /// Creates what is the engine's to create, and checks every directory it will
 /// trust. What the host's root step made is only checked: the engine is not in
 /// the agents' group and cannot create for a system uid. Run before any child
@@ -128,25 +147,26 @@ fn described(found: &Metadata) -> String {
 /// under the engine's umask.
 fn private_database(data_dir: &Path, ids: Ids) -> Result<(), BootRefusal> {
     let (engine, _) = ids(Owner::Engine);
-    let (_, agents) = ids(Owner::AgentShared);
-    for name in ["wheel.db", "wheel.db-wal", "wheel.db-shm"] {
+    for name in DATABASE_FILES {
         let path = data_dir.join(name);
         let found = match std::fs::symlink_metadata(&path) {
             Ok(found) => found,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(unreadable(&path)(e)),
         };
-        let writable_by_agents =
-            found.mode() & 0o002 != 0 || (found.mode() & 0o020 != 0 && found.gid() == agents);
-        if !found.is_file() || found.uid() != engine || found.nlink() != 1 || writable_by_agents {
+        // Refused rather than tightened: who could open it before now is not something a chmod
+        // takes back.
+        let private = found.is_file()
+            && found.uid() == engine
+            && found.nlink() == 1
+            && found.mode() & 0o7777 == 0o600;
+        if !private {
             return Err(BootRefusal::Database {
                 found: described(&found),
                 path,
-                want: "a file of the engine's own that no agent can write".into(),
+                want: "a regular file of the engine's own, mode 0600, with one name".into(),
             });
         }
-        std::fs::set_permissions(&path, Permissions::from_mode(0o600))
-            .map_err(unreadable(&path))?;
     }
     Ok(())
 }

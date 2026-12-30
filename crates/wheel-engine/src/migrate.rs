@@ -25,6 +25,7 @@ use wheel_kernel::spawn::UidBlock;
 use wheel_std_extensions::supervisor::scratch_key;
 
 use crate::migrate_repos;
+use crate::split::DATABASE_FILES;
 
 pub const MANIFEST: &str = "uid-manifest.json";
 
@@ -183,13 +184,24 @@ pub fn migrate_uids(data_dir: &Path, block: UidBlock) -> Result<Vec<NodeEntry>> 
 /// one is left to whoever holds the other name.
 fn unlink_database_copies(data_dir: &Path) -> Result<()> {
     let db = data_dir.join("wheel.db");
-    let old = match std::fs::symlink_metadata(&db) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        other => other.context("inspecting wheel.db")?,
-    };
-    if !old.is_file() || old.nlink() == 1 {
+    // SAFETY: takes no arguments and cannot fail.
+    let engine = unsafe { libc::geteuid() };
+    let mut names = 1;
+    for name in DATABASE_FILES {
+        let found = match std::fs::symlink_metadata(data_dir.join(name)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            other => other.with_context(|| format!("inspecting {name}"))?,
+        };
+        anyhow::ensure!(
+            found.is_file() && found.uid() == engine,
+            "database_untrusted: {name} is not a regular file of the engine's own"
+        );
+        names = names.max(found.nlink());
+    }
+    if names == 1 {
         return Ok(());
     }
+    let old = std::fs::symlink_metadata(&db).context("inspecting wheel.db")?;
     let fresh = data_dir.join(format!("wheel.db.migrate-{}", Uuid::new_v4().simple()));
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     Connection::open_with_flags(&db, flags)?
@@ -211,8 +223,6 @@ fn unlink_database_copies(data_dir: &Path) -> Result<()> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(&fresh)?;
     let made = file.metadata()?;
-    // SAFETY: takes no arguments and cannot fail.
-    let engine = unsafe { libc::geteuid() };
     anyhow::ensure!(
         made.is_file() && made.nlink() == 1 && made.uid() == engine,
         "the copy of wheel.db is not the engine's own file"
@@ -230,7 +240,7 @@ fn unlink_database_copies(data_dir: &Path) -> Result<()> {
     tracing::warn!(
         event = "database_replaced",
         old_inode = old.ino(),
-        links = old.nlink(),
+        links = names,
         "wheel.db had another name; the board now lives in a fresh file"
     );
     Ok(())
