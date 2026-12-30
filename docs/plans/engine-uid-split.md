@@ -488,8 +488,10 @@ script run dir.
 - Migration: a pre-split data dir starts, is converted, and the board, agents and workspaces still
   work.
 - The `uids_prove_isolation` gate is rewritten. "Child uid ≠ engine uid" now proves engine isolation
-  only, not child-from-child, so `WHEEL_SCRIPT_EXEC=1` (isolated) must still refuse until per-node
-  uids exist. "trusted" requires the uid split plus the checks above.
+  only. The rewritten gate also requires the script's uid to differ from every agent's (per-node uids).
+  Under the split it passes and `WHEEL_SCRIPT_EXEC=1` (isolated) runs; on a single-uid wheeld
+  (`isolation: shared_uid`) the gate fails and `=1` still refuses. "trusted" requires the uid split
+  plus the checks above. Gate test: `=1` runs under the split, refuses on shared_uid.
 
 ## Acceptance criteria 5–8 (PM, from adversary's run-verified 070 follow-up)
 
