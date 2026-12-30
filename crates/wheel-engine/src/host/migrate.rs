@@ -599,10 +599,10 @@ impl<'a> Migration<'a> {
         let st = fstat(fd.as_fd())?;
         if kind(&st) != libc::S_IFREG || st.st_nlink != 1 {
             bail!(
-                "refusing to migrate: wheel.db has {} links or is not a regular file (a hardlink \
-                 to it may sit in {}; remove it and start again)",
-                st.st_nlink,
-                self.quarantine_name
+                "refusing to migrate: wheel.db has {} links or is not a regular file after \
+                 wheel-engine --migrate-uids, which replaces a hard-linked one with a fresh copy \
+                 (plan C1-C4); something linked it again while the block was quiet",
+                st.st_nlink
             );
         }
         self.owner.chown(fd.as_fd(), None, e_uid, e_gid)?;
@@ -1252,7 +1252,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hardlink_to_the_database_is_quarantined_and_refuses_the_start() {
+    fn a_database_still_hardlinked_after_the_engine_step_refuses_the_start() {
         let data = pre_split();
         std::fs::hard_link(data.join(DB), data.join("creds/a/sub/db-link")).unwrap();
         let (out, chowns, notes) = migrated(&data);
