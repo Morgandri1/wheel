@@ -888,10 +888,9 @@ mod tests {
             assert_eq!(freed, [me() + 1], "{listed}");
             assert!(data.join(kept).exists(), "{listed}");
             // The only chown is the engine's own uid-recycled.json, written for the freed slot.
+            assert_eq!(rec.0.len(), 1, "{listed}: {:?}", rec.0);
             assert!(
-                rec.0
-                    .iter()
-                    .all(|(p, ..)| p.starts_with(data.join(ENGINE_TMP))),
+                rec.0[0].0.starts_with(data.join(ENGINE_TMP)),
                 "{listed}: {:?}",
                 rec.0
             );
