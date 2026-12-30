@@ -21,7 +21,7 @@ migration (U1e), and a test enumerates a real data dir against it.
 | Path | Owner : group | Mode |
 |---|---|---|
 | `<data>` (`/data/projects/<P>`) | engine : engine | 0711 |
-| `wheel.db` | engine : engine | 0600 (`-wal`/`-shm` likewise; db dir 0700) |
+| `wheel.db` | engine : engine | 0600 (`-wal`/`-shm`/`-journal` likewise, under umask 077; the db stays directly in `<data>`, which is 0711 and writable by the engine only) |
 | `engine-tmp/` (the engine's own `TMPDIR`, set by the host; replaces `<data>/tmp` for the engine, since `tmp/` is now agent-group 1730 and B1 forbids the engine reading under it) | engine : engine | 0700, created by the host's root step |
 | `builder/` (replaces `creds/builder`) | engine : engine | 0700 |
 | `builder/wheel-token` | engine : engine | 0600 |
@@ -548,8 +548,10 @@ script run dir.
 
 ## Acceptance criteria 5–8 (PM, from adversary's run-verified 070 follow-up)
 
-5. The engine runs with umask 077. `wheel.db`, `-wal` and `-shm` are explicitly 0600 and their directory
-   0700. Script run dirs and files are given their 0755/0644 modes explicitly, never via umask. The
+5. The engine runs with umask 077. `wheel.db`, `-wal` and `-shm` are explicitly 0600. Their directory is
+   `<data>` itself, 0711 engine-owned: nobody else can list it or create in it (so no planted `-wal`, `-shm`
+   or hard link), and the 0600 files cannot be opened. The db is not moved into a 0700 subdirectory, which
+   would change the migration and the host layout for no gain. Script run dirs and files are given their 0755/0644 modes explicitly, never via umask. The
    engine refuses to start, with a named reason, if the project dir, the db or `scripts_dir` is owned by
    or writable by any agent uid or the agent group. This is checked at boot and in CI. (sdk-runtime; api creates the dirs
    with the right owners.)
