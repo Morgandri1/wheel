@@ -279,8 +279,11 @@ script run dir.
         group-permitted files; containment against that rests on the engine not being compromised."
         In PM's words: after an engine compromise, the engine can set arbitrary supplementary groups,
         which gives cross-tenant group access. It applies only once the engine itself is compromised.
-        Production has one tenant today; it is still a real gap. Group-shared dirs across projects are
-        kept to none (every cross-project dir is root-owned and not group-accessible).
+        Production has one tenant today; it is still a real gap. Concretely, a compromised engine A can
+        join project B's agent group and B's `g_ws` gids and reach B's group-permitted dirs: create in
+        B's 1730 `creds/`, `run/`, `tmp/`, `ws/`, `repos/`; read B's 0750 `sock/`; read and write B's
+        2770 shared workspaces. B's `<data>` is 0711, so it is traversable. (Making `<data>` 0710
+        engine : agent group would only add a step, since A can add that gid too; not relied on.)
      Gate test for 1 or 2: from the engine, `setgroups([<another project's base + 1>])` fails.
      - **U2a, user namespaces:** with `CAP_SETUID` in the parent namespace, a `uid_map` write can map any
        uid, and seccomp cannot filter that write. So `clone`, `unshare` and `setns` carrying
