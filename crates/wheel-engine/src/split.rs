@@ -185,7 +185,10 @@ pub fn prepare(block: UidBlock, data_dir: &Path, scratch: &Path) -> Result<(), B
     check_hardlinks(&read("/proc/sys/fs/protected_hardlinks")?)?;
     // SAFETY: takes an integer and cannot fail. Children set their own.
     unsafe { libc::umask(0o077) };
-    prepare_layout(data_dir, scratch, &|owner| owner.ids(block))
+    prepare_layout(data_dir, scratch, &|owner| owner.ids(block))?;
+    // `verify_dir` follows links in parents, and every project's scratch shares this one.
+    let root = scratch.parent().unwrap_or(scratch);
+    Ok(verify_dir(root, 0, 0, layout::SCRATCH_ROOT_MODE)?)
 }
 
 #[cfg(test)]
