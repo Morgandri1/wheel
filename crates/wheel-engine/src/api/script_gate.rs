@@ -524,9 +524,19 @@ mod tests {
         mode(&db, 0o600);
         mode(&scripts, 0o755);
         let open_scripts = why().unwrap();
+        mode(&scripts, 0o700);
+        let closed = why();
+        let planted = dir.join("node_modules");
+        std::fs::create_dir(&planted).unwrap();
+        let loadable = why().unwrap();
 
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(open_board.contains("is mode 0644"), "{open_board}");
         assert!(open_scripts.contains("mode 0755"), "{open_scripts}");
+        assert_eq!(closed, None);
+        assert!(
+            loadable.starts_with(&planted.display().to_string()),
+            "{loadable}"
+        );
     }
 }
