@@ -62,7 +62,7 @@ fn trusted_is_announced_at_warn_level_on_boot() {
         while let Some(Ok(line)) = lines.next() {
             if line.contains(
                 "script execution is trusted: a script can read the project's secrets and every \
-                 sibling node's files",
+                 sibling node's files, and so can any agent allowed to write scripts",
             ) {
                 let _ = found.send(Ok(line));
                 return;

@@ -119,7 +119,7 @@ pub async fn serve_until_with(
         ),
         config::ScriptExec::Trusted => tracing::warn!(
             "script execution is trusted: a script can read the project's secrets and every \
-             sibling node's files"
+             sibling node's files, and so can any agent allowed to write scripts"
         ),
     }
 
