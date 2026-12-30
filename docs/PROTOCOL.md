@@ -561,6 +561,11 @@ expiry to begin with.
 Under a uid split a sign-in that will be saved must say so when it starts: completing with `save_to_vault` a
 login begun without it is `400 login_begun_without_vault`, and the remedy is to begin again naming the vault.
 
+A sign-in stopped while it is finishing (the agent is stopped, the engine shuts down, or a new
+`auth/begin` supersedes it) answers `409 expired`. If the stop landed after the vault write, the vault
+already holds the new credential: an `expired` answer to a `save_to_vault` call does not mean the vault is
+unchanged. Check the vault's agents with `GET auth` before signing in again.
+
 The agent **must already have a `read` wire to the vault**; without one this is `403 wire_denied`. The
 wire is the capability here as everywhere else: an agent may not write its credential into a keyspace it
 has no relationship with.
