@@ -10,6 +10,7 @@
 //! around [`serve`], so there is exactly one implementation of what an engine
 //! does and no second copy to drift.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 /// The engine's implementations of Wheel's primitives, wearing the
@@ -25,6 +26,7 @@ mod harden;
 /// else may — and its own binary (`src/host_main.rs`) is a thin wrapper around
 /// [`host::serve`], the same way `src/main.rs` wraps [`serve`].
 pub mod host;
+mod split;
 
 // The kernel's modules are re-exported so an existing caller that named
 // `wheel_engine::db` or `wheel_engine::config` keeps working, and so the
@@ -123,6 +125,14 @@ pub async fn serve_until_with(
              spawned child -- see docs/proposals/script-execution-scope.md.",
             crate::config::ENV_SCRIPT_EXEC
         );
+    }
+
+    // Before anything is opened or spawned: the database is only as private as
+    // the directory it is in.
+    if let Some(block) = wheel_kernel::spawn::uid_block() {
+        let scratch = std::env::var_os(supervisor::ENV_HOST_SCRATCH)
+            .context("the host names a scratch directory for every split project")?;
+        split::prepare(block, &cfg.data_dir, Path::new(&scratch))?;
     }
 
     let conn = db::open(&cfg.db_path())?;
