@@ -464,7 +464,7 @@ impl<'a> Migration<'a> {
     fn quarantine(&mut self, dir: BorrowedFd, name: &CStr, why: &str) -> Result<()> {
         self.moved += 1;
         let shown = name.to_string_lossy().into_owned();
-        let to = quarantine_entry_name(u32::try_from(self.moved)?, name);
+        let to = quarantine_entry_name(self.moved, name);
         let q = self.quarantine_dir()?.as_raw_fd();
         // SAFETY: valid fds and names; rename never follows the link it moves.
         if unsafe { libc::renameat(dir.as_raw_fd(), name.as_ptr(), q, to.as_ptr()) } != 0 {
