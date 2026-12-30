@@ -665,6 +665,24 @@ async fn wait_for_url(
 mod tests {
     use super::*;
 
+    /// Written by a child, not by this process. A writable descriptor held here
+    /// is inherited by whatever another test forks meanwhile, and until that
+    /// execs, running the stub fails with "Text file busy". Renaming the file
+    /// does not help: it is the same inode.
+    fn write_stub(path: &Path, body: impl AsRef<[u8]>) {
+        use std::io::Write as _;
+        let mut writer = std::process::Command::new("sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = writer.stdin.take().unwrap();
+        input.write_all(body.as_ref()).unwrap();
+        drop(input);
+        assert!(writer.wait().unwrap().success());
+    }
+
     /// The exact bytes `claude 2.1.261` prints, captured from a real run.
     const REAL_GREETING: &str = "Opening browser to sign in…\n\
         If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&scope=org%3Acreate_api_key+user%3Aprofile&code_challenge=pyIagh&code_challenge_method=S256&state=m9gz12oZ\n\
@@ -702,7 +720,6 @@ mod tests {
     /// pipe. Whichever stream it chooses, we must find it.
     #[tokio::test]
     async fn the_url_is_found_even_when_the_cli_prints_it_to_stderr() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!(
             "wheel-oauth-stderr-{}-{}",
             std::process::id(),
@@ -710,7 +727,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let program = dir.join("claude-stub");
-        std::fs::write(
+        write_stub(
             &program,
             "#!/bin/sh\n\
              echo 'Opening browser to sign in…' >&2\n\
@@ -718,9 +735,7 @@ mod tests {
              printf 'Paste code here if prompted > ' >&2\n\
              read code\n\
              exit 0\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, PermissionsExt::from_mode(0o755)).unwrap();
+        );
 
         let s = LoginSessions::default();
         let (_, url) = s
@@ -743,7 +758,6 @@ mod tests {
     /// a timeout — those send an operator to completely different places.
     #[tokio::test]
     async fn a_login_that_dies_without_a_url_reports_what_it_said() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!(
             "wheel-oauth-dies-{}-{}",
             std::process::id(),
@@ -757,12 +771,10 @@ mod tests {
         // cannot force the race — the window is a scheduling accident here.
         // `a_dead_childs_reason_is_read_before_it_is_reported` constructs it
         // deterministically instead.
-        std::fs::write(
+        write_stub(
             &program,
             "#!/bin/sh\necho 'some unrelated failure' >&2\nexit 1\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, PermissionsExt::from_mode(0o755)).unwrap();
+        );
 
         let s = LoginSessions::default();
         let err = s
@@ -835,7 +847,6 @@ mod tests {
     /// pasted code. Exercises the whole two-call flow with a live child in
     /// between, which is the only part of this that can really go wrong.
     fn stub_cli(name: &str, accept: bool) -> (String, std::path::PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!(
             "wheel-oauth-stub-{name}-{}-{}",
             std::process::id(),
@@ -858,8 +869,7 @@ mod tests {
              exit 1\n",
             accept = if accept { 1 } else { 0 }
         );
-        std::fs::write(&path, body).unwrap();
-        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+        write_stub(&path, body);
         (path.display().to_string(), dir)
     }
 
@@ -920,7 +930,6 @@ mod tests {
     /// possibly have finished by the time `wait()` returns.
     #[tokio::test]
     async fn the_reason_survives_a_child_that_exits_the_instant_it_speaks() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!(
             "wheel-oauth-race-{}-{}",
             std::process::id(),
@@ -928,7 +937,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let program = dir.join("claude-stub");
-        std::fs::write(
+        write_stub(
             &program,
             "#!/bin/sh\n\
              echo 'Opening browser to sign in…'\n\
@@ -939,9 +948,7 @@ mod tests {
              while [ $i -lt 200 ]; do echo \"noise line $i\" >&2; i=$((i+1)); done\n\
              echo 'OAuth token exchange failed: 400 invalid_grant' >&2\n\
              exit 1\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, PermissionsExt::from_mode(0o755)).unwrap();
+        );
 
         let s = LoginSessions::default();
         let node = Uuid::new_v4();
@@ -968,7 +975,6 @@ mod tests {
     /// a gateway timeout instead of "that code was wrong".
     #[tokio::test]
     async fn a_rejected_code_answers_even_though_the_cli_keeps_running() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!(
             "wheel-oauth-reprompt-{}-{}",
             std::process::id(),
@@ -977,7 +983,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let program = dir.join("claude-stub");
         // Rejects, then waits for another code -- forever, like the real one.
-        std::fs::write(
+        write_stub(
             &program,
             "#!/bin/sh\n\
              echo 'Opening browser to sign in…'\n\
@@ -987,9 +993,7 @@ mod tests {
                read code || exit 0\n\
                echo 'Login failed: invalid authorization code' >&2\n\
              done\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&program, PermissionsExt::from_mode(0o755)).unwrap();
+        );
 
         let s = LoginSessions::default();
         let node = Uuid::new_v4();
@@ -1035,7 +1039,6 @@ mod tests {
     /// output buffer is empty exactly as it was in the failure.
     #[tokio::test]
     async fn a_dead_childs_reason_is_read_before_it_is_reported() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!(
             "wheel-oauth-race-{}-{}",
             std::process::id(),
@@ -1043,8 +1046,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let program = dir.join("stub");
-        std::fs::write(&program, "#!/bin/sh\necho 'the real reason' >&2\nexit 1\n").unwrap();
-        std::fs::set_permissions(&program, PermissionsExt::from_mode(0o755)).unwrap();
+        write_stub(&program, "#!/bin/sh\necho 'the real reason' >&2\nexit 1\n");
 
         let mut child = tokio::process::Command::new(&program)
             .stdout(Stdio::piped())
