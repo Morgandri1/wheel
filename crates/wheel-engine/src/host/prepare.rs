@@ -363,6 +363,7 @@ pub(crate) mod backoff {
         serde_json::from_reader(std::fs::File::from(fd)).ok()
     }
 
+    #[cfg(test)]
     /// The refusal that keeps this start from migrating, if any: every one that is not explicit,
     /// and an explicit one within the debounce of the last refusal.
     pub fn holds(data: &Path, explicit: bool, now: u64) -> Option<Record> {
@@ -401,7 +402,8 @@ pub(crate) mod backoff {
         })
     }
 
-    /// A refusal recorded in the data dir (the docker backend).
+    #[cfg(test)]
+    /// Records a refusal in the data dir, as the docker path does through `migrate_if_needed`.
     pub fn on_refusal(data: &Path, e: anyhow::Error, now: u64) -> anyhow::Error {
         let Some(record) = refusal(read(data).as_ref(), &e, now) else {
             return e;

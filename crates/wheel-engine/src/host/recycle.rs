@@ -781,20 +781,7 @@ mod tests {
         }
     }
 
-    /// A chain `depth` deep, made one level at a time through fds: no path is ever that long.
-    fn deep_chain(parent: &Path, name: &str, depth: usize) {
-        let mut dir = open_dir(parent).unwrap();
-        let mut next = cstr(name).unwrap();
-        for _ in 0..depth {
-            // SAFETY: valid fd and name.
-            assert_eq!(
-                unsafe { libc::mkdirat(dir.as_raw_fd(), next.as_ptr(), 0o700) },
-                0
-            );
-            dir = open_dir_at(dir.as_fd(), &next).unwrap();
-            next = cstr("d").unwrap();
-        }
-    }
+    use super::super::migrate::tests::deep_chain;
 
     /// Adversary's M2 gate for recycle: a retired node's dir, its `S/<scratch_key>` and its file in
     /// a shared temp dir, each a 100,000-deep chain, are deleted by rm as the slot uid; the host
@@ -884,7 +871,14 @@ mod tests {
             .unwrap();
             assert_eq!(freed, [me() + 1], "{listed}");
             assert!(data.join(kept).exists(), "{listed}");
-            assert!(rec.0.is_empty(), "{listed}: {:?}", rec.0);
+            // The only chown is the engine's own uid-recycled.json, written for the freed slot.
+            assert!(
+                rec.0
+                    .iter()
+                    .all(|(p, ..)| p.starts_with(data.join(ENGINE_TMP))),
+                "{listed}: {:?}",
+                rec.0
+            );
             assert!(
                 notes
                     .iter()
