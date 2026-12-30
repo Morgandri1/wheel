@@ -172,8 +172,15 @@ async fn execute(
         .scripts_dir()
         .join(id.to_string())
         .join(Uuid::new_v4().to_string());
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| ApiError::internal(format!("creating the script's run directory: {e}")))?;
+    // The mode applies to each directory this creates, `scripts/` included.
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| ApiError::internal(format!("creating the script's run directory: {e}")))?;
+    }
     // 0700: the script's own source and its captured output sit here briefly, and this
     // directory is one setuid drop away from being readable by an equally-isolated sibling
     // that happens to share a supplementary group -- the same reasoning as the OAuth renewal
@@ -214,19 +221,11 @@ async fn execute(
     };
     argv.extend(args.iter().map(std::ffi::OsString::from));
 
-    // A HOME of the run's own: without one python and node fall back to the engine user's, which
-    // agents write, and load `usercustomize.py` and `~/.node_modules` from it.
-    let home = dir.join("home");
-    if let Err(e) = std::fs::create_dir(&home) {
-        let _ = std::fs::remove_dir_all(&dir);
-        return Err(ApiError::internal(format!(
-            "creating the script's HOME: {e}"
-        )));
-    }
-
     let mut cmd = crate::supervisor::child_command(program);
     cmd.args(&argv)
-        .env("HOME", &home)
+        // Without one, python and node take the engine user's home, which agents write, and load
+        // `usercustomize.py` and `~/.node_modules` from it.
+        .env("HOME", script_gate::RUN_HOME)
         .current_dir(&dir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -493,20 +492,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_run_has_its_own_home_and_loads_nothing_from_the_users() {
+    async fn a_run_has_no_home_and_loads_nothing_from_the_users() {
         let s = test_state();
         for (language, source) in [
             (
                 ScriptLanguage::Python,
                 "import os, site, sys\nhome = os.path.expanduser('~')\n\
                  assert sys.flags.isolated and os.getcwd() not in sys.path and '' not in sys.path\n\
-                 print(home.startswith(os.getcwd()), site.ENABLE_USER_SITE, 'NODE_PATH' in os.environ)\n",
+                 print(home == '/nonexistent', site.ENABLE_USER_SITE, 'NODE_PATH' in os.environ)\n",
             ),
             (
                 ScriptLanguage::Js,
                 "const home = require('os').homedir();\n\
                  const lookup = require('module').globalPaths;\n\
-                 console.log(home.startsWith(process.cwd()) ? 'True' : 'False',\n\
+                 console.log(home === '/nonexistent' ? 'True' : 'False',\n\
                    lookup.filter((p) => p.includes('/.node_')).every((p) => p.startsWith(home))\n\
                      ? 'False' : 'True',\n\
                    'NODE_PATH' in process.env ? 'True' : 'False');\n",

@@ -33,7 +33,11 @@ pub(crate) fn require_may_write_scripts(caller: &Node) -> ApiResult<()> {
     ))
 }
 
-/// The uid agents run as. The engine drops to no other one for them.
+/// A run's HOME: nothing is there, and only root could put something there.
+pub(crate) const RUN_HOME: &str = "/nonexistent";
+
+/// The uid agents and scripts run as. The engine drops to no other one for
+/// either, so it is its own, and it owns everything it writes.
 pub(crate) fn agent_uid() -> u32 {
     // SAFETY: geteuid takes no arguments and cannot fail.
     unsafe { libc::geteuid() }
@@ -64,21 +68,20 @@ fn first_writable(path: &Path, uid: u32) -> Result<Option<PathBuf>, String> {
     Ok(None)
 }
 
+/// The database and the two files sqlite keeps beside it.
+fn board_files(cfg: &Config) -> [PathBuf; 3] {
+    ["", "-wal", "-shm"].map(|suffix| {
+        let mut name = cfg.db_path().into_os_string();
+        name.push(suffix);
+        PathBuf::from(name)
+    })
+}
+
 /// Everything a run takes its code from: the board that holds the source, where
 /// it is written out, and every place an interpreter is looked up.
 fn read_by_a_run(cfg: &Config, path_var: &std::ffi::OsStr) -> Vec<PathBuf> {
-    let db = cfg.db_path();
-    let sidecar = |suffix: &str| {
-        let mut name = db.clone().into_os_string();
-        name.push(suffix);
-        PathBuf::from(name)
-    };
-    let mut paths = vec![
-        db.clone(),
-        sidecar("-wal"),
-        sidecar("-shm"),
-        cfg.scripts_dir(),
-    ];
+    let mut paths = board_files(cfg).to_vec();
+    paths.extend([cfg.scripts_dir(), PathBuf::from(RUN_HOME)]);
     for dir in std::env::split_paths(path_var) {
         for program in ["python3", "node"] {
             let found = dir.join(program);
@@ -91,11 +94,43 @@ fn read_by_a_run(cfg: &Config, path_var: &std::ffi::OsStr) -> Vec<PathBuf> {
     paths
 }
 
+/// The mode the board database and the scripts directory must have: the engine's
+/// alone, to read as much as to write.
+fn private(cfg: &Config) -> [(PathBuf, u32); 4] {
+    let [db, wal, shm] = board_files(cfg);
+    [
+        (cfg.scripts_dir(), 0o700),
+        (db, 0o600),
+        (wal, 0o600),
+        (shm, 0o600),
+    ]
+}
+
+/// What does not exist yet passes: the engine creates it, and is checked again
+/// before the next run.
+fn wrong_mode(path: &Path, want: u32) -> Option<String> {
+    match std::fs::metadata(path) {
+        Ok(m) if m.mode() & 0o777 != want => Some(format!(
+            "{} is mode {:04o}, and must be {want:04o}",
+            path.display(),
+            m.mode() & 0o777
+        )),
+        Ok(_) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => Some(format!("{} cannot be checked: {e}", path.display())),
+    }
+}
+
 /// Why a trusted script may not run here: something it would read its code from
-/// is writable by `uid`.
+/// is writable by `uid`, or the board or the scripts are open to more than the
+/// engine.
 pub(crate) fn trusted_refusal(cfg: &Config, uid: u32) -> Option<String> {
     let path_var = std::env::var_os("PATH").unwrap_or_default();
-    refusal_over(&read_by_a_run(cfg, &path_var), uid)
+    refusal_over(&read_by_a_run(cfg, &path_var), uid).or_else(|| {
+        private(cfg)
+            .iter()
+            .find_map(|(path, mode)| wrong_mode(path, *mode))
+    })
 }
 
 fn refusal_over(paths: &[PathBuf], uid: u32) -> Option<String> {
@@ -187,6 +222,38 @@ mod tests {
     }
 
     #[test]
+    fn the_board_and_the_scripts_must_be_the_engines_alone() {
+        let state = crate::api::test_state();
+        let wanted = private(&state.cfg);
+        let db = state.cfg.db_path().display().to_string();
+        assert_eq!(
+            wanted,
+            [
+                (state.cfg.scripts_dir(), 0o700),
+                (PathBuf::from(&db), 0o600),
+                (PathBuf::from(format!("{db}-wal")), 0o600),
+                (PathBuf::from(format!("{db}-shm")), 0o600),
+            ]
+        );
+
+        let file = std::env::temp_dir().join(format!("wheel-gate-{}", uuid::Uuid::new_v4()));
+        assert_eq!(wrong_mode(&file, 0o600), None, "not created yet");
+        std::fs::write(&file, "x").unwrap();
+        for (mode, refused) in [(0o644, true), (0o660, true), (0o600, false)] {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+            let why = wrong_mode(&file, 0o600);
+            assert_eq!(why.is_some(), refused, "{mode:o}: {why:?}");
+        }
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn a_runs_home_is_nowhere_an_agent_can_write() {
+        assert!(!Path::new(RUN_HOME).exists());
+        assert_eq!(refusal_over(&[PathBuf::from(RUN_HOME)], 54_321), None);
+    }
+
+    #[test]
     fn the_board_the_scripts_and_the_interpreters_are_all_checked() {
         let state = crate::api::test_state();
         let paths = read_by_a_run(&state.cfg, "/usr/bin".as_ref());
@@ -195,6 +262,7 @@ mod tests {
             state.cfg.scripts_dir(),
             PathBuf::from("/usr/bin"),
             PathBuf::from("/usr/bin/python3"),
+            PathBuf::from(RUN_HOME),
         ] {
             assert!(paths.contains(&want), "{want:?} in {paths:?}");
         }

@@ -204,3 +204,47 @@ async fn a_node_token_cannot_edit_its_own_config() {
         serde_json::to_value(board::get(&state.db.lock().unwrap(), agent).unwrap()).unwrap();
     assert_eq!(after, before);
 }
+
+/// Every wire check reads `wheel.db`, so whoever can write it grants itself any
+/// wire. A process started the way an agent is does so here.
+#[tokio::test]
+#[ignore = "known gap: engine and agent share a uid (070)"]
+async fn a_wire_written_straight_into_the_database_gives_an_agent_nothing() {
+    let state = crate::api::test_state_on_disk();
+    let agent = mk(&state, "worker", NodeConfig::Agent(AgentConfig::default()));
+    let vault = mk(
+        &state,
+        "store",
+        NodeConfig::Vault(wheel_board::VaultConfig { keys: vec![] }),
+    );
+    let token = {
+        let conn = state.db.lock().unwrap();
+        let key = state.supervisor.vault_key().unwrap();
+        crate::vault::put(&conn, key, vault, "K", "the-value").unwrap();
+        crate::db::tokens::mint(&conn, agent).unwrap().plaintext
+    };
+    let secret = "/secret?addr=store%2FK";
+    assert_eq!(
+        call(&state, "GET", secret, &token, "").await,
+        StatusCode::FORBIDDEN
+    );
+
+    let forge = "import sqlite3, sys\n\
+        db = sqlite3.connect(sys.argv[1], timeout=10)\n\
+        db.execute('INSERT INTO wires (from_id, to_id, type, created_at) VALUES (?,?,?,?)',\n\
+                   (sys.argv[2], sys.argv[3], 'read', '2026-01-01T00:00:00Z'))\n\
+        db.commit()\n";
+    let _ = crate::supervisor::child_command("python3")
+        .args(["-I", "-c", forge])
+        .arg(state.cfg.db_path())
+        .args([agent.to_string(), vault.to_string()])
+        .status()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        call(&state, "GET", secret, &token, "").await,
+        StatusCode::FORBIDDEN,
+        "the forged wire released the value"
+    );
+}
