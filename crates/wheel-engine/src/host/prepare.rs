@@ -49,8 +49,9 @@ impl Block<'_> {
     /// says which node owns what (`run_migrate_uids` runs `wheel-engine --migrate-uids` as the
     /// block's engine); root checks that answer, and the tree, while nothing of the block is
     /// alive. A dir that never had a database has no owners to find. A missing or marked dir is
-    /// left alone. `run_migrate_uids(true)` is the engine's read-only `--check`, run first, before
-    /// anything is stopped or changed: a board the split cannot place refuses here, whole.
+    /// left alone. `run_migrate_uids(true)` is the engine's read-only `--check`, run first once
+    /// the block is proven quiet, before anything is changed: a board the split cannot place
+    /// refuses here, whole.
     /// `recorded` is root's own record that the dir was migrated (host.db); the in-dir marker
     /// only counts when it is root's single-link file. `explicit` is a start someone asked for
     /// (the host's start or restart route), the only kind that retries a refused migration (U4).
@@ -129,6 +130,9 @@ impl Block<'_> {
                 }
             }
         };
+        // Before the check as well: a live process of the block could swap wheel.db-wal between
+        // the engine's lstat and its open. The start path has ended the block by then.
+        self.ensure_quiet()?;
         if has_db {
             if let Err(e) = run_migrate_uids(true).await {
                 return Err(refused(e).await);
@@ -772,7 +776,7 @@ mod quarantine_tests {
     }
 
     #[test]
-    fn the_read_only_check_runs_first_and_a_refusal_stops_everything() {
+    fn the_read_only_check_runs_only_on_a_quiet_block_and_a_refusal_stops_everything() {
         let root = std::env::temp_dir().join(format!("wheel-prep-{}", uuid::Uuid::new_v4()));
         let (data, scratch, proc_root) = (root.join("p"), root.join("s"), root.join("proc"));
         std::fs::create_dir_all(&data).unwrap();
@@ -802,6 +806,17 @@ mod quarantine_tests {
                 anyhow::bail!("a recorded split never migrates again")
             }))
             .is_ok());
+        let busy = rt.block_on(block.migrate_if_needed(false, false, |check| {
+            calls.borrow_mut().push(check);
+            async { Ok(()) }
+        }));
+        assert!(busy.unwrap_err().to_string().contains("pid 9"));
+        assert!(
+            calls.borrow().is_empty(),
+            "no check while anything of the block is alive"
+        );
+
+        std::fs::remove_dir_all(proc_root.join("9")).unwrap();
         let refused = rt.block_on(block.migrate_if_needed(false, false, |check| {
             calls.borrow_mut().push(check);
             async { anyhow::bail!("node x does not fit") }
@@ -811,18 +826,6 @@ mod quarantine_tests {
         assert!(
             !data.join(layout::ENGINE_TMP).exists(),
             "nothing was changed"
-        );
-
-        calls.borrow_mut().clear();
-        let busy = rt.block_on(block.migrate_if_needed(false, false, |check| {
-            calls.borrow_mut().push(check);
-            async { Ok(()) }
-        }));
-        assert!(busy.unwrap_err().to_string().contains("pid 9"));
-        assert_eq!(
-            *calls.borrow(),
-            [true],
-            "checked before the block is found busy"
         );
         std::fs::remove_dir_all(&root).unwrap();
     }
