@@ -250,7 +250,7 @@ impl DockerSandbox {
 
     /// The environment a project's container is created with, in a fixed order.
     fn env_for(&self, id: &Uuid, secrets: &Secrets) -> Vec<String> {
-        vec![
+        let mut env = vec![
             format!("WHEEL_PROJECT_ID={id}"),
             format!("WHEEL_ENGINE_SECRET={}", secrets.engine_secret),
             format!("WHEEL_VAULT_KEY={}", secrets.vault_key),
@@ -269,7 +269,15 @@ impl DockerSandbox {
                 wheel_kernel::config::ENV_UID_STRIDE,
                 crate::host::config::UID_BLOCK
             ),
-        ]
+        ];
+        // Host config only, when the operator set them; the engine's defaults otherwise.
+        env.extend(
+            self.cfg
+                .engine_disk_env
+                .iter()
+                .map(|(k, v)| format!("{k}={v}")),
+        );
+        env
     }
 
     /// A hash of every input to the container: image, limits, network and environment (which holds

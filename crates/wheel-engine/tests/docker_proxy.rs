@@ -211,7 +211,10 @@ async fn the_real_docker_backend_runs_its_whole_lifecycle_through_the_proxy() {
     let docker =
         Docker::connect_with_unix(front.to_str().unwrap(), 5, bollard::API_DEFAULT_VERSION)
             .unwrap();
-    let sb = DockerSandbox::with_client(docker, cfg());
+    // With an operator's disk cap set, so the env the real backend emits is the one checked.
+    let mut cfg = cfg();
+    cfg.engine_disk_env = vec![("WHEEL_SCRATCH_NODE_CAP_BYTES", "4096".to_string())];
+    let sb = DockerSandbox::with_client(docker, cfg);
     let id = Uuid::new_v4();
 
     // `start` provisions, starts the container, then waits for an engine that is not there; it is

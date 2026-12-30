@@ -377,6 +377,9 @@ impl Policy {
                 "WHEEL_ROLE" => val == "engine",
                 "WHEEL_UID_BASE" => val == DOCKER_BLOCK_BASE.to_string(),
                 "WHEEL_UID_STRIDE" => val == crate::host::config::UID_BLOCK.to_string(),
+                k if crate::host::config::ENGINE_DISK_ENV.contains(&k) => {
+                    val.parse::<u64>().is_ok()
+                }
                 _ => return deny(format!("Env key {k:?} is not permitted")),
             };
             if !fits {
@@ -396,7 +399,7 @@ impl Policy {
             "WHEEL_UID_BASE",
             "WHEEL_UID_STRIDE",
         ];
-        ORDER
+        let mut env = ORDER
             .iter()
             .map(|key| {
                 found
@@ -405,7 +408,19 @@ impl Policy {
                     .map(|(k, v)| format!("{k}={v}"))
                     .ok_or_else(|| Denied(format!("Env is missing {key}")))
             })
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        // The engine's disk caps are optional: present only when the host's operator set them.
+        env.extend(
+            crate::host::config::ENGINE_DISK_ENV
+                .iter()
+                .filter_map(|key| {
+                    found
+                        .iter()
+                        .find(|(k, _)| k == key)
+                        .map(|(k, v)| format!("{k}={v}"))
+                }),
+        );
+        Ok(env)
     }
 
     fn host_config(&self, id: &Uuid, hc: Option<&Value>) -> Result<Value, Denied> {
@@ -708,6 +723,43 @@ mod tests {
         let admitted = create(&policy(), &golden()).expect("the golden create is admitted");
         assert_eq!(admitted.reply, Reply::Create);
         assert_eq!(admitted.method, "POST");
+    }
+
+    #[test]
+    fn the_engines_disk_caps_pass_when_numeric_and_stay_optional() {
+        let p = policy();
+        let target = format!("/containers/create?name=wheel-p-{}", id());
+        let mut body = golden();
+        let env = body["Env"].as_array_mut().unwrap();
+        env.push(json!("WHEEL_DATA_MIN_FREE_BYTES=1024"));
+        env.push(json!("WHEEL_SCRATCH_NODE_CAP_BYTES=4096"));
+        let sent = p
+            .decide("POST", &target, body.to_string().as_bytes())
+            .unwrap()
+            .body
+            .unwrap();
+        let sent: Value = serde_json::from_slice(&sent).unwrap();
+        let tail: Vec<_> = sent["Env"].as_array().unwrap()[10..].to_vec();
+        assert_eq!(
+            tail,
+            [
+                json!("WHEEL_SCRATCH_NODE_CAP_BYTES=4096"),
+                json!("WHEEL_DATA_MIN_FREE_BYTES=1024")
+            ],
+            "in the fixed order, after the required keys"
+        );
+        for bad in [
+            "WHEEL_SCRATCH_PROJECT_CAP_BYTES=lots",
+            "WHEEL_DATA_MIN_FREE_BYTES=-1",
+        ] {
+            let mut body = golden();
+            body["Env"].as_array_mut().unwrap().push(json!(bad));
+            assert!(
+                p.decide("POST", &target, body.to_string().as_bytes())
+                    .is_err(),
+                "{bad}"
+            );
+        }
     }
 
     /// Each row is a create that is a container escape, a tenant crossing, or an unpinned resource,
