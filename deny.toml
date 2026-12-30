@@ -26,6 +26,6 @@ wildcards = "allow"
 # Each entry names a crate a human must look at before it enters the graph. The ban follows feature
 # resolution, so it fires only when something actually enables the crate.
 deny = [
-    { crate = "sirocco", reason = "flate2 >= 1.2 optional backend: young, single owner. Review it before enabling that backend." },
-    { crate = "adler32furious", reason = "flate2 >= 1.2 optional backend: young, single owner. Review it before enabling that backend." },
+    { crate = "sirocco", reason = "New DEFLATE/Adler-32 crate (young, single owner): review it before anything enables it." },
+    { crate = "adler32furious", reason = "New DEFLATE/Adler-32 crate (young, single owner): review it before anything enables it." },
 ]
