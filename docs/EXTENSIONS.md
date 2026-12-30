@@ -242,7 +242,8 @@ resolves it only over your node's own `inject` wire.
 `minItems`, `maxItems`, `uniqueItems`, `additionalProperties`, `format` (not enforced), `title`, `description`, `default`,
 `examples`, `oneOf`, `anyOf`, `allOf`, `not`, `$defs`, `definitions`, `$schema` (a string, never fetched), `$ref` and
 `x-wheel-vault-ref`. A `$ref` must be local (`#`, `#/$defs/…` or `#/definitions/…`). A schema with anything else is refused
-at registration.
+at registration. A `pattern` runs on a linear-time engine, so it has no lookaround or backreferences, and is at most
+1,024 bytes; nesting through `$ref`, `oneOf`, `anyOf`, `allOf` and `not` is at most 32 deep.
 
 A message your node
 sends reaches the agent as `type="extension"` with your node type; you cannot set either.
