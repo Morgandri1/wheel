@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use std::os::unix::fs::MetadataExt;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use uuid::Uuid;
@@ -46,7 +47,41 @@ fn set_aside(own: &Path, uid: u32) -> std::io::Result<Option<u32>> {
     Ok(Some(found.uid()))
 }
 
+/// Rename a deleted node's workspace aside, under its id. Nothing is deleted.
+fn retire(own: &Path, node: Uuid) -> std::io::Result<Option<PathBuf>> {
+    match std::fs::symlink_metadata(own) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    let at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let retired = own.with_file_name(format!(".retired-{node}-{at}"));
+    std::fs::rename(own, &retired)?;
+    Ok(Some(retired))
+}
+
 impl Supervisor {
+    /// Keep a deleted agent's work out of the way of the next agent of its name. Call it under the
+    /// database lock that deletes the node, so that agent cannot exist yet.
+    pub fn retire_workspace(&self, name: &str, node: Uuid) -> std::io::Result<Option<PathBuf>> {
+        retire(&self.cfg.workspace_dir(name), node)
+    }
+
+    /// Point each git store at its retired checkout, or the next `worktree prune` of that store
+    /// forgets the checkout's HEAD and index.
+    pub async fn reconnect_checkouts(
+        &self,
+        run_as: NodeUid,
+        node: Uuid,
+        retired: &Path,
+        workspaces: &[Workspace],
+    ) {
+        let run_dir = self.cfg.node_run_dir(node);
+        super::workspace::reconnect(run_as, &run_dir, retired, workspaces).await;
+    }
+
     fn node_scratch(&self, node: Uuid) -> PathBuf {
         // Twelve characters keep socket paths under it short enough to bind.
         self.scratch_root().join(super::scratch_key(node))

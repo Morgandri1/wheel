@@ -360,6 +360,23 @@ async fn materialise_one(
     Ok(dest)
 }
 
+/// Re-register the checkouts of `workspaces` after `ws_root` has moved.
+pub async fn reconnect(run_as: NodeUid, run_dir: &Path, ws_root: &Path, workspaces: &[Workspace]) {
+    for ws in workspaces.iter().filter(|ws| ws.git.is_some()) {
+        let Ok(rel) = wheel_board::normalize_chest_key(&ws.path) else {
+            continue;
+        };
+        let checkout = ws_root.join(rel);
+        if !matches!(exists(run_as, &checkout.join(".git")).await, Ok(true)) {
+            continue;
+        }
+        let dir = checkout.to_string_lossy();
+        if let Err(e) = git(run_as, run_dir, None, &["-C", &dir, "worktree", "repair"]).await {
+            tracing::warn!(path = %dir, error = %e, "could not reconnect a retired checkout");
+        }
+    }
+}
+
 /// The outcome of materialising an agent's workspaces.
 ///
 /// `failures` is carried out rather than only logged because the engine log is
@@ -450,6 +467,54 @@ mod tests {
         ));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[tokio::test]
+    async fn a_retired_checkout_keeps_its_commit_after_the_name_is_used_again() {
+        let root = scratch("retired");
+        let origin = root.join("origin");
+        seed_repo(&origin);
+        let ws = vec![Workspace {
+            path: "wheel".into(),
+            git: Some(GitSource {
+                url: format!("file://{}", origin.display()),
+                git_ref: None,
+                vault_ref: None,
+            }),
+        }];
+        let (data, run) = (root.join("data"), root.join("run"));
+        std::fs::create_dir_all(&run).unwrap();
+        let (stores, own) = (data.join("repos"), data.join("ws/alice"));
+        let start = || materialise(me(), &stores, &own, &run, &ws, Source::Remote(None));
+        let git_in = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} in {}", dir.display());
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        let checkout = start().await.unwrap().cwd.unwrap();
+        std::fs::write(checkout.join("work"), "unpushed").unwrap();
+        git_in(&checkout, &["add", "work"]);
+        git_in(&checkout, &["commit", "-qm", "unpushed work"]);
+        let commit = git_in(&checkout, &["rev-parse", "HEAD"]);
+
+        let retired = data.join("ws/.retired-alice");
+        std::fs::rename(&own, &retired).unwrap();
+        reconnect(me(), &run, &retired, &ws).await;
+        let fresh = start().await.unwrap().cwd.unwrap();
+
+        assert!(!fresh.join("work").exists());
+        assert_eq!(
+            git_in(&retired.join("wheel"), &["rev-parse", "HEAD"]),
+            commit
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// A8, which is the whole design rather than a later optimisation: two

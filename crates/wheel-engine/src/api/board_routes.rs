@@ -7,7 +7,9 @@
 use axum::{extract::State, http::StatusCode, Json};
 use uuid::Uuid;
 use wheel_board::node::RedactCredentials;
-use wheel_board::{Event, Node, NodeState, NodeType, NodeWithState, Timestamp, WireSpec};
+use wheel_board::{
+    Event, Node, NodeState, NodeType, NodeWithState, Timestamp, WireSpec, Workspace,
+};
 use wheel_std_extensions::supervisor::scratch_key;
 
 use axum::extract::Path;
@@ -401,6 +403,28 @@ fn rename_is_refused(node_type: NodeType, status: wheel_board::AgentStatus) -> b
     node_type == NodeType::Agent && matches!(status, Running | Starting | Idle)
 }
 
+/// Set a deleted agent's workspace aside; where it went, and what was checked out in it. A
+/// failure is logged: the node is deleted either way.
+fn retire_workspace(s: &AppState, node: &Node) -> Option<(std::path::PathBuf, Vec<Workspace>)> {
+    let agent = node.config.as_agent()?;
+    match s.supervisor.retire_workspace(node.name.as_str(), node.id) {
+        Ok(retired) => {
+            let retired = retired?;
+            tracing::warn!(
+                event = "workspace_retired",
+                agent = %node.name,
+                path = %retired.display(),
+                "kept a deleted agent's workspace"
+            );
+            Some((retired, agent.workspaces.clone()))
+        }
+        Err(e) => {
+            tracing::error!(agent = %node.name, error = %e, "could not set aside a deleted agent's workspace");
+            None
+        }
+    }
+}
+
 /// `DELETE /v1/nodes/:id` — cascades wires in both directions, plus the node's
 /// rows, blobs and queued messages.
 pub async fn delete_node(State(s): State<AppState>, Path(id): Path<Uuid>) -> ApiResult<StatusCode> {
@@ -408,14 +432,30 @@ pub async fn delete_node(State(s): State<AppState>, Path(id): Path<Uuid>) -> Api
         .supervisor
         .held_uid(id)
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    let existed = {
+    let store_uid = s
+        .supervisor
+        .store_uid(id)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let (existed, retired) = {
         let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
-        board::delete(&conn, id).map_err(|e| ApiError::internal(e.to_string()))?
+        let node = board::get(&conn, id).map_err(|e| ApiError::internal(e.to_string()))?;
+        let existed = board::delete(&conn, id).map_err(|e| ApiError::internal(e.to_string()))?;
+        let retired = node
+            .filter(|_| existed)
+            .and_then(|node| retire_workspace(&s, &node));
+        (existed, retired)
     };
     if existed {
         if let Some(run_as) = run_as {
             // Dead first: nothing may be writing what is about to go.
             s.supervisor.kill_all_of(run_as).await;
+        }
+        if let (Some(run_as), Some((retired, workspaces))) = (store_uid, retired) {
+            s.supervisor
+                .reconnect_checkouts(run_as, id, &retired, &workspaces)
+                .await;
+        }
+        if let Some(run_as) = run_as {
             s.supervisor.remove_node_state(id, run_as).await;
         }
         if let Some(block) = wheel_kernel::spawn::uid_block() {
@@ -1334,5 +1374,58 @@ mod extension_route_tests {
         };
         let renamed = patch_node(State(state.clone()), Path(node.id), Json(rename)).await;
         assert_eq!(renamed.unwrap().0.name.to_string(), "renamed");
+    }
+}
+
+#[cfg(test)]
+mod retired_workspace_tests {
+    use super::*;
+    use crate::api::cli_routes::await_tests::fake_state;
+    use wheel_board::{AgentConfig, NodeConfig, Position};
+
+    async fn started_agent(s: &AppState, name: &str) -> Uuid {
+        let config = AgentConfig {
+            workspaces: vec![Workspace {
+                path: "proj".into(),
+                git: None,
+            }],
+            ..AgentConfig::default()
+        };
+        let node = Node::new(
+            Uuid::new_v4(),
+            name.parse().unwrap(),
+            Position::default(),
+            NodeConfig::Agent(config),
+        );
+        board::create(&s.db.lock().unwrap(), &node).unwrap();
+        s.supervisor.start(node.id).await.unwrap();
+        node.id
+    }
+
+    #[tokio::test]
+    async fn a_new_agent_of_a_deleted_name_starts_fresh_and_the_old_work_is_kept() {
+        let (s, dir) = fake_state("retired-workspace");
+        let proj = dir.join("ws/worker/proj");
+        let old = started_agent(&s, "worker").await;
+        std::fs::write(proj.join("work"), "unpushed").unwrap();
+
+        delete_node(State(s.clone()), Path(old)).await.unwrap();
+        let new = started_agent(&s, "worker").await;
+
+        assert!(!proj.join("work").exists());
+        let kept: Vec<_> = std::fs::read_dir(dir.join("ws"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.join("proj/work").exists())
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        let name = kept[0].file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with(&format!(".retired-{old}-")), "{name}");
+
+        s.supervisor
+            .stop(new, wheel_std_extensions::supervisor::StopReason::User)
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
