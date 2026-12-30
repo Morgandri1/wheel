@@ -894,6 +894,13 @@ Provider tests run against `qa/harness/fake-acp` (extended with per-capability s
 says so, against the real pinned built-ins. Every "absent"/"refused" row has a positive control in the same test: the
 same check passes for the case that must work.
 
+**Trust model (Morgan's ruling, via PM 2026-12-30 00:29Z): an installed extension is TRUSTED code.** Rows that
+tested containment OF a malicious extension (consent text, revoke-by-hash, the unprivileged unpacker, an
+extension's own self-reports, codec/dialer/connector limits, install scripts) are cut. What stays: agents cannot read
+secrets outside their wires, agents cannot write or swap extension code or the config that selects it, hash-pin
+integrity, and load/enable/disable by engine restart. The WASM rows stay because the code they contain is the
+AGENT-written script a WASM language runs, not the extension.
+
 ### M0 — built-ins through the registry, zero behaviour change (plan §6.1, §4.1, §9)
 
 | ID | Criterion | Sev | M |
@@ -924,7 +931,6 @@ same check passes for the case that must work.
 | `EXT-session-provider-bound` | The session records its provider id (and manifest hash); before every stdin write the engine compares it; a mismatch never writes to the child. A resume across a provider version change is attempted, and a failure is surfaced on the agent; context is never discarded silently. | **S1** | M1b |
 | `EXT-providers-advertised` | `GET /v1/engine` lists exactly the registered providers; a build without `harness-acp` refuses an ACP provider entry with a named reason and does not advertise it. | S2 | M1b |
 | `EXT-driver-conformance` | Every driver, built-in or generic ACP with any provider entry, passes the one-line stdin framing test (a4313f1d) and both F008 event-integrity assertions in `harness/driver.rs`. | **S1** | M1b |
-| `EXT-self-reports-bounded` | A provider reporting absurd cost, usage, limits or model lists (negative, huge, 1 MiB strings, control chars) cannot crash or stall the engine; strings are bounded and escaped where shown; `max_turns` stops it (engine-counted) even when it reports no cost. | S2 | M1b |
 
 ### M2 — operator declaration, verifying loader, languages, C1/C3/C4/L3/L4 (plan §3.4, §4.5, §5, §8)
 
@@ -945,7 +951,6 @@ same check passes for the case that must work.
 | `EXT-claude-sub-withheld-key` | No vault value under `CLAUDE_OAUTH_SESSION` or `CLAUDE_CODE_OAUTH_TOKEN` reaches an agent of a non-built-in provider — by env, `secret get`, fallback or a tool fill on its call — over a `read` wire as well as `inject`, including renamed by inject (`CLAUDE_CODE_OAUTH_TOKEN` as `ACME_API_KEY`). The same vault still serves a built-in agent (positive control). | **S1** | M2 (C4) |
 | `EXT-claude-sub-withheld-shape` | A value of OAuth shape (`sk-ant-oat…`, per `classify_token`) stored under any key (`MY_TOKEN`) is withheld from a non-built-in agent on all four paths; an `sk-ant-api…` value under the same key is delivered. Script-output masking treats such a caller as unable to read the value. | **S1** | M2 (C4) |
 | `EXT-provider-child-env` | An installed provider's child env has the same shape as a built-in child's: `env_clear` plus the allowlist, its config dir, the node's token file; no engine secret, vault key, host socket path or other project's data; nothing from the manifest beyond its declared fixed names. | **S1** | M2 |
-| `EXT-no-install-script` | Nothing in a manifest or archive is executed at fetch, unpack, load or enable; only the declared entrypoint runs, and only at an agent spawn or script run. | **S1** | M2 |
 | `EXT-api-key-only` | `ApiKeyOnly` refuses a non-built-in provider before any token-shape check; an installed provider authenticates only by a wired vault key (no OAuth/device flow, no `fallback_vault`). | S2 | M2 |
 | `EXT-lang-shapes-run` | The `greet-cli` (shape a) and `greet-wasm` (shape b) examples are built, packed, installed, loaded and run in CI from `examples/extensions/`; each prints its greeting and sends one `wheel msg` that arrives. | S2 | M2 |
 | `EXT-lang-r1-r7` | Task 30's R1–R7 tests run against an installed language of EACH shape (not only python). | **S1** | M2 |
@@ -962,15 +967,12 @@ same check passes for the case that must work.
 | ID | Criterion | Sev | M |
 |---|---|---|---|
 | `EXT-fetch-hash` | A wrong manifest SHA-256, a wrong artifact SHA-256, or a wrong size stores nothing (store and temp dirs checked empty); nothing is parsed before the manifest hash matches; fetch is https-only through the SSRF policy (private, loopback, metadata and rebinding targets refused). | **S1** | M3 |
-| `EXT-unpack-refusals` | Unpack runs in an unprivileged, secret-free child (its uid and env checked) and refuses, storing nothing: a symlink, a hardlink, a device, an absolute path, a `..` path, setuid/setgid bits, a duplicate entry, a zip/tar bomb over the size or file-count cap (apparent and sparse size). One sub-case each. Stored modes are root-owned 0755/0644, nothing world-writable. | **S1** | M3 (C2) |
 | `EXT-store-location` | The store is outside the directory holding `host.db` and host secrets; where only one volume exists it is a subdirectory, and a project uid traversing it gains nothing: `host.db` stays 0600 and no secret file is readable. | **S1** | M3 (C8) |
 | `EXT-authz` | fetch/remove/revoke: operator only (404 to everyone else, including project owners and admins). enable/disable: project admin tier only, among host-installed hashes (404 below admin; a non-installed hash refused). Every extension route returns 404 to a node token and every `wheel extension` verb exits 3 with one; board apply, import and templates cannot install or enable (each tried). | **S1** | M3 |
 | `EXT-no-tenant-url` | No board, tenant, agent or node-token input can name a URL that is fetched or cause a fetch or enable (adversary §8.6): every route and file format that accepts URLs is enumerated and tried. | **S1** | M3 |
 | `EXT-cli-sha-required` | `wheel extension fetch` without `--sha256` refuses; it never trusts a hash served beside the download; it prints what was stored. `extension` uses `--api-url`/`--token-file`, never the node token file. | S2 | M3 |
-| `EXT-consent-text` | `extension show` and the web enable dialog contain exactly "trusts this provider with every credential and file of the project"; wiring a vault holding `ANTHROPIC_API_KEY` to an installed provider's agent is shown at enable and in the inspector. | S2 | M3 (C5) |
 | `EXT-enable-restart` | Enable/disable saves at once, then the host restarts that project's engine exactly once after drain; the response lists affected agents and whether the restart has happened; other projects are not restarted; an audit row `{actor, project, id, manifest_sha256, action, ts}` exists. | S2 | M3 |
 | `EXT-rm-refused-enabled` | `rm` of a hash enabled in any project is 409; disabling deletes nothing. | S2 | M3 |
-| `EXT-revoke` | Revoke by hash: the host refuses it from the next spawn, force-disables it in every project (audited), restarts affected engines, and running children of that provider are stopped, not drained (pids gone within the bound). | **S1** | M3 (C7) |
 | `EXT-host-authoritative` | The host refuses an enabled entry it does not hold; the API never supplies the digest-list hash (a crafted PUT carrying one is refused or ignored and has no effect). | **S1** | M3 (C1) |
 | `EXT-wheeld-install` | `wheeld extension install` from a root-owned binary unpacks in the unprivileged child; the API/CLI fetch routes on a single-uid wheeld answer with the named "use sudo wheeld extension install" error. | S2 | M3 |
 | `EXT-sudo-install-hardened` | `sudo wheeld extension install` and `… remove`, running as root, read only the root-owned `/etc/wheel` config: a user-owned `~/.config`, `$HOME` or cwd config that sets a different store path or URL is ignored, and so is any inherited env outside the fixed allowlist (`HTTPS_PROXY`/`https_proxy`/`ALL_PROXY`, `SSL_CERT_FILE`, a store-path variable, `TMPDIR`, `LD_PRELOAD` each tried). It writes only under the root store (no file appears elsewhere, checked by a before/after scan of `$HOME`, cwd and `/tmp`), and it hands the archive to the C2 unpack child before reading any of it (the root process never opens the archive's entries). | **S1** | M3 (A1) |
@@ -981,9 +983,6 @@ same check passes for the case that must work.
 | ID | Criterion | Sev | M |
 |---|---|---|---|
 | `EXT-codec-after-auth` | Auth and limits run on the raw request before any codec; a codec module never sees `Authorization` (a module that echoes its whole input is used to prove it). | **S1** | M4 (C9) |
-| `EXT-codec-empty-imports` | A codec module is instantiated with an empty import set; a module importing anything is refused; looping, allocating and oversized modules are stopped by the limits. | **S1** | M4 |
-| `EXT-dialer-fills` | An extension dialer receives resolved fills only as stated: built-in dialer by default; an extension dialer only where an admin chose it per tool node; the choice is visible. | **S1** | M5 (C10) |
-| `EXT-connector-frames` | Connector frames are bounded and carry no sender or wire fields the engine trusts (forged fields ignored). | S2 | M5 |
 
 ---
 
