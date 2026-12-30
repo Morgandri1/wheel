@@ -67,6 +67,32 @@ pub struct Config {
     /// The process backend's build scratch, one directory per project. The host's alone to create
     /// in: whoever owns it can swap another project's directory for their own.
     pub scratch_dir: String,
+    /// The engine's disk limits (plan "Disk"), passed through to every engine when the operator
+    /// sets them: `WHEEL_SCRATCH_NODE_CAP_BYTES`, `WHEEL_SCRATCH_PROJECT_CAP_BYTES`,
+    /// `WHEEL_DATA_MIN_FREE_BYTES`. Unset ones keep the engine's defaults.
+    pub engine_disk_env: Vec<(&'static str, String)>,
+}
+
+/// The engine disk limits the host passes through, by name.
+pub const ENGINE_DISK_ENV: [&str; 3] = [
+    "WHEEL_SCRATCH_NODE_CAP_BYTES",
+    "WHEEL_SCRATCH_PROJECT_CAP_BYTES",
+    "WHEEL_DATA_MIN_FREE_BYTES",
+];
+
+/// Each set one must be a byte count, so a typo refuses the host rather than every engine.
+fn engine_disk_env() -> Result<Vec<(&'static str, String)>> {
+    let mut set = Vec::new();
+    for key in ENGINE_DISK_ENV {
+        if let Ok(v) = std::env::var(key) {
+            let n: u64 = v
+                .trim()
+                .parse()
+                .with_context(|| format!("{key} must be a number of bytes, got {v:?}"))?;
+            set.push((key, n.to_string()));
+        }
+    }
+    Ok(set)
 }
 
 fn var(k: &str) -> Result<String> {
@@ -271,6 +297,7 @@ impl Config {
             engine_base_url: var_or("ENGINE_BASE_URL", "http://127.0.0.1:7000"),
             oauth_allowed_projects: parse_oauth_allowlist()?,
             scratch_dir,
+            engine_disk_env: engine_disk_env()?,
         })
     }
 
@@ -305,6 +332,7 @@ impl Config {
             engine_base_url: "http://127.0.0.1:7000".into(),
             oauth_allowed_projects: Vec::new(),
             scratch_dir: format!("{data_dir}/scratch"),
+            engine_disk_env: Vec::new(),
         }
     }
 

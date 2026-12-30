@@ -50,6 +50,7 @@ fn cfg(data_dir: &str, run_dir: &str) -> Config {
         reconcile_concurrency: 8,
         engine_base_url: "unused".into(),
         oauth_allowed_projects: Vec::new(),
+        engine_disk_env: Vec::new(),
         scratch_dir: std::env::temp_dir()
             .join(format!("wheel-scratch-test-{}", uuid::Uuid::new_v4()))
             .display()

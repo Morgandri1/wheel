@@ -66,6 +66,19 @@ fn config_validation() {
     std::env::set_var("SANDBOX_BACKEND", "process");
     assert_eq!(Config::from_env().unwrap().backend, Backend::Process);
 
+    // The engine's disk limits pass through only when set, and only as byte counts.
+    base();
+    assert!(Config::from_env().unwrap().engine_disk_env.is_empty());
+    std::env::set_var("WHEEL_DATA_MIN_FREE_BYTES", " 1048576 ");
+    assert_eq!(
+        Config::from_env().unwrap().engine_disk_env,
+        vec![("WHEEL_DATA_MIN_FREE_BYTES", "1048576".to_string())]
+    );
+    std::env::set_var("WHEEL_DATA_MIN_FREE_BYTES", "1G");
+    let refusal = Config::from_env().err().unwrap().to_string();
+    assert!(refusal.contains("WHEEL_DATA_MIN_FREE_BYTES"), "{refusal}");
+    std::env::remove_var("WHEEL_DATA_MIN_FREE_BYTES");
+
     // A range that holds only one project's block is a mistake, and the refusal names both ends.
     base();
     std::env::set_var("SANDBOX_BACKEND", "process");
@@ -255,6 +268,7 @@ fn cfg() -> Config {
         reconcile_concurrency: 8,
         engine_base_url: "http://127.0.0.1:1".into(),
         oauth_allowed_projects: Vec::new(),
+        engine_disk_env: Vec::new(),
         scratch_dir: std::env::temp_dir()
             .join(format!("wheel-scratch-test-{}", uuid::Uuid::new_v4()))
             .display()

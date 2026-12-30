@@ -152,7 +152,7 @@ impl ProcessSandbox {
         socket: &Path,
         uid: u32,
     ) -> Vec<(&'static str, String)> {
-        vec![
+        [
             ("WHEEL_ROLE", "engine".to_string()),
             ("WHEEL_PROJECT_ID", id.to_string()),
             ("WHEEL_ENGINE_SECRET", secrets.engine_secret.clone()),
@@ -184,6 +184,9 @@ impl ProcessSandbox {
             ("HOME", self.project_dir(id).display().to_string()),
             ("PATH", "/usr/local/bin:/usr/bin:/bin".to_string()),
         ]
+        .into_iter()
+        .chain(self.cfg.engine_disk_env.iter().cloned())
+        .collect()
     }
 
     /// `wheel-engine` with its whole environment, dropped to `uid` (the block base) under the
@@ -1263,6 +1266,29 @@ mod tests {
         assert_eq!(env[wheel_kernel::config::ENV_UID_BASE], "20128");
         assert_eq!(env[wheel_kernel::config::ENV_UID_STRIDE], "64");
         assert!(!env.contains_key("WHEEL_ISOLATION"));
+    }
+
+    /// The operator's engine disk limits reach the engine as set (plan "Disk").
+    #[test]
+    fn the_engine_gets_the_operators_disk_limits() {
+        let dir = tempdir();
+        let mut sb = sandbox_in(&dir);
+        sb.cfg.engine_disk_env = vec![("WHEEL_SCRATCH_NODE_CAP_BYTES", "4096".to_string())];
+        let secrets = Secrets {
+            engine_secret: "s".into(),
+            vault_key: "k".into(),
+        };
+        let env: std::collections::HashMap<_, _> = sb
+            .engine_env(
+                &Uuid::new_v4(),
+                &secrets,
+                std::path::Path::new("/run/x.sock"),
+                20_128,
+            )
+            .into_iter()
+            .collect();
+        assert_eq!(env["WHEEL_SCRATCH_NODE_CAP_BYTES"], "4096");
+        assert!(!env.contains_key("WHEEL_SCRATCH_PROJECT_CAP_BYTES"));
     }
 
     /// `WHEEL_HARNESS_AUTH_OAUTH_PROJECTS` (wow-agent-brief task 4): the value that actually reaches
