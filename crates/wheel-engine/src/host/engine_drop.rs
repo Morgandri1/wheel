@@ -2,7 +2,7 @@
 // Licensed under the PolyForm Noncommercial License 1.0.0.
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
-//! How the host (root) becomes a project's engine between fork and exec (finding 070 H3).
+//! How the host (root) becomes a project's engine between fork and exec (plan H3).
 //!
 //! The engine runs as `base`, the first uid of the project's block, and keeps exactly
 //! `CAP_SETUID` and `CAP_SETGID` as ambient capabilities so it can drop each node's children to that

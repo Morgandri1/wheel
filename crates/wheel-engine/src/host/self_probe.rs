@@ -2,7 +2,7 @@
 // Licensed under the PolyForm Noncommercial License 1.0.0.
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
-//! The uid split's boot self-probe (finding 070 S0), reported on `/host/v1/healthz`.
+//! The uid split's boot self-probe (plan S0), reported on `/host/v1/healthz`.
 //!
 //! At boot the host runs `wheel-host probe-uid-split` once, as a child, and keeps what it printed.
 //! Report-only: the probe uses a uid block no project can be given and touches no project, and its

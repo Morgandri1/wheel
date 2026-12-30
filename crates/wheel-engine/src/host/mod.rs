@@ -660,7 +660,7 @@ pub async fn healthz(State(state): State<HostState>) -> Json<serde_json::Value> 
         },
         "disk_free_mb": disk_free_mb,
         "disk_used_percent": disk_used_percent,
-        // What this platform grants the uid split, probed once at boot (finding 070 S0).
+        // What this platform grants the uid split, probed once at boot (plan S0).
         "uid_split_probe": self_probe::to_json(),
     }))
 }

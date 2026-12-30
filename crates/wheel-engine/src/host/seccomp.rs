@@ -3,7 +3,7 @@
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
 //! The seccomp filter that confines a project engine's `CAP_SETUID`/`CAP_SETGID` to its own uid
-//! block (finding 070, plan `engine-uid-split.md` Mechanism 2).
+//! block (plan `engine-uid-split.md` Mechanism 2).
 //!
 //! The engine keeps those two capabilities so it can drop each node's children to that node's uid.
 //! Unfiltered, they would let it become root or another tenant. The host installs this filter

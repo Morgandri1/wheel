@@ -2,7 +2,7 @@
 // Licensed under the PolyForm Noncommercial License 1.0.0.
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
-//! `wheel-host probe-uid-split`: does this machine grant what the uid split needs (finding 070 S0)?
+//! `wheel-host probe-uid-split`: does this machine grant what the uid split needs (plan S0)?
 //!
 //! The host runs it once at boot as root and reports it on healthz ([`super::self_probe`]); it can
 //! also be run by hand. Read-only: it touches no project, and

@@ -677,7 +677,7 @@ async fn healthz_reports_the_backend_in_use() {
     );
 }
 
-/// The uid split's boot self-probe (finding 070 S0) answers on healthz, behind the bearer. A host
+/// The uid split's boot self-probe (plan S0) answers on healthz, behind the bearer. A host
 /// that does not drop to uid blocks says it did not probe, and why, rather than staying silent.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[tokio::test]
