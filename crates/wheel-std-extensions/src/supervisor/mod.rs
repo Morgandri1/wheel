@@ -184,6 +184,9 @@ struct Running {
     /// The vaults would now give it something else: park it once it is between
     /// turns, so the next message resumes the session on the new environment.
     env_changed: bool,
+    /// The database did not take the last write about `env_changed`, so the next
+    /// pass writes it again.
+    env_unrecorded: bool,
 }
 
 /// What the supervisor asks a running session to do.
@@ -1207,6 +1210,7 @@ impl Supervisor {
             retiring: false,
             vault_env,
             env_changed: false,
+            env_unrecorded: false,
         });
         drop(guard);
 
@@ -1550,9 +1554,12 @@ impl Supervisor {
         let narrows = next.as_ref().map_or(true, |env| {
             r.vault_env.iter().any(|held| !env.vars.contains(held))
         });
-        let flag = (changed != r.env_changed).then_some(changed);
+        let flag = (changed != r.env_changed || r.env_unrecorded).then_some(changed);
+        // Held whether or not the database takes it: it is what replaces the child.
         r.env_changed = changed;
-        if mark_env_pending(&conn, agent, flag, changed && narrows) {
+        let written = mark_env_pending(&conn, agent, flag, changed && narrows);
+        r.env_unrecorded = written.is_none();
+        if written == Some(true) {
             publish_state(&self.events, &conn, agent);
         }
         changed && r.in_flight.is_none()
@@ -3187,11 +3194,12 @@ fn mark_env_pending(
     agent: Uuid,
     pending: Option<bool>,
     narrows: bool,
-) -> bool {
-    board::set_env_pending_with(conn, agent, pending, narrows).unwrap_or_else(|e| {
-        tracing::error!(%agent, error = %e, "could not record a pending environment change");
-        false
-    })
+) -> Option<bool> {
+    board::set_env_pending_with(conn, agent, pending, narrows)
+        .inspect_err(
+            |e| tracing::error!(%agent, error = %e, "could not record a pending environment change"),
+        )
+        .ok()
 }
 
 /// Read the agent's state back out and broadcast it, so subscribers always see
@@ -5934,13 +5942,13 @@ done
                  BEGIN SELECT RAISE(ROLLBACK, 'undone'); END;",
             )
             .unwrap();
-            assert!(!mark_env_pending(&conn, id, Some(true), true));
+            assert_eq!(mark_env_pending(&conn, id, Some(true), true), None);
         }
         assert!(!state_of(&sup, id).env_pending);
         {
             let conn = sup.db.lock().unwrap();
             conn.execute_batch("DROP TRIGGER undo").unwrap();
-            assert!(mark_env_pending(&conn, id, Some(true), true));
+            assert_eq!(mark_env_pending(&conn, id, Some(true), true), Some(true));
         }
         assert_eq!(state_of(&sup, id).env_pending_narrows, Some(true));
         std::fs::remove_dir_all(&dir).ok();
@@ -5991,6 +5999,38 @@ done
         let conn = sup.db.lock().unwrap();
         let read = wheel_board::WireType::Read;
         board::set_wire_inject(&conn, id, vault, read, Some(Some(vec![]))).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pending_change_the_database_refused_is_written_on_the_next_pass() {
+        let (sup, id, dir) = shim_supervisor("unrecorded", HELD_TURN_HARNESS);
+        let vault = agent_reading_a_vault(&sup, id);
+        std::fs::write(dir.join("hold"), "").unwrap();
+        enqueue(&sup, id, "first");
+        sup.start(id).await.unwrap();
+        until("the first turn to be in flight", || {
+            dir.join("turns").exists()
+        })
+        .await;
+        let sql = |batch: &str| sup.db.lock().unwrap().execute_batch(batch).unwrap();
+
+        sql(
+            "CREATE TEMP TRIGGER refuse BEFORE UPDATE OF env_pending ON agent_state
+             WHEN NEW.env_pending = 1
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        );
+        narrow_to_nothing(&sup, id, vault);
+        sup.vault_env_changed().await;
+        assert!(!state_of(&sup, id).env_pending);
+
+        sql("DROP TRIGGER refuse");
+        sup.vault_env_changed().await;
+        let after = state_of(&sup, id);
+        assert!(after.env_pending);
+        assert_eq!(after.env_pending_narrows, Some(true));
+
+        sup.stop(id, StopReason::User).await.unwrap();
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
