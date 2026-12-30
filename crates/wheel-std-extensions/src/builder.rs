@@ -12,7 +12,9 @@
 //! user's explicit confirmation, which is what keeps an LLM's output from being an instruction.
 
 use std::{
+    collections::HashMap,
     ffi::OsString,
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -30,8 +32,10 @@ use wheel_board::{CredentialKind, Harness as HarnessKind, NodeConfig};
 
 use crate::harness::{claude::ClaudeDriver, Harness as _, HarnessEvent, StartupFailure};
 use wheel_kernel::{
+    as_node,
     config::{Config, HarnessAuthPolicy},
     db::board,
+    spawn::{NodeUid, SystemUid},
     vault::VaultKey,
 };
 
@@ -56,9 +60,16 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(240);
 /// What replaces a value that must not reach the model.
 pub const REDACTED: &str = "<redacted>";
 
-/// The one credential directory that is not a node's. Node dirs are named by uuid, so `builder`
-/// cannot collide with one.
+/// The Builder's own credential store, directly under the data dir and owned by the engine: no
+/// node's uid can write what the next turn authenticates with.
 pub const BUILDER_DIR: &str = "builder";
+
+/// Where each turn's scratch directory is made.
+pub const RUN_DIR: &str = "builder-run";
+
+/// The kernel's name for a stored token.
+const TOKEN_FILE: &str = "wheel-token";
+const MAX_BORROWED_TOKEN_BYTES: usize = 4 * 1024;
 
 const CLAUDE_CREDENTIAL_KEYS: [&str; 2] = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"];
 
@@ -326,30 +337,106 @@ pub enum CredentialError {
 }
 
 pub fn builder_dir(cfg: &Config) -> PathBuf {
-    cfg.creds_dir().join(BUILDER_DIR)
+    cfg.data_dir.join(BUILDER_DIR)
 }
 
-/// The credential this turn runs on, or why there is none.
+fn token_file(cfg: &Config) -> PathBuf {
+    builder_dir(cfg).join(TOKEN_FILE)
+}
+
+/// Store the Builder's own credential. The engine writes it itself: no child reads this store.
+pub fn store_credential(cfg: &Config, value: &str) -> Result<CredentialKind> {
+    let dir = builder_dir(cfg);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .with_context(|| format!("creating {}", dir.display()))?;
+    wheel_kernel::auth::store_engine_token(&token_file(cfg), value, HarnessKind::Claude)
+}
+
+pub fn clear_credential(cfg: &Config) -> Result<()> {
+    wheel_kernel::auth::clear_engine_token(&token_file(cfg))
+}
+
+/// The kind of the Builder's own credential, if one is stored.
+pub fn credential_kind(cfg: &Config) -> Result<Option<CredentialKind>> {
+    Ok(wheel_kernel::auth::read_engine_token(&token_file(cfg))?
+        .map(|value| wheel_kernel::auth::classify_token(&value, HarnessKind::Claude)))
+}
+
+/// A credential stored by Wheel itself, routed by what the value IS rather than where it sat.
+fn from_token(value: String) -> ResolvedCredential {
+    let kind = wheel_kernel::auth::classify_token(&value, HarnessKind::Claude);
+    ResolvedCredential {
+        var: wheel_kernel::auth::token_env(kind, HarnessKind::Claude),
+        value,
+        kind,
+    }
+}
+
+/// What the database alone says about where a turn's credential is.
+///
+/// Resolution is in two steps because an agent's own store is read as that agent's uid, which is
+/// async, and a database connection cannot be held across it.
+#[derive(Debug)]
+pub enum Source {
+    /// Already in hand, from a vault.
+    Ready(ResolvedCredential),
+    /// The Builder's own store.
+    Own,
+    /// An agent's own store.
+    Agent { node: Uuid, name: String },
+}
+
+impl Source {
+    /// The node whose uid [`resolve`] needs.
+    pub fn agent(&self) -> Option<Uuid> {
+        match self {
+            Source::Agent { node, .. } => Some(*node),
+            _ => None,
+        }
+    }
+}
+
+/// The first step: everything that needs the database.
+pub fn source(
+    conn: &rusqlite::Connection,
+    vault_key: Option<&VaultKey>,
+    choice: CredentialChoice,
+) -> Result<Source, CredentialError> {
+    match choice {
+        CredentialChoice::Builder => Ok(Source::Own),
+        CredentialChoice::Agent { node } => agent_source(conn, vault_key, node),
+        CredentialChoice::Vault { node } => from_vault(conn, vault_key, node).map(Source::Ready),
+    }
+}
+
+/// The credential this turn runs on, or why there is none. `agent_uid` is the uid of
+/// [`Source::agent`], absent when that node has never been given one and so has no store.
 ///
 /// The policy gate runs LAST, on whatever was actually resolved, because that is the value the
 /// child would run with — an agent's own `claude auth login` store never passed through a Wheel
 /// route and so was never checked anywhere else.
-pub fn resolve(
-    conn: &rusqlite::Connection,
+pub async fn resolve(
     cfg: &Config,
-    vault_key: Option<&VaultKey>,
-    choice: CredentialChoice,
+    source: Source,
+    agent_uid: Option<NodeUid>,
 ) -> Result<ResolvedCredential, CredentialError> {
-    let resolved = match choice {
-        CredentialChoice::Builder => from_token_dir(&builder_dir(cfg)).ok_or_else(|| {
-            CredentialError::NeedsAuth(
-                "the builder has no credential in this project: store an API key or a \
-                 `claude setup-token` token for it, or point it at an agent or a vault"
-                    .into(),
-            )
-        })?,
-        CredentialChoice::Agent { node } => from_agent(conn, cfg, vault_key, node)?,
-        CredentialChoice::Vault { node } => from_vault(conn, vault_key, node)?,
+    let resolved = match source {
+        Source::Ready(resolved) => resolved,
+        Source::Own => wheel_kernel::auth::read_engine_token(&token_file(cfg))
+            .map_err(|e| CredentialError::Internal(format!("{e:#}")))?
+            .map(from_token)
+            .ok_or_else(|| {
+                CredentialError::NeedsAuth(
+                    "the builder has no credential in this project: store an API key or a \
+                     `claude setup-token` token for it, or point it at an agent or a vault. One stored before \
+                     an upgrade may not have carried over: store it again"
+                        .into(),
+                )
+            })?,
+        Source::Agent { node, name } => from_agent_store(cfg, node, &name, agent_uid).await?,
     };
     if cfg.harness_auth == HarnessAuthPolicy::ApiKeyOnly
         && resolved.kind == CredentialKind::OauthToken
@@ -357,17 +444,6 @@ pub fn resolve(
         return Err(CredentialError::Policy(POLICY_REFUSAL.into()));
     }
     Ok(resolved)
-}
-
-/// A credential stored by Wheel itself, routed by what the value IS rather than where it sat.
-fn from_token_dir(dir: &Path) -> Option<ResolvedCredential> {
-    let value = wheel_kernel::auth::read_token(dir)?;
-    let kind = wheel_kernel::auth::classify_token(&value, HarnessKind::Claude);
-    Some(ResolvedCredential {
-        var: wheel_kernel::auth::token_env(kind, HarnessKind::Claude),
-        value,
-        kind,
-    })
 }
 
 /// One claude credential out of a set of vault exports, or a refusal to choose between two.
@@ -408,13 +484,12 @@ fn of_pairs(
 }
 
 /// What this agent node itself would start with: its wired vault first (the vault wins at spawn,
-/// so it wins here), then its stored token, then its own `claude auth login` store.
-fn from_agent(
+/// so it wins here), then whatever its own store holds.
+fn agent_source(
     conn: &rusqlite::Connection,
-    cfg: &Config,
     vault_key: Option<&VaultKey>,
     node: Uuid,
-) -> Result<ResolvedCredential, CredentialError> {
+) -> Result<Source, CredentialError> {
     let found = board::get(conn, node)
         .map_err(|e| CredentialError::Internal(e.to_string()))?
         .ok_or_else(|| {
@@ -448,31 +523,65 @@ fn from_agent(
         let exports = wheel_kernel::vault::env_for_agent(conn, vault_key, node)
             .map_err(|e| CredentialError::Ambiguous(e.to_string()))?;
         if let Some(resolved) = of_pairs(exports, &format!("{:?}'s vaults", found.name.as_str()))? {
-            return Ok(resolved);
+            return Ok(Source::Ready(resolved));
         }
     }
 
+    Ok(Source::Agent {
+        node,
+        name: found.name.as_str().to_string(),
+    })
+}
+
+/// The agent's stored token, then its own `claude auth login` store, both read as the agent. The
+/// agent can write either, so the value serves this one turn and is never stored.
+async fn from_agent_store(
+    cfg: &Config,
+    node: Uuid,
+    name: &str,
+    agent_uid: Option<NodeUid>,
+) -> Result<ResolvedCredential, CredentialError> {
+    let unusable = || {
+        CredentialError::NeedsAuth(format!(
+            "{name:?} has no credential the builder can use; sign it in first, or choose another \
+             source"
+        ))
+    };
+    let run_as = agent_uid.ok_or_else(unusable)?;
     let dir = cfg.creds_dir().join(node.to_string());
-    if let Some(resolved) = from_token_dir(&dir) {
-        return Ok(resolved);
+    if let Some(value) = wheel_kernel::auth::read_token(run_as, &dir)
+        .await
+        .map_err(|e| CredentialError::Internal(e.to_string()))?
+    {
+        return Ok(from_token(checked_borrowed(value, name)?));
     }
-    match wheel_kernel::auth::oauth_token_from_store(&dir, None) {
+    match wheel_kernel::auth::oauth_token_from_store(run_as, &dir, None).await {
         // A login store holds an OAuth credential by construction, whatever the value looks like,
         // so the kind is not inferred from a prefix here.
         Ok(stored) if !lapsed(stored.expires_at) => Ok(ResolvedCredential {
             var: "CLAUDE_CODE_OAUTH_TOKEN",
-            value: stored.token,
+            value: checked_borrowed(stored.token, name)?,
             kind: CredentialKind::OauthToken,
         }),
         Ok(_) => Err(CredentialError::NeedsAuth(format!(
-            "{:?}'s login has expired; sign it in again, or choose another source",
-            found.name.as_str()
+            "{name:?}'s login has expired; sign it in again, or choose another source"
         ))),
-        Err(_) => Err(CredentialError::NeedsAuth(format!(
-            "{:?} has no credential the builder can use; sign it in first, or choose another source",
-            found.name.as_str()
-        ))),
+        Err(_) => Err(unusable()),
     }
+}
+
+/// An agent writes its own store, so what is borrowed from it must look like a token before it
+/// reaches the Builder's environment. The value never appears in the refusal.
+fn checked_borrowed(value: String, name: &str) -> Result<String, CredentialError> {
+    let token_byte = |b: u8| b.is_ascii_graphic() && b != b'=';
+    if !value.is_empty() && value.len() <= MAX_BORROWED_TOKEN_BYTES && value.bytes().all(token_byte)
+    {
+        return Ok(value);
+    }
+    Err(CredentialError::Invalid(format!(
+        "borrowed_token_refused: what {name:?} has stored is not a token (at most \
+         {MAX_BORROWED_TOKEN_BYTES} bytes of printable ASCII, no spaces or `=`)"
+    )))
 }
 
 fn lapsed(expires_at: Option<i64>) -> bool {
@@ -525,24 +634,43 @@ fn from_vault(
     })
 }
 
-/// What the user could point the builder at, for a `needs_auth` answer that is actionable rather
-/// than merely correct.
-pub fn candidate_sources(conn: &rusqlite::Connection, cfg: &Config) -> serde_json::Value {
-    let mut agents = Vec::new();
-    let mut vaults = Vec::new();
+/// What the board and its vaults offer as a source, before any agent's own store is looked at.
+#[derive(Debug, Default)]
+pub struct Candidates {
+    agents: Vec<CandidateAgent>,
+    vaults: Vec<serde_json::Value>,
+}
+
+#[derive(Debug)]
+struct CandidateAgent {
+    id: Uuid,
+    listed: serde_json::Value,
+    vaulted: bool,
+}
+
+impl Candidates {
+    /// The agents whose uids [`candidate_sources`] needs.
+    pub fn agents(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.agents.iter().filter(|a| !a.vaulted).map(|a| a.id)
+    }
+}
+
+pub fn candidates(conn: &rusqlite::Connection) -> Candidates {
+    let mut found = Candidates::default();
     for node in board::list(conn).unwrap_or_default() {
+        let listed = serde_json::json!({"id": node.id, "name": node.name});
         match &node.config {
             NodeConfig::Agent(agent) if agent.harness == HarnessKind::Claude => {
-                let dir = cfg.creds_dir().join(node.id.to_string());
-                let has_own = wheel_kernel::auth::has_stored_credentials(&dir, HarnessKind::Claude);
-                let has_vaulted =
+                let vaulted =
                     wheel_kernel::vault::credential_detail(conn, node.id, HarnessKind::Claude)
                         .ok()
                         .flatten()
                         .is_some();
-                if has_own || has_vaulted {
-                    agents.push(serde_json::json!({"id": node.id, "name": node.name}));
-                }
+                found.agents.push(CandidateAgent {
+                    id: node.id,
+                    listed,
+                    vaulted,
+                });
             }
             NodeConfig::Vault(_) => {
                 let keys = wheel_kernel::vault::list_keys(conn, node.id).unwrap_or_default();
@@ -550,13 +678,39 @@ pub fn candidate_sources(conn: &rusqlite::Connection, cfg: &Config) -> serde_jso
                     .iter()
                     .any(|k| CLAUDE_CREDENTIAL_KEYS.contains(&k.as_str()))
                 {
-                    vaults.push(serde_json::json!({"id": node.id, "name": node.name}));
+                    found.vaults.push(listed);
                 }
             }
             _ => {}
         }
     }
-    serde_json::json!({ "agents": agents, "vaults": vaults })
+    found
+}
+
+/// What the user could point the builder at, for a `needs_auth` answer that is actionable rather
+/// than merely correct.
+pub async fn candidate_sources(
+    cfg: &Config,
+    candidates: Candidates,
+    uids: &HashMap<Uuid, NodeUid>,
+) -> serde_json::Value {
+    let mut agents = Vec::new();
+    for agent in candidates.agents {
+        let usable = agent.vaulted
+            || match uids.get(&agent.id) {
+                Some(&run_as) => {
+                    let dir = cfg.creds_dir().join(agent.id.to_string());
+                    wheel_kernel::auth::has_stored_credentials(run_as, &dir, HarnessKind::Claude)
+                        .await
+                        .unwrap_or(false)
+                }
+                None => false,
+            };
+        if usable {
+            agents.push(agent.listed);
+        }
+    }
+    serde_json::json!({ "agents": agents, "vaults": candidates.vaults })
 }
 
 // --- reading the child's stream --------------------------------------------
@@ -625,45 +779,73 @@ pub fn error_frame(code: &str, message: impl AsRef<str>) -> String {
 /// A per-run directory that takes itself away.
 ///
 /// It is the child's HOME, its `CLAUDE_CONFIG_DIR` and its cwd, so anything the CLI decides to
-/// write lands here and is gone when the turn is.
+/// write lands here and is gone when the turn is. The Builder's uid makes it, fills it and removes
+/// it: the engine cannot enter a 0700 directory that is not its own.
 struct Scratch {
     path: PathBuf,
+    run_as: NodeUid,
+    removed: bool,
 }
 
 impl Scratch {
-    fn create(cfg: &Config) -> Result<Self> {
-        let path = cfg
-            .data_dir
-            .join("run")
-            .join(BUILDER_DIR)
-            .join(Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&path).with_context(|| format!("creating {}", path.display()))?;
-        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-        Ok(Self { path })
+    async fn create(cfg: &Config, run_as: NodeUid) -> Result<Self> {
+        let runs = cfg.data_dir.join(RUN_DIR);
+        match run_as.uid() {
+            // The host's root step makes it under a split. The engine could only make one the
+            // Builder cannot write, so it checks and never creates.
+            Some(uid) => check_run_dir(&runs, uid)?,
+            None => std::fs::create_dir_all(&runs)
+                .with_context(|| format!("creating {}", runs.display()))?,
+        }
+        let path = runs.join(Uuid::new_v4().to_string());
+        as_node::mkdir(run_as, &path, 0o700)
+            .await
+            .with_context(|| format!("creating {}", path.display()))?;
+        Ok(Self {
+            path,
+            run_as,
+            removed: false,
+        })
+    }
+
+    async fn remove(mut self) {
+        if let Err(e) = as_node::remove_tree(self.run_as, &self.path).await {
+            tracing::warn!(path = %self.path.display(), error = %e, "builder scratch left behind");
+        }
+        self.removed = true;
     }
 }
 
 impl Drop for Scratch {
+    /// For the paths that never reach [`Scratch::remove`].
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        if self.removed {
+            return;
+        }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let (run_as, path) = (self.run_as, std::mem::take(&mut self.path));
+            runtime.spawn(async move {
+                let _ = as_node::remove_tree(run_as, &path).await;
+            });
+        }
     }
 }
 
-/// 0600 from the moment it exists, like every other secret-adjacent file the engine writes.
-fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
-    use std::{io::Write, os::unix::fs::OpenOptionsExt};
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(contents.as_bytes())?;
-    file.flush()
+/// A real directory, the Builder's own and closed to everyone else.
+fn check_run_dir(dir: &Path, owner: u32) -> Result<()> {
+    let found =
+        std::fs::symlink_metadata(dir).with_context(|| format!("checking {}", dir.display()))?;
+    anyhow::ensure!(
+        found.is_dir() && found.uid() == owner && found.mode() & 0o777 == 0o700,
+        "{} is not a 0700 directory owned by uid {owner}",
+        dir.display()
+    );
+    Ok(())
 }
 
-/// Start a turn. The frames arrive on the receiver; the child, its scratch directory and the
-/// project's one-turn permit all live exactly as long as the task that pumps it.
+/// Start a turn under the Builder's own system uid. The frames arrive on the receiver; the
+/// child, its scratch directory and the project's one-turn permit all live exactly as long as the
+/// task that pumps it.
 pub async fn spawn_turn(
     builder: &Builder,
     cfg: &Config,
@@ -671,13 +853,15 @@ pub async fn spawn_turn(
     credential: ResolvedCredential,
     input: String,
 ) -> Result<mpsc::Receiver<String>> {
-    let scratch = Scratch::create(cfg)?;
+    let run_as = NodeUid::system(SystemUid::Builder);
+    let scratch = Scratch::create(cfg, run_as).await?;
     let prompt_file = scratch.path.join("system.md");
-    write_private(&prompt_file, PROMPT).context("writing the builder prompt")?;
+    as_node::write(run_as, &prompt_file, 0o600, PROMPT.as_bytes())
+        .await
+        .context("writing the builder prompt")?;
 
-    let mut cmd = wheel_kernel::spawn::child_command(&builder.program);
+    let mut cmd = wheel_kernel::spawn::child_command(&builder.program, run_as, &scratch.path);
     cmd.args(argv(&prompt_file))
-        .current_dir(&scratch.path)
         // No WHEEL_TOKEN_FILE and no WHEEL_ENGINE_URL: the builder has no board to reach.
         .env("HOME", &scratch.path)
         .env("CLAUDE_CONFIG_DIR", &scratch.path)
@@ -685,9 +869,12 @@ pub async fn spawn_turn(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .process_group(0);
 
     let mut child = cmd.spawn().context("spawning the builder")?;
+    // Not `kill_on_drop`: the engine cannot signal another uid's process itself.
+    let mut guard = as_node::KillGuard::group(&child, run_as);
+    let pgid = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok());
     let mut stdin = child.stdin.take().expect("stdin was piped");
     let stdout = child.stdout.take().expect("stdout was piped");
     let mut stderr = child.stderr.take().expect("stderr was piped");
@@ -696,10 +883,8 @@ pub async fn spawn_turn(
     let timeout = builder.timeout;
 
     tokio::spawn(async move {
-        // Held for the life of the turn: the permit frees the project's next turn, and dropping
-        // the scratch directory is what removes the prompt file.
+        // Held for the life of the turn: it frees the project's next turn.
         let _permit = permit;
-        let _scratch = scratch;
 
         // Its own task: a child that never reads its stdin must not be able to wedge the pump.
         let writer = tokio::spawn(async move {
@@ -713,20 +898,26 @@ pub async fn spawn_turn(
             String::from_utf8_lossy(&buf).into_owned()
         });
 
+        let kill = move || async move {
+            if let Some(pgid) = pgid {
+                let _ = as_node::signal_group(run_as, pgid, libc::SIGKILL).await;
+            }
+        };
+
         let final_frame = match tokio::time::timeout(timeout, pump(stdout, &tx)).await {
             Err(_elapsed) => {
-                let _ = child.start_kill();
+                kill().await;
                 Some(error_frame(
                     "timeout",
                     format!("the builder did not answer within {}s", timeout.as_secs()),
                 ))
             }
             Ok(Pumped::ClientGone) => {
-                let _ = child.start_kill();
+                kill().await;
                 None
             }
             Ok(Pumped::TooLong) => {
-                let _ = child.start_kill();
+                kill().await;
                 Some(error_frame(
                     "too_long",
                     format!("the builder's reply passed {MAX_OUTPUT_BYTES} bytes and was stopped"),
@@ -760,11 +951,14 @@ pub async fn spawn_turn(
                 })
             }
         };
+        writer.abort();
+        let _ = child.wait().await;
+        guard.disarm();
+        // Before the last frame, so a turn the client saw finish has left nothing behind.
+        scratch.remove().await;
         if let Some(frame) = final_frame {
             let _ = tx.send(frame).await;
         }
-        writer.abort();
-        let _ = child.wait().await;
     });
 
     Ok(rx)
@@ -1204,13 +1398,38 @@ mod tests {
         dir
     }
 
-    #[test]
-    fn with_nothing_stored_the_answer_is_needs_auth_not_a_broken_run() {
+    /// Without a uid block every slot is the test's own uid.
+    fn uid() -> NodeUid {
+        NodeUid::for_slot(0).unwrap()
+    }
+
+    /// Both steps of resolution, as a caller runs them.
+    async fn credential(
+        conn: &rusqlite::Connection,
+        cfg: &Config,
+        key: Option<&VaultKey>,
+        choice: CredentialChoice,
+    ) -> Result<ResolvedCredential, CredentialError> {
+        let found = source(conn, key, choice)?;
+        let agent_uid = found.agent().map(|_| uid());
+        resolve(cfg, found, agent_uid).await
+    }
+
+    async fn store_for_agent(cfg: &Config, node: Uuid, value: &str) {
+        let dir = cfg.creds_dir().join(node.to_string());
+        wheel_kernel::auth::store_token(uid(), &dir, value, HarnessKind::Claude)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn with_nothing_stored_the_answer_is_needs_auth_not_a_broken_run() {
         let dir = scratch("none");
         let cfg = cfg_in(&dir, HarnessAuthPolicy::default());
         let conn = wheel_kernel::db::open_memory().unwrap();
-        let err =
-            resolve(&conn, &cfg, None, CredentialChoice::Builder).expect_err("nothing stored");
+        let err = credential(&conn, &cfg, None, CredentialChoice::Builder)
+            .await
+            .expect_err("nothing stored");
         match err {
             CredentialError::NeedsAuth(m) => assert!(m.contains("setup-token"), "{m}"),
             other => panic!("{other:?}"),
@@ -1218,31 +1437,25 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[test]
-    fn the_builders_own_key_is_routed_by_what_it_is() {
+    #[tokio::test]
+    async fn the_builders_own_key_is_routed_by_what_it_is() {
         let dir = scratch("own");
         let cfg = cfg_in(&dir, HarnessAuthPolicy::default());
         let conn = wheel_kernel::db::open_memory().unwrap();
 
-        wheel_kernel::auth::store_token(
-            &builder_dir(&cfg),
-            "sk-ant-api03-key",
-            HarnessKind::Claude,
-        )
-        .unwrap();
-        let resolved = resolve(&conn, &cfg, None, CredentialChoice::Builder).unwrap();
+        store_credential(&cfg, "sk-ant-api03-key").unwrap();
+        let resolved = credential(&conn, &cfg, None, CredentialChoice::Builder)
+            .await
+            .unwrap();
         assert_eq!(resolved.var, "ANTHROPIC_API_KEY");
         assert_eq!(resolved.kind, CredentialKind::ApiKey);
 
         // The same store holding a setup-token goes to the other variable, because sending it as
         // an api key authenticates nothing and looks like a bad credential.
-        wheel_kernel::auth::store_token(
-            &builder_dir(&cfg),
-            "sk-ant-oat01-tok",
-            HarnessKind::Claude,
-        )
-        .unwrap();
-        let resolved = resolve(&conn, &cfg, None, CredentialChoice::Builder).unwrap();
+        store_credential(&cfg, "sk-ant-oat01-tok").unwrap();
+        let resolved = credential(&conn, &cfg, None, CredentialChoice::Builder)
+            .await
+            .unwrap();
         assert_eq!(resolved.var, "CLAUDE_CODE_OAUTH_TOKEN");
         assert_eq!(resolved.kind, CredentialKind::OauthToken);
         std::fs::remove_dir_all(&dir).ok();
@@ -1250,35 +1463,27 @@ mod tests {
 
     /// `WHEEL_HARNESS_AUTH=api-key-only` is a deployment policy, and the builder is one more way
     /// to run a harness: it has to refuse the same credential kind the spawn gate refuses.
-    #[test]
-    fn an_api_key_only_project_refuses_an_oauth_credential() {
+    #[tokio::test]
+    async fn an_api_key_only_project_refuses_an_oauth_credential() {
         let dir = scratch("policy");
         let cfg = cfg_in(&dir, HarnessAuthPolicy::ApiKeyOnly);
         let conn = wheel_kernel::db::open_memory().unwrap();
 
-        wheel_kernel::auth::store_token(
-            &builder_dir(&cfg),
-            "sk-ant-oat01-tok",
-            HarnessKind::Claude,
-        )
-        .unwrap();
-        match resolve(&conn, &cfg, None, CredentialChoice::Builder) {
+        store_credential(&cfg, "sk-ant-oat01-tok").unwrap();
+        match credential(&conn, &cfg, None, CredentialChoice::Builder).await {
             Err(CredentialError::Policy(m)) => assert!(m.contains("api-key-only"), "{m}"),
             other => panic!("an OAuth credential ran under api-key-only: {other:?}"),
         }
         // ...and an API key on the same deployment is fine, or the policy would be an outage.
-        wheel_kernel::auth::store_token(
-            &builder_dir(&cfg),
-            "sk-ant-api03-key",
-            HarnessKind::Claude,
-        )
-        .unwrap();
-        assert!(resolve(&conn, &cfg, None, CredentialChoice::Builder).is_ok());
+        store_credential(&cfg, "sk-ant-api03-key").unwrap();
+        assert!(credential(&conn, &cfg, None, CredentialChoice::Builder)
+            .await
+            .is_ok());
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[test]
-    fn an_agents_own_credential_can_be_borrowed_and_a_non_agent_cannot() {
+    #[tokio::test]
+    async fn an_agents_own_credential_can_be_borrowed_and_a_non_agent_cannot() {
         let dir = scratch("agent");
         let cfg = cfg_in(&dir, HarnessAuthPolicy::default());
         let conn = wheel_kernel::db::open_memory().unwrap();
@@ -1301,44 +1506,44 @@ mod tests {
         board::create(&conn, &ctx).unwrap();
 
         // Signed out: a clear needs_auth naming the node, not a spawn that fails later.
-        match resolve(
+        match credential(
             &conn,
             &cfg,
             None,
             CredentialChoice::Agent { node: agent.id },
-        ) {
+        )
+        .await
+        {
             Err(CredentialError::NeedsAuth(m)) => assert!(m.contains("worker"), "{m}"),
             other => panic!("{other:?}"),
         }
 
-        wheel_kernel::auth::store_token(
-            &cfg.creds_dir().join(agent.id.to_string()),
-            "sk-ant-api03-agentkey",
-            HarnessKind::Claude,
-        )
-        .unwrap();
-        let resolved = resolve(
+        store_for_agent(&cfg, agent.id, "sk-ant-api03-agentkey").await;
+        let resolved = credential(
             &conn,
             &cfg,
             None,
             CredentialChoice::Agent { node: agent.id },
         )
+        .await
         .unwrap();
         assert_eq!(resolved.value, "sk-ant-api03-agentkey");
 
         // A ctx node has no credential to borrow, and saying so beats a confusing empty run.
-        match resolve(&conn, &cfg, None, CredentialChoice::Agent { node: ctx.id }) {
+        match credential(&conn, &cfg, None, CredentialChoice::Agent { node: ctx.id }).await {
             Err(CredentialError::Invalid(m)) => assert!(m.contains("not an agent"), "{m}"),
             other => panic!("{other:?}"),
         }
-        match resolve(
+        match credential(
             &conn,
             &cfg,
             None,
             CredentialChoice::Agent {
                 node: Uuid::new_v4(),
             },
-        ) {
+        )
+        .await
+        {
             Err(CredentialError::Invalid(m)) => assert!(m.contains("no node"), "{m}"),
             other => panic!("{other:?}"),
         }
@@ -1348,8 +1553,8 @@ mod tests {
     /// A login store holds an OAuth credential whatever the token looks like, so the kind comes
     /// from WHERE it was found rather than from a prefix — and it must reach the child in the
     /// OAuth variable.
-    #[test]
-    fn an_agents_native_login_is_used_as_the_oauth_credential_it_is() {
+    #[tokio::test]
+    async fn an_agents_native_login_is_used_as_the_oauth_credential_it_is() {
         let dir = scratch("native");
         let cfg = cfg_in(&dir, HarnessAuthPolicy::default());
         let conn = wheel_kernel::db::open_memory().unwrap();
@@ -1370,12 +1575,13 @@ mod tests {
         )
         .unwrap();
 
-        let resolved = resolve(
+        let resolved = credential(
             &conn,
             &cfg,
             None,
             CredentialChoice::Agent { node: agent.id },
         )
+        .await
         .unwrap();
         assert_eq!(resolved.var, "CLAUDE_CODE_OAUTH_TOKEN");
         assert_eq!(resolved.kind, CredentialKind::OauthToken);
@@ -1383,19 +1589,20 @@ mod tests {
         // ...and that is exactly what api-key-only has to catch, since no Wheel route ever saw it.
         let strict = cfg_in(&dir, HarnessAuthPolicy::ApiKeyOnly);
         assert!(matches!(
-            resolve(
+            credential(
                 &conn,
                 &strict,
                 None,
                 CredentialChoice::Agent { node: agent.id }
-            ),
+            )
+            .await,
             Err(CredentialError::Policy(_))
         ));
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[test]
-    fn a_vault_credential_can_be_designated_and_two_of_them_are_refused() {
+    #[tokio::test]
+    async fn a_vault_credential_can_be_designated_and_two_of_them_are_refused() {
         use base64::Engine as _;
         let dir = scratch("vault");
         let cfg = cfg_in(&dir, HarnessAuthPolicy::default());
@@ -1424,12 +1631,13 @@ mod tests {
             "sk-ant-api03-vaulted",
         )
         .unwrap();
-        let resolved = resolve(
+        let resolved = credential(
             &conn,
             &cfg,
             Some(&key),
             CredentialChoice::Vault { node: vault.id },
         )
+        .await
         .unwrap();
         assert_eq!(resolved.value, "sk-ant-api03-vaulted");
         assert_eq!(resolved.var, "ANTHROPIC_API_KEY");
@@ -1445,12 +1653,13 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            resolve(
+            credential(
                 &conn,
                 &cfg,
                 Some(&key),
                 CredentialChoice::Vault { node: vault.id }
-            ),
+            )
+            .await,
             Err(CredentialError::Ambiguous(_))
         ));
         std::fs::remove_dir_all(&dir).ok();
@@ -1470,8 +1679,8 @@ mod tests {
         assert_eq!(resolved.kind, CredentialKind::OauthToken);
     }
 
-    #[test]
-    fn needs_auth_names_what_could_be_designated_instead() {
+    #[tokio::test]
+    async fn needs_auth_names_what_could_be_designated_instead() {
         let dir = scratch("sources");
         let cfg = cfg_in(&dir, HarnessAuthPolicy::default());
         let conn = wheel_kernel::db::open_memory().unwrap();
@@ -1494,14 +1703,11 @@ mod tests {
         );
         board::create(&conn, &signed_in).unwrap();
         board::create(&conn, &signed_out).unwrap();
-        wheel_kernel::auth::store_token(
-            &cfg.creds_dir().join(signed_in.id.to_string()),
-            "sk-ant-api03-k",
-            HarnessKind::Claude,
-        )
-        .unwrap();
+        store_for_agent(&cfg, signed_in.id, "sk-ant-api03-k").await;
 
-        let sources = candidate_sources(&conn, &cfg);
+        let found = candidates(&conn);
+        let uids = found.agents().map(|id| (id, uid())).collect();
+        let sources = candidate_sources(&cfg, found, &uids).await;
         let names: Vec<&str> = sources["agents"]
             .as_array()
             .unwrap()
@@ -1513,6 +1719,138 @@ mod tests {
             vec!["worker"],
             "only an agent that HAS a credential is worth offering"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_link_at_the_builders_token_is_neither_read_nor_written_through() {
+        let dir = scratch("link");
+        let cfg = cfg_in(&dir, HarnessAuthPolicy::default());
+        let elsewhere = dir.join("elsewhere");
+        std::fs::write(&elsewhere, "sk-ant-api03-planted").unwrap();
+        std::fs::create_dir_all(builder_dir(&cfg)).unwrap();
+        let token = builder_dir(&cfg).join(TOKEN_FILE);
+        std::os::unix::fs::symlink(&elsewhere, &token).unwrap();
+
+        assert!(credential_kind(&cfg).is_err(), "a linked token was read");
+        store_credential(&cfg, "sk-ant-api03-real").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&elsewhere).unwrap(),
+            "sk-ant-api03-planted"
+        );
+        let stored = std::fs::symlink_metadata(&token).unwrap();
+        assert!(stored.is_file());
+        assert_eq!(stored.permissions().mode() & 0o777, 0o600);
+
+        clear_credential(&cfg).unwrap();
+        clear_credential(&cfg).unwrap();
+        assert_eq!(credential_kind(&cfg).unwrap(), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Agents could write `creds/` before the uid split, so nothing planted there is trusted.
+    #[test]
+    fn the_old_builder_store_under_creds_is_ignored() {
+        let dir = scratch("old-store");
+        let cfg = cfg_in(&dir, HarnessAuthPolicy::default());
+        let old = cfg.creds_dir().join(BUILDER_DIR);
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join(TOKEN_FILE), "sk-ant-api03-planted").unwrap();
+        assert_eq!(credential_kind(&cfg).unwrap(), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_borrowed_value_that_is_not_a_token_never_reaches_the_builder() {
+        let dir = scratch("borrowed");
+        let cfg = cfg_in(&dir, HarnessAuthPolicy::default());
+        let conn = wheel_kernel::db::open_memory().unwrap();
+        let agent = node(
+            "worker",
+            NodeConfig::Agent(wheel_board::AgentConfig {
+                harness: HarnessKind::Claude,
+                system_prompt: "w".into(),
+                ..Default::default()
+            }),
+        );
+        board::create(&conn, &agent).unwrap();
+
+        let long = "a".repeat(MAX_BORROWED_TOKEN_BYTES + 1);
+        for planted in [
+            "two words",
+            "a=b",
+            "line\nbreak",
+            "bell\u{7}",
+            "caf\u{e9}",
+            &long,
+        ] {
+            store_for_agent(&cfg, agent.id, planted).await;
+            let choice = CredentialChoice::Agent { node: agent.id };
+            match credential(&conn, &cfg, None, choice).await {
+                Err(CredentialError::Invalid(m)) => {
+                    assert!(m.starts_with("borrowed_token_refused"), "{m}");
+                    assert!(!m.contains(planted), "the value leaked: {m}");
+                }
+                other => panic!("{planted:?}: {other:?}"),
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_run_directory_must_be_the_builders_own_and_private() {
+        let dir = scratch("runs");
+        let runs = dir.join(RUN_DIR);
+        let mine = std::fs::metadata(&dir).unwrap().uid();
+        let set_mode =
+            |mode| std::fs::set_permissions(&runs, std::fs::Permissions::from_mode(mode)).unwrap();
+
+        assert!(check_run_dir(&runs, mine).is_err(), "it does not exist");
+        std::fs::create_dir(&runs).unwrap();
+        set_mode(0o700);
+        check_run_dir(&runs, mine).unwrap();
+        assert!(check_run_dir(&runs, mine.wrapping_add(1)).is_err());
+        set_mode(0o711);
+        assert!(check_run_dir(&runs, mine).is_err());
+
+        set_mode(0o700);
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&runs, &link).unwrap();
+        assert!(check_run_dir(&link, mine).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_turn_runs_in_its_own_directory_and_leaves_nothing_behind() {
+        let dir = scratch("turn");
+        let cfg = cfg_in(&dir, HarnessAuthPolicy::default());
+        let program = dir.join("fake-claude");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\ncat >/dev/null\nprintf '{\"type\":\"result\",\"is_error\":false,\"result\":\"%s\"}\\n' \"$PWD\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let builder = Builder::with_program(program.to_str().unwrap(), DEFAULT_TIMEOUT);
+        let mut frames = spawn_turn(
+            &builder,
+            &cfg,
+            builder.try_begin().unwrap(),
+            from_token("sk-ant-api03-key".into()),
+            "hello".into(),
+        )
+        .await
+        .unwrap();
+
+        let last = frames.recv().await.expect("one frame");
+        let runs = dir.join(RUN_DIR);
+        assert!(last.starts_with("event: done"), "{last}");
+        assert!(
+            last.contains(RUN_DIR),
+            "cwd was not the run directory: {last}"
+        );
+        assert_eq!(std::fs::read_dir(&runs).unwrap().count(), 0);
         std::fs::remove_dir_all(&dir).ok();
     }
 }
