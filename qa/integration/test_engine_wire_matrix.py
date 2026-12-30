@@ -159,6 +159,7 @@ def main():
         allowed_ok = denied_ok = 0
         bad_allow, bad_deny = [], []
         skipped_extension = 0
+        inject_refused_ok, inject_refused_bad = 0, []
 
         for c in cells:
             frm, to, wt, expect = c["from"], c["to"], c["type"], c["expect"]
@@ -168,6 +169,16 @@ def main():
                 skipped_extension += 1
                 continue
             body = {"from": ids[(frm, 1)], "to": ids[(to, 2)], "type": wt}
+            if c.get("requires_inject"):
+                st, resp, _ = api("POST", "/v1/wires", body)
+                if 400 <= st < 500:
+                    inject_refused_ok += 1
+                else:
+                    inject_refused_bad.append("%s->%s (%s) without inject -> %s %r"
+                                              % (frm, to, wt, st, resp))
+                    if st in (200, 201, 204):
+                        api("DELETE", "/v1/wires", body)
+                body = dict(body, inject=[])
             st, resp, _ = api("POST", "/v1/wires", body)
             created = st in (200, 201, 204)
             if expect == "allow":
@@ -185,6 +196,9 @@ def main():
 
         R.check("WM-create-allow", not bad_allow,
                 "%d contract-allowed wire(s) refused: %s" % (len(bad_allow), "; ".join(bad_allow[:5])))
+        R.check("WM-inject-only-refused-bare", inject_refused_ok > 0 and not inject_refused_bad,
+                "%d inject-only cell(s) refused without inject; wrong: %s"
+                % (inject_refused_ok, "; ".join(inject_refused_bad) or "none"))
         R.check("WM-create-deny", not bad_deny,
                 "%d contract-denied wire(s) CREATED (S1): %s" % (len(bad_deny), "; ".join(bad_deny[:5])))
         tested = [c for c in cells if c["from"] != "extension" and c["to"] != "extension"]

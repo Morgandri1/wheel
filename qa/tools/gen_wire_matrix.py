@@ -51,7 +51,13 @@ ALLOWED = {
         "kind delivers into the wired agent's inbox, same as endpoint/script -> agent -- inert "
         "today since no kind is registered, so the engine refuses to create, reconfigure or wire "
         "an extension node at all",
+    ("mcp", "vault", "read"):     "task 31: inject only -- the selected keys reach the MCP server's env; "
+        "without `inject` the engine refuses the wire",
 }
+
+# Cells the engine accepts only when the create body carries `inject` (task 31). The live test
+# creates them with `inject: []` and checks that the same body without it is refused.
+REQUIRES_INJECT = {("mcp", "vault", "read")}
 
 # Why a whole row is empty - used to give denied cells a readable rationale.
 NO_OUTGOING = {
@@ -59,7 +65,7 @@ NO_OUTGOING = {
     "table": "table has no outgoing wires",
     "vault": "vault has no outgoing wires",
     "chest": "chest has no outgoing wires",
-    "mcp":   "mcp has no outgoing wires",
+    "mcp":   "mcp's only outgoing wire is read->vault, inject only",
 }
 
 TOOL_ONLY = "tool's only outgoing wire is read->vault"  # same rule as endpoint
@@ -94,6 +100,8 @@ def build():
                     "expect": "allow" if allowed else "deny",
                     "why": ALLOWED[(f, t, w)] if allowed else deny_reason(f, t, w),
                 })
+                if (f, t, w) in REQUIRES_INJECT:
+                    cells[-1]["requires_inject"] = True
     return cells
 
 def main():

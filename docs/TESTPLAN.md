@@ -73,13 +73,16 @@ is wide open to anything that reaches it directly. Every `deny` case below is as
 
 All **300** cells (10 node types × 10 × 3 wire types) are enumerated in
 **`qa/fixtures/wire_matrix.json`**, generated from the contract by
-`qa/tools/gen_wire_matrix.py`. **27 allow, 273 deny.** `make check` fails if the fixture drifts
+`qa/tools/gen_wire_matrix.py`. **28 allow, 272 deny.** `make check` fails if the fixture drifts
 from the generator, so the doc, the fixture and the tests can't disagree.
 
 The 57 cells touching an `extension` node (1 allow: `extension → agent` send) can't be exercised live
 yet, because the engine refuses to create an extension node until a kind is registered.
 `WM-extension-create-refused` covers them instead. The per-cell rows below therefore run over the
-other 243 cells: 26 allow, 217 deny.
+other 243 cells: 27 allow, 216 deny.
+
+`mcp → vault` (read) is allowed only with `inject` (task 31). The per-cell loop creates it with
+`inject: []`, and `WM-inject-only-refused-bare` checks that the same body without `inject` is refused.
 
 IDs are `WM-<from>-<to>-<type>`, e.g. `WM-agent-ctx-read` (allow),
 `WM-table-agent-send` (deny). `tool`'s and `endpoint`'s only outgoing `read` wire is → `vault`.
@@ -90,6 +93,7 @@ IDs are `WM-<from>-<to>-<type>`, e.g. `WM-agent-ctx-read` (allow),
 | `WM-create-deny` | Each of the 217 denied cells: `POST /v1/wires` → 4xx with a machine-readable reason; no wire row is created. |
 | `WM-engine-deny` | Same 217, posted directly to the **engine** control plane, bypassing the API → rejected. Independent defence. |
 | `WM-extension-create-refused` | With no extension kind registered, `POST /v1/nodes` for an `extension` node is refused (not 200/201) and no node is created. This stands in for the 57 extension cells until a kind exists to build a live extension node with; `WM-export-conformance` still pins the extension → agent (send) cell statically. |
+| `WM-inject-only-refused-bare` | Every cell the fixture marks `requires_inject` (today only `mcp → vault` read) is refused with a 4xx when the create body has no `inject`, and accepted with `inject: []`. A 2xx without `inject` is S1: an MCP server would get the whole vault. |
 | `WM-enforce-runtime` | For each allowed cell, the corresponding `wheel` CLI call succeeds; for each denied cell, it fails with **exit 3** and touches nothing. |
 | `WM-write-implies-read` | A `write` wire to table/chest grants read too (`wheel table query` works with only `write` wired). |
 | `WM-read-not-write` | A `read` wire does NOT grant write: INSERT via a read-only table wire → exit 3; `wheel chest put` → exit 3; `wheel write <ctx>` → exit 3. |

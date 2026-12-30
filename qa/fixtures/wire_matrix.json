@@ -19,8 +19,8 @@
     "send"
   ],
   "total": 300,
-  "allow": 27,
-  "deny": 273,
+  "allow": 28,
+  "deny": 272,
   "cells": [
     {
       "id": "WM-agent-agent-read",
@@ -1228,7 +1228,7 @@
       "to": "agent",
       "type": "read",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-mcp-agent-write",
@@ -1236,7 +1236,7 @@
       "to": "agent",
       "type": "write",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-mcp-agent-send",
@@ -1244,7 +1244,7 @@
       "to": "agent",
       "type": "send",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-mcp-ctx-read",
@@ -1252,7 +1252,7 @@
       "to": "ctx",
       "type": "read",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-mcp-ctx-write",
@@ -1260,7 +1260,7 @@
       "to": "ctx",
       "type": "write",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-mcp-ctx-send",
@@ -1268,7 +1268,7 @@
       "to": "ctx",
       "type": "send",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-mcp-table-read",
@@ -1276,7 +1276,7 @@
       "to": "table",
       "type": "read",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-mcp-table-write",
@@ -1284,7 +1284,7 @@
       "to": "table",
       "type": "write",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-mcp-table-send",
@@ -1292,7 +1292,7 @@
       "to": "table",
       "type": "send",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-mcp-endpoint-read",
@@ -1300,7 +1300,7 @@
       "to": "endpoint",
       "type": "read",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-mcp-endpoint-write",
@@ -1308,7 +1308,7 @@
       "to": "endpoint",
       "type": "write",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-mcp-endpoint-send",
@@ -1316,7 +1316,7 @@
       "to": "endpoint",
       "type": "send",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-mcp-script-read",
@@ -1324,7 +1324,7 @@
       "to": "script",
       "type": "read",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-mcp-script-write",
@@ -1332,7 +1332,7 @@
       "to": "script",
       "type": "write",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-mcp-script-send",
@@ -1340,7 +1340,7 @@
       "to": "script",
       "type": "send",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-mcp-mcp-read",
@@ -1348,7 +1348,7 @@
       "to": "mcp",
       "type": "read",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-mcp-mcp-write",
@@ -1356,7 +1356,7 @@
       "to": "mcp",
       "type": "write",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-mcp-mcp-send",
@@ -1364,15 +1364,16 @@
       "to": "mcp",
       "type": "send",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-mcp-vault-read",
       "from": "mcp",
       "to": "vault",
       "type": "read",
-      "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "expect": "allow",
+      "why": "task 31: inject only -- the selected keys reach the MCP server's env; without `inject` the engine refuses the wire",
+      "requires_inject": true
     },
     {
       "id": "WM-mcp-vault-write",
@@ -1380,7 +1381,7 @@
       "to": "vault",
       "type": "write",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-mcp-vault-send",
@@ -1388,7 +1389,7 @@
       "to": "vault",
       "type": "send",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-mcp-chest-read",
@@ -1396,7 +1397,7 @@
       "to": "chest",
       "type": "read",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-mcp-chest-write",
@@ -1404,7 +1405,7 @@
       "to": "chest",
       "type": "write",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-mcp-chest-send",
@@ -1412,7 +1413,7 @@
       "to": "chest",
       "type": "send",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-mcp-tool-read",
@@ -1420,7 +1421,7 @@
       "to": "tool",
       "type": "read",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-mcp-tool-write",
@@ -1428,7 +1429,7 @@
       "to": "tool",
       "type": "write",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-mcp-tool-send",
@@ -1436,7 +1437,7 @@
       "to": "tool",
       "type": "send",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-mcp-extension-read",
@@ -1444,7 +1445,7 @@
       "to": "extension",
       "type": "read",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-mcp-extension-write",
@@ -1452,7 +1453,7 @@
       "to": "extension",
       "type": "write",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-mcp-extension-send",
@@ -1460,7 +1461,7 @@
       "to": "extension",
       "type": "send",
       "expect": "deny",
-      "why": "mcp has no outgoing wires"
+      "why": "mcp's only outgoing wire is read->vault, inject only"
     },
     {
       "id": "WM-vault-agent-read",
