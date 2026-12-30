@@ -846,3 +846,9 @@ in parallel, but it means little until this lands.
 - **Workspace validation.** `validate_workspace` refuses duplicate paths after normalisation, and hidden
   or control characters in path, url, ref and vault_ref. The mirror accepts only `https://host:443`.
   Narrowing validation itself to https only is a follow-up after 070.
+- **WAL page size before the first open (RUSTSEC-2026-0459).** Before `--migrate-uids` first opens the
+  pre-split `wheel.db`, the engine reads the `-wal` header's page size and compares it with the database
+  header's. A `-wal` that differs or is malformed is quarantined (renamed aside, never opened) and named in
+  the report; a clean shutdown leaves an honest `-wal` checkpointed, so it passes. This closes SQLite's
+  uninitialised page-cache read on the migration's first open until the rusqlite 0.41 bump lands. The
+  `deny.toml` ignore expires 2027-01-31 and is not extended without this check. Owner: sdk-runtime.
