@@ -122,8 +122,10 @@ fn prepare(block: &Block<'_>, filter: &[libc::sock_filter]) -> Result<()> {
         &mut crate::host::migrate::Kernel,
         0,
     )? {
-        crate::host::migrate::remove_path(&old)
-            .with_context(|| format!("deleting {}", old.display()))?;
+        eprintln!(
+            "wheel-host engine-entry: quarantined an old scratch root at {}",
+            old.display()
+        );
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

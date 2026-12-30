@@ -827,9 +827,10 @@ pub fn space_needed(data_dir: &Path) -> Result<u64> {
 }
 
 /// Makes the scratch root `root:root 0711`, once, at host boot (plan Q2). A root in any other
-/// state may have been made by a tenant before the split, so it is renamed aside (never chowned
-/// by path, never adopted) and a fresh one made with `mkdir`. Returns the renamed old root, which
-/// the caller deletes. A name taken again between the rename and the `mkdir` refuses.
+/// state may have been made by a tenant before the split, so it is quarantined by
+/// [`move_aside`] (never chowned by path, never adopted, never walked) and a fresh one made with
+/// `mkdir`. Returns the quarantine's path, for the log. A name taken again between the rename and
+/// the `mkdir` refuses.
 pub fn reset_scratch_root(
     root: &Path,
     owner: &mut dyn Chown,
@@ -855,32 +856,7 @@ pub fn reset_scratch_root(
         Ok(m) if ok(&m) => return Ok(None),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).with_context(|| format!("inspecting {}", root.display())),
-        Ok(_) => {
-            let aside = format!(
-                "{}.quarantine-{}",
-                name.to_string_lossy(),
-                Uuid::new_v4().simple()
-            );
-            let to = cstr(&aside)?;
-            // SAFETY: valid fds and names; RENAME_NOREPLACE never replaces what is there.
-            let rc = unsafe {
-                libc::renameat2(
-                    parent_fd.as_raw_fd(),
-                    name.as_ptr(),
-                    parent_fd.as_raw_fd(),
-                    to.as_ptr(),
-                    libc::RENAME_NOREPLACE,
-                )
-            };
-            if rc != 0 {
-                return Err(last_os(format_args!("moving {} aside", root.display())));
-            }
-            if let Ok(fd) = open_dir_at(parent_fd.as_fd(), &to) {
-                owner.chown(fd.as_fd(), None, root_uid, root_uid)?;
-                fchmod(fd.as_fd(), 0o700)?;
-            }
-            moved = Some(parent.join(aside));
-        }
+        Ok(_) => moved = Some(parent.join(move_aside(parent_fd.as_fd(), &name, owner, root_uid)?)),
     }
     // SAFETY: valid fd and name.
     if unsafe { libc::mkdirat(parent_fd.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
@@ -895,16 +871,43 @@ pub fn reset_scratch_root(
     Ok(moved)
 }
 
-/// Deletes `path` without following a link or crossing a mount.
-pub fn remove_path(path: &Path) -> Result<()> {
-    let parent = open_dir(path.parent().context("no parent")?)?;
-    let name = cstr(
-        path.file_name()
-            .context("no name")?
-            .to_str()
-            .context("not utf-8")?,
-    )?;
-    remove_tree(parent.as_fd(), &name)
+/// Renames `name` in `parent` to `<name>.quarantine-<random>`, never replacing anything, then
+/// makes the renamed entry `owner_uid`'s and 0700 through a no-follow fd. Nothing under it is
+/// walked: it may hold planted links (plan Q2). A link at `name` is moved as the link itself and
+/// left as it is. Returns the new name.
+pub fn move_aside(
+    parent: BorrowedFd,
+    name: &CStr,
+    owner: &mut dyn Chown,
+    owner_uid: u32,
+) -> Result<String> {
+    let aside = format!(
+        "{}.quarantine-{}",
+        name.to_string_lossy(),
+        Uuid::new_v4().simple()
+    );
+    let to = cstr(&aside)?;
+    // SAFETY: valid fds and names; RENAME_NOREPLACE never replaces what is there.
+    let rc = unsafe {
+        libc::renameat2(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            parent.as_raw_fd(),
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc != 0 {
+        return Err(last_os(format_args!(
+            "moving {} aside",
+            name.to_string_lossy()
+        )));
+    }
+    if let Ok(fd) = open_dir_at(parent, &to) {
+        owner.chown(fd.as_fd(), None, owner_uid, owner_uid)?;
+        fchmod(fd.as_fd(), 0o700)?;
+    }
+    Ok(aside)
 }
 
 #[derive(Debug)]
@@ -1461,8 +1464,11 @@ mod tests {
             None,
             "a root the host made is kept"
         );
-        remove_path(&moved).unwrap();
-        assert!(!moved.exists());
+        assert!(
+            moved.join("20000/planted").exists(),
+            "a quarantine is kept, not walked"
+        );
+        std::fs::remove_dir_all(&moved).unwrap();
 
         std::fs::remove_dir(&root).unwrap();
         std::os::unix::fs::symlink(&parent, &root).unwrap();

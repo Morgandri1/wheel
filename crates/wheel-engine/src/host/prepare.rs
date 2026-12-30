@@ -8,6 +8,7 @@
 //! inside the container.
 
 use std::future::Future;
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -82,9 +83,11 @@ impl Block<'_> {
             tracing::warn!(project = %self.label, "uid split migration: {note}");
         }
         applied.context("refusing to start: the uid split migration failed")?;
-        // The old scratch was one uid's; the layout step makes the split one.
-        crate::host::uid_floor::remove(self.scratch)
-            .with_context(|| format!("clearing {}", self.scratch.display()))?;
+        // The old scratch was one uid's; it is quarantined whole, and the layout step makes the
+        // split one.
+        if let Some(aside) = quarantine_old_scratch(self.scratch)? {
+            tracing::warn!(project = %self.label, quarantine = %aside.display(), "quarantined the old scratch");
+        }
         tracing::warn!(
             project = %self.label,
             "migrated to the uid split: every agent could read every other agent's credentials \
@@ -127,5 +130,45 @@ impl Block<'_> {
         let freed = freed.context("refusing to start: recycling retired slots failed")?;
         tracing::info!(project = %self.label, ?freed, "recycled retired slots");
         Ok(())
+    }
+}
+
+/// `S` as one uid left it before the split, moved aside under the scratch root (plan Q2), never
+/// walked. Absent is fine.
+fn quarantine_old_scratch(scratch: &Path) -> Result<Option<std::path::PathBuf>> {
+    let (Some(parent), Some(name)) = (scratch.parent(), scratch.file_name()) else {
+        anyhow::bail!("{} has no parent", scratch.display());
+    };
+    if std::fs::symlink_metadata(scratch).is_err() {
+        return Ok(None);
+    }
+    let parent_fd = migrate::open_dir(parent)?;
+    let name = migrate::cstr(name.to_str().context("the scratch dir is not utf-8")?)?;
+    // SAFETY: no arguments, cannot fail. Root in production; the caller in a test.
+    let me = unsafe { libc::geteuid() };
+    let aside = migrate::move_aside(parent_fd.as_fd(), &name, &mut migrate::Kernel, me)?;
+    Ok(Some(parent.join(aside)))
+}
+
+#[cfg(test)]
+mod quarantine_tests {
+    use super::*;
+
+    #[test]
+    fn the_old_scratch_is_moved_aside_whole_and_never_walked() {
+        let root = std::env::temp_dir().join(format!("wheel-prep-{}", uuid::Uuid::new_v4()));
+        let s = root.join("20000");
+        std::fs::create_dir_all(s.join("deep")).unwrap();
+        std::os::unix::fs::symlink("/etc", s.join("deep/planted")).unwrap();
+        let aside = quarantine_old_scratch(&s).unwrap().unwrap();
+        assert!(!s.exists());
+        assert!(std::fs::symlink_metadata(aside.join("deep/planted"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(std::fs::metadata(&aside).unwrap().mode() & 0o7777, 0o700);
+        assert_eq!(quarantine_old_scratch(&s).unwrap(), None, "absent is fine");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

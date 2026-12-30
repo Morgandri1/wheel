@@ -479,19 +479,15 @@ async fn clear_leftovers(state: &HostState) {
 }
 
 /// The scratch root is the host's own (finding 070 Q2). One left by a tenant before the split is
-/// moved aside and deleted in the background; it held only reproducible build output.
+/// quarantined, not deleted: it may hold planted links, and the operator removes it.
 #[cfg(target_os = "linux")]
 fn reset_scratch_root(root: &std::path::Path) {
     match migrate::reset_scratch_root(root, &mut migrate::Kernel, 0) {
         Ok(None) => {}
-        Ok(Some(old)) => {
-            tracing::warn!(old = %old.display(), "replaced a scratch root the host did not make");
-            tokio::task::spawn_blocking(move || {
-                if let Err(e) = migrate::remove_path(&old) {
-                    tracing::error!(error = ?e, old = %old.display(), "could not delete the old scratch root");
-                }
-            });
-        }
+        Ok(Some(old)) => tracing::warn!(
+            quarantine = %old.display(),
+            "quarantined a scratch root the host did not make; it is root's 0700, delete it when convenient"
+        ),
         Err(e) => tracing::error!(error = ?e, "could not make the scratch root the host's own"),
     }
 }
