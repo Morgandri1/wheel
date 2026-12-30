@@ -702,7 +702,7 @@ extension:
 
 Tests: a root-owned store loads; a user-owned store is refused; a root-owned store holding one user-writable file is
 refused; in docker mode a writable mount, or an engine holding `CAP_SYS_ADMIN`, is refused; a store path from the
-environment or a user-owned config file is ignored; a user-owned config or environment variable does not redirect the
+environment or a user-owned config file is ignored; a root-owned config file loads; a user-owned config or environment variable does not redirect the
 root install's store path or URL; a modified file is not loaded.
 
 ### 8.2 (a): agents read secrets only through their own wires
