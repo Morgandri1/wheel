@@ -11,8 +11,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { engineAllowsWire } from "./engine-matrix";
 import { defaultConfigFor } from "@/lib/node-defaults";
 import { deliveryOrder, senderKind } from "@/lib/message-state";
-import { isReservedEnvName, type SkippedEnv } from "@/lib/vault-wire";
+import { isReservedEnvName } from "@/lib/vault-wire";
 import type {
+  SkippedEnv,
   AgentNode,
   AgentStatus,
   EngineEvent,
@@ -183,7 +184,7 @@ export function startAgent(record: ProjectRecord, node: AgentNode) {
       session_id: randomUUID(),
       last_activity: now(),
       skipped_env: skippedAtSpawn(record, node),
-    } as Partial<NodeState>);
+    });
     appendLog(record, node.id, "engine", "system prompt applied; injected context nodes: see inspector");
     appendLog(record, node.id, "stdout", "ready");
     drain(record, node);

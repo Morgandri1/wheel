@@ -9,6 +9,8 @@
 
 export type Timestamp = string;
 
+export type SkipReason = "reserved" | "missing";
+
 /**
  * Lifecycle of an agent node's child process.
  */
@@ -66,6 +68,10 @@ export interface AgentState {
    */
   session_id?: string | null;
   /**
+   * Vault keys the last spawn left out of the environment.
+   */
+  skipped_env?: SkippedEnv[];
+  /**
    * Observed spend, from the harness's usage events. Drives `budget`.
    */
   spend?: Spend | null;
@@ -102,6 +108,19 @@ export interface QuotaWindow {
    * Which window, e.g. `five_hour` or `seven_day`.
    */
   window?: string | null;
+}
+
+/**
+ * One vault key a child was not given. Names only, never the value.
+ */
+
+export interface SkippedEnv {
+  key: string;
+  reason: SkipReason;
+  /**
+   * The vault node's name.
+   */
+  vault: string;
 }
 
 /**
@@ -400,6 +419,10 @@ export type NodeState = {
    */
   session_id?: string | null;
   /**
+   * Vault keys the last spawn left out of the environment.
+   */
+  skipped_env?: SkippedEnv[];
+  /**
    * Observed spend, from the harness's usage events. Drives `budget`.
    */
   spend?: Spend | null;
@@ -464,6 +487,10 @@ export type LogStream = ("stdout" | "stderr") | "engine" | "transcript";
 
 /**
  * A usage window as the harness reported it (`rate_limit_event`).
+ */
+
+/**
+ * One vault key a child was not given. Names only, never the value.
  */
 
 /**
@@ -1037,6 +1064,10 @@ export interface ToolSource {
  */
 
 /**
+ * One vault key a child was not given. Names only, never the value.
+ */
+
+/**
  * Accumulated cost for an agent's current lifetime.
  */
 
@@ -1195,6 +1226,10 @@ export interface Position {
 
 /**
  * A usage window as the harness reported it (`rate_limit_event`).
+ */
+
+/**
+ * One vault key a child was not given. Names only, never the value.
  */
 
 /**

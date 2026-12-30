@@ -66,6 +66,8 @@ export type {
   ToolParam,
   VaultConfig,
   InjectKey,
+  SkippedEnv,
+  SkipReason,
   Wire,
   WireDenial,
   WireSpec,

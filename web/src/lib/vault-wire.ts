@@ -2,7 +2,7 @@
 // Licensed under the PolyForm Noncommercial License 1.0.0.
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
-import type { InjectKey, NodeType, WheelNode, Wire, WireType } from "@/lib/schema";
+import type { InjectKey, NodeType, SkippedEnv, WheelNode, Wire, WireType } from "@/lib/schema";
 
 /**
  * Task 31: a `read` wire to a vault from an agent, script, tool or MCP server has a mode.
@@ -147,17 +147,10 @@ export interface EnvRow {
   skipped: "not in the vault" | "reserved name" | null;
 }
 
-/** One vault key the engine left out of a child's environment at spawn (`state.skipped_env`). */
-export interface SkippedEnv {
-  vault: string;
-  key: string;
-  reason: "reserved" | "missing";
-}
-
 /** The engine's report of what it skipped at the last spawn; empty before one, and for non-agents. */
 export function skippedEnv(node: WheelNode): SkippedEnv[] {
-  const reported = (node.state as { skipped_env?: unknown } | null | undefined)?.skipped_env;
-  return Array.isArray(reported) ? (reported as SkippedEnv[]) : [];
+  const reported = node.state?.skipped_env;
+  return Array.isArray(reported) ? reported : [];
 }
 
 const SKIPPED_WORDING = { reserved: "reserved name", missing: "not in the vault" } as const;
