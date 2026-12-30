@@ -312,9 +312,13 @@ any CLI, and write one clear line to stderr when you fail.
 > Not built yet: today a script is given no token and no engine address.
 
 Each run gets a token limited to **its Script node's wires**. It dies when the
-run ends and cannot be reused. It is a file readable only by the run, never an
-argument or an environment value. The environment carries only its path
-(`WHEEL_TOKEN_FILE`) and the engine address (`WHEEL_ENGINE_URL`).
+run ends and cannot be reused. It is never an argument or an environment value.
+A native interpreter gets it as a file: the environment carries only its path
+(`WHEEL_TOKEN_FILE`) and the engine address (`WHEEL_ENGINE_URL`). On a shared
+user id, other agents in the project can read that file while the run lasts; an
+operator who sets `WHEEL_SCRIPT_EXEC=trusted` accepts this. A WASM module never
+holds the token: its runner receives it directly and other agents cannot read
+it.
 
 The easiest way to use both is the `wheel` command, which reads them itself:
 
@@ -402,7 +406,8 @@ Where secrets live, and what keeps other agents from them:
 | Process | Its secrets | Kept from other agents by |
 |---|---|---|
 | Your provider | its environment and its agent's private directory | **only the project boundary** for now |
-| Your interpreter or WASM module | the run's token file | **only the project boundary** for now |
+| Your native interpreter | the run's token file | **only the project boundary** for now |
+| The WASM runner, for your module | the run's token, in memory | the runner marks itself unreadable to other processes before receiving it |
 
 The boundary today is the project, not the node: every agent in a project runs
 as the same user, so one can read what another's process holds, including its
