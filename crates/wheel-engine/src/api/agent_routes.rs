@@ -1012,6 +1012,35 @@ async fn finish_paste_code(
     vault_key: Option<&str>,
     allow_shared_expiry: bool,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let captured = capture(s, id, session, code, save_to_vault.is_some()).await?;
+    commit(
+        s,
+        id,
+        captured,
+        save_to_vault,
+        vault_key,
+        allow_shared_expiry,
+    )
+    .await
+}
+
+/// A finished sign-in, read from where the CLI left it and not yet saved anywhere.
+struct Captured {
+    harness: wheel_board::Harness,
+    run_as: NodeUid,
+    // Dropped in this order: the directory goes while the guard still spares its uid.
+    staging: crate::auth::ScratchDir,
+    signing_in: crate::oauth::SignInGuard,
+    login: crate::auth::OauthSession,
+}
+
+async fn capture(
+    s: &AppState,
+    id: Uuid,
+    session: Option<Uuid>,
+    code: &str,
+    for_vault: bool,
+) -> ApiResult<Captured> {
     if code.trim().is_empty() {
         return Err(ApiError::invalid("the code is empty"));
     }
@@ -1026,65 +1055,84 @@ async fn finish_paste_code(
         }
     };
 
-    let harness = agent_harness(s, id)?;
     let split = wheel_kernel::spawn::uid_block().is_some();
-    let (run_as, dir) = completed_staging(s, id, save_to_vault.is_some(), split).await?;
+    let found = match agent_harness(s, id) {
+        Ok(harness) => completed_staging(s, id, for_vault, split)
+            .await
+            .map(|(run_as, dir)| (harness, run_as, dir)),
+        Err(e) => Err(e),
+    };
+    let (harness, run_as, dir) = match found {
+        Ok(found) => found,
+        Err(e) => {
+            drop(signing_in);
+            remove_abandoned_logins(s, id).await;
+            return Err(e);
+        }
+    };
     let staging = crate::auth::ScratchDir(dir, run_as);
     // Read strictly, from the staging dir only: the CLI's own store file, a
     // regular file, and exactly its claude.ai login. The CLI exiting happily
     // with nothing readable there is a 502, not an agent that looks signed in
     // and fails on its first turn.
-    let captured = crate::auth::read_session(run_as, &staging.0)
-        .await
-        .map_err(|e| {
-            ApiError::new(
+    match crate::auth::read_session(run_as, &staging.0).await {
+        Ok(login) => Ok(Captured {
+            harness,
+            run_as,
+            staging,
+            signing_in,
+            login,
+        }),
+        Err(e) => {
+            empty_scratch(&staging).await;
+            Err(ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 "harness_error",
                 format!("the login reported success but left no usable credentials: {e}"),
-            )
-        })?;
-    if signing_in.cancelled() {
-        return Err(login_error(crate::oauth::LoginError::Expired));
+            ))
+        }
     }
+}
 
-    let mut refreshable = None;
-    let vaulted = match save_to_vault {
-        Some(vault) if captured.is_refreshable() => {
-            let (vault_id, out) = save_session_to_vault(s, id, vault, &captured, vault_key)?;
-            s.supervisor.session_saved(vault_id);
-            resume_readers_if_blocked(s, vault_id).await?;
-            refreshable = Some(true);
-            Some(out)
-        }
-        Some(vault) => {
-            let found = captured.as_stored().ok_or_else(|| {
-                ApiError::new(
-                    StatusCode::BAD_GATEWAY,
-                    "harness_error",
-                    "the login left no access token",
-                )
-            })?;
-            Some(save_credential_to_vault(
-                s,
-                id,
-                harness,
-                vault,
-                &found,
-                vault_key,
-                allow_shared_expiry,
-            )?)
-        }
-        None => {
-            let config_dir = s.cfg.creds_dir().join(id.to_string());
-            // Both ends are the node's: without a vault the login never left it.
-            crate::auth::install_store(run_as, &staging.0, &config_dir)
-                .await
-                .map_err(|e| ApiError::internal(e.to_string()))?;
-            None
+/// Remove what a sign-in left, while its guard is still held: the removal a drop leaves to a
+/// task runs after the guard, where a sweep of the uid can kill it.
+async fn empty_scratch(staging: &crate::auth::ScratchDir) {
+    let crate::auth::ScratchDir(dir, run_as) = staging;
+    let entries = match wheel_kernel::as_node::list(*run_as, dir).await {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            tracing::warn!(dir = %dir.display(), error = %e, "could not list a sign-in's scratch");
+            return;
         }
     };
-    drop(staging);
-    drop(signing_in);
+    for entry in entries {
+        if let Err(e) = remove_as(*run_as, &dir.join(&entry.name)).await {
+            tracing::warn!(dir = %dir.display(), error = %e.2, "could not empty a sign-in's scratch");
+        }
+    }
+}
+
+async fn commit(
+    s: &AppState,
+    id: Uuid,
+    captured: Captured,
+    save_to_vault: Option<&str>,
+    vault_key: Option<&str>,
+    allow_shared_expiry: bool,
+) -> ApiResult<Json<serde_json::Value>> {
+    let saved = save_captured(
+        s,
+        id,
+        &captured,
+        save_to_vault,
+        vault_key,
+        allow_shared_expiry,
+    )
+    .await;
+    empty_scratch(&captured.staging).await;
+    drop(captured);
+    let (vaulted, refreshable) = saved?;
 
     resume_if_blocked(s, id).await?;
 
@@ -1101,6 +1149,82 @@ async fn finish_paste_code(
         body["vault"] = v;
     }
     Ok(Json(body))
+}
+
+/// Put a captured login where it was asked for, unless the sign-in has been stopped or its
+/// node deleted: the vault entry's report and whether it can be refreshed.
+async fn save_captured(
+    s: &AppState,
+    id: Uuid,
+    captured: &Captured,
+    save_to_vault: Option<&str>,
+    vault_key: Option<&str>,
+    allow_shared_expiry: bool,
+) -> ApiResult<(Option<serde_json::Value>, Option<bool>)> {
+    let Captured {
+        harness,
+        run_as,
+        staging,
+        signing_in,
+        login,
+    } = captured;
+    let stopped = || login_error(crate::oauth::LoginError::Expired);
+    if signing_in.cancelled() {
+        return Err(stopped());
+    }
+
+    let config_dir = s.cfg.creds_dir().join(id.to_string());
+    let mut refreshable = None;
+    let vaulted = match save_to_vault {
+        Some(vault) if login.is_refreshable() => {
+            let (vault_id, out) = save_session_to_vault(s, id, vault, login, vault_key)?;
+            s.supervisor.session_saved(vault_id);
+            resume_readers_if_blocked(s, vault_id).await?;
+            refreshable = Some(true);
+            Some(out)
+        }
+        Some(vault) => {
+            let found = login.as_stored().ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "harness_error",
+                    "the login left no access token",
+                )
+            })?;
+            Some(save_credential_to_vault(
+                s,
+                id,
+                *harness,
+                vault,
+                &found,
+                vault_key,
+                allow_shared_expiry,
+            )?)
+        }
+        None => {
+            // Both ends are the node's: without a vault the login never left it.
+            crate::auth::install_store(*run_as, &staging.0, &config_dir)
+                .await
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+            None
+        }
+    };
+
+    // Asked again: either may have happened while the save was under way. A live node's
+    // directory holds its sessions too, so only the login just installed leaves it.
+    let gone = node_is_gone(s, id)?;
+    if gone || signing_in.cancelled() {
+        if save_to_vault.is_none() {
+            let installed = if gone {
+                config_dir
+            } else {
+                config_dir.join(".credentials.json")
+            };
+            remove_as(*run_as, &installed).await?;
+        }
+        return Err(stopped());
+    }
+    Ok((vaulted, refreshable))
 }
 
 /// The vault a login may be saved to: it must exist, be a vault, and be one
@@ -2690,6 +2814,57 @@ mod tests {
         assert_eq!(done.unwrap_err().1, "expired");
         assert!(rig.session().is_none());
         assert!(!staging.exists(), "the stopped login stayed on disk");
+    }
+
+    /// A stop that lands after the login has been read, where no race can be arranged.
+    #[tokio::test]
+    async fn a_sign_in_stopped_after_its_capture_saves_nothing() {
+        for all in [false, true] {
+            let rig = Signin::new("captured", crate::config::HarnessAuthPolicy::OauthToken);
+            rig.begin().await.unwrap();
+            let captured = capture(&rig.state, rig.agent, None, "fake-auth-code", false)
+                .await
+                .unwrap();
+            let staging = captured.staging.0.clone();
+
+            if all {
+                rig.state.logins.cancel_all().await;
+            } else {
+                rig.state.logins.cancel(rig.agent).await;
+            }
+            let done = commit(&rig.state, rig.agent, captured, None, None, false).await;
+
+            assert_eq!(done.unwrap_err().1, "expired");
+            assert!(!rig
+                .state
+                .cfg
+                .creds_dir()
+                .join(rig.agent.to_string())
+                .exists());
+            assert!(rig.session().is_none());
+            assert!(!staging.exists(), "the stopped login stayed on disk");
+        }
+    }
+
+    /// Nothing cancels this sign-in, so only the look after the install can find the deletion.
+    #[tokio::test]
+    async fn a_node_deleted_under_its_finishing_sign_in_keeps_no_login() {
+        let rig = Signin::new("gone", crate::config::HarnessAuthPolicy::OauthToken);
+        rig.begin().await.unwrap();
+        let captured = capture(&rig.state, rig.agent, None, "fake-auth-code", false)
+            .await
+            .unwrap();
+
+        assert!(board::delete(&rig.state.db.lock().unwrap(), rig.agent).unwrap());
+        let done = commit(&rig.state, rig.agent, captured, None, None, false).await;
+
+        assert_eq!(done.unwrap_err().1, "expired");
+        assert!(!rig
+            .state
+            .cfg
+            .creds_dir()
+            .join(rig.agent.to_string())
+            .exists());
     }
 
     /// A node deleted while its CLI is still starting is left no login child.
