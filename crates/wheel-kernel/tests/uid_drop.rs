@@ -103,6 +103,23 @@ async fn once_set_every_child_and_signal_drops_first() {
         }
         Err(refused) => assert_eq!(refused.kind(), ErrorKind::PermissionDenied),
     }
+    let system = child_command("cat", NodeUid::system(SystemUid::Fetch), Path::new("/"))
+        .arg("/proc/self/status")
+        .output()
+        .await;
+    match system {
+        Ok(out) => {
+            let status = String::from_utf8(out.stdout).unwrap();
+            let line = |name: &str| status.lines().find(|l| l.starts_with(name)).unwrap();
+            let own = (base + 61).to_string();
+            for ids in ["Uid:", "Gid:"] {
+                let held: Vec<&str> = line(ids).split_whitespace().skip(1).collect();
+                assert_eq!(held, [own.as_str(); 4], "{ids}");
+            }
+            assert_eq!(line("Groups:").split_whitespace().count(), 1);
+        }
+        Err(refused) => assert_eq!(refused.kind(), ErrorKind::PermissionDenied),
+    }
     // The sleeper runs as this user, not the node: out of the node's reach
     // unless the engine is the one signalling.
     assert_eq!(signalled.unwrap_err().kind(), ErrorKind::PermissionDenied);

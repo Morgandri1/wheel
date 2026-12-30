@@ -8,7 +8,7 @@ use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
-use wheel_kernel::as_node::{self, KillGuard, Kind};
+use wheel_kernel::as_node::{self, KillGuard, Kind, Usage};
 use wheel_kernel::spawn::{child_command, NodeUid};
 
 fn main() {
@@ -136,11 +136,14 @@ async fn files(how: &str) {
     as_node::write(node, &log, 0o600, b"one\ntwo\nthree\npart")
         .await
         .expect(how);
+    // 18 bytes. The window is cut after its first newline, even when it began
+    // on a line's first byte; the whole file comes back as it is.
     for (window, lines) in [
-        (100, "one\ntwo\nthree\n"),
-        (10, "three\n"),
-        (14, "two\nthree\n"),
-        (13, "three\n"),
+        (100, "one\ntwo\nthree\npart"),
+        (18, "one\ntwo\nthree\npart"),
+        (17, "two\nthree\npart"),
+        (14, "three\npart"),
+        (10, "part"),
         (3, ""),
     ] {
         let got = as_node::tail(node, &log, window).await.expect(how);
@@ -179,7 +182,11 @@ async fn files(how: &str) {
         used,
         "{how}: the link out was counted"
     );
-    assert!(used > 0 && used < 1 << 20, "{how}: {used}");
+    assert!(
+        matches!(used, Usage::Bytes(n) if n > 0 && n < 1 << 20),
+        "{how}: {used:?}"
+    );
+    assert!(as_node::usage(node, &root.join("nowhere")).await.is_err());
 
     std::os::unix::fs::symlink(&root, home.join("up")).unwrap();
     std::fs::create_dir(home.join("sub")).unwrap();

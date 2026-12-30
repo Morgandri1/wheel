@@ -35,7 +35,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Child;
@@ -49,12 +49,17 @@ pub const SUBCOMMAND: &str = "__as-node";
 pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
-/// For the operations that walk a whole tree, such as a build directory.
+/// For removing a whole tree, such as a build directory.
 const TREE_TIMEOUT: Duration = Duration::from_secs(300);
 /// The most [`tail`] looks back.
 pub const MAX_TAIL: u64 = 1024 * 1024;
-/// The most entries [`usage`] counts before giving up.
-const MAX_COUNTED: u64 = 10_000_000;
+/// What [`usage`] is bounded by. The depth keeps a planted tree from running
+/// the walk out of stack or descriptors.
+const USAGE_BOUNDS: Bounds = Bounds {
+    entries: 10_000_000,
+    time: Duration::from_secs(30),
+    depth: 512,
+};
 /// Starts every answer, so a binary that never wired [`serve`] is not mistaken
 /// for a helper that succeeded or failed.
 const OK: &[u8] = b"as-node ok\n";
@@ -105,9 +110,10 @@ pub async fn read(run_as: NodeUid, path: &Path, max_bytes: u64) -> io::Result<Ve
     call(run_as, "read", path, max_bytes.min(MAX_BYTES), &[]).await
 }
 
-/// The whole lines within the last `max_bytes` of a file, at most
-/// [`MAX_TAIL`], for logs and transcripts that only grow. A line that starts
-/// before the window, or has no newline yet, is left out.
+/// The last `max_bytes` of a file, at most [`MAX_TAIL`], for logs and
+/// transcripts that only grow. Unless that is the whole file, it starts after
+/// the first newline in the window, so a line cut by the window is never seen.
+/// The end is as the file has it: a line still being written has no newline.
 pub async fn tail(run_as: NodeUid, path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     call(run_as, "tail", path, max_bytes.min(MAX_TAIL), &[]).await
 }
@@ -138,14 +144,33 @@ pub async fn find(
     decode_found(dir, &answer)
 }
 
+/// What [`usage`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Usage {
+    Bytes(u64),
+    /// The walk gave up: too many entries, too deep or too slow. There is no
+    /// count, and a caller must treat it as over whatever cap it applies.
+    OverBound,
+}
+
 /// The bytes of disk that `path` and everything under it occupy, following no
 /// symlink and crossing no device.
-pub async fn usage(run_as: NodeUid, path: &Path) -> io::Result<u64> {
-    let answer = call(run_as, "usage", path, 0, &[]).await?;
-    std::str::from_utf8(&answer)
-        .ok()
-        .and_then(|n| n.parse().ok())
-        .ok_or_else(|| io::Error::other("the as-node helper answered usage with nonsense"))
+pub async fn usage(run_as: NodeUid, path: &Path) -> io::Result<Usage> {
+    let answer = match call(run_as, "usage", path, 0, &[]).await {
+        // A helper the node has stopped is no better than an endless tree.
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => return Ok(Usage::OverBound),
+        other => other?,
+    };
+    decode_usage(&answer)
+}
+
+fn decode_usage(answer: &[u8]) -> io::Result<Usage> {
+    match std::str::from_utf8(answer) {
+        Ok("over") => Some(Usage::OverBound),
+        Ok(n) => n.parse().ok().map(Usage::Bytes),
+        Err(_) => None,
+    }
+    .ok_or_else(|| io::Error::other("the as-node helper answered usage with nonsense"))
 }
 
 /// Replace `path` with `bytes` at `mode`, whole or not at all. A symlink at
@@ -268,7 +293,9 @@ async fn call(
     let timed_out =
         |_| io::Error::new(io::ErrorKind::TimedOut, format!("{op} as a node timed out"));
     let limit = match op {
-        "remove" | "usage" => TREE_TIMEOUT,
+        "remove" => TREE_TIMEOUT,
+        // Longer than the walk's own bound, so that it is the one to answer.
+        "usage" => USAGE_BOUNDS.time + Duration::from_secs(10),
         _ => TIMEOUT,
     };
     if spawn::uid_block().is_none() && !ALWAYS_HELPER.load(Ordering::SeqCst) {
@@ -444,10 +471,7 @@ fn perform(op: &str, path: &Path, arg: u64, input: &[u8]) -> io::Result<Vec<u8>>
         "stat" => stat_at(&dir, &name).map(|s| encode_stat(&s)),
         "list" => list_at(&dir, &name),
         "find" => find_at(&dir, &name, input, arg),
-        "usage" => {
-            let mut counted = 0;
-            usage_at(&dir, &name, &mut counted).map(|n| n.to_string().into_bytes())
-        }
+        "usage" => usage_within(&dir, &name, USAGE_BOUNDS),
         _ => Err(io::Error::from_raw_os_error(libc::EINVAL)),
     }
 }
@@ -582,16 +606,11 @@ fn read_at(dir: &OwnedFd, name: &CStr, cap: u64) -> io::Result<Vec<u8>> {
 
 fn tail_at(dir: &OwnedFd, name: &CStr, cap: u64) -> io::Result<Vec<u8>> {
     let (mut file, len) = open_file(dir, name)?;
-    // One byte early, to tell a line that starts on the window's edge from one
-    // that was cut by it.
-    let start = len.saturating_sub(cap.saturating_add(1));
+    let start = len.saturating_sub(cap);
     file.seek(SeekFrom::Start(start))?;
     let mut out = Vec::new();
-    file.take(len - start).read_to_end(&mut out)?;
-    let cut = len > cap;
-    let end = out.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-    out.truncate(end);
-    if cut {
+    file.take(cap).read_to_end(&mut out)?;
+    if start > 0 {
         let first = out
             .iter()
             .position(|b| *b == b'\n')
@@ -860,26 +879,52 @@ fn decode_found(dir: &Path, bytes: &[u8]) -> io::Result<Vec<Found>> {
     }
 }
 
-fn usage_at(dir: &OwnedFd, name: &CStr, counted: &mut u64) -> io::Result<u64> {
-    *counted += 1;
-    if *counted > MAX_COUNTED {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "more entries than as-node will count",
-        ));
+#[derive(Clone, Copy)]
+struct Bounds {
+    entries: u64,
+    time: Duration,
+    depth: u32,
+}
+
+fn usage_within(dir: &OwnedFd, name: &CStr, bounds: Bounds) -> io::Result<Vec<u8>> {
+    // A missing root is an error; only what is below it may vanish.
+    stat_at(dir, name)?;
+    let deadline = Instant::now() + bounds.time;
+    let mut left = bounds.entries;
+    let total = usage_at(dir, name, &mut left, bounds.depth, deadline)?;
+    Ok(total.map_or_else(|| b"over".to_vec(), |n| n.to_string().into_bytes()))
+}
+
+/// `None` once a bound is reached.
+fn usage_at(
+    dir: &OwnedFd,
+    name: &CStr,
+    left: &mut u64,
+    depth: u32,
+    deadline: Instant,
+) -> io::Result<Option<u64>> {
+    if *left == 0 || Instant::now() >= deadline {
+        return Ok(None);
     }
+    *left -= 1;
     let Some(stat) = still_there(dir, name)? else {
-        return Ok(0);
+        return Ok(Some(0));
     };
     let mut total = stat.disk;
     if stat.kind == Kind::Dir {
         if let Some(inner) = open_below(dir, name)? {
+            let Some(deeper) = depth.checked_sub(1) else {
+                return Ok(None);
+            };
             for entry in entries(&inner)? {
-                total = total.saturating_add(usage_at(&inner, &entry, counted)?);
+                let Some(below) = usage_at(&inner, &entry, left, deeper, deadline)? else {
+                    return Ok(None);
+                };
+                total = total.saturating_add(below);
             }
         }
     }
-    Ok(total)
+    Ok(Some(total))
 }
 
 fn remove_at(dir: &OwnedFd, name: &CStr) -> io::Result<()> {
@@ -923,4 +968,33 @@ fn entries(dir: &OwnedFd) -> io::Result<Vec<CString>> {
     // SAFETY: opened above, closed once.
     unsafe { libc::closedir(stream) };
     Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_past_any_bound_is_not_a_byte_count() {
+        let root = std::env::temp_dir().join(format!("as-node-usage-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/b/f"), "x").unwrap();
+        let root = root.canonicalize().unwrap();
+        let (parents, name) = split(&root).unwrap();
+        let dir = open_dirs(&parents, None).unwrap();
+        let measure = |entries, time, depth| {
+            let bounds = Bounds {
+                entries,
+                time,
+                depth,
+            };
+            decode_usage(&usage_within(&dir, &name, bounds).unwrap()).unwrap()
+        };
+        let ample = Duration::from_secs(60);
+        assert!(matches!(measure(4, ample, 3), Usage::Bytes(n) if n > 0));
+        assert_eq!(measure(3, ample, 3), Usage::OverBound);
+        assert_eq!(measure(4, ample, 2), Usage::OverBound);
+        assert_eq!(measure(4, Duration::ZERO, 3), Usage::OverBound);
+        std::fs::remove_dir_all(root).ok();
+    }
 }

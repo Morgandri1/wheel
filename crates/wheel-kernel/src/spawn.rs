@@ -30,7 +30,7 @@ const RESERVED: u32 = 5;
 /// another's environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemUid {
-    /// Downloading crates into the shared store.
+    /// Fetching the git mirror.
     Fetch,
     /// Running a harness CLI whose result goes into a vault: an OAuth refresh,
     /// or a login saved to one. Never an LLM turn.
@@ -78,6 +78,23 @@ impl UidBlock {
             SystemUid::Builder => 1,
         };
         self.base + self.stride - from_the_end
+    }
+
+    /// Who `run_as` is, and which groups it holds. A [`SystemUid`] has a group
+    /// of its own and no others, so it can create nothing where nodes can.
+    fn identity(self, uid: u32, workspaces: u64, groups: &mut [u32; MAX_GROUPS]) -> (u32, usize) {
+        if uid >= self.system_uid(SystemUid::Fetch) {
+            return (uid, 0);
+        }
+        groups[0] = self.agent_gid();
+        let mut count = 1;
+        for slot in 0..u64::BITS {
+            if workspaces & (1 << slot) != 0 {
+                groups[count] = self.base + 2 + slot;
+                count += 1;
+            }
+        }
+        (self.agent_gid(), count)
     }
 
     fn node_uid(self, slot: u32) -> Option<u32> {
@@ -331,15 +348,9 @@ unsafe fn drop_to(block: UidBlock, run_as: NodeUid) -> io::Result<()> {
         return Err(io::Error::from_raw_os_error(libc::EPERM));
     };
     // On the stack: nothing may allocate after the fork.
-    let mut groups = [block.agent_gid(); MAX_GROUPS];
-    let mut count = 1;
-    for slot in 0..u64::BITS {
-        if run_as.workspaces & (1 << slot) != 0 {
-            groups[count] = block.base() + 2 + slot;
-            count += 1;
-        }
-    }
-    become_ids(uid, &groups[..count])?;
+    let mut groups = [0; MAX_GROUPS];
+    let (gid, count) = block.identity(uid, run_as.workspaces, &mut groups);
+    become_ids(uid, gid, &groups[..count])?;
     drop_capabilities()?;
     // Group-writable, so nodes can share a workspace.
     libc::umask(0o007);
@@ -349,8 +360,7 @@ unsafe fn drop_to(block: UidBlock, run_as: NodeUid) -> io::Result<()> {
 /// All three of real, effective and saved, so there is no saved way back to
 /// the engine's ids.
 #[cfg(target_os = "linux")]
-unsafe fn become_ids(uid: libc::uid_t, groups: &[libc::gid_t]) -> io::Result<()> {
-    let gid = groups[0];
+unsafe fn become_ids(uid: libc::uid_t, gid: libc::gid_t, groups: &[libc::gid_t]) -> io::Result<()> {
     check(libc::setgroups(groups.len(), groups.as_ptr()))?;
     check(libc::setresgid(gid, gid, gid))?;
     check(libc::setresuid(uid, uid, uid))?;
@@ -366,7 +376,7 @@ unsafe fn become_ids(uid: libc::uid_t, groups: &[libc::gid_t]) -> io::Result<()>
 
 /// A split is a Linux thing; refuse rather than run a child as the engine.
 #[cfg(not(target_os = "linux"))]
-unsafe fn become_ids(_: libc::uid_t, _: &[libc::gid_t]) -> io::Result<()> {
+unsafe fn become_ids(_: libc::uid_t, _: libc::gid_t, _: &[libc::gid_t]) -> io::Result<()> {
     Err(io::Error::from_raw_os_error(libc::ENOSYS))
 }
 
@@ -481,6 +491,13 @@ mod tests {
             SystemUid::Builder,
         ];
         assert_eq!(system.map(|s| block.system_uid(s)), [20061, 20062, 20063]);
+        let mut groups = [0; MAX_GROUPS];
+        let (gid, count) = block.identity(20002, 0b101, &mut groups);
+        assert_eq!((gid, &groups[..count]), (20001, &[20001, 20002, 20004][..]));
+        for uid in [20061, 20062, 20063] {
+            let (gid, count) = block.identity(uid, 0b101, &mut groups);
+            assert_eq!((gid, count), (uid, 0), "a system uid joined a group");
+        }
         // No room for a node beside the reserved ids.
         assert_eq!(UidBlock::new(20000, 5), None);
     }
