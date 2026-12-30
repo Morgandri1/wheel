@@ -169,15 +169,22 @@ mod tests {
     #[test]
     fn a_quiet_block_ends_at_once() {
         let proc = fake_proc(&[("10", "State:\tS\nUid:\t7\t7\t7\t7\n".into())]);
-        end_block(&proc, 3_000_000_000, 64, Duration::from_secs(5)).expect("nothing to end");
+        end_block(
+            &proc,
+            crate::host::config::PROBE_BLOCK_BASE,
+            64,
+            Duration::from_secs(5),
+        )
+        .expect("nothing to end");
         std::fs::remove_dir_all(proc).unwrap();
     }
 
     /// The listed pid is this test's own; were it ever signalled by pid the test would die.
     /// Unprivileged, becoming the block uid fails, so nothing is sent and the survivor is named.
+    /// As root the signals go as uids of the reserved probe block, which no tenant ever holds.
     #[test]
     fn a_survivor_is_named_and_never_signalled_by_pid() {
-        let base = 3_000_000_000;
+        let base = crate::host::config::PROBE_BLOCK_BASE;
         let me = std::process::id().to_string();
         let proc = fake_proc(&[(
             me.as_str(),
