@@ -3524,6 +3524,7 @@ dependencies = [
  "wheel-api",
  "wheel-board",
  "wheel-engine",
+ "wheel-kernel",
 ]
 
 [[package]]

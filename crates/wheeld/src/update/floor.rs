@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags};
-use wheel_engine::db::board::{self, InjectWire};
+use wheel_kernel::db::board::{self, InjectWire};
 
 /// What `wheeld --features` prints for a build that honours `inject`. A build
 /// that predates the flag refuses the argument, and so counts as below.
