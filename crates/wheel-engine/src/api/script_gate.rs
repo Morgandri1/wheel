@@ -58,14 +58,31 @@ fn first_writable(path: &Path, engine: u32) -> Result<Option<PathBuf>, String> {
     })
 }
 
+/// Where the deepest part of `path` that exists really is. A link that leads
+/// nowhere is refused: whoever can create its target chooses what it names.
+fn resolved_existing(path: &Path) -> Result<PathBuf, String> {
+    for step in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        match step.canonicalize() {
+            Ok(real) => return Ok(real),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if std::fs::symlink_metadata(step).is_ok() {
+                    return Err(format!("{} is a link to nothing", step.display()));
+                }
+            }
+            Err(e) => return Err(format!("{} cannot be checked: {e}", step.display())),
+        }
+    }
+    Err(format!("{} cannot be resolved", path.display()))
+}
+
 /// [`first_writable`] with the owner and mode of each step read by `stat`.
 fn first_writable_by(
     path: &Path,
     engine: u32,
     stat: impl Fn(&Path) -> std::io::Result<(u32, u32)>,
 ) -> Result<Option<PathBuf>, String> {
-    let resolved = path.canonicalize().ok();
-    for chain in std::iter::once(path).chain(resolved.as_deref()) {
+    let resolved = resolved_existing(path)?;
+    for chain in [path, resolved.as_path()] {
         for step in chain.ancestors().filter(|p| !p.as_os_str().is_empty()) {
             match stat(step) {
                 Ok((owner, mode)) if writable(owner, mode, engine) => {
@@ -448,6 +465,33 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(found, Ok(Some(target)));
+    }
+
+    #[test]
+    fn a_missing_file_under_a_link_into_a_writable_directory_is_refused() {
+        let dir = fresh("missing-under-link");
+        let (target, link) = (dir.join("open"), dir.join("link"));
+        std::fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let found = first_writable_by(&link.join("not-yet/python3"), 1, |step| {
+            Ok((0, if step == target { 0o777 } else { 0o755 }))
+        });
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, Ok(Some(target)));
+    }
+
+    #[test]
+    fn a_link_to_nothing_is_refused() {
+        let dir = fresh("dangling");
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(dir.join("absent"), &link).unwrap();
+
+        let why = first_writable_by(&link.join("python3"), 1, |_| Ok((0, 0o755))).unwrap_err();
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(why.ends_with("is a link to nothing"), "{why}");
     }
 
     #[test]
