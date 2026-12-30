@@ -82,7 +82,8 @@ A vault wire from an agent, script or tool gains a **mode** (an mcp → vault wi
   apply or a third-party `wheel.toml` or template can carry mappings someone else chose.
   - Refused at wire create/update and apply, with a named reason. At vault `PUT`, a reserved raw key is refused
     only while an agent or script holds a `read` wire to that vault (MCP wires are inject-only). A key that only a tool reads, or
-    that is injected under a safe name (e.g. `SSH_PRIVATE_KEY`, `GIT_TOKEN`), can be stored.
+    that is injected under a safe name, can be stored (e.g. a key `GIT_TOKEN`
+    injected as `FORGE_TOKEN`; the reserved name itself is never an env name).
   - Re-checked at spawn: a reserved name that reached storage anyway is skipped there, and the inspector names it.
   - Engine-set variables are applied **after** vault variables at spawn, so the engine always wins even if the list
     grows later while old wires persist.
