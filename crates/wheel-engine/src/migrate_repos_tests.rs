@@ -152,3 +152,122 @@ fn a_remote_carrying_a_credential_is_never_written_to_a_config() {
     assert!(config("https://example.invalid/r.git\n[core]").is_err());
     assert!(config(URL).is_ok());
 }
+
+/// Adversary M1, M2: nothing that steers git or borrows objects survives.
+#[test]
+fn neither_worktree_config_nor_alternates_survive() {
+    let f = fixture();
+    let entry = std::fs::read_dir(f.store.join("worktrees"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let left_behind = [
+        entry.join("config.worktree"),
+        f.store.join("objects/info/alternates"),
+        f.store.join("objects/info/http-alternates"),
+        f.store.join("objects/info/commit-graph"),
+        f.store.join("objects/pack/multi-pack-index"),
+    ];
+    for path in &left_behind {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "planted").unwrap();
+    }
+
+    privatise(&f.data, std::slice::from_ref(&f.agent)).unwrap();
+
+    let private = f
+        .data
+        .join("repos")
+        .join(f.agent.node.to_string())
+        .join(f.store.file_name().unwrap());
+    for path in &left_behind {
+        let rel = path.strip_prefix(&f.store).unwrap();
+        assert!(!private.join(rel).exists(), "{rel:?}");
+    }
+}
+
+/// Adversary M3, M6: each of these fails the migration and leaves the workspace alone.
+#[test]
+fn a_link_a_fifo_a_bad_ref_or_a_git_directory_is_refused() {
+    let refused = |f: &Fixture, what: &str| {
+        let why = privatise(&f.data, std::slice::from_ref(&f.agent)).unwrap_err();
+        assert!(
+            why.to_string().contains("migration_workspace_failed"),
+            "{what}: {why:#}"
+        );
+        assert!(
+            !f.data.join("repos").join(f.agent.node.to_string()).exists(),
+            "{what}"
+        );
+    };
+
+    let f = fixture();
+    std::fs::create_dir_all(f.store.join("objects/ab")).unwrap();
+    let object = f.store.join("objects/ab").join("c".repeat(38));
+    std::os::unix::fs::symlink("/etc/passwd", object).unwrap();
+    refused(&f, "a symlinked object");
+
+    let f = fixture();
+    let fifo = f.store.join("objects/pack/planted.pack");
+    std::fs::create_dir_all(fifo.parent().unwrap()).unwrap();
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    refused(&f, "a fifo");
+
+    let f = fixture();
+    std::fs::write(
+        f.store.join("refs/heads/-x"),
+        format!("{}\n", "a".repeat(40)),
+    )
+    .unwrap();
+    refused(&f, "a bad ref name");
+
+    let f = fixture();
+    std::fs::remove_file(f.ws.join(".git")).unwrap();
+    std::fs::create_dir(f.ws.join(".git")).unwrap();
+    refused(&f, "a .git directory");
+}
+
+#[test]
+fn a_copy_stops_at_its_caps() {
+    let f = fixture();
+    let objects = f.store.join("objects");
+    for mut budget in [
+        Budget {
+            bytes: 1,
+            files: 1000,
+        },
+        Budget {
+            bytes: 1 << 30,
+            files: 0,
+        },
+    ] {
+        assert!(copy(&objects, None, Tree::Objects, &objects, &mut budget).is_err());
+    }
+}
+
+#[test]
+fn ref_names_follow_gits_rules() {
+    for name in ["refs/heads/main", "refs/stash", "refs/remotes/origin/a-b"] {
+        assert!(ref_name_ok(name), "{name}");
+    }
+    for name in [
+        "HEAD",
+        "refs/heads/-x",
+        "refs/heads/a..b",
+        "refs/heads/.a",
+        "refs/heads/a.lock",
+        "refs/heads/a b",
+        "refs//a",
+        "refs/heads/a@{1}",
+    ] {
+        assert!(!ref_name_ok(name), "{name}");
+    }
+    assert!(ref_content_ok("ref: refs/heads/main\n"));
+    assert!(!ref_content_ok("ref: ../../wheel.db\n"));
+}

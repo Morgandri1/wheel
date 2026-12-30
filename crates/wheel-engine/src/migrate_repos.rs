@@ -7,7 +7,8 @@
 //!
 //! No git is run, because the old store's config and hooks were agent-writable and the engine uid
 //! holds the database. Only plain files are copied, no link is followed, and the store's config,
-//! hooks and `info/` stay behind. Nothing else is running, so nothing changes under the walk.
+//! hooks, `info/` and alternates stay behind. Nothing else is running, so nothing changes under
+//! the walk.
 
 use std::ffi::OsStr;
 use std::os::unix::fs::MetadataExt;
@@ -38,6 +39,105 @@ struct Worktree {
 const POINTER_MAX: u64 = 8192;
 /// No git store nests this deep; a tree that does is not walked to the end of the stack.
 const DEPTH_MAX: usize = 64;
+
+/// What one node's copy may still take up.
+struct Budget {
+    bytes: u64,
+    files: u64,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            bytes: 4 << 30,
+            files: 200_000,
+        }
+    }
+}
+
+/// Which names in a tree are part of a git store.
+#[derive(Clone, Copy, PartialEq)]
+enum Tree {
+    /// Loose objects and packs. Alternates, commit graphs and the like stay behind.
+    Objects,
+    Refs,
+    /// Everything.
+    Plain,
+}
+
+fn hex(name: &str, len: usize) -> bool {
+    name.len() == len && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether the file at `rel`, below `objects/`, is an object or a pack.
+fn is_object(rel: &Path) -> bool {
+    let parts: Vec<_> = rel.iter().filter_map(OsStr::to_str).collect();
+    match parts.as_slice() {
+        ["pack", name] => name.ends_with(".pack") || name.ends_with(".idx"),
+        [dir, name] => hex(dir, 2) && hex(name, 38),
+        _ => false,
+    }
+}
+
+/// `git check-ref-format`, for a name under `refs/`.
+fn ref_name_ok(name: &str) -> bool {
+    name.starts_with("refs/")
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.ends_with('.')
+        && !name
+            .bytes()
+            .any(|b| b <= b' ' || b == 0x7f || b"~^:?*[\\".contains(&b))
+        && name.split('/').all(|part| {
+            !part.is_empty() && !part.starts_with(['.', '-']) && !part.ends_with(".lock")
+        })
+}
+
+fn oid(text: &str) -> bool {
+    hex(text, 40) || hex(text, 64)
+}
+
+/// A `HEAD` or a loose ref: a commit, or the name of another ref.
+fn ref_content_ok(text: &str) -> bool {
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    match text.strip_prefix("ref: ") {
+        Some(name) => ref_name_ok(name),
+        None => oid(text),
+    }
+}
+
+fn check_ref_file(path: &Path) -> Result<()> {
+    match read_small(path)? {
+        Some(text) if ref_content_ok(&text) => Ok(()),
+        None if std::fs::symlink_metadata(path).is_err() => Ok(()),
+        _ => bail!(
+            "{} does not hold a commit or a ref under refs/",
+            path.display()
+        ),
+    }
+}
+
+fn check_packed_refs(path: &Path) -> Result<()> {
+    let found = match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        other => other.with_context(|| format!("inspecting {}", path.display()))?,
+    };
+    // Anything else is refused by the copy.
+    if !found.is_file() || found.len() > Budget::default().bytes >> 6 {
+        bail!("{} is not a plain file of a sensible size", path.display());
+    }
+    for line in std::fs::read_to_string(path)?.lines() {
+        let sound = line.starts_with('#')
+            || line.strip_prefix('^').is_some_and(oid)
+            || line
+                .split_once(' ')
+                .is_some_and(|(id, name)| oid(id) && ref_name_ok(name));
+        if !sound {
+            bail!("{} has a line that is not a ref: {line:?}", path.display());
+        }
+    }
+    Ok(())
+}
 
 /// Every rule [`privatise`] applies, writing nothing.
 pub fn check(data_dir: &Path, agents: &[Agent]) -> Result<()> {
@@ -74,7 +174,13 @@ pub fn privatise(data_dir: &Path, agents: &[Agent]) -> Result<()> {
         // Two worktrees of one store share a copy, so the second finds it already moved.
         if at.exists() {
             if wt.private.exists() {
-                copy(at, Some(&wt.private), 0)?;
+                copy(
+                    at,
+                    Some(&wt.private),
+                    Tree::Plain,
+                    at,
+                    &mut Budget::default(),
+                )?;
                 remove_tree_if_there(at)?;
             } else {
                 std::fs::create_dir_all(wt.private.parent().context("a store has a parent")?)?;
@@ -124,13 +230,23 @@ fn worktrees(data_dir: &Path, agents: &[Agent]) -> Result<(Vec<Worktree>, Vec<St
                 continue;
             };
             let pointer = PathBuf::from(recorded.trim_end());
-            let Some(agent) = agents
-                .iter()
-                .find(|a| inside(&pointer, &data_dir.join("ws").join(&a.name)))
-            else {
+            let Some(agent) = agents.iter().find(|a| {
+                pointer
+                    .parent()
+                    .is_some_and(|dir| inside(dir, &data_dir.join("ws").join(&a.name)))
+            }) else {
                 continue;
             };
-            // Gone, or repointed by an earlier run.
+            match std::fs::symlink_metadata(&pointer) {
+                // The workspace is gone.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Ok(m) if m.is_file() && m.nlink() == 1 => {}
+                _ => {
+                    failed.push(format!("{} is not a plain file", pointer.display()));
+                    continue;
+                }
+            }
+            // Repointed by an earlier run.
             let points_here = read_small(&pointer)?.is_some_and(|text| {
                 text.trim_end()
                     .strip_prefix("gitdir: ")
@@ -236,26 +352,27 @@ fn copy_store(wt: &Worktree, to: Option<&Path>) -> Result<()> {
     if let Some(to) = to {
         std::fs::create_dir_all(to.join(&entry))?;
     }
-    for part in [
-        PathBuf::from("HEAD"),
-        "packed-refs".into(),
-        "objects".into(),
-        "refs".into(),
-        "logs".into(),
-        entry.join("HEAD"),
-        entry.join("index"),
-        entry.join("logs"),
+    check_ref_file(&wt.store.join("HEAD"))?;
+    check_ref_file(&wt.store.join(&entry).join("HEAD"))?;
+    check_packed_refs(&wt.store.join("packed-refs"))?;
+    let mut budget = Budget::default();
+    for (part, tree) in [
+        (PathBuf::from("HEAD"), Tree::Plain),
+        ("packed-refs".into(), Tree::Plain),
+        ("objects".into(), Tree::Objects),
+        ("refs".into(), Tree::Refs),
+        ("logs".into(), Tree::Plain),
+        (entry.join("HEAD"), Tree::Plain),
+        (entry.join("index"), Tree::Plain),
+        (entry.join("logs"), Tree::Plain),
     ] {
         let into = to.map(|to| to.join(&part));
-        copy(&wt.store.join(&part), into.as_deref(), 0)?;
+        let from = wt.store.join(&part);
+        copy(&from, into.as_deref(), tree, &from, &mut budget)?;
     }
     let Some(to) = to else {
         return Ok(());
     };
-    // A store borrowing from elsewhere must not bring that along.
-    for borrowed in ["objects/info/alternates", "objects/info/http-alternates"] {
-        remove_if_there(&to.join(borrowed))?;
-    }
     remove_if_there(&to.join("config"))?;
     std::fs::write(to.join("config"), config)?;
     std::fs::write(
@@ -266,15 +383,23 @@ fn copy_store(wt: &Worktree, to: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-/// Copy a plain file or a tree of them. Absent is fine; a link, a second name for a file or a
-/// special file is not, because following or dropping one would copy the wrong thing or lose work.
-fn copy(from: &Path, to: Option<&Path>, depth: usize) -> Result<()> {
+/// Copy what belongs to `tree` of a plain file or a tree of them, below `root`. Absent is fine; a
+/// link, a second name for a file or a special file is not, because following or dropping one
+/// would copy the wrong thing or lose work.
+fn copy(
+    from: &Path,
+    to: Option<&Path>,
+    tree: Tree,
+    root: &Path,
+    budget: &mut Budget,
+) -> Result<()> {
     let found = match std::fs::symlink_metadata(from) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         other => other.with_context(|| format!("inspecting {}", from.display()))?,
     };
+    let rel = from.strip_prefix(root)?;
     if found.is_dir() {
-        if depth >= DEPTH_MAX {
+        if rel.components().count() >= DEPTH_MAX {
             bail!("{} is nested too deeply", from.display());
         }
         if let Some(to) = to {
@@ -283,13 +408,33 @@ fn copy(from: &Path, to: Option<&Path>, depth: usize) -> Result<()> {
         for entry in std::fs::read_dir(from)? {
             let name = entry?.file_name();
             let into = to.map(|to| to.join(&name));
-            copy(&from.join(&name), into.as_deref(), depth + 1)?;
+            copy(&from.join(&name), into.as_deref(), tree, root, budget)?;
         }
         return Ok(());
     }
     if !found.is_file() || found.nlink() != 1 {
         bail!("{} is not a plain single-link file", from.display());
     }
+    match tree {
+        Tree::Objects if !is_object(rel) => return Ok(()),
+        // What an interrupted git left behind.
+        Tree::Refs if from.extension().is_some_and(|e| e == "lock") => return Ok(()),
+        Tree::Refs => {
+            let name = Path::new("refs").join(rel);
+            let name = name.to_str().filter(|name| ref_name_ok(name));
+            anyhow::ensure!(name.is_some(), "{} is not a ref name", from.display());
+            check_ref_file(from)?;
+        }
+        _ => {}
+    }
+    budget.files = budget
+        .files
+        .checked_sub(1)
+        .context("the store has too many files")?;
+    budget.bytes = budget
+        .bytes
+        .checked_sub(found.len())
+        .context("the store is too large")?;
     if let Some(to) = to {
         // Objects are read-only, so a copy from an earlier run cannot be written over.
         remove_if_there(to)?;
