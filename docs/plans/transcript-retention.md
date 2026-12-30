@@ -59,15 +59,27 @@ it is untrusted.
 | Caches | `plugins/*cache*`, `.cache/` | `.tmp/`, `tmp/` |
 | Never | `projects/<cwd>/memory/`, login and settings files | `auth.json`, `config.toml`, the sqlite files |
 
-The Claude transcript and sidecar directory were seen on 2.1.358. **The Codex column is from upstream
-knowledge and must be verified against the pinned codex before any Codex removal**, including that a
-missing rollout does not break startup through its index. Codex rollouts sit three levels down, past
+The Claude transcript and sidecar directory were seen on 2.1.358. **The Codex column is UNVERIFIED**: it
+is from upstream knowledge. Nothing of Codex's is removed and no cap applies to a Codex node until step S0
+(§10) has passed. Codex rollouts sit three levels down, past
 as_node `find`'s limit of two, so walk with `list`.
 
 **Claude deletes transcripts itself.** `cleanupPeriodDays` defaults to 30 (present in the 2.1.358
-binary), so an agent parked for a month can already lose its resume, with or without this plan. Set
-3650 in the image's managed settings, which an agent cannot edit, and check the CLI bundled with the
-ACP adapter honours it. This can ship first and on its own.
+binary), so an agent parked for a month can already lose its resume, with or without this plan.
+
+**Set it to 365.** A year is longer than any park we expect, and it is still a bound: the disk is kept
+small by §5, not by this setting, which only has to stay out of the way of resume. "Never" would leave
+transcripts that §5 does not recognise growing without limit. The cost: a session idle for more than a
+year loses its resume.
+
+It ships on its own, after 070's harness change, in `harness/`:
+- the driver passes it with every Claude session, at a level the node's own `settings.json` cannot
+  override (stream-json `--settings`; the adapter's session options for ACP);
+- the image also sets it in Claude's managed settings, because a `claude` that the agent starts itself
+  shares the config directory, gets no driver settings, and would delete the parked transcript at 30 days.
+
+Tests: both drivers send the value; a nested `claude` in a node's config directory keeps a 31-day-old
+transcript. Verify on the CLI bundled with the pinned ACP adapter, not only the system one.
 
 ## 5. What is removed, and when
 
@@ -119,12 +131,15 @@ the agent's own account. Project free space is shown separately from `statvfs`.
 - A symlink planted at any candidate is not followed; another node's files are unreachable.
 - A node lying about its size changes nothing in another node.
 - Two uids (gate test): every access runs as the owning node.
-- Claude with managed `cleanupPeriodDays` keeps a 31-day-old parked session.
+- Claude with `cleanupPeriodDays` = 365 keeps a 31-day-old parked session.
 - Codex starts and resumes after a superseded rollout is removed.
 
 ## 10. Order and owners
 
-1. Step 0 measurement and the Claude `cleanupPeriodDays` setting (api for the image, sdk-harness to verify).
+0. **S0, Codex verification** (sdk-harness): run a real session of the pinned codex and codex-acp, record
+   every file it creates, remove a superseded rollout, then confirm that startup and resume of the current
+   session still work. Correct §4 from what is seen. Gates every Codex removal and cap.
+1. Disk measurement by category, and `cleanupPeriodDays` = 365 (sdk-harness for the driver, api for the image).
 2. `agent_sessions` (sdk-core schema, sdk-runtime writes).
 3. Sweep for caches and superseded sessions (sdk-runtime), with the layout table (sdk-harness).
 4. Caps and warnings, then UI (web).
