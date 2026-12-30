@@ -707,9 +707,9 @@ Checked at registration; a violation fails the build:
 **No capability laundering (N3).** A handler acts with its node's wires on behalf of whoever calls it, so two wires can give
 an agent what neither shows. Engine-enforced:
 
-- A wire **from** an extension type **to** a vault (read or inject) or to an agent (`write`, manage) is created **only by a
-  user, through the UI or API, at the wire-create consent tier**, which names what it grants. Never by `place`, `grant` or
-  board apply (PM): an apply carrying one is refused with `wire_needs_user`, and the user creates the wire afterwards.
+- A wire **from** an extension type **to** a vault (read or inject) or to an agent (`write`, manage) is created only by a
+  user or the operator, through the UI or API, at the wire-create consent tier, which names what it grants. Never by `place`
+  auto-wiring or `grant`, and by board apply only with `allow_wire`.
 - An agent may place an extension node only if the type declares itself `placeable` **and** has no such outgoing cell.
   `may_place` alone is not enough.
 - C4 applies to these vault wires: no Claude subscription credential passes through one.
@@ -814,8 +814,8 @@ templates refuse extension nodes until the engine has a validate-only route.
 - **Envelope (N7):** `type` gains `extension`, with the node's type in a separate attribute:
   `<AgentPrompt id="…" from="jobs" type="extension" node_type="acme.queue">`. The engine generates every attribute; an
   extension node's message is never `user`, `system` or `agent`. Escaping stays in the engine.
-- **Wire consent:** extension-to-vault and extension-to-agent `write` wires are created only by a user through the UI or API,
-  never by `place`, `grant` or apply. Adds the error `wire_needs_user`.
+- **Wire consent:** extension-to-vault and extension-to-agent `write` wires need a user or operator (`allow_wire` on apply).
+  Never by `place` or `grant`. Adds the error `wire_needs_user`.
 
 ### 12.7 Tests (QA assigns IDs)
 
@@ -825,7 +825,7 @@ denied before the handler runs; an undeclared method is
 through a table and through a send cell, including via a second extension node; an agent `grant` that would close a path is
 refused; an owned node takes no vault wire; a type chaining to a vault cell is not placeable; no node token places a type that is not
 placeable or has a vault or manage cell, or creates such a wire; an apply carrying an extension-to-vault or
-extension-to-agent `write` wire is refused with `wire_needs_user`, `allow_wire` or not; a disabled
+extension-to-agent `write` wire is refused with `wire_needs_user` without `allow_wire`, and creates the wire with it; a disabled
 type's wires grant nothing; disable, restart and re-enable returns the same node, wires, settings and data; a schema change
 gives `config_invalid`; rollback below the floor is refused while such a node exists.
 
