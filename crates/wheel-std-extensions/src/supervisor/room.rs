@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use std::os::unix::fs::MetadataExt;
+
 use uuid::Uuid;
 use wheel_kernel::{
     as_node::{self, Usage},
@@ -24,6 +26,23 @@ async fn measure(run_as: NodeUid, dir: &Path) -> u64 {
     }
 }
 
+/// Move aside anything at `own` that is not a directory of `uid`'s, so that the node's own child
+/// makes a fresh one. Returns who owned what was moved. `own`'s parent is the engine's and sticky,
+/// so only the engine and the entry's owner can move it.
+fn set_aside(own: &Path, uid: u32) -> Result<Option<u32>, String> {
+    let refused = |e: std::io::Error| format!("scratch_root_untrusted: {}: {e}", own.display());
+    let found = match std::fs::symlink_metadata(own) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        other => other.map_err(refused)?,
+    };
+    if found.is_dir() && found.uid() == uid {
+        return Ok(None);
+    }
+    let aside = own.with_file_name(format!(".quarantine-{}", Uuid::new_v4().simple()));
+    std::fs::rename(own, aside).map_err(refused)?;
+    Ok(Some(found.uid()))
+}
+
 impl Supervisor {
     fn node_scratch(&self, node: Uuid) -> PathBuf {
         // Twelve characters keep socket paths under it short enough to bind.
@@ -34,8 +53,16 @@ impl Supervisor {
     pub(super) async fn make_room(&self, run_as: NodeUid, agent: Uuid) -> Result<(), String> {
         self.disk.check_data_free(&self.cfg.data_dir)?;
         // Without a split the scratch is one shared tree, and nothing is a node's to trim.
-        if run_as.uid().is_none() {
+        let Some(uid) = run_as.uid() else {
             return Ok(());
+        };
+        if let Some(squatter) = set_aside(&self.node_scratch(agent), uid)? {
+            tracing::warn!(
+                event = "scratch_quarantined",
+                %agent,
+                squatter,
+                "moved aside a scratch directory this node does not own"
+            );
         }
         let mine = self.trim_over_cap(run_as, agent).await;
         let slots = db::slots::all(&self.db.lock().unwrap()).map_err(|e| e.to_string())?;
@@ -124,5 +151,34 @@ impl Supervisor {
     fn record(&self, node: Uuid, used: u64) -> u64 {
         self.scratch_used.lock().unwrap().insert(node, used);
         used
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scratch_the_node_does_not_own_is_moved_aside_and_never_followed() {
+        let root = std::env::temp_dir().join(format!("wheel-room-{}", Uuid::new_v4().simple()));
+        let own = root.join("node");
+        std::fs::create_dir_all(&own).unwrap();
+        let me = std::fs::symlink_metadata(&own).unwrap().uid();
+
+        assert_eq!(set_aside(&own, me), Ok(None));
+        assert!(own.is_dir());
+        assert_eq!(set_aside(&own, me.wrapping_add(1)), Ok(Some(me)));
+        assert!(!own.exists());
+        assert_eq!(set_aside(&own, me), Ok(None));
+
+        let target = root.join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("kept"), "x").unwrap();
+        std::os::unix::fs::symlink(&target, &own).unwrap();
+        assert_eq!(set_aside(&own, me), Ok(Some(me)));
+        assert!(std::fs::symlink_metadata(&own).is_err());
+        assert!(target.join("kept").exists());
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
