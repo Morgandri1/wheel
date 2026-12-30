@@ -971,8 +971,13 @@ mod tests {
         // A pid that cannot be signalled and never goes away: the fake /proc keeps listing it.
         let dir = places.proc_root.join(i32::MAX.to_string());
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("status"), "State:\tS\nUid:\t700\t700\t700\t700\n").unwrap();
-        let l = clear_block(&(700..764), &places);
+        let uid = DEFAULT_BASE + 6;
+        std::fs::write(
+            dir.join("status"),
+            format!("State:\tS\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+        )
+        .unwrap();
+        let l = clear_block(&(DEFAULT_BASE..DEFAULT_BASE + 64), &places);
         assert_eq!(l.verdict, Verdict::Fail);
         assert!(l.detail.contains("survived SIGKILL"), "{l}");
         std::fs::remove_dir_all(root).unwrap();
