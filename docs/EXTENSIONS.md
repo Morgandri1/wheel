@@ -244,8 +244,10 @@ sudo wheeld extension disable <id> --project <id>
 sudo wheeld extension remove <id>@<sha256>
 ```
 
-- Run it only from a `wheeld` binary owned by root. `sudo` on a binary an agent
-  can write would run the agent's code as root.
+- These commands refuse to run as root unless the binary and every directory
+  above it are root-owned and not writable by others: `sudo` on a binary an
+  agent can write would run the agent's code as root. How such a binary is
+  updated is open.
 - It ignores your user config, `$HOME`, proxy variables and other inherited
   environment, and writes only to the store or the root config.
 - The store is then root-owned. Fetch and `rm` through the API or CLI answer
@@ -254,9 +256,9 @@ sudo wheeld extension remove <id>@<sha256>
   `/etc/wheel/wheeld.toml` (name and keys: open). The file and its parent
   directories must be root-owned and not writable by your user. Without it, no
   installed extensions load.
-- What is enabled is recorded in the root-owned config, so agents cannot switch
-  versions or add code. The daemon's other data and settings are still yours, and
-  so an agent's, to write.
+- The daemon and its own files still belong to your user, and so to your agents.
+  An agent can choose among the versions you installed, but cannot add or change
+  extension code.
 
 You enable an installed extension with the command above, at every milestone;
 the config file's name and keys are open. On a hosted deployment the host passes
@@ -317,8 +319,8 @@ A native interpreter gets it as a file: the environment carries only its path
 (`WHEEL_TOKEN_FILE`) and the engine address (`WHEEL_ENGINE_URL`). On a shared
 user id, other agents in the project can read that file while the run lasts; an
 operator who sets `WHEEL_SCRIPT_EXEC=trusted` accepts this. A WASM module never
-holds the token: its runner receives it directly and other agents cannot read
-it.
+holds the token: its runner receives it directly. Other agents cannot read it
+where the runner is installed root-owned and execute-only; otherwise they can.
 
 The easiest way to use both is the `wheel` command, which reads them itself:
 
@@ -407,7 +409,7 @@ Where secrets live, and what keeps other agents from them:
 |---|---|---|
 | Your provider | its environment and its agent's private directory | **only the project boundary** for now |
 | Your native interpreter | the run's token file | **only the project boundary** for now |
-| The WASM runner, for your module | the run's token, in memory | the runner marks itself unreadable to other processes before receiving it |
+| The WASM runner, for your module | the run's token, in memory | a root-owned, execute-only runner; without that, **only the project boundary** |
 
 The boundary today is the project, not the node: every agent in a project runs
 as the same user, so one can read what another's process holds, including its
