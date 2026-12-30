@@ -53,9 +53,6 @@ pub struct ProcessSandbox {
     /// `ENGINE_STOP_GRACE_SECS` in production; a test shrinks it so proving the SIGKILL fallback
     /// actually fires doesn't mean waiting out a 30s production budget.
     stop_grace_secs: u64,
-    /// Projects whose next start someone asked for (plan U4): only such a start retries a
-    /// migration the engine refused. Taken by that start.
-    explicit: std::sync::Mutex<std::collections::HashSet<Uuid>>,
 }
 
 impl ProcessSandbox {
@@ -66,7 +63,6 @@ impl ProcessSandbox {
             proc_root: PathBuf::from("/proc"),
             children: Mutex::new(HashMap::new()),
             stop_grace_secs: ENGINE_STOP_GRACE_SECS,
-            explicit: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -240,14 +236,16 @@ impl ProcessSandbox {
 
     /// The one-time uid split migration ([`crate::host::prepare::Block::migrate_if_needed`]).
     #[cfg(target_os = "linux")]
-    async fn migrate_if_needed(&self, id: &Uuid, secrets: &Secrets, uid: u32) -> Result<()> {
+    async fn migrate_if_needed(
+        &self,
+        id: &Uuid,
+        secrets: &Secrets,
+        uid: u32,
+        how: super::Start,
+    ) -> Result<()> {
         let (data, scratch, label) = (self.project_dir(id), self.scratch_dir(uid), id.to_string());
         let recorded = self.store.uid_split(id).await?;
-        let explicit = self
-            .explicit
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(id);
+        let explicit = how == super::Start::Asked;
         // Root's own record in host.db, never the in-dir file: the data dir is the engine's, and
         // it could unlink even a root-owned file there to reset the back-off (sdk on U4).
         let prior = self.migrate_backoff(id).await?;
@@ -289,7 +287,13 @@ impl ProcessSandbox {
     }
 
     #[cfg(not(target_os = "linux"))]
-    async fn migrate_if_needed(&self, _: &Uuid, _: &Secrets, _: u32) -> Result<()> {
+    async fn migrate_if_needed(
+        &self,
+        _: &Uuid,
+        _: &Secrets,
+        _: u32,
+        _: super::Start,
+    ) -> Result<()> {
         Ok(())
     }
 
@@ -675,6 +679,10 @@ impl Sandbox for ProcessSandbox {
     }
 
     async fn start(&self, id: &Uuid, secrets: &Secrets) -> Result<()> {
+        self.start_as(id, secrets, super::Start::Reconcile).await
+    }
+
+    async fn start_as(&self, id: &Uuid, secrets: &Secrets, how: super::Start) -> Result<()> {
         {
             // Idempotent: a second start while running returns the existing process rather than
             // spawning a rival supervisor for the same project.
@@ -697,7 +705,7 @@ impl Sandbox for ProcessSandbox {
         }
         // Leftovers first: nothing of an earlier run may be alive while the layout is checked.
         self.reap_leftovers(id, uid).await?;
-        self.migrate_if_needed(id, secrets, uid).await?;
+        self.migrate_if_needed(id, secrets, uid, how).await?;
         self.provision(id, secrets).await?;
         crate::host::blocking(|| self.recycle_retired(id, uid))?;
 
@@ -768,8 +776,12 @@ impl Sandbox for ProcessSandbox {
     }
 
     async fn restart(&self, id: &Uuid, secrets: &Secrets) -> Result<()> {
+        self.restart_as(id, secrets, super::Start::Reconcile).await
+    }
+
+    async fn restart_as(&self, id: &Uuid, secrets: &Secrets, how: super::Start) -> Result<()> {
         self.stop(id).await?;
-        self.start(id, secrets).await
+        self.start_as(id, secrets, how).await
     }
 
     async fn destroy(&self, id: &Uuid) -> Result<()> {
@@ -827,20 +839,6 @@ impl Sandbox for ProcessSandbox {
             Ok(r) => r.map(|r| r.to_string()),
             Err(e) => Some(format!("{e:#}")),
         }
-    }
-
-    fn asked_to_start(&self, id: &Uuid) {
-        self.explicit
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(*id);
-    }
-
-    fn start_returned(&self, id: &Uuid) {
-        self.explicit
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(id);
     }
 
     fn engine_base(&self, id: &Uuid) -> String {
@@ -1331,7 +1329,9 @@ mod tests {
         };
         let e = format!(
             "{:#}",
-            sb.migrate_if_needed(&id, &secrets, uid).await.unwrap_err()
+            sb.migrate_if_needed(&id, &secrets, uid, super::super::Start::Reconcile)
+                .await
+                .unwrap_err()
         );
         assert!(e.contains(backoff::WORKSPACE_FAILED), "{e}");
         assert!(sb
@@ -1857,19 +1857,61 @@ mod tests {
         std::fs::remove_dir_all(&proc).ok();
     }
 
-    /// Adversary U4-L3: a start that returns without reaching the migration leaves no mark that
-    /// would make the next reconcile count as asked for.
-    #[test]
-    fn an_unused_explicit_mark_is_dropped_when_its_start_returns() {
+    /// Adversary U4-L3: whether a start was asked for travels with the call. An asked-for
+    /// start that returns early, before the migration, leaves nothing behind, so the next start
+    /// nobody asked for still finds the project held.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_asked_for_start_that_returns_early_leaves_nothing_for_the_next_one() {
+        use crate::host::prepare::backoff;
         let dir = tempdir();
-        let sb = sandbox_in(&dir);
+        // A /proc without protected_hardlinks: every start is refused before the migration.
+        let proc = tempdir();
+        let sb = sandbox_in(&dir).with_proc_root(proc.clone());
         let id = Uuid::new_v4();
-        let marked = |sb: &ProcessSandbox| sb.explicit.lock().unwrap().contains(&id);
-        sb.asked_to_start(&id);
-        assert!(marked(&sb));
-        sb.start_returned(&id);
-        assert!(!marked(&sb));
-        std::fs::remove_dir_all(&dir).ok();
+        sb.store.upsert(&id, "s", "k").await.unwrap();
+        let uid = sb.uid_for(&id).await.unwrap();
+        let data = sb.project_dir(&id);
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("wheel.db"), "x").unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // Past the first debounce: an asked-for start would retry it.
+        let held = backoff::Record {
+            refusals: 1,
+            at: now - 2 * backoff::DEBOUNCE_SECS,
+            code: backoff::WORKSPACE_FAILED.into(),
+            reason: "migration_workspace_failed: ws/a".into(),
+        };
+        sb.store
+            .set_migrate_backoff(&id, Some(&serde_json::to_string(&held).unwrap()))
+            .await
+            .unwrap();
+        let secrets = Secrets {
+            engine_secret: "s".into(),
+            vault_key: "k".into(),
+        };
+        let early = sb
+            .start_as(&id, &secrets, super::super::Start::Asked)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{early:#}").contains("refusing to start"),
+            "{early:#}"
+        );
+
+        let e = format!(
+            "{:#}",
+            sb.migrate_if_needed(&id, &secrets, uid, super::super::Start::Reconcile)
+                .await
+                .unwrap_err()
+        );
+        assert!(e.contains(backoff::WORKSPACE_FAILED), "still held: {e}");
+        for d in [dir, proc] {
+            std::fs::remove_dir_all(&d).ok();
+        }
     }
 
     fn reaper(proc: PathBuf, uid: u32) -> ProcessSandbox {

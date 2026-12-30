@@ -541,7 +541,17 @@ pub async fn apply_board(
 
     // Applying a board creates, patches and wires nodes: it is board structure, which is admin.
     let client = HttpBoardClient::new(&state, &scope.project.id, &scope.user, scope.tier);
-    let existing = read_board(&client).await?;
+    // The board the plan is diffed against is read at admin tier, where the engine redacts
+    // nothing, so every old value in the preview is the real one (adversary U3-2). It stays in
+    // this process: only the plan is returned. `AdminScope` already guarantees the caller is
+    // admin; the read says so itself rather than inheriting it.
+    let admin_reader = HttpBoardClient::new(
+        &state,
+        &scope.project.id,
+        &scope.user,
+        crate::auth::Tier::Admin,
+    );
+    let existing = read_board(&admin_reader).await?;
 
     let policy = ApplyPolicy {
         allow_patch: req.allow_patch,

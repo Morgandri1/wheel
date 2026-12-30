@@ -41,6 +41,16 @@ impl std::fmt::Debug for Secrets {
     }
 }
 
+/// Whether someone asked for a start (the host's start or restart route) or nobody did (a
+/// reconcile, a boot): only the first retries a held migration (plan U4). It travels with the
+/// call and is never kept aside, so a start that returns early leaves nothing behind for the
+/// next one (adversary U4-L3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    Asked,
+    Reconcile,
+}
+
 #[async_trait]
 pub trait Sandbox: Send + Sync {
     /// Create-or-update the sandbox for a project. Idempotent.
@@ -59,12 +69,15 @@ pub trait Sandbox: Send + Sync {
     async fn held_back(&self, _id: &Uuid) -> Option<String> {
         None
     }
-    /// The next start of this project is one someone asked for (the host's start or restart
-    /// route), not a reconcile: only such a start retries a held migration (plan U4).
-    fn asked_to_start(&self, _id: &Uuid) {}
-    /// That start has returned: a mark it never used (already running, refused early) must not
-    /// make a later reconcile count as asked for (adversary U4-L3).
-    fn start_returned(&self, _id: &Uuid) {}
+    /// [`Self::start`], saying whether someone asked for it. A backend with no migration to
+    /// hold back has no use for that.
+    async fn start_as(&self, id: &Uuid, secrets: &Secrets, _how: Start) -> Result<()> {
+        self.start(id, secrets).await
+    }
+    /// [`Self::restart`], saying whether someone asked for it.
+    async fn restart_as(&self, id: &Uuid, secrets: &Secrets, _how: Start) -> Result<()> {
+        self.restart(id, secrets).await
+    }
 }
 
 #[cfg(test)]

@@ -283,7 +283,7 @@ pub(crate) mod backoff {
     /// What the host says when the migration ran past its timeout and was killed.
     pub const TIMED_OUT: &str = "migration_timeout";
     pub const DEBOUNCE_SECS: u64 = 30;
-    pub const RETRY_DEBOUNCE_SECS: u64 = 300;
+    pub const DEBOUNCE_CAP_SECS: u64 = 1800;
     const REASON_MAX: usize = 2048;
     const RECORD_MAX: i64 = 8192;
 
@@ -370,15 +370,15 @@ pub(crate) mod backoff {
     }
 
     /// How long after a refusal an explicit start is still held: [`DEBOUNCE_SECS`] after the
-    /// first, so a double submit does not re-copy every store; [`RETRY_DEBOUNCE_SECS`] after any
-    /// later one, so a tenant scripting the start route cannot make the shared host re-copy them
-    /// twice a minute (adversary U4-L4).
+    /// first, doubling with each refusal after it up to [`DEBOUNCE_CAP_SECS`], so a tenant
+    /// scripting the start route cannot make the shared host re-copy every store twice a minute
+    /// (adversary U4-L4, sdk's ruling). A migration that goes through drops the record, and with
+    /// it the count.
     pub fn debounce(refusals: u32) -> u64 {
-        if refusals <= 1 {
-            DEBOUNCE_SECS
-        } else {
-            RETRY_DEBOUNCE_SECS
-        }
+        let doublings = refusals.saturating_sub(1).min(16);
+        DEBOUNCE_SECS
+            .saturating_mul(1 << doublings)
+            .min(DEBOUNCE_CAP_SECS)
     }
 
     /// [`holds`], for a record kept anywhere.
@@ -932,9 +932,14 @@ mod quarantine_tests {
         assert_eq!(backoff::read(&data).unwrap().refusals, 2);
         assert!(
             backoff::holds(&data, true, later + backoff::DEBOUNCE_SECS).is_some(),
-            "after a second refusal, a scripted start within minutes is still held"
+            "after a second refusal the wait has doubled"
         );
-        assert!(backoff::holds(&data, true, later + backoff::RETRY_DEBOUNCE_SECS).is_none());
+        assert!(backoff::holds(&data, true, later + 2 * backoff::DEBOUNCE_SECS).is_none());
+        assert_eq!(
+            [1, 2, 3, 6, 7, 40, u32::MAX].map(backoff::debounce),
+            [30, 60, 120, 960, 1800, 1800, 1800],
+            "30 s, doubling, capped at 30 min"
+        );
 
         backoff::clear(&data);
         assert!(backoff::read(&data).is_none());

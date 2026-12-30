@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 use uuid::Uuid;
 use wheel_engine::host::config::{Backend, Config};
-use wheel_engine::host::sandbox::{Sandbox, Secrets, Status};
+use wheel_engine::host::sandbox::{Sandbox, Secrets, Start, Status};
 use wheel_engine::host::{build_router, store::Store, HostState};
 
 const SECRET: &str = "test-host-secret-at-least-16";
@@ -39,8 +39,6 @@ struct Calls {
     start_vault_keys: Vec<String>,
     /// Starts someone asked for, the only kind that retries a held migration (U4).
     asked: Vec<Uuid>,
-    /// Those starts having returned, so an unused mark is dropped (U4-L3).
-    returned: Vec<Uuid>,
 }
 
 #[derive(Clone)]
@@ -130,11 +128,17 @@ impl Sandbox for FakeSandbox {
     async fn held_back(&self, _: &Uuid) -> Option<String> {
         self.held_back.clone()
     }
-    fn asked_to_start(&self, id: &Uuid) {
-        self.calls.lock().unwrap().asked.push(*id);
+    async fn start_as(&self, id: &Uuid, s: &Secrets, how: Start) -> anyhow::Result<()> {
+        if how == Start::Asked {
+            self.calls.lock().unwrap().asked.push(*id);
+        }
+        self.start(id, s).await
     }
-    fn start_returned(&self, id: &Uuid) {
-        self.calls.lock().unwrap().returned.push(*id);
+    async fn restart_as(&self, id: &Uuid, s: &Secrets, how: Start) -> anyhow::Result<()> {
+        if how == Start::Asked {
+            self.calls.lock().unwrap().asked.push(*id);
+        }
+        self.restart(id, s).await
     }
 }
 
@@ -886,11 +890,6 @@ async fn only_the_start_and_restart_routes_ask_for_a_start_never_a_reconcile() {
         assert_eq!(status, StatusCode::OK, "{route}");
     }
     assert_eq!(calls.lock().unwrap().asked, [id, id]);
-    assert_eq!(
-        calls.lock().unwrap().returned,
-        [id, id],
-        "each mark is dropped once its start returns"
-    );
 }
 
 /// The boot path, driven over a real socket.
