@@ -1166,11 +1166,11 @@ async fn an_inject_wire_stops_a_rollback_to_a_build_that_would_widen_it() {
     let state = state::peek(&f.dir.join("update"));
     assert!(state.pending.is_some() && state.bad.is_empty());
 
-    let why = floor::refusal(&f.dir, "old").unwrap();
+    let why = floor::refusal(&f.dir, "old", floor::FLOORS).unwrap();
     assert!(why.contains("2 inject wire(s)"), "{why}");
     assert!(why.contains("worker -> creds (SERVICE_TOKEN)"), "{why}");
     assert!(why.contains("the target old is below the floor"), "{why}");
-    assert!(why.contains(": 2 inject wire(s)\n"), "{why}");
+    assert!(why.contains(": 2 inject wire(s)\n  project "), "{why}");
 }
 
 #[tokio::test]
@@ -1242,7 +1242,7 @@ async fn an_unreadable_project_counts_as_having_an_inject_wire() {
         f.updater.roll_back(&failed_build()).unwrap(),
         RollBack::Refused
     );
-    let why = floor::refusal(&f.dir, "old").unwrap();
+    let why = floor::refusal(&f.dir, "old", floor::FLOORS).unwrap();
     assert!(why.contains("project broken: unreadable"), "{why}");
 }
 
@@ -1269,7 +1269,8 @@ async fn a_locked_project_database_fails_closed_and_is_named() {
     conn.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT;")
         .unwrap();
 
-    let why = floor::refusal(&f.dir, "old").expect("a locked database is not a clean one");
+    let why =
+        floor::refusal(&f.dir, "old", floor::FLOORS).expect("a locked database is not a clean one");
     assert!(
         why.contains("unreadable") && why.contains("locked"),
         "{why}"
@@ -1289,7 +1290,7 @@ async fn a_database_from_before_inject_has_none_and_is_left_alone() {
     let before = std::fs::read(&db).unwrap();
     std::fs::create_dir_all(f.dir.join("projects").join("never-started")).unwrap();
 
-    assert_eq!(floor::refusal(&f.dir, "old"), None);
+    assert_eq!(floor::refusal(&f.dir, "old", floor::FLOORS), None);
     assert_eq!(std::fs::read(&db).unwrap(), before);
     assert!(!f.dir.join("projects/never-started/wheel.db").exists());
 }
@@ -1314,7 +1315,41 @@ async fn an_empty_or_unreadable_selection_still_blocks_a_rollback() {
             RollBack::Refused,
             "{stored}"
         );
-        let why = floor::refusal(&f.dir, "old").unwrap();
+        let why = floor::refusal(&f.dir, "old", floor::FLOORS).unwrap();
         assert!(why.contains("worker -> creds ()"), "{stored}: {why}");
     }
+}
+
+#[test]
+fn each_floor_is_judged_on_its_own_items() {
+    let f = fixture(Mode::Prompt);
+    let project = f.dir.join("projects").join("p");
+    std::fs::create_dir_all(&project).unwrap();
+    rusqlite::Connection::open(project.join("wheel.db"))
+        .unwrap()
+        .execute_batch("CREATE TABLE wires (from_id TEXT, to_id TEXT, type TEXT);")
+        .unwrap();
+    let present = floor::Floor {
+        feature: "later",
+        noun: "thing(s)",
+        harm: "lose them",
+        probe: |_| Ok(vec!["one".into()]),
+    };
+    let failing = floor::Floor {
+        feature: "broken",
+        probe: |_| anyhow::bail!("cannot tell"),
+        ..present
+    };
+
+    let why = floor::refusal(&f.dir, "old", &[floor::INJECT_WIRES, present]).unwrap();
+    assert!(why.contains("the first build with later"), "{why}");
+    assert!(why.contains("project p: 1 thing(s)\n    one"), "{why}");
+    assert!(
+        !why.contains("inject"),
+        "that floor has nothing here: {why}"
+    );
+
+    let why = floor::refusal(&f.dir, "old", &[failing]).unwrap();
+    assert!(why.contains("project p: unreadable: cannot tell"), "{why}");
+    assert_eq!(floor::refusal(&f.dir, "old", &[]), None);
 }

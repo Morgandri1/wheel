@@ -205,8 +205,8 @@ pub async fn dispatch_with(action: config::Action, lane: Option<Arc<update::Lane
             Ok(())
         }
         config::Action::PrintFeatures => {
-            for feature in update::floor::FEATURES {
-                println!("{feature}");
+            for floor in update::floor::FLOORS {
+                println!("{}", floor.feature);
             }
             Ok(())
         }

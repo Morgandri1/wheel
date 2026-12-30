@@ -213,6 +213,10 @@ the target and, per project, the wires (names only). The refused build keeps run
 records the uid in `update/rollback-overrides.log`, and is cleared by the next update. Nothing else, no
 environment variable or setting, implies it.
 
+The floors are a list (`update/floor.rs`, `FLOORS`): a feature name, a read-only probe of one project's
+database, and what a build without the feature would do. `inject-wires` is the only entry. The override,
+failing closed and the record are shared, so a later floor is one more entry.
+
 **Not covered:** a rollback done without the driver, such as copying a binary by hand, deploying an old
 image or reinstalling an older commit. That is operator procedure only. Nor is this a boundary against a
 process running as wheeld's own user, which can write the override or the databases directly.

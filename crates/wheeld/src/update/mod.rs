@@ -655,9 +655,14 @@ impl Updater {
     /// The one way previous binaries are put back, so the floor cannot be
     /// walked around. `target` names them in a refusal.
     fn restore_previous(&self, target: &str) -> Result<RollBack> {
-        if !self.driver.previous_has(floor::INJECT_WIRES) {
+        let below: Vec<floor::Floor> = floor::FLOORS
+            .iter()
+            .filter(|f| !self.driver.previous_has(f.feature))
+            .copied()
+            .collect();
+        if !below.is_empty() {
             let data_dir = self.data_dir()?;
-            if let Some(why) = floor::refusal(data_dir, target) {
+            if let Some(why) = floor::refusal(data_dir, target, &below) {
                 let Some(actor) = floor::take_override(data_dir) else {
                     tracing::error!(
                         "not rolling back. {why}\nTo roll back anyway, run `{}`, then restart.",
