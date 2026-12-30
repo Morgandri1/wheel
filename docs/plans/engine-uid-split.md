@@ -439,6 +439,10 @@ choice that merges the sharers' trust domains.
   - The UI and the docs state plainly that agents sharing a workspace share ONE trust domain for
     secrets: code one of them leaves there (git hooks, `build.rs`, Makefiles, `.cargo/config.toml`,
     `node_modules/.bin`) runs with the other's env and credentials.
+  - Membership takes effect at spawn: the supplementary groups are fixed by the drop. When the operator
+    removes a node from a share, or deletes the share, the engine parks every affected running node at
+    once (stop now, resume on the next message), so no process keeps `g_ws` past the change. Gate test:
+    after removal, the node's live processes no longer hold `g_ws` and cannot open the workspace.
   - git's `safe.directory` is set for exactly those paths in each sharing node's own git config,
     written via `as_node`.
   - Children get umask 007. Everything else a node writes sits under 0700 parents, so the umask only
