@@ -519,8 +519,10 @@ choice that merges the sharers' trust domains.
     `node_modules/.bin`) runs with the other's env and credentials.
   - Membership takes effect at spawn: the supplementary groups are fixed by the drop. When the operator
     removes a node from a share, or deletes the share, the engine parks every affected running node at
-    once (stop now, resume on the next message), so no process keeps `g_ws` past the change. Gate test:
-    after removal, the node's live processes no longer hold `g_ws` and cannot open the workspace.
+    once (stop now, resume on the next message), so no process keeps `g_ws` past the change. The park
+    ends with `signal_all` as the node uid (AN3, `kill(-1)`), not only a process-group kill, so a
+    `setsid`'d child cannot keep the group. Gate test: the node first spawns a `setsid`'d child; after
+    removal, none of its processes hold `g_ws` and none can open the workspace.
   - git's `safe.directory` is set for exactly those paths in each sharing node's own git config,
     written via `as_node`.
   - Children get umask 007. Everything else a node writes sits under 0700 parents, so the umask only
