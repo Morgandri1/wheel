@@ -36,7 +36,7 @@ use agent_client_protocol::{Agent, Client};
 use futures_util::future::Either;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
-use wheel_kernel::as_node::KillGuard;
+use wheel_kernel::as_node::{self, KillGuard};
 use wheel_kernel::spawn::NodeUid;
 
 use super::super::driver::{kill_session, BoxFuture, DriverEvent, DriverSession};
@@ -169,9 +169,13 @@ impl AcpSession {
             }
         });
 
-        let mcp_servers = parse_mcp_servers(spec.mcp_servers.as_deref())?;
+        let mcp =
+            inline_or_file(spec.run_as, &spec.mcp_servers, spec.mcp_config.as_deref()).await?;
+        let mcp_servers = parse_mcp_servers(mcp.as_deref())?;
         let cwd = spec.cwd.clone();
-        let prompt = spec.prompt.clone().filter(|p| !p.trim().is_empty());
+        let prompt = inline_or_file(spec.run_as, &spec.prompt, Some(&spec.prompt_file))
+            .await?
+            .filter(|p| !p.trim().is_empty());
         let model = spec.model.clone();
         let resume = spec.resume.clone();
         let config_dir = spec.config_dir.clone();
@@ -554,6 +558,26 @@ async fn read_update(dispatch: agent_client_protocol::v1::Dispatch, expected: &s
         })
         .await;
     event
+}
+
+/// What the spec carries, else what its file holds, read as the node that
+/// owns it. A missing file is nothing to send; an unreadable one is an error,
+/// so no session quietly starts without its prompt or tools.
+async fn inline_or_file(
+    run_as: NodeUid,
+    inline: &Option<String>,
+    file: Option<&std::path::Path>,
+) -> std::io::Result<Option<String>> {
+    let (None, Some(path)) = (inline, file) else {
+        return Ok(inline.clone());
+    };
+    match as_node::read(run_as, path, as_node::MAX_BYTES).await {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|e| io_error(format!("{} is not UTF-8: {e}", path.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// The system prompt, in the shape ACP expects.

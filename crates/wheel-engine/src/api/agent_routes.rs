@@ -2588,7 +2588,10 @@ mod tests {
             .await
             .unwrap();
 
-        let installed = crate::auth::read_session(&rig.node_dir()).expect("its own store");
+        let run_as = run_as(&rig.state, rig.agent).unwrap();
+        let installed = crate::auth::read_session(run_as, &rig.node_dir())
+            .await
+            .expect("its own store");
         assert!(installed.is_refreshable());
         assert!(rig.session().is_none(), "nothing was put in the vault");
         assert!(!login_staging(&rig.state, rig.agent).exists());

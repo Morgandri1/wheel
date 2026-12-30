@@ -690,7 +690,7 @@ mod tests {
     #[tokio::test]
     async fn the_builders_credential_can_be_stored_read_and_cleared() {
         let h = Harness::new("credential");
-        let status = credential_status(State(h.state.clone())).await;
+        let status = credential_status(State(h.state.clone())).await.unwrap();
         assert_eq!(status.0["configured"], false);
 
         let _stored = credential_put(
@@ -702,14 +702,14 @@ mod tests {
         )
         .await
         .expect("stored");
-        let status = credential_status(State(h.state.clone())).await;
+        let status = credential_status(State(h.state.clone())).await.unwrap();
         assert_eq!(status.0["configured"], true);
         assert_eq!(status.0["kind"], "api_key");
 
         credential_delete(State(h.state.clone()))
             .await
             .expect("cleared");
-        let status = credential_status(State(h.state.clone())).await;
+        let status = credential_status(State(h.state.clone())).await.unwrap();
         assert_eq!(status.0["configured"], false);
     }
 
