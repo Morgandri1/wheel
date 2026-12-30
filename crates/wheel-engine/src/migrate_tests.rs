@@ -169,6 +169,29 @@ fn a_linked_database_keeps_the_rows_still_in_its_log() {
     assert!(board::get(&conn, late.id).unwrap().is_some());
 }
 
+/// Copying a linked database is the first thing to open it, so the log is judged before that.
+#[test]
+fn an_unfit_log_is_set_aside_before_a_linked_database_is_copied() {
+    let data = data();
+    agent(&data, "one");
+    let db = data.0.join("wheel.db");
+    std::fs::hard_link(&db, data.0.join("planted")).unwrap();
+    // A sound magic over another page size.
+    let mut planted = vec![0x37, 0x7f, 0x06, 0x82, 0, 0, 0, 0, 0, 0, 0x02, 0];
+    planted.resize(64, 0);
+    std::fs::write(data.0.join("wheel.db-wal"), &planted).unwrap();
+
+    migrate(&data).unwrap();
+
+    assert_eq!(std::fs::metadata(&db).unwrap().nlink(), 1);
+    // SQLite rewrites or removes a log it opens, so these bytes were never shown to it.
+    assert!(std::fs::read_dir(&data.0).unwrap().any(|entry| {
+        let path = entry.unwrap().path();
+        path.to_string_lossy().contains("wheel.db-wal.set-aside-")
+            && std::fs::read(path).unwrap() == planted
+    }));
+}
+
 #[test]
 fn a_linked_database_file_refuses_the_migration() {
     for name in ["wheel.db-wal", "wheel.db-journal"] {
