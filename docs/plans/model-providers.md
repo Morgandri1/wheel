@@ -629,6 +629,10 @@ proxied call, and drops any such claim a client sends (api to confirm the mechan
 older than 1 h, get 403 on each of the three, each with its own test: creating the inject wire, widening its keys, and the
 agent `write` wire; a fresh Session succeeds; a node token stays refused.
 
+**wheeld.** The Session-only rule for the consent wires is for hosted. wheeld has one local owner whose only credential is a
+token, so that token creates them (board apply still never does). Residual: on wheeld, an owner token placed in a vault can
+create these wires.
+
 Unchanged from api's design: the `Operator` and `ProjectAdmin` extractors with 404 on refusal; E1; the dedicated
 per-project route under F4's push protocol (`extensions:<project>` layer, generation counter, echo, restore/`resolve`); the
 host restarts, the API never calls `/restart`; one `extension_audit` table written in the same transaction as the change; no
