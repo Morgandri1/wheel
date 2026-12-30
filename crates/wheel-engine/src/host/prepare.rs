@@ -51,13 +51,15 @@ impl Block<'_> {
     /// alive. A dir that never had a database has no owners to find. A missing or marked dir is
     /// left alone. `run_migrate_uids(true)` is the engine's read-only `--check`, run first, before
     /// anything is stopped or changed: a board the split cannot place refuses here, whole.
-    pub async fn migrate_if_needed<F, Fut>(&self, run_migrate_uids: F) -> Result<()>
+    /// `recorded` is root's own record that the dir was migrated (host.db); the in-dir marker
+    /// only counts when it is root's single-link file.
+    pub async fn migrate_if_needed<F, Fut>(&self, recorded: bool, run_migrate_uids: F) -> Result<()>
     where
         F: Fn(bool) -> Fut,
         Fut: Future<Output = Result<()>>,
     {
         let data = self.data;
-        if std::fs::symlink_metadata(data).is_err() || migrate::is_marked(data) {
+        if recorded || std::fs::symlink_metadata(data).is_err() || migrate::is_marked(data) {
             return Ok(());
         }
         let needed = migrate::space_needed(data)?;
@@ -226,7 +228,12 @@ mod quarantine_tests {
             .build()
             .unwrap();
         let calls = std::cell::RefCell::new(Vec::new());
-        let refused = rt.block_on(block.migrate_if_needed(|check| {
+        assert!(rt
+            .block_on(block.migrate_if_needed(true, |_| async {
+                anyhow::bail!("a recorded split never migrates again")
+            }))
+            .is_ok());
+        let refused = rt.block_on(block.migrate_if_needed(false, |check| {
             calls.borrow_mut().push(check);
             async { anyhow::bail!("node x does not fit") }
         }));
@@ -238,7 +245,7 @@ mod quarantine_tests {
         );
 
         calls.borrow_mut().clear();
-        let busy = rt.block_on(block.migrate_if_needed(|check| {
+        let busy = rt.block_on(block.migrate_if_needed(false, |check| {
             calls.borrow_mut().push(check);
             async { Ok(()) }
         }));

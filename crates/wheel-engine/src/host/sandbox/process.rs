@@ -238,8 +238,11 @@ impl ProcessSandbox {
     #[cfg(target_os = "linux")]
     async fn migrate_if_needed(&self, id: &Uuid, secrets: &Secrets, uid: u32) -> Result<()> {
         let (data, scratch, label) = (self.project_dir(id), self.scratch_dir(uid), id.to_string());
+        let recorded = self.store.uid_split(id).await?;
         self.block(&data, &scratch, &label, uid)
-            .migrate_if_needed(|check| self.run_migrate_uids(id, secrets, uid, check))
+            .migrate_if_needed(recorded, |check| {
+                self.run_migrate_uids(id, secrets, uid, check)
+            })
             .await
     }
 
@@ -581,7 +584,10 @@ impl Sandbox for ProcessSandbox {
         let ids = crate::host::layout::Ids::for_block(uid);
         let data = self.project_dir(id);
         #[cfg(target_os = "linux")]
-        if std::fs::symlink_metadata(&data).is_ok() && !crate::host::migrate::is_marked(&data) {
+        if std::fs::symlink_metadata(&data).is_ok()
+            && !self.store.uid_split(id).await?
+            && !crate::host::migrate::is_marked(&data)
+        {
             // From before the uid split: the next start migrates it, once it has stopped
             // everything the project runs.
             return Ok(());
@@ -590,12 +596,17 @@ impl Sandbox for ProcessSandbox {
         crate::host::create_passable(&PathBuf::from(&self.cfg.data_dir).join("projects"))?;
         crate::host::layout::ensure(&data, ids)?;
         #[cfg(target_os = "linux")]
-        if !crate::host::migrate::is_marked(&data) {
-            let fd = crate::host::migrate::open_dir(&data)?;
-            crate::host::migrate::write_marker(
-                std::os::fd::AsFd::as_fd(&fd),
-                &mut crate::host::migrate::Kernel,
-            )?;
+        {
+            // Every start, before the engine (adversary B2).
+            crate::host::migrate::check_engine_files(&data, ids.engine_uid)?;
+            if !crate::host::migrate::is_marked(&data) {
+                let fd = crate::host::migrate::open_dir(&data)?;
+                crate::host::migrate::write_marker(
+                    std::os::fd::AsFd::as_fd(&fd),
+                    &mut crate::host::migrate::Kernel,
+                )?;
+            }
+            self.store.mark_uid_split(id).await?;
         }
         // 0700 and engine-only: the control socket inside is the engine's alone (070 criterion 8).
         make_owned_dir(&self.run_dir(id), ids.engine_uid, ids.engine_gid, 0o700)?;
