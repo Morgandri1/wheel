@@ -11,6 +11,7 @@ import {
   boardSizeWarning,
   deletionCost,
   patchSummary,
+  planHasUnshowable,
   workspaceGitLine,
   planDestroys,
   planSummary,
@@ -229,9 +230,15 @@ export function BuilderPanel({
         <Button
           size="sm"
           onClick={apply}
-          disabled={!rawBoard || applying || outcome?.kind !== "plan"}
+          disabled={!rawBoard || applying || outcome?.kind !== "plan" || planHasUnshowable(outcome.plan)}
           data-testid="btn-builder-apply"
-          title={outcome?.kind === "plan" ? undefined : "Check the plan first — apply confirms it."}
+          title={
+            outcome?.kind !== "plan"
+              ? "Check the plan first — apply confirms it."
+              : planHasUnshowable(outcome.plan)
+                ? UNSHOWABLE
+                : undefined
+          }
         >
           {applying ? "Applying…" : "Apply"}
         </Button>
@@ -428,6 +435,8 @@ function Outcome({
   );
 }
 
+const UNSHOWABLE = "This plan contains workspace changes this page can’t show — reload to update.";
+
 /** Where each agent's workspace is cloned from, per row, because a swapped URL is what consent is for. */
 function WorkspaceSources({ plan }: { plan: ApplyPlan }) {
   if (plan.workspace_git.length === 0 && plan.workspace_git_unreadable === 0) return null;
@@ -439,11 +448,9 @@ function WorkspaceSources({ plan }: { plan: ApplyPlan }) {
           {workspaceGitLine(c)}
         </p>
       ))}
-      {plan.workspace_git_unreadable > 0 ? (
-        <p className="text-micro text-[var(--danger)]" data-testid="builder-plan-workspace-git-unreadable">
-          {plan.workspace_git_unreadable} more workspace source change
-          {plan.workspace_git_unreadable === 1 ? " is" : "s are"} in this plan but can’t be shown here. Applying
-          consents to {plan.workspace_git_unreadable === 1 ? "it" : "them"} too.
+      {planHasUnshowable(plan) ? (
+        <p className="text-micro text-[var(--danger)]" data-testid="builder-plan-unshowable">
+          {UNSHOWABLE}
         </p>
       ) : null}
     </div>
