@@ -24,7 +24,7 @@ import { TablePanel } from "@/components/inspector/table-panel";
 import { ToolPanel } from "@/components/inspector/tool-panel";
 import { ScriptPanel } from "@/components/inspector/script-panel";
 import { VaultEnv } from "@/components/inspector/vault-env";
-import { EnvPending } from "@/components/inspector/env-pending";
+import { EnvPending, stopCurrentTurn, stopOutcomeMessage } from "@/components/inspector/env-pending";
 import { McpPanel } from "@/components/inspector/mcp-panel";
 import { VaultPanel } from "@/components/inspector/vault-panel";
 import { ChestPanel } from "@/components/inspector/chest-panel";
@@ -466,7 +466,16 @@ function AgentPanel({
 
       <EnvPending
         node={node}
-        onStop={() => void agent.interrupt().then(onChanged, (e: unknown) => toastError(e, "Couldn't stop the current turn."))}
+        onStop={() =>
+          void stopCurrentTurn(agent).then(
+            (outcome) => {
+              const message = stopOutcomeMessage(outcome);
+              if (message) toast(message);
+              onChanged();
+            },
+            (e: unknown) => toastError(e, "Couldn't stop the current turn."),
+          )
+        }
       />
 
       <VaultEnv node={node} nodes={nodes} />

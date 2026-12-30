@@ -171,7 +171,8 @@ export function vaultWireBadge(source: VaultWireSource | null, wire: Wire): stri
 }
 
 export const APPLIES_AFTER_TURN = "Applies after the current turn: the agent keeps its old environment until the engine parks it.";
-export const STOP_NOW_HINT = "Stopping the turn parks the agent; its next message resumes the same session with the new environment.";
+export const STOP_NOW_HINT = "Stop now ends the current turn and parks the agent; it resumes with the new environment.";
+export const ALREADY_PARKED = "Already parked; it will use the new environment.";
 export const NARROWED_NOT_CONTAINMENT =
   "A key was removed or a wire narrowed, but this agent keeps the old values until its current turn ends, which can take hours. That is not containment: it may already have copied them.";
 

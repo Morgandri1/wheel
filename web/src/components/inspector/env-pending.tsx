@@ -5,14 +5,33 @@
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
 import { Button } from "@/components/ui";
-import { APPLIES_AFTER_TURN, NARROWED_NOT_CONTAINMENT, STOP_NOW_HINT, envPending, envPendingNarrows } from "@/lib/vault-wire";
+import { ALREADY_PARKED, APPLIES_AFTER_TURN, NARROWED_NOT_CONTAINMENT, STOP_NOW_HINT, envPending, envPendingNarrows } from "@/lib/vault-wire";
 import type { WheelNode } from "@/lib/schema";
+import { ApiError } from "@/lib/auth";
+
+/**
+ * End the in-flight turn with one `POST /interrupt`: the engine parks the agent keeping its session,
+ * and the next spawn recomputes the env. Never `/stop`, which would drop the session. A 409 means
+ * there was no turn to end: an idle agent with a pending env is already parked.
+ */
+export async function stopCurrentTurn(agent: { interrupt: () => Promise<void> }): Promise<"parked" | "already_parked"> {
+  try {
+    await agent.interrupt();
+    return "parked";
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 409) return "already_parked";
+    throw e;
+  }
+}
+
+/** What to tell the operator once Stop now has run. */
+export function stopOutcomeMessage(outcome: "parked" | "already_parked"): string | null {
+  return outcome === "already_parked" ? ALREADY_PARKED : null;
+}
 
 /**
  * The agent's vault env changed while it runs. It catches up when the engine parks it after the
- * current turn; stopping the turn is the operator's immediate option (plan 5afd431). It is one
- * `POST /interrupt`, which cancels the turn and parks the agent keeping its session, so the next
- * spawn recomputes the env. Never `/stop`, which would drop the session. A change that takes
+ * current turn; Stop now is the operator's immediate option (plan 5afd431). A change that takes
  * something away says plainly that waiting is not containment.
  */
 export function EnvPending({
@@ -44,7 +63,7 @@ export function EnvPending({
           {APPLIES_AFTER_TURN} {STOP_NOW_HINT}
         </p>
         <Button size="sm" tone={narrows ? "danger" : undefined} data-testid={stopTestId} onClick={onStop}>
-          Stop the current turn
+          Stop now
         </Button>
       </div>
     </div>

@@ -4,7 +4,8 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { EnvPending } from "./env-pending";
+import { EnvPending, stopCurrentTurn, stopOutcomeMessage } from "./env-pending";
+import { ApiError } from "@/lib/auth";
 import type { WheelNode } from "@/lib/schema";
 
 afterEach(cleanup);
@@ -12,15 +13,15 @@ afterEach(cleanup);
 const agent = (state: object) => ({ id: "a", name: "worker", type: "agent", state: { kind: "agent", ...state } }) as unknown as WheelNode;
 
 describe("an agent whose vault env changed while it runs", () => {
-  it("says it applies after the current turn and offers stopping the turn as the immediate option", () => {
+  it("says it applies after the current turn and offers Stop now as the immediate option", () => {
     const onStop = vi.fn();
     render(<EnvPending node={agent({ status: "running", env_pending: true })} onStop={onStop} />);
     expect(screen.getByTestId("agent-env-pending").textContent).toContain(
       "Applies after the current turn: the agent keeps its old environment until the engine parks it.",
     );
-    expect(screen.getByTestId("btn-env-pending-stop").textContent).toBe("Stop the current turn");
+    expect(screen.getByTestId("btn-env-pending-stop").textContent).toBe("Stop now");
     expect(screen.getByTestId("agent-env-pending").textContent).toContain(
-      "Stopping the turn parks the agent; its next message resumes the same session with the new environment.",
+      "Stop now ends the current turn and parks the agent; it resumes with the new environment.",
     );
     expect(screen.queryByTestId("agent-env-pending-narrows")).toBeNull();
     fireEvent.click(screen.getByTestId("btn-env-pending-stop"));
@@ -40,3 +41,25 @@ describe("an agent whose vault env changed while it runs", () => {
   });
 });
 
+
+describe("Stop now", () => {
+  it("is one interrupt, which parks the agent", async () => {
+    const interrupt = vi.fn().mockResolvedValue(undefined);
+    expect(await stopCurrentTurn({ interrupt })).toBe("parked");
+    expect(interrupt).toHaveBeenCalledOnce();
+    expect(stopOutcomeMessage("parked")).toBeNull();
+  });
+
+  it("reads a 409 as nothing to end: the agent is already parked", async () => {
+    const interrupt = vi.fn().mockRejectedValue(new ApiError(409, "no_turn", "no turn in flight"));
+    expect(await stopCurrentTurn({ interrupt })).toBe("already_parked");
+    expect(stopOutcomeMessage("already_parked")).toBe("Already parked; it will use the new environment.");
+  });
+
+  it("passes any other failure to the caller", async () => {
+    const failure = new ApiError(500, "internal", "boom");
+    await expect(stopCurrentTurn({ interrupt: vi.fn().mockRejectedValue(failure) })).rejects.toBe(failure);
+    const offline = new Error("offline");
+    await expect(stopCurrentTurn({ interrupt: vi.fn().mockRejectedValue(offline) })).rejects.toBe(offline);
+  });
+});

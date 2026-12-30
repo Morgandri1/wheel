@@ -561,10 +561,12 @@ function parkAfterTurn(record: ProjectRecord, node: WheelNode, narrows = false) 
 /**
  * The engine's interrupt: cancel the turn, kill the child, keep the session, park. The mock's
  * pending window stands in for the turn, so an agent waiting on env_pending is "in a turn" here.
- * With nothing in flight it is a no-op, as on the engine.
+ * With nothing in flight there is nothing to end: 409, which the UI reads as "already parked".
  */
 function interruptTurn(record: ProjectRecord, node: AgentNode) {
-  if (node.state?.status !== "running" && !node.state?.env_pending) return;
+  if (node.state?.status !== "running" && !node.state?.env_pending) {
+    throw new EngineRefusal(409, "no turn in flight", "no_turn");
+  }
   setAgentState(record, node, { status: "parked", env_pending: false, env_pending_narrows: false } as Partial<NodeState>);
   boardChanged(record);
 }
