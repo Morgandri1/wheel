@@ -159,7 +159,7 @@ impl CommandProgram {
     }
 }
 
-/// Where the engine is, and the uid the CLI checks is serving there (finding 070).
+/// Where the engine is, and the uid the CLI checks is serving there.
 fn name_engine(cmd: &mut tokio::process::Command, block: Option<UidBlock>, socket: Option<&Path>) {
     let Some(block) = block else {
         return;

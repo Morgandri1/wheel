@@ -2,7 +2,7 @@
 // Licensed under the PolyForm Noncommercial License 1.0.0.
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
-//! Finding 070: two nodes run as two uids, and neither reaches the other's
+//! Uid split: two nodes run as two uids, and neither reaches the other's
 //! files or process, or writes where the engine reads from.
 //!
 //! Needs root: `cargo test -p wheel-engine --test uid_split_isolation -- --ignored`.

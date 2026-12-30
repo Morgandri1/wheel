@@ -2,7 +2,7 @@
 // Licensed under the PolyForm Noncommercial License 1.0.0.
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
-//! Finding 070: a node can squat a name in the project's scratch before another
+//! Uid split: a node can squat a name in the project's scratch before another
 //! node has it, but cannot take over one that node already holds.
 //!
 //! Needs root: `cargo test -p wheel-engine --test uid_split_scratch -- --ignored`.

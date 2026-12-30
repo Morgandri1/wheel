@@ -2,7 +2,7 @@
 // Licensed under the PolyForm Noncommercial License 1.0.0.
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
-//! SEC-uid-split-builder-run-dir (finding 070): a Builder turn starts only when the data dir and
+//! SEC-uid-split-builder-run-dir: a Builder turn starts only when the data dir and
 //! `builder-run/` are exactly as the host's root step makes them.
 //!
 //! Needs root, to own directories as other uids and drop the child to one:

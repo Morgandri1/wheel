@@ -2,8 +2,8 @@
 // Licensed under the PolyForm Noncommercial License 1.0.0.
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
-//! The directories the host's root step makes for a project (finding 070,
-//! `docs/plans/engine-uid-split.md`, layout table), and the check to run before
+//! The directories the host's root step makes for a project
+//! (`docs/plans/engine-uid-split.md`, layout table), and the check to run before
 //! trusting one.
 //!
 //! Nothing here creates, chowns or chmods: a directory that differs from the

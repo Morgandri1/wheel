@@ -6,7 +6,7 @@
 # `USER` line:
 #
 #   engine — started as root, it is handed to `wheel-host engine-entry`, which lays out the volume
-#            and drops to the project's uid block (finding 070). Started unprivileged with a block,
+#            and drops to the project's uid block. Started unprivileged with a block,
 #            it is refused here: nothing would lay the volume out or drop. Started unprivileged
 #            without one, it runs as is, and the engine refuses unless WHEEL_ISOLATION=shared_uid.
 #            The engine itself must never be root: `--permission-mode bypassPermissions` is refused as root in a way

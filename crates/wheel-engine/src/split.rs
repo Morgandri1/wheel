@@ -3,7 +3,7 @@
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
 //! What must hold before an engine under a uid split serves anything
-//! (finding 070, docs/plans/engine-uid-split.md).
+//! (docs/plans/engine-uid-split.md).
 //!
 //! Every wire check rests on state only the engine can write. Nothing here
 //! repairs what it did not make: a directory that is wrong may already hold
