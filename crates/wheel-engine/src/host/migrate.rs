@@ -1528,15 +1528,14 @@ pub fn leftover_resets(root: &Path, root_uid: u32) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// Engine holding dirs with their base, and the look-alikes only to be named.
+pub type EngineResets = (Vec<(String, u32)>, Vec<String>);
+
 /// The `.reset-*` entries at the scratch root that are not root's own holding dirs: an
 /// engine-owned 0700 dir (not a link) whose owner is a block base is a pre-split scratch's holding
 /// dir whose delete was cut short (prepare's `retire_old_scratch`), returned with that base; every
 /// other such name is only reported.
-pub fn engine_resets(
-    root: &Path,
-    root_uid: u32,
-    bases: &[u32],
-) -> Result<(Vec<(String, u32)>, Vec<String>)> {
+pub fn engine_resets(root: &Path, root_uid: u32, bases: &[u32]) -> Result<EngineResets> {
     let root_fd = open_dir(root)?;
     let (mut engine, mut other) = (Vec::new(), Vec::new());
     for n in names(root_fd.as_fd())? {
