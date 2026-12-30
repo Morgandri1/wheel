@@ -331,7 +331,9 @@ async fn run_dirs(s: &AppState, id: Uuid, run_as: NodeUid) -> ApiResult<RunDirs>
     let (dir_mode, _) = modes(run_as);
     let set =
         |path: &std::path::Path, mode| std::fs::set_permissions(path, Permissions::from_mode(mode));
-    set(&node_dir, dir_mode)
+    // Traversable but not listable under a split, so one script cannot find another's runs.
+    let node_mode = run_as.uid().map_or(dir_mode, |_| 0o711);
+    set(&node_dir, node_mode)
         .and_then(|()| set(&dir, dir_mode))
         .and_then(|()| set(&home, 0o555))
         .map_err(|e| {
