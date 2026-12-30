@@ -508,7 +508,11 @@ script run dir.
 - Migration: a pre-split data dir starts, is converted, and the board, agents and workspaces still
   work.
 - The `uids_prove_isolation` gate is rewritten. "Child uid ≠ engine uid" now proves engine isolation
-  only. The rewritten gate also requires the script's uid to differ from every agent's (per-node uids).
+  only. The rewritten gate (adversary G2) requires the script's uid to be unique among ALL node uids
+  (agents, other scripts, MCP and tool children), not the engine uid, and outside the system range
+  `base + 61 .. base + 63`, computed from the uids the drop actually produced and the isolation mode
+  on `/v1/engine`, never from config or env. Test: two script nodes forced onto one slot (fixture)
+  make `=1` refuse.
   Under the split it passes and `WHEEL_SCRIPT_EXEC=1` (isolated) runs; on a single-uid wheeld
   (`isolation: shared_uid`) the gate fails and `=1` still refuses. "trusted" requires the uid split
   plus the checks above. Gate test: `=1` runs under the split, refuses on shared_uid.
