@@ -90,7 +90,7 @@ pub fn entries(ids: Ids) -> Vec<Entry> {
         system("builder-run", ids.builder, 0o700),
         system("oauth-refresh", ids.vault_credentials, 0o700),
         system("fetch-run", ids.fetch, 0o700),
-        system("mirror", ids.fetch, 0o755),
+        system("mirror", ids.fetch, 0o711),
     ]);
     all
 }
@@ -249,7 +249,7 @@ mod tests {
                 ("builder-run", 20_063, 20_063, 0o700),
                 ("oauth-refresh", 20_062, 20_062, 0o700),
                 ("fetch-run", 20_061, 20_061, 0o700),
-                ("mirror", 20_061, 20_061, 0o755),
+                ("mirror", 20_061, 20_061, 0o711),
             ]
         );
     }
@@ -328,6 +328,61 @@ mod tests {
                 (e.uid, e.gid, e.mode)
             );
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Root only. A node finds a mirror only by the key its own alternates name: it may open
+    /// mirror/<key>/objects but never list mirror/ (plan engine-uid-split.md, adversary UL-1).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn as_root_a_node_cannot_list_the_mirrors_but_can_open_one_by_key() {
+        use crate::host::as_uid::{in_child, Ended};
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        if crate::host::skip_unless_root() {
+            return;
+        }
+        let root = tempdir();
+        let data = root.join("p");
+        let ids = Ids::for_block(61_192);
+        ensure(&data, ids).unwrap();
+        let objects = data.join("mirror/k/objects");
+        std::fs::create_dir_all(&objects).unwrap();
+        std::fs::write(objects.join("o"), "x").unwrap();
+        for (p, mode) in [
+            (data.join("mirror/k"), 0o755),
+            (objects.clone(), 0o755),
+            (objects.join("o"), 0o644),
+        ] {
+            std::os::unix::fs::chown(&p, Some(ids.fetch), Some(ids.fetch)).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let path = |p: &Path| CString::new(p.as_os_str().as_bytes()).unwrap();
+        let (listing, object) = (path(&data.join("mirror")), path(&objects.join("o")));
+        let node = ids.engine_uid + 2;
+        let ended = in_child(|| unsafe {
+            // SAFETY: plain syscalls in the forked child, on strings built before the fork.
+            if libc::setgroups(0, std::ptr::null()) != 0
+                || libc::setresgid(ids.agent_gid, ids.agent_gid, ids.agent_gid) != 0
+                || libc::setresuid(node, node, node) != 0
+            {
+                return 10;
+            }
+            if !libc::opendir(listing.as_ptr()).is_null() {
+                return 11;
+            }
+            let fd = libc::open(object.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+            if fd < 0 {
+                return 12;
+            }
+            libc::close(fd);
+            0
+        });
+        assert_eq!(
+            ended,
+            Ended::Exited(0),
+            "10 setid, 11 listed, 12 not opened"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }
