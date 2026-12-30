@@ -13,14 +13,17 @@ yet** and replaces the draft when it arrives.
 Goals:
 1. A model-provider registry in the engine. Each provider carries its own registry of agent adapters. It replaces the
    closed `Harness` enum and the fixed `AcpAdapter` list.
-2. Extensions contribute providers, loaded when the engine loads its components.
+2. Extensions contribute providers, loaded when the engine loads its components. More generally (Morgan, via PM):
+   extensions can change how the engine works without changing engine code, including its codecs, dialers and
+   listeners (§3.3), without native code in the engine.
 3. The host operator can fetch extensions, and a project admin can enable or disable them, through the API and the
    `wheel` CLI.
 4. Claude and Codex are built-in providers in the same registry, with no behaviour change.
 
 Non-goals (v1):
-- In-process third-party code: no `dlopen`, no WASM host, no scripting inside the engine.
-- Extension-supplied codecs, listeners or dialers from a fetched extension (§3.3).
+- **Native** third-party code in the engine: no `dlopen`. (Sandboxed WASM for codecs is in scope, §3.3.)
+- Extensions overriding a security control: envelope framing and escaping, wire enforcement, auth, redaction,
+  sandbox profiles, SSRF policy. "Change the way the engine works" stops there.
 - Extension OAuth or device-code login flows. Installed providers authenticate with a key from a vault or the
   node's stored token.
 - A marketplace, search, automatic updates, or signature infrastructure.
@@ -50,12 +53,12 @@ selection per Cargo feature set.
 | Form | Rust crate linked into an engine binary | Archive: manifest plus files, pinned by SHA-256 |
 | Arrives by | Reviewed image build | Host operator fetch, at runtime |
 | Trust | Engine code | **Untrusted**: the same as agent-run code |
-| May register | Agents, programs, codecs, listeners, dialers, providers | Providers only in v1 |
-| Runs | In process | Only as a child process, never in the engine |
+| May register | Agents, programs, codecs, listeners, dialers, providers | Providers (M2), codecs (M4), dialers and listeners (M5) |
+| Runs | In process, natively | Child process, or (codecs only) a WASM sandbox inside the engine |
 
 **This amends task 30's M0 statement** that there is no loading at runtime and that all extension code carries engine
-trust. It stays true for code in the engine process. An installed extension is data that the engine reads, plus files
-that only a child process executes. Morgan should confirm the amendment (Q1).
+trust. It stays true for **native** code. An installed extension is data that the engine reads, files that a child
+process executes, and WASM codec modules that run with no capabilities. Morgan should confirm the amendment (Q1).
 
 ### 3.2 Archive and manifest
 
@@ -87,6 +90,10 @@ are bundled, and **nothing is installed or run at fetch time** (no npm install, 
 }
 ```
 
+Besides `providers`, a manifest may declare `languages` (later), `codecs` (`{id, module}`, M4), and `dialers` and
+`listeners` (`{id, runtime, entry, args}`, M5). Each engine version refuses keys it does not implement. The manifest
+`name` follows the rules of the existing `ExtensionId` used by extension nodes (sdk-core to confirm).
+
 Rules, checked at fetch and again at every load (unknown fields are refused):
 - `name`, provider `id`, agent `id`: `^[a-z][a-z0-9-]{0,31}$`. `claude` and `codex` are taken.
 - `protocol`: `acp` only in v1. `ClaudeDriver`'s stream-json parser is Claude-specific, and one protocol means one
@@ -103,13 +110,67 @@ Rules, checked at fetch and again at every load (unknown fields are refused):
 
 The auth probe that the task brief mentions is left out of v1 (Q5).
 
-### 3.3 Codecs, listeners, dialers, programs
+### 3.3 Codecs, dialers, listeners, programs
 
-- **Codecs, listeners, dialers: built-in and compiled extensions only.** They are Rust trait objects that see every
-  message or open the engine's own sockets. Supplying them from a fetched archive would need in-process code. An
-  out-of-process codec protocol would be a new security surface with no user asking for it.
-- **Programs (script languages):** task 30's `ScriptLanguage` returns data only, so a manifest can express it later
-  (`languages: [...]`). The same R1 to R5 rules would apply. Not in v1 (Q2). The manifest reserves the key.
+**First, a gap on main: the engine does not consult these seams yet.** No production code path asks the registry for
+a codec, dialer or listener; they are registered and listed by `/v1/primitives`, nothing more. Endpoint ingress uses
+axum directly and the tool executor makes its own requests. An extension that registered one today would change
+nothing. Each seam therefore needs two things: an engine call site that resolves it by name, and a way to supply it.
+The call sites are the larger part, and the only part that changes engine code (once).
+
+**Selection.** Task 30 makes a duplicate name a startup error, so an extension cannot silently replace a built-in. It
+adds a name, and configuration picks it (an endpoint's codec, an extension node's listener). Built-ins stay the default.
+
+**Fixed, not a seam:** the `agent-prompt` envelope (`EngineCodes`) and its escaping. It is what stops message bodies
+forging attribution. An extension codec applies to bytes at the edges, before the engine builds the envelope or after,
+never in place of it.
+
+Options weighed:
+
+| | (a) Out-of-process component over a socket | (b) WASM (wasmtime component model) | (c) Native, operator-only tier |
+|---|---|---|---|
+| Containment | Process plus the sandbox profile; same bounds as an agent child | Memory-safe sandbox; only imported capabilities | None: a fault or malice is full engine compromise, vault key included |
+| Cost per call | IPC and a serialisation; fine for connections, poor per small transform | Near native; instantiation cheap after compile | Native |
+| Lifecycle | Spawn, health, restart, stop; holds memory while idle | A function call | Load only; unloading is unsafe |
+| Fits | Anything with a long-lived connection or an existing node/python library | Pure byte transforms | Everything |
+| Price | Protocol and supervisor to build | wasmtime: a large dependency (compile time, binary size, `qa:deps-budget`) | Rust has no stable ABI, so plugins must match the exact build |
+
+**(c) is rejected for every seam.** The reviewed, statically linked extension of task 30 already is the native tier. A
+runtime-loaded dylib adds ABI breakage and removes the review, for no capability the build lacks.
+
+| Seam | Choice | Why |
+|---|---|---|
+| Codec | **(b) WASM** | `PacketCodec` is a synchronous pure transform. A module with **no imports** (no WASI, clock, files or network) cannot leak or reach anything. IPC per packet and a process per codec would buy nothing. |
+| Dialer | **(a) component** | It needs sockets, TLS and usually a vendor library. In a child these exist already under one sandbox model. |
+| Listener | **(a) component** | Same, and it is long-lived with its own state and reconnect logic. |
+| Program (script language) | Already (a) | Task 30's data-only registration, expressible in a manifest (`languages`), R1 to R5 applying (Q2). |
+
+**Why not WASM for dialers and listeners.** It would be tighter: the host could grant only named destinations, and the
+engine's SSRF policy could apply to every connect. Against it: the useful connectors (chat, queue, vendor SDKs) are
+node or python libraries that do not build to WASM components, and async sockets plus TLS in a component is the least
+mature part of that stack (to be checked by a spike before M5, not assumed). If the spike shows otherwise, the same
+manifest entry gains `"runtime": "wasm"` for them; the frame protocol below does not change.
+
+**Codec rules (M4).** Exports `encode` and `decode` over bytes. Each call has a fuel or epoch deadline, a memory cap
+and an output size cap (the §3c message and value limits). A trap or overrun fails that packet visibly; it never
+falls back to another codec or passes bytes through. `decode` cannot set `from`: the engine assigns it, as the trait
+already requires. Output is untrusted and goes through the normal envelope escaping.
+
+**Dialer and listener rules (M5).**
+- A component is a child started through `child_command` under its own profile, speaking length-prefixed frames
+  (`dial`, `accept`, `data`, `close`, `error`) on a descriptor it inherits. No port and no engine token.
+- The engine adapts that channel to `SocketDialer` / `SocketListener`. One process per (project, component),
+  started on first use, restarted with backoff, stopped with the engine. A listener cannot idle-park, so each one is
+  a standing cost; cap them per project.
+- A listener attaches to an **extension node**, which already exists and may only `send` to agents. So the board
+  shows and limits where its input can go. The engine sets the sender; a frame cannot claim to be a user or agent.
+- A component opens its own connections, so **the engine's SSRF policy does not cover it.** It has a child's network
+  reach. This is stated at enable time.
+- Public inbound traffic still arrives only through engine ingress; a component does not get a listening port that the
+  internet can reach. In v1 a listener either connects out (long poll, websocket client) or is handed ingress requests
+  by the engine.
+- Credentials: an extension node may not wire to a vault today. Adding `extension → vault (read, inject only)` is a
+  matrix change that needs its own security review (Q11).
 
 ## 4. Registry and types (draft for sdk-core)
 
@@ -240,6 +301,11 @@ Honest limits, to state in the UI and docs:
   turn per `result` for installed providers and ignore their figure. Events still pass the F008 session-id check.
 - Its output is untrusted text: transcripts, logs and envelopes are escaped and redacted as for any harness.
 
+**Codec modules and connector components** (§3.3) add to the review: a WASM module is instantiated with an empty
+import set and refused otherwise; wasmtime itself becomes trusted code parsing untrusted input; limits are tested
+with looping, allocating and oversized modules. A connector's frames are untrusted input to the engine (bounded
+length, no sender or wire fields), and its network reach is a child's, outside SSRF policy.
+
 ### 8.3 Credential keys and vault rules
 - A provider's keys join the credential set, so fallback withholding, ambiguity, auth detection and redaction apply.
 - One key has one owning provider. A manifest cannot claim a built-in's key, so it cannot make itself the recipient of
@@ -284,6 +350,8 @@ hash; the extension child's env equals the built-in child's env shape (no engine
 | M1 | `harness` becomes a validated string; tolerant loading and `409`/`400`; registry-derived name sets; `providers` in primitives; web reads the list; validate route (task 30 M3). Release boundary. | sdk-core, sdk-runtime, web, api |
 | M2 | Manifest types, verifying loader, generic ACP provider, `WHEEL_EXTENSIONS`, behind the flag. Tested with a fake ACP agent from a local directory. | sdk-core, sdk-extensions, sdk-harness, sdk-runtime |
 | M3 | Host store and fetch, API routes, CLI, web. | sdk-runtime, api, sdk-extensions, web |
+| M4 | Engine call sites resolve codecs by name; WASM codec host with the §3.3 limits. | sdk-core, sdk-runtime, sdk-extensions |
+| M5 | WASM-socket spike; call sites for dialers and listeners; component supervisor and frame protocol. | sdk-runtime, sdk-extensions, sdk-core |
 
 Every milestone: adversary and QA review, coverage at least 90 % per touched crate.
 
@@ -291,7 +359,7 @@ Every milestone: adversary and QA review, coverage at least 90 % per touched cra
 
 | | Question | Recommendation |
 |---|---|---|
-| Q1 | May runtime-installed extensions exist at all, against task 30's "reviewed build only"? | Yes, out of process only. (Morgan) |
+| Q1 | May runtime-installed extensions exist at all, against task 30's "reviewed build only"? | Yes: child processes and capability-free WASM, never native. (Morgan) |
 | Q2 | Script languages from manifests? | Later; reserve the key. |
 | Q3 | Where does `HarnessDriver` live so one registry can hold it? | Move the contract into wheel-core. (sdk-core, sdk-harness) |
 | Q4 | Providers that need a custom base URL? | Built into the extension's own files or args, visible in `show`. Do not allow routing variables in `env`. |
@@ -301,3 +369,6 @@ Every milestone: adversary and QA review, coverage at least 90 % per touched cra
 | Q8 | Signatures? | Not in v1; hash pinning by the operator. |
 | Q9 | Resume after the provider's version changes? | Try, and surface a failure. |
 | Q10 | Wait for task 26 profiles before shipping installed providers on a shared host? | Do not block: only the deployment operator can install, and the flag is off. State the limit. Morgan may prefer to wait. |
+| Q11 | May an extension node read a vault (`inject` only), so a listener or dialer can authenticate? | Yes, after its own security review; without it M5 connectors are of little use. (PM owns the matrix) |
+| Q12 | Accept wasmtime as an engine dependency? | Yes, behind a Cargo feature, decided with a measured build cost before M4. |
+| Q13 | Which engine paths should go through these seams first? | Endpoint payload codec, then an extension node's listener. Morgan's use case should pick; none is named yet. |
