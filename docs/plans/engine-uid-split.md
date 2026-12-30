@@ -106,7 +106,7 @@ script run dir.
    1. The host starts the engine once with `--migrate-uids`. The engine allocates slots for existing
       nodes and writes a 0600 engine-owned manifest `{path → uid}` covering `creds/<node>` and existing
       workspaces, then exits.
-   2. The host (root) validates every path. It must be under `<data>/agents` or `<data>/ws`, reached with
+   2. The host (root) validates every path. It must be under `<data>/creds`, `<data>/run`, `<data>/oauth-staging`, `<data>/scratch` or `<data>/ws`, reached with
       `O_NOFOLLOW` component by component.
    3. The host then `lchown`s the paths recursively without following links, and sets `wheel.db*` to 0600,
       the db dir to 0700 and `<data>` to 0711.
