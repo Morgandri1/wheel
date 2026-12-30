@@ -807,6 +807,6 @@ in parallel, but it means little until this lands.
   narrow a key; after the env-park the child is gone and the sign-in has ended with that reason.
 - **Mirror tokens (S3 C).** The mirror fetch uses only the workspace's `git.vault_ref`. A git workspace with no
   `vault_ref` is fetched anonymously (a public repo still works; a private one stops fetching after the split).
-  `--migrate-uids --check` lists every git workspace without a `vault_ref` as a warning (it cannot tell a private
-  repo offline), and the release runbook tells the operator to set `vault_ref` on the wheel-dev board before
-  the release. A node's own push/fetch with its vault token in env is unchanged.
+  `--migrate-uids --check` lists every git workspace without a `vault_ref` as INFO ("fetched anonymously"), never
+  as a warning or failure: it cannot tell a private repo offline, and a public repo (such as the wheel-dev board's)
+  needs nothing set. An operator with a private repo sets `vault_ref` on it. A node's own push/fetch with its vault token in env is unchanged.
