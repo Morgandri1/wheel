@@ -6,43 +6,26 @@
 //! report is process-global, so no other test here can have started it.
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use wheel_engine::host::config::{Backend, Config};
+use wheel_engine::host::config::Config;
 
 const SECRET: &str = "host-secret-at-least-16-chars";
 
+/// Through `from_env`, as `main` builds it, so a field added to `Config` never breaks this.
+/// Its own test binary, so setting the environment races nothing.
 fn cfg(bind_addr: String, data_dir: &str) -> Config {
-    Config {
-        bind_addr,
-        secret: SECRET.into(),
-        backend: Backend::External,
-        data_dir: data_dir.into(),
-        engine_image: "wheel-engine:stub".into(),
-        docker_network: "wheel".into(),
-        engine_port: 7000,
-        memory_bytes: 1 << 30,
-        nano_cpus: 1_000_000_000,
-        pids_limit: 512,
-        start_timeout_secs: 30,
-        uid_range_start: 20_000,
-        uid_stride: 64,
-        uid_range_end: 60_000,
-        run_dir: "/tmp/wheel-run-test".into(),
-        rlimit_nproc: 4096,
-        rlimit_address_space_bytes: None,
-        rlimit_fsize_bytes: 8 * 1024 * 1024 * 1024,
-        rlimit_nofile: 16384,
-        rlimit_cpu_secs: None,
-        reap_grace_secs: 1,
-        disk_floor_mb: 1,
-        reconcile_concurrency: 8,
-        engine_base_url: "http://127.0.0.1:1".into(),
-        oauth_allowed_projects: Vec::new(),
-        engine_disk_env: Vec::new(),
-        scratch_dir: std::env::temp_dir()
-            .join(format!("wheel-scratch-test-{}", uuid::Uuid::new_v4()))
-            .display()
-            .to_string(),
+    for (k, v) in [
+        ("WHEEL_HOST_SECRET", SECRET.to_string()),
+        ("SANDBOX_BACKEND", "external".into()),
+        ("WHEEL_ENV", "dev".into()),
+        ("BIND_ADDR", bind_addr),
+        ("WHEEL_DATA_DIR", data_dir.into()),
+        ("WHEEL_RUN_DIR", format!("{data_dir}/run")),
+        ("ENGINE_BASE_URL", "http://127.0.0.1:1".into()),
+    ] {
+        std::env::set_var(k, v);
     }
+    std::env::remove_var("RAILWAY_PUBLIC_DOMAIN");
+    Config::from_env().expect("a dev config")
 }
 
 async fn healthz(addr: &str) -> Option<serde_json::Value> {
