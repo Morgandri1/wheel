@@ -9,6 +9,7 @@ use std::path::Path;
 use wheel_kernel::as_node::signal_group;
 use wheel_kernel::spawn::{
     child_command, isolation, run_children_in, Isolation, NodeUid, SystemUid, UidBlock,
+    TMPDIR_REQUIRED,
 };
 
 /// Both halves in one test: the first needs the block not yet set.
@@ -58,9 +59,11 @@ async fn once_set_every_child_and_signal_drops_first() {
         [61, 62, 63]
     );
     assert!(node.in_workspaces([59]).is_err());
+    let unmade = std::fs::create_dir_all(TMPDIR_REQUIRED).unwrap_err();
+    assert_eq!(unmade.kind(), ErrorKind::NotADirectory);
     for run_as in [node, NodeUid::system(SystemUid::Builder)] {
         let mut split = child_command("true", run_as, Path::new("/"));
-        assert_eq!(tmpdir(&split), None, "the engine's TMPDIR was inherited");
+        assert_eq!(tmpdir(&split), Some(TMPDIR_REQUIRED.into()));
         split.env("TMPDIR", "/its-own");
         assert_eq!(tmpdir(&split), Some("/its-own".into()));
     }
