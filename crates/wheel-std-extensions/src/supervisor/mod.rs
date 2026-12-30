@@ -4705,6 +4705,70 @@ done
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Two agents name one remote and one vault; only the first is wired to it.
+    #[tokio::test]
+    async fn an_agent_not_wired_to_a_workspaces_vault_gets_no_part_of_its_mirror() {
+        let (sup, wired, dir) = fake_supervisor("mirror-a", serde_json::Value::Null, |_| {});
+        let vault = wired_vault(&sup, wired, "forge", "TOKEN", "s3cret-fixture");
+        let unwired = wheel_board::Node::new(
+            Uuid::new_v4(),
+            "mirror-b".parse().unwrap(),
+            wheel_board::Position::default(),
+            wheel_board::NodeConfig::Agent(Default::default()),
+        );
+        board::create(&sup.db.lock().unwrap(), &unwired).unwrap();
+
+        let url = "https://example.invalid/o/r.git";
+        let engine_tmp = sup.cfg.data_dir.join(wheel_kernel::layout::ENGINE_TMP.name);
+        std::fs::create_dir_all(&engine_tmp).unwrap();
+        let salt = mirror::salt(&engine_tmp).unwrap();
+        let repo = mirror::mirror_of(
+            &sup.cfg.data_dir.join(wheel_kernel::layout::MIRROR.name),
+            &mirror::canonical(url).unwrap(),
+            mirror::Key {
+                salt: &salt,
+                credential: &format!("vault:{vault}/TOKEN"),
+            },
+        );
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let workspaces: Vec<wheel_board::Workspace> = vec![serde_json::from_value(
+            serde_json::json!({ "path": "src", "git": { "url": url, "vault_ref": "forge/TOKEN" } }),
+        )
+        .unwrap()];
+        let wanted = (url.to_string(), Some("forge/TOKEN".to_string()));
+        let ws_root = dir.join("ws-b");
+
+        let theirs = sup.mirror_workspaces(wired, &ws_root, &workspaces).await;
+        assert_eq!(theirs[&wanted], Ok(repo));
+
+        let mirrors = sup
+            .mirror_workspaces(unwired.id, &ws_root, &workspaces)
+            .await;
+        let why = mirrors[&wanted].as_ref().unwrap_err();
+        assert!(why.starts_with("workspace_vault_unwired"), "{why}");
+
+        let stores = dir.join("stores-b");
+        let made = workspace::materialise(
+            NodeUid::for_slot(0).unwrap(),
+            &stores,
+            &ws_root,
+            &dir,
+            &workspaces,
+            workspace::Source::Mirrored(&mirrors),
+        )
+        .await
+        .unwrap();
+        assert!(made.cwd.is_none());
+        assert!(
+            made.failures[0].contains("workspace_vault_unwired"),
+            "{:?}",
+            made.failures
+        );
+        assert!(!stores.exists(), "no store, so no alternates");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     fn choose_fallback(sup: &Supervisor, agent: Uuid, vault: Uuid) {
         let conn = sup.db.lock().unwrap();
         let mut node = board::get(&conn, agent).unwrap().unwrap();
