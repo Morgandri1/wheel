@@ -38,8 +38,10 @@ script run dir.
 
 1. **Uids.** Each project already owns a block of `UID_STRIDE` (64) uids from `base`. The engine runs as
    `base`. The agent group is gid `base + 1`. Node `n`'s slot gives uid `base + 2 + slot`. The host
-   passes `WHEEL_UID_BASE` and `WHEEL_UID_STRIDE` to the engine. The engine refuses to start in process
-   or docker mode if they are missing or inconsistent with its own uid.
+   passes `WHEEL_UID_BASE` and `WHEEL_UID_STRIDE` to the engine. The engine refuses to start if they are
+   inconsistent with its own uid. It also refuses if they are missing, unless `WHEEL_ISOLATION=shared_uid`
+   is set explicitly, which only single-uid wheeld does. A host that forgets the block therefore fails
+   closed.
 2. **Privilege to drop.** The engine keeps exactly `CAP_SETUID` and `CAP_SETGID`, ambient across exec,
    and nothing else (contract §2). The host sets them with `PR_SET_KEEPCAPS`, its own uid drop, then
    capset plus `PR_CAP_AMBIENT_RAISE`. `no_new_privs` stays on.
