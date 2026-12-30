@@ -178,6 +178,12 @@ fn a_board_with_more_nodes_than_uids_writes_no_manifest() {
     let why = format!("{:#}", refused.unwrap_err());
     assert!(why.contains("uid_slots_exhausted"), "{why}");
     assert!(!written(&data).exists());
+    // Nothing was written on the way to refusing: the tokens are still there.
+    let conn = db::open(&data.0.join("wheel.db")).unwrap();
+    let tokens: i64 = conn
+        .query_row("SELECT count(*) FROM node_tokens", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(tokens, 2);
 }
 
 #[test]

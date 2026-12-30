@@ -247,7 +247,16 @@ fn a_copy_stops_at_its_caps() {
             files: 0,
         },
     ] {
-        assert!(copy(&objects, None, Tree::Objects, &objects, &mut budget).is_err());
+        let open = open_one(&objects).unwrap();
+        let copied = copy(
+            &open,
+            &objects,
+            None,
+            Tree::Objects,
+            Path::new(""),
+            &mut budget,
+        );
+        assert!(copied.is_err());
     }
 }
 
@@ -288,4 +297,33 @@ fn a_worktree_caught_mid_operation_is_listed_and_still_migrates() {
     assert!(lines[1].contains(&f.agent.name) && lines[1].contains("mid-rebase"));
     check(&f.data, agents).unwrap();
     privatise(&f.data, agents).unwrap();
+}
+
+#[test]
+fn a_store_already_in_a_nodes_place_is_never_adopted() {
+    let f = fixture();
+    let agents = std::slice::from_ref(&f.agent);
+    let planted = f.data.join("repos").join(f.agent.node.to_string());
+    std::fs::create_dir(&planted).unwrap();
+    let pointer = std::fs::read_to_string(f.ws.join(".git")).unwrap();
+
+    for refused in [check(&f.data, agents), privatise(&f.data, agents)] {
+        let why = format!("{:#}", refused.unwrap_err());
+        assert!(why.contains("adopts nothing"), "{why}");
+    }
+    assert_eq!(std::fs::read_to_string(f.ws.join(".git")).unwrap(), pointer);
+    assert_eq!(std::fs::read_dir(&planted).unwrap().count(), 0);
+    assert!(!f.data.join("engine-tmp/repos-staging").exists());
+}
+
+#[test]
+fn a_directory_swapped_for_a_link_is_not_walked_through() {
+    let f = fixture();
+    let agents = std::slice::from_ref(&f.agent);
+    let (logs, elsewhere) = (f.store.join("logs"), f.data.join("elsewhere"));
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::rename(&logs, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &logs).unwrap();
+    let why = format!("{:#}", check(&f.data, agents).unwrap_err());
+    assert!(why.contains("logs is not a plain"), "{why}");
 }

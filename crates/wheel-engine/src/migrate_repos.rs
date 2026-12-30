@@ -6,12 +6,15 @@
 //! the shared one away: the node's branches, stashes and index are only there.
 //!
 //! No git is run, because the old store's config and hooks were agent-writable and the engine uid
-//! holds the database. Only plain files are copied, no link is followed, and the store's config,
-//! hooks, `info/` and alternates stay behind. Nothing else is running, so nothing changes under
-//! the walk.
+//! holds the database. Only plain files are copied, and the store's config, hooks, `info/` and
+//! alternates stay behind. `--check` walks a live board, so every component is opened without
+//! following a link and judged on the descriptor that is then read.
 
 use std::ffi::OsStr;
-use std::os::unix::fs::MetadataExt;
+use std::fs::File;
+use std::io::{ErrorKind, Read};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -108,27 +111,73 @@ fn ref_content_ok(text: &str) -> bool {
     }
 }
 
-fn check_ref_file(path: &Path) -> Result<()> {
-    match read_small(path)? {
+/// The path of an open file, or of `name` inside an open directory.
+fn at(open: &File, name: impl AsRef<Path>) -> PathBuf {
+    Path::new("/proc/self/fd")
+        .join(open.as_raw_fd().to_string())
+        .join(name)
+}
+
+fn open_one(path: &Path) -> std::io::Result<File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        // Not blocking, so a fifo opens and is then refused for what it is.
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+/// `rel` below `root`, one component at a time, none of them a link; `None` if it is not there.
+fn open_beneath(root: &Path, rel: &Path) -> Result<Option<File>> {
+    let mut open = open_one(root).with_context(|| format!("opening {}", root.display()))?;
+    for part in rel.components() {
+        let Component::Normal(name) = part else {
+            bail!("{} is not a path below {}", rel.display(), root.display());
+        };
+        open = match open_one(&at(&open, name)) {
+            Ok(next) => next,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "{} is not a plain single-link file or a directory",
+                        root.join(rel).display()
+                    )
+                })
+            }
+        };
+    }
+    Ok(Some(open))
+}
+
+fn check_ref(file: &File, shown: &Path) -> Result<()> {
+    match small_text(file)? {
         Some(text) if ref_content_ok(&text) => Ok(()),
-        None if std::fs::symlink_metadata(path).is_err() => Ok(()),
         _ => bail!(
             "{} does not hold a commit or a ref under refs/",
-            path.display()
+            shown.display()
         ),
     }
 }
 
-fn check_packed_refs(path: &Path) -> Result<()> {
-    let found = match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        other => other.with_context(|| format!("inspecting {}", path.display()))?,
+fn check_ref_file(store: &Path, rel: &Path) -> Result<()> {
+    match open_beneath(store, rel)? {
+        Some(file) => check_ref(&file, &store.join(rel)),
+        None => Ok(()),
+    }
+}
+
+fn check_packed_refs(store: &Path) -> Result<()> {
+    let path = store.join("packed-refs");
+    let Some(mut file) = open_beneath(store, Path::new("packed-refs"))? else {
+        return Ok(());
     };
-    // Anything else is refused by the copy.
+    let found = file.metadata()?;
     if !found.is_file() || found.len() > Budget::default().bytes >> 6 {
         bail!("{} is not a plain file of a sensible size", path.display());
     }
-    for line in std::fs::read_to_string(path)?.lines() {
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    for line in text.lines() {
         let sound = line.starts_with('#')
             || line.strip_prefix('^').is_some_and(oid)
             || line
@@ -170,9 +219,27 @@ pub fn unfinished(data_dir: &Path, agents: &[Agent]) -> Result<Vec<String>> {
     Ok(lines)
 }
 
+/// A node's `repos/` directory is only ever one this run made: whatever is there already could
+/// have been planted, and nothing is merged into it.
+fn taken(data_dir: &Path, found: &[Worktree]) -> Vec<String> {
+    let mut lines: Vec<_> = found
+        .iter()
+        .filter_map(|wt| wt.private.parent())
+        .filter(|node| std::fs::symlink_metadata(node).is_ok())
+        .map(|node| {
+            let shown = node.strip_prefix(data_dir).unwrap_or(node).display();
+            format!("{shown} is already there, and the migration adopts nothing")
+        })
+        .collect();
+    lines.sort();
+    lines.dedup();
+    lines
+}
+
 /// Every rule [`privatise`] applies, writing nothing.
 pub fn check(data_dir: &Path, agents: &[Agent]) -> Result<()> {
     let (found, mut failed) = worktrees(data_dir, agents)?;
+    failed.extend(taken(data_dir, &found));
     for wt in &found {
         if let Err(e) = copy_store(wt, None) {
             failed.push(failure(wt, &e));
@@ -185,40 +252,29 @@ pub fn check(data_dir: &Path, agents: &[Agent]) -> Result<()> {
 /// staged in `engine-tmp/` and renamed into place only once all of them have passed.
 pub fn privatise(data_dir: &Path, agents: &[Agent]) -> Result<()> {
     let (found, mut failed) = worktrees(data_dir, agents)?;
+    failed.extend(taken(data_dir, &found));
     let repos = data_dir.join("repos");
     let staging = data_dir.join("engine-tmp").join("repos-staging");
     // Whatever an interrupted run left is not trusted.
     remove_tree_if_there(&staging)?;
-    let mut staged = Vec::new();
     for wt in &found {
-        let at = staging.join(wt.private.strip_prefix(&repos)?);
-        if let Err(e) = copy_store(wt, Some(&at)) {
+        let into = staging.join(wt.private.strip_prefix(&repos)?);
+        if let Err(e) = copy_store(wt, Some(&into)) {
             failed.push(failure(wt, &e));
         }
-        staged.push(at);
     }
     if !failed.is_empty() {
         remove_tree_if_there(&staging)?;
         return refuse(&failed);
     }
-    for (wt, at) in found.iter().zip(&staged) {
-        // Two worktrees of one store share a copy, so the second finds it already moved.
-        if at.exists() {
-            if wt.private.exists() {
-                copy(
-                    at,
-                    Some(&wt.private),
-                    Tree::Plain,
-                    at,
-                    &mut Budget::default(),
-                )?;
-                remove_tree_if_there(at)?;
-            } else {
-                std::fs::create_dir_all(wt.private.parent().context("a store has a parent")?)?;
-                std::fs::rename(at, &wt.private)
-                    .with_context(|| format!("moving into {}", wt.private.display()))?;
-            }
-        }
+    let mut nodes: Vec<_> = found.iter().filter_map(|wt| wt.private.parent()).collect();
+    nodes.sort();
+    nodes.dedup();
+    for node in nodes {
+        rename_new(&staging.join(node.strip_prefix(&repos)?), node)
+            .with_context(|| format!("moving into {}", node.display()))?;
+    }
+    for wt in &found {
         let gitdir = wt.private.join("worktrees").join(&wt.entry);
         let next = wt.pointer.with_extension("uid-split");
         remove_if_there(&next)?;
@@ -227,6 +283,36 @@ pub fn privatise(data_dir: &Path, agents: &[Agent]) -> Result<()> {
             .with_context(|| format!("repointing {}", wt.pointer.display()))?;
     }
     remove_tree_if_there(&staging)
+}
+
+/// A rename that fails rather than replace anything.
+#[cfg(target_os = "linux")]
+fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes());
+    let (from, to) = (c(from)?, c(to)?);
+    // SAFETY: both are NUL-terminated paths that outlive the call.
+    let moved = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if moved == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// There is no uid split off Linux, so nothing is migrated there.
+#[cfg(not(target_os = "linux"))]
+fn rename_new(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(ErrorKind::Unsupported.into())
 }
 
 fn failure(wt: &Worktree, why: &anyhow::Error) -> String {
@@ -257,7 +343,7 @@ fn worktrees(data_dir: &Path, agents: &[Agent]) -> Result<(Vec<Worktree>, Vec<St
             continue;
         }
         for entry in dirs_in(&store.join("worktrees"))? {
-            let Some(recorded) = read_small(&entry.join("gitdir"))? else {
+            let Some(recorded) = read_small(data_dir, &entry.join("gitdir"))? else {
                 continue;
             };
             let pointer = PathBuf::from(recorded.trim_end());
@@ -278,7 +364,7 @@ fn worktrees(data_dir: &Path, agents: &[Agent]) -> Result<(Vec<Worktree>, Vec<St
                 }
             }
             // Repointed by an earlier run.
-            let points_here = read_small(&pointer)?.is_some_and(|text| {
+            let points_here = read_small(data_dir, &pointer)?.is_some_and(|text| {
                 text.trim_end()
                     .strip_prefix("gitdir: ")
                     .is_some_and(|to| Path::new(to) == entry)
@@ -347,14 +433,21 @@ fn dirs_in(dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// The text of a short plain file; `None` for anything else.
-fn read_small(path: &Path) -> Result<Option<String>> {
-    match std::fs::symlink_metadata(path) {
-        Ok(m) if m.is_file() && m.nlink() == 1 && m.len() <= POINTER_MAX => {
-            Ok(Some(std::fs::read_to_string(path)?))
-        }
-        Ok(_) => Ok(None),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("inspecting {}", path.display())),
+fn small_text(mut file: &File) -> Result<Option<String>> {
+    let found = file.metadata()?;
+    if !found.is_file() || found.nlink() != 1 || found.len() > POINTER_MAX {
+        return Ok(None);
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(Some(text))
+}
+
+/// [`small_text`] of `path` below `data_dir`; `None` too if it is not there.
+fn read_small(data_dir: &Path, path: &Path) -> Result<Option<String>> {
+    match open_beneath(data_dir, path.strip_prefix(data_dir)?)? {
+        Some(file) => small_text(&file),
+        None => Ok(None),
     }
 }
 
@@ -384,9 +477,9 @@ fn copy_store(wt: &Worktree, to: Option<&Path>) -> Result<()> {
     if let Some(to) = to {
         std::fs::create_dir_all(to.join(&entry))?;
     }
-    check_ref_file(&wt.store.join("HEAD"))?;
-    check_ref_file(&wt.store.join(&entry).join("HEAD"))?;
-    check_packed_refs(&wt.store.join("packed-refs"))?;
+    check_ref_file(&wt.store, Path::new("HEAD"))?;
+    check_ref_file(&wt.store, &entry.join("HEAD"))?;
+    check_packed_refs(&wt.store)?;
     let mut budget = Budget::default();
     for (part, tree) in [
         (PathBuf::from("HEAD"), Tree::Plain),
@@ -399,8 +492,18 @@ fn copy_store(wt: &Worktree, to: Option<&Path>) -> Result<()> {
         (entry.join("logs"), Tree::Plain),
     ] {
         let into = to.map(|to| to.join(&part));
-        let from = wt.store.join(&part);
-        copy(&from, into.as_deref(), tree, &from, &mut budget)?;
+        let Some(from) = open_beneath(&wt.store, &part)? else {
+            continue;
+        };
+        let shown = wt.store.join(&part);
+        copy(
+            &from,
+            &shown,
+            into.as_deref(),
+            tree,
+            Path::new(""),
+            &mut budget,
+        )?;
     }
     let Some(to) = to else {
         return Ok(());
@@ -415,47 +518,57 @@ fn copy_store(wt: &Worktree, to: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-/// Copy what belongs to `tree` of a plain file or a tree of them, below `root`. Absent is fine; a
-/// link, a second name for a file or a special file is not, because following or dropping one
-/// would copy the wrong thing or lose work.
+/// Copy what belongs to `tree` of an open plain file or directory, `rel` below the part being
+/// copied. A link, a second name for a file or a special file is refused, because following or
+/// dropping one would copy the wrong thing or lose work.
 fn copy(
-    from: &Path,
+    from: &File,
+    shown: &Path,
     to: Option<&Path>,
     tree: Tree,
-    root: &Path,
+    rel: &Path,
     budget: &mut Budget,
 ) -> Result<()> {
-    let found = match std::fs::symlink_metadata(from) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        other => other.with_context(|| format!("inspecting {}", from.display()))?,
-    };
-    let rel = from.strip_prefix(root)?;
+    let found = from.metadata()?;
     if found.is_dir() {
         if rel.components().count() >= DEPTH_MAX {
-            bail!("{} is nested too deeply", from.display());
+            bail!("{} is nested too deeply", shown.display());
         }
         if let Some(to) = to {
             std::fs::create_dir_all(to)?;
         }
-        for entry in std::fs::read_dir(from)? {
+        for entry in std::fs::read_dir(at(from, ""))? {
             let name = entry?.file_name();
+            let next = open_one(&at(from, &name)).with_context(|| {
+                format!(
+                    "{} is not a plain single-link file",
+                    shown.join(&name).display()
+                )
+            })?;
             let into = to.map(|to| to.join(&name));
-            copy(&from.join(&name), into.as_deref(), tree, root, budget)?;
+            copy(
+                &next,
+                &shown.join(&name),
+                into.as_deref(),
+                tree,
+                &rel.join(&name),
+                budget,
+            )?;
         }
         return Ok(());
     }
     if !found.is_file() || found.nlink() != 1 {
-        bail!("{} is not a plain single-link file", from.display());
+        bail!("{} is not a plain single-link file", shown.display());
     }
     match tree {
         Tree::Objects if !is_object(rel) => return Ok(()),
         // What an interrupted git left behind.
-        Tree::Refs if from.extension().is_some_and(|e| e == "lock") => return Ok(()),
+        Tree::Refs if shown.extension().is_some_and(|e| e == "lock") => return Ok(()),
         Tree::Refs => {
             let name = Path::new("refs").join(rel);
             let name = name.to_str().filter(|name| ref_name_ok(name));
-            anyhow::ensure!(name.is_some(), "{} is not a ref name", from.display());
-            check_ref_file(from)?;
+            anyhow::ensure!(name.is_some(), "{} is not a ref name", shown.display());
+            check_ref(from, shown)?;
         }
         _ => {}
     }
@@ -468,9 +581,10 @@ fn copy(
         .checked_sub(found.len())
         .context("the store is too large")?;
     if let Some(to) = to {
-        // Objects are read-only, so a copy from an earlier run cannot be written over.
+        // Two worktrees of one store share a copy, and an object is read-only once written.
         remove_if_there(to)?;
-        std::fs::copy(from, to).with_context(|| format!("copying {}", from.display()))?;
+        // Through the descriptor that was judged, from its start: a ref has been read.
+        std::fs::copy(at(from, ""), to).with_context(|| format!("copying {}", shown.display()))?;
     }
     Ok(())
 }
