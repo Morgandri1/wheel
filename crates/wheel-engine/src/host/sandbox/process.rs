@@ -1585,6 +1585,8 @@ mod tests {
         assert_eq!(env[wheel_kernel::config::ENV_UID_BASE], "20128");
         assert_eq!(env[wheel_kernel::config::ENV_UID_STRIDE], "64");
         assert!(!env.contains_key("WHEEL_ISOLATION"));
+        // The docker entry's marker lets an engine listen on TCP under a block; never here.
+        assert!(!env.contains_key("WHEEL_ENGINE_ENTRY"));
     }
 
     /// The operator's engine disk limits reach the engine as set (plan "Disk").

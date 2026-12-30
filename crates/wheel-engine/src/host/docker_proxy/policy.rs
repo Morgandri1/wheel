@@ -897,6 +897,16 @@ mod tests {
                 "WHEEL_ISOLATION",
             ),
             (
+                "the entry's own marker, from the caller",
+                |b| {
+                    b["Env"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!("WHEEL_ENGINE_ENTRY=docker"))
+                },
+                "WHEEL_ENGINE_ENTRY",
+            ),
+            (
                 "privilege gain allowed",
                 |b| b["HostConfig"]["SecurityOpt"] = json!(["seccomp=unconfined"]),
                 "SecurityOpt",
@@ -947,6 +957,11 @@ mod tests {
                 "published ports",
                 |b| b["HostConfig"]["PortBindings"] = json!({"7000/tcp":[{"HostPort":"7000"}]}),
                 "\"PortBindings\"",
+            ),
+            (
+                "every exposed port published",
+                |b| b["HostConfig"]["PublishAllPorts"] = json!(true),
+                "\"PublishAllPorts\"",
             ),
             (
                 "volumes from another container",
