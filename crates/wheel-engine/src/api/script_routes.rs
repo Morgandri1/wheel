@@ -25,7 +25,8 @@ use serde::Deserialize;
 use uuid::Uuid;
 use wheel_board::{NodeConfig, NodeType, ScriptConfig, ScriptLanguage};
 use wheel_kernel::as_node::KillGuard;
-use wheel_kernel::spawn::NodeUid;
+use wheel_kernel::db::slots::Slot;
+use wheel_kernel::spawn::{NodeUid, UidBlock};
 
 use super::{ApiError, ApiResult, AppState};
 use crate::db::board;
@@ -121,25 +122,31 @@ fn real_uid_of(_pid: u32) -> Option<u32> {
     None
 }
 
-/// The one fact that actually has to be true before this engine runs
-/// untrusted, agent-or-operator-authored code: the child's real uid differs
-/// from the engine's own. A pure comparison over plain `u32`s (rather than a
-/// function that spawns something) so the DECISION is unit-testable without
-/// a privileged process to observe -- see the tests below.
+/// What has to be true before this engine runs a script: the uid the child
+/// actually has is this script node's alone. Not the engine's, not a system
+/// uid, and no other node's, live or retired. Without a split that holds for
+/// no uid at all.
 ///
-/// `child` is `None` when it could not be determined, which counts as
-/// UNPROVEN and therefore refused: a fact this engine cannot verify is not
-/// one it may act as though it verified.
-///
-/// Under today's reality -- nothing in this engine calls setuid/setgid or
-/// `pre_exec` anywhere (F007 is unbuilt) -- `child` is always `Some(own)`,
-/// so this always returns `false` and [`execute`] always refuses, regardless
-/// of `WHEEL_SCRIPT_EXEC`. That is deliberate: the check does not need F007's
-/// code to exist to do its job, and it will start passing correctly, with no
-/// further change here, the day a real per-node uid drop lands and actually
-/// changes what a spawned child's uid is.
-fn uids_prove_isolation(own: u32, child: Option<u32>) -> bool {
-    child.is_some_and(|uid| uid != own)
+/// `child` is `None` when it could not be read, which is unproven and so
+/// refused.
+fn uids_prove_isolation(
+    own: u32,
+    child: Option<u32>,
+    block: Option<UidBlock>,
+    node: Uuid,
+    slots: &[Slot],
+) -> bool {
+    let (Some(uid), Some(block)) = (child, block) else {
+        return false;
+    };
+    // Node uids start two above the base; the system uids follow the last one.
+    let slot = uid.checked_sub(block.base() + 2);
+    let Some(slot) = slot.filter(|slot| *slot < block.slots()) else {
+        return false;
+    };
+    let mut holders = slots.iter().filter(|held| held.slot == slot);
+    let sole = holders.next().filter(|_| holders.next().is_none());
+    uid != own && sole.is_some_and(|held| held.node == node && !held.retired)
 }
 
 /// `enforce_isolation` exists ONLY so the tests below can exercise the spawn/capture/timeout
@@ -218,7 +225,12 @@ async fn execute(
     if enforce_isolation {
         let own = own_real_uid();
         let child_uid = pid.and_then(real_uid_of);
-        if !uids_prove_isolation(own, child_uid) {
+        let slots = {
+            let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
+            wheel_kernel::db::slots::all(&conn).map_err(|e| ApiError::internal(e.to_string()))?
+        };
+        let block = wheel_kernel::spawn::uid_block();
+        if !uids_prove_isolation(own, child_uid, block, id, &slots) {
             kill_group(run_as, pgid).await;
             let _ = child.wait().await;
             guard.disarm();
@@ -382,19 +394,32 @@ mod tests {
     // --- the uid isolation gate (ADVERSARY review of this PR) ------------------------------
 
     #[test]
-    fn uids_prove_isolation_is_true_only_for_a_known_different_uid() {
+    fn only_a_uid_of_the_scripts_own_proves_isolation() {
+        let block = UidBlock::new(20000, 64);
+        let (script, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let held = |slot, node, retired| Slot {
+            slot,
+            node,
+            retired,
+        };
+        let mine = [held(0, script, false), held(1, other, false)];
+        let proves =
+            |child, block, slots: &[Slot]| uids_prove_isolation(20000, child, block, script, slots);
+        assert!(proves(Some(20002), block, &mine));
+        // Unread, unsplit, the engine's, the agents' group, another node's,
+        // unallocated, and the system uids.
+        assert!(!proves(None, block, &mine));
+        assert!(!proves(Some(20002), None, &mine));
+        for uid in [0, 20000, 20001, 20003, 20004, 20061, 20062, 20063, 20064] {
+            assert!(!proves(Some(uid), block, &mine), "{uid}");
+        }
+        let shared = [held(0, script, false), held(0, other, false)];
         assert!(
-            !uids_prove_isolation(1000, Some(1000)),
-            "the same uid, however it was spawned, proves nothing"
+            !proves(Some(20002), block, &shared),
+            "two nodes on one slot"
         );
-        assert!(
-            uids_prove_isolation(1000, Some(1001)),
-            "a genuinely different uid is what the check exists to find"
-        );
-        assert!(
-            !uids_prove_isolation(1000, None),
-            "an unreadable/undetermined child uid must be UNPROVEN, not assumed safe"
-        );
+        let retired = [held(0, script, true)];
+        assert!(!proves(Some(20002), block, &retired));
     }
 
     /// The end-to-end proof this review asked for: under today's reality (nothing in this
