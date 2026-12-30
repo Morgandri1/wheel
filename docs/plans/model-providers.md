@@ -294,10 +294,16 @@ How a run maps, the same for both shapes:
 - **Request shape (W3).** Only `{method, path, body}`: no headers, scheme or host. The runner adds the run token itself
   and builds the URL from the engine base plus that exact path. Methods come from an allowlist, the ones the CLI uses
   (`GET`, `POST`).
-- **Path (W3): checked strictly, before anything else.** The part before `?` is ASCII, with no `%` at all, no `.` or
-  `..` segment, no empty segment and no backslash, and starts with `/v1/cli/`. A fragment is refused. Anything else is
-  `-1`. The query never takes part in routing; it may hold percent-encoded values, which is how the CLI's reads pass
-  their address.
+- **Path (W3, P1): an allowlist, checked before anything else.** The part before the first `?` holds only
+  `[A-Za-z0-9/_-]`, has no empty segment, and starts with `/v1/cli/`. CLI paths are fixed literals and values go in the
+  query, so this one rule refuses every encoding (`%2e`, `%2f`, `%5c`, `%252e`, `%3F`, `%23`), dots, backslashes,
+  control characters, spaces and non-ASCII. The query never takes part in routing and may hold percent-encoded values.
+- **No fragment, no smuggling (P2).** `#` is refused anywhere, query included: a URL parser would silently drop what
+  follows, and the query run would not be the one checked. The query also refuses control characters, spaces and
+  non-ASCII, since the request may go raw over the unix socket.
+- **The runner builds the request (P3).** URL = fixed base + validated path + `?` + query, by concatenation: never
+  `Url::join` or anything else that re-resolves the guest path. The only headers are `Authorization` (the run token)
+  and `Content-Type`, never guest-supplied.
 - **Memory and size (W4).** Every pointer and length, the one `wheel_alloc` returns included, is bounds-checked against
   guest memory; a violation traps the guest, and host memory is never read. A request over 1 MiB is `-1`,
   refused before sending. The engine still applies each route's own limit (message 256 KiB, ctx or table row 1 MiB), so
@@ -305,7 +311,8 @@ How a run maps, the same for both shapes:
   carry it.
 - Tests: `/v1/cli/../agents/x/start`, `/v1/cli/%2e%2e/x` and `/v1//cli/` each give `-1`; a bad pointer traps; an
   oversize request gives `-1`; an oversize response gives `-4` and the call happened once; `/v1/cli/read?addr=notes%2Frow`
-  passes and `/v1/cli/%2e%2e/x?y` is refused.
+  passes and `/v1/cli/%2e%2e/x?y` is refused. Also `-1`: `/v1/cli/%2E%2E/x`, `/v1/cli/x%3F`, `/v1/cli/x%252e`, CR or LF
+  in the path, query or method, and `#` in the query.
 
 Never load a precompiled (`.cwasm`)
 module from anywhere a project can write: wasmtime treats it as trusted native code. **There is no compile cache in v1**: it compiles from the `.wasm`
@@ -715,9 +722,9 @@ extension:
     ancestor pass the C1 test (weakest item decides), and the refusal names the path. Test with a user-writable copy.
   - The store and config formats carry a version, so an admin copy older than the daemon refuses clearly instead of
     misreading.
-- **Residual on a single-uid wheeld (X3):** the agent shares a uid with the daemon and engine, whose own binaries and
-  data that uid can write. So it **can choose among installed, operator-approved versions, but cannot add or change
-  extension code.**
+- **Residual on a single-uid wheeld (X3):** the daemon binary, and the engine inside it, are writable by the agents'
+  uid, so an agent can run a build that ignores the root config and loads any installed hash. So it **can choose among
+  installed, operator-approved versions, but cannot add or change extension code.**
 - **Default limits (sdk ruling), operator-configurable in the root config:** archive 64 MiB, unpacked 256 MiB,
   10,000 files; WASM memory 256 MiB, with an epoch deadline equal to the script's `timeout_secs` (default 60, max 300);
   8 concurrent script runs per project. Refusal codes: `script_depth_exceeded`, `script_concurrency_exceeded`.
