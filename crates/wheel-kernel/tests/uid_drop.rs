@@ -12,6 +12,18 @@ use wheel_kernel::spawn::{
     TMPDIR_REQUIRED,
 };
 
+/// A refused drop is only acceptable where there was no privilege to drop with.
+/// As root, or where CI promises root, it means the drop itself is broken.
+fn accept_refusal(refused: std::io::Error) {
+    // SAFETY: cannot fail.
+    let root = unsafe { libc::geteuid() } == 0;
+    assert!(
+        !root && std::env::var_os("WHEEL_CI_HAS_ROOT").is_none(),
+        "root, but the drop was refused: {refused}"
+    );
+    assert_eq!(refused.kind(), ErrorKind::PermissionDenied);
+}
+
 /// Both halves in one test: the first needs the block not yet set.
 ///
 /// With `CAP_SETUID`/`CAP_SETGID` (root) the children really drop, and the
@@ -115,7 +127,7 @@ async fn once_set_every_child_and_signal_drops_first() {
                 assert_eq!(field(caps), ["0000000000000000"], "{caps}");
             }
         }
-        Err(refused) => assert_eq!(refused.kind(), ErrorKind::PermissionDenied),
+        Err(refused) => accept_refusal(refused),
     }
     let system = child_command("cat", NodeUid::system(SystemUid::Fetch), Path::new("/"))
         .arg("/proc/self/status")
@@ -132,7 +144,7 @@ async fn once_set_every_child_and_signal_drops_first() {
             }
             assert_eq!(line("Groups:").split_whitespace().count(), 1);
         }
-        Err(refused) => assert_eq!(refused.kind(), ErrorKind::PermissionDenied),
+        Err(refused) => accept_refusal(refused),
     }
     // The sleeper runs as this user, not the node: out of the node's reach
     // unless the engine is the one signalling.
