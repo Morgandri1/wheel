@@ -1288,6 +1288,7 @@ mod tests {
         let held = backoff::Record {
             refusals: 1,
             at: u64::MAX / 2,
+            code: backoff::WORKSPACE_FAILED.into(),
             reason: format!("{}: ws/a cannot be split", backoff::WORKSPACE_FAILED),
         };
         sb.store
