@@ -179,9 +179,9 @@ export const NOTHING_TO_STOP = "Nothing was running to stop; it keeps the old en
 export const MAYBE_OLD_ENV =
   "If a turn was running it was stopped and restarts with the new environment; otherwise the agent keeps the old environment until it parks.";
 export const CUT_OFF_WITH_STOP = "To cut it off now, use Stop (ends the session).";
-export const NARROWS_UNKNOWN = "If a key was removed or changed, this agent keeps the old value until it parks.";
+export const NARROWS_UNKNOWN = "If a key was removed, changed or no longer wired, this agent keeps the old value until it parks.";
 export const NARROWED_NOT_CONTAINMENT =
-  "A key was removed or its value changed, but this agent keeps the old values until its current turn ends, which can take hours. That is not containment: it may already have copied them.";
+  "A key was removed, its value changed, or a wire narrowed, but this agent keeps the old values until its current turn ends, which can take hours. That is not containment: it may already have copied them.";
 
 /**
  * The engine marks an agent whose effective vault env changed while its process is alive: a mode or

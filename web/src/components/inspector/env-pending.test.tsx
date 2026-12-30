@@ -31,7 +31,7 @@ describe("an agent whose vault env changed while it runs", () => {
   it("says plainly that a removal or narrowing is not contained by waiting", () => {
     render(<EnvPending node={agent({ status: "running", env_pending: true, env_pending_narrows: true })} onStop={vi.fn()} />);
     expect(screen.getByTestId("agent-env-pending-narrows").textContent).toBe(
-      "A key was removed or its value changed, but this agent keeps the old values until its current turn ends, which can take hours. That is not containment: it may already have copied them.",
+      "A key was removed, its value changed, or a wire narrowed, but this agent keeps the old values until its current turn ends, which can take hours. That is not containment: it may already have copied them.",
     );
   });
 
@@ -43,7 +43,7 @@ describe("an agent whose vault env changed while it runs", () => {
 
 
 describe("whether the pending change takes something away", () => {
-  const UNKNOWN = "If a key was removed or changed, this agent keeps the old value until it parks.";
+  const UNKNOWN = "If a key was removed, changed or no longer wired, this agent keeps the old value until it parks.";
 
   it("says so neutrally while the engine does not report it", () => {
     render(<EnvPending node={agent({ status: "running", env_pending: true })} onStop={vi.fn()} />);
