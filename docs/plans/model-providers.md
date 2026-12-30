@@ -294,14 +294,15 @@ How a run maps, the same for both shapes:
 - **Request shape (W3).** Only `{method, path, body}`: no headers, scheme or host. The runner adds the run token itself
   and builds the URL from the engine base plus that exact path. Methods come from an allowlist, the ones the CLI uses
   (`GET`, `POST`).
-- **Path (W3): checked strictly, before anything else.** ASCII only, no `%` at all, no `.` or `..` segment, no empty
-  segment, no backslash, no query or fragment; then the `/v1/cli/` prefix. Anything else is `-1`. **Consequence:** the
-  CLI's reads that take their address in a query string (`/v1/cli/read?addr=…`, `ls`, `secret`) cannot be made through
-  `wheel.call` as ruled.
+- **Path (W3): checked strictly, before anything else.** The part before `?` is ASCII, with no `%` at all, no `.` or
+  `..` segment, no empty segment and no backslash, and starts with `/v1/cli/`. A fragment is refused. Anything else is
+  `-1`. The query never takes part in routing; it may hold percent-encoded values, which is how the CLI's reads pass
+  their address.
 - **Memory and size (W4).** Every pointer and length, the one `wheel_alloc` returns included, is bounds-checked against
   guest memory; a violation traps the guest, and host memory is never read. A request body over 256 KiB is `-1`.
 - Tests: `/v1/cli/../agents/x/start`, `/v1/cli/%2e%2e/x` and `/v1//cli/` each give `-1`; a bad pointer traps; an
-  oversize request gives `-1`; an oversize response gives `-4` and the call happened once.
+  oversize request gives `-1`; an oversize response gives `-4` and the call happened once; `/v1/cli/read?addr=notes%2Frow`
+  passes and `/v1/cli/%2e%2e/x?y` is refused.
 
 Never load a precompiled (`.cwasm`)
 module from anywhere a project can write: wasmtime treats it as trusted native code. **There is no compile cache in v1**: it compiles from the `.wasm`
@@ -637,8 +638,9 @@ operator file; options to API and web.
 - **wheeld, at every milestone (sdk ruling).** The root-owned `/etc/wheel` config is authoritative for what a project
   has enabled. It changes only through `sudo wheeld extension enable <id>@<sha256> --project <id>` and `disable <id>
   --project <id>`; `wheel extension enable` and `disable`, and the API routes, answer a wheeld with a named error that
-  points to sudo. Removal is `sudo wheeld extension remove <id>@<sha256>`. A change applies when the project's engine
-  next starts.
+  points to sudo. Removal is `sudo wheeld extension remove <id>@<sha256>`. `enable` and `disable` print that the change takes effect when the project's
+  engine restarts, and to restart wheeld. wheeld has no `restart` subcommand, so the operator restarts it however it is
+  run. Nothing restarts implicitly (Q1: a swap is one engine restart).
 - Disabling a provider that agents use is allowed, and the response lists those agents. They stop being startable
   after the restart.
 - There is no revoke in v1. To take an extension out, disable it, or turn the flag off.
