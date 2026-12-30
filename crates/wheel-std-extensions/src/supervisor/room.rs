@@ -98,6 +98,9 @@ impl Supervisor {
                 squatter,
                 "moved aside a scratch directory this node does not own"
             );
+            let why = format!("moved aside a scratch directory that uid {squatter} had made");
+            let conn = self.db.lock().unwrap();
+            super::log_line_bus(&self.events, &conn, agent, "engine", &why);
         }
         let mine = self.trim_over_cap(run_as, agent).await;
         let slots = db::slots::all(&self.db.lock().unwrap()).map_err(|e| e.to_string())?;
