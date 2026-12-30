@@ -85,10 +85,33 @@ checksum, regular files only) and prefers it. Its conditions C1–C5 are precond
 Today's per-PROJECT shared `S/cargo-target` goes away: a target dir that one node writes and another
 executes (build scripts, test binaries) is a cross-node poisoning channel. Each node gets its own
 `S/<node>/target/`. The old shared
-`.cargo/` and the old contents of `repos/` are DELETED in place, never copied or reused, because they may
-already be poisoned (adversary Q6: a cross-filesystem copy of a poisoned tree, as root, could follow
-planted links). The delete is an `unlinkat` walk that never follows a symlink and never crosses a
-device. It runs as the engine uid, which owns these pre-split trees, never as root, and frees `/data`. The fetch uid fills `mirror/` with a fresh fetch from the configured origin. Per-node caches start empty and refill on the next fetch or build (a one-time
+`.cargo/` is DELETED in place, never copied or reused, because it may already be poisoned (adversary Q6:
+a cross-filesystem copy of a poisoned tree, as root, could follow planted links). The delete is an
+`unlinkat` walk that never follows a symlink and never crosses a device. It runs as the engine uid, which
+owns these pre-split trees, never as root, and frees `/data`.
+
+**`repos/` is never deleted (data loss).** Today every git workspace is a `git worktree` of a shared store
+`repos/<name-hash>`, so local branches, unpushed commits, the stash and each worktree's HEAD/index live in
+that store. Deleting it destroys them and leaves `ws/<…>/.git` dangling. Migration instead:
+1. For each node with a git workspace, builds its private `repos/<key>` from the old store WITHOUT running
+   git (the old repo config and hooks may be poisoned, and the engine uid holds the database): a no-follow,
+   same-device copy, as the engine uid, of `objects/`, `refs/` (including `refs/stash`), `packed-refs`, and
+   that worktree's own `worktrees/<wt>/` HEAD, index and logs. The old `config`, `hooks/`, `info/` and every
+   other worktree's metadata are NOT copied. It writes a fresh minimal config (no hooks, the fixed
+   credential-free origin URL, `objects/info/alternates` → `mirror/`) and repoints `ws/<…>/.git` at it. The
+   host's root step chowns it to the node uid through the manifest. Nothing is hard-linked (nlink > 1 is
+   quarantined anyway).
+2. Moves the old store whole, by rename, to `<data>/.quarantine-<ts>/repos/` (engine : engine 0700, no node
+   uid can reach it), emits an event naming it, and keeps it until the operator removes it.
+3. If any step fails for a node, that node's workspace is left exactly as it was, the node refuses to start
+   with `migration_workspace_failed` naming the path, and nothing of the old store is moved.
+Accepted residual: refs and objects that other nodes created before the split are copied into each node's
+private store, exactly as pre-split `ws/` contents carry over unchanged. The split separates nodes from now
+on; it does not retroactively separate what was shared before it.
+Gate test: a worktree with an unpushed commit on a local branch, a modified tracked file, an untracked file
+and a stash migrates. As the node uid afterwards, `git log --all`, `git status --porcelain` and
+`git stash list` are identical to before, `.git` resolves inside `repos/<key>`, no old hook or config
+setting survives, and the old store is under `.quarantine-<ts>/` and unreadable by every node uid. The fetch uid fills `mirror/` with a fresh fetch from the configured origin. Per-node caches start empty and refill on the next fetch or build (a one-time
 cost). Old shared entries in `S` (such as `cargo-target`, and loose files) are removed at migration, and
 `S` is recreated with the modes above. Workspace paths (`ws/<workspace>`) do not change, so resume keeps working. A shared `CARGO_HOME` or object store would let one node plant a `config.toml` runner or a
 rewritten object that another node then executes as itself.
@@ -118,12 +141,15 @@ largest parked nodes' targets first, then refuses the spawn with `scratch_full`,
 numbers. It never deletes `cargo/` caches of a running node.
 
 Expected `/data` change for wheel-dev (10 agents): plus 2–5 MiB per agent for its own gitdir; the
-mirror replaces `repos/` (about 50 MiB, the same); minus 624 MiB because `.cargo/` leaves `/data`. Net:
-about 570–600 MiB freed.
+mirror (about 50 MiB); plus one private copy of the old store per git node (about 50 MiB each, ~500 MiB for
+10) while the quarantined old store is kept; minus 624 MiB because `.cargo/` leaves `/data`. Net: roughly
+flat until the operator removes the quarantined store and then repacks.
 
 **Pre-migration free-space check.** Before quiescing, the host computes what the migration needs on
-`/data`: the mirror (the current `repos/` size), plus 8 MiB per node, plus a 256 MiB margin. The old
-`.cargo/` and `repos/` are deleted before the mirror is fetched, but the check does not count that space.
+`/data`: the mirror (the current `repos/` size), plus one copy of the old store's `objects/` and refs per
+node with a git workspace (the private copies above), plus 8 MiB per node, plus a 256 MiB margin. The old
+`.cargo/` is deleted before the mirror is fetched, but the check does not count that space; the old
+`repos/` is kept in quarantine and is not freed.
 If `/data` is short, it refuses
 with `migration_disk_low`, naming the bytes needed and free, and changes nothing. Gate test: on a data dir with less free space than needed, migration refuses with that
 reason and leaves the tree untouched.
