@@ -21,6 +21,7 @@ use crate::apply::{
     Refusal, WireRef,
 };
 use crate::error::{ApiError, ApiResult};
+use crate::http::bounded::{json_capped, read_capped, SMALL_REPLY};
 use crate::state::AppState;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -260,6 +261,8 @@ pub(crate) struct HttpBoardClient {
     /// Without this, `board/apply` and `instantiate` — the two routes that create whole boards —
     /// would reach the engine with no actor at all, which is the place attribution matters most.
     actor: axum::http::HeaderMap,
+    /// The ceiling on the one large read, the board itself (`http::bounded`).
+    body_cap: usize,
 }
 
 impl HttpBoardClient {
@@ -277,6 +280,7 @@ impl HttpBoardClient {
             bearer: format!("Bearer {}", state.cfg.host_secret.expose()),
             tier,
             actor,
+            body_cap: state.cfg.engine_reads.body_max_bytes,
         }
     }
 
@@ -327,9 +331,15 @@ impl HttpBoardClient {
     /// summarised: the apply report names the step, and the engine's own words say why.
     async fn failure(resp: reqwest::Response) -> String {
         let status = resp.status();
-        match resp.text().await {
-            Ok(body) if !body.trim().is_empty() => format!("engine returned {status}: {body}"),
-            _ => format!("engine returned {status}"),
+        match read_capped(resp, SMALL_REPLY, "board apply: engine error").await {
+            Ok(body) if !body.trim_ascii().is_empty() => {
+                format!(
+                    "engine returned {status}: {}",
+                    String::from_utf8_lossy(&body)
+                )
+            }
+            Ok(_) => format!("engine returned {status}"),
+            Err(e) => format!("engine returned {status}; {e}"),
         }
     }
 }
@@ -359,10 +369,10 @@ impl BoardClient for HttpBoardClient {
         struct Created {
             id: Uuid,
         }
-        let created: Created = resp
-            .json()
+        let created: Created = json_capped(resp, SMALL_REPLY, "board apply: created node")
             .await
-            .map_err(|e| format!("the engine's reply was not a node: {e}"))?;
+            .map_err(|e| e.to_string())?
+            .ok_or("the engine's reply was not a node")?;
         Ok(created.id)
     }
 
@@ -400,7 +410,10 @@ impl BoardClient for HttpBoardClient {
         // operator's attention. A board applied through this route deserves that warning exactly
         // as much as one wired by hand in the UI — dropping the body here would silently swallow
         // it for every builder-emitted or `wheel.toml`-driven board.
-        let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+        let body: serde_json::Value = json_capped(resp, SMALL_REPLY, "board apply: wire")
+            .await
+            .map_err(|e| e.to_string())?
+            .unwrap_or(serde_json::Value::Null);
         Ok(body
             .get("warning")
             .and_then(|w| w.as_str())
@@ -453,10 +466,9 @@ async fn read_board(client: &HttpBoardClient) -> ApiResult<ExistingBoard> {
             "the engine would not describe the board: {status}"
         )));
     }
-    let body: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| ApiError::Internal(anyhow::anyhow!("the board was not json: {e}")))?;
+    let body: serde_json::Value = json_capped(resp, client.body_cap, "board apply: board read")
+        .await?
+        .ok_or_else(|| ApiError::Internal(anyhow::anyhow!("the board was not json")))?;
 
     let mut existing = ExistingBoard::default();
     let mut by_id: std::collections::HashMap<Uuid, String> = std::collections::HashMap::new();
@@ -539,10 +551,12 @@ pub async fn apply_board(
             HttpBoardClient::failure(response).await
         )));
     }
-    let info: wheel_board::EngineInfo = response
-        .json()
-        .await
-        .map_err(|e| ApiError::Internal(anyhow::anyhow!("reading engine capabilities: {e}")))?;
+    let info: wheel_board::EngineInfo =
+        json_capped(response, SMALL_REPLY, "board apply: engine capabilities")
+            .await?
+            .ok_or_else(|| {
+                ApiError::Internal(anyhow::anyhow!("reading engine capabilities: not json"))
+            })?;
     let harnesses: Vec<_> = wheel_board::Harness::ALL
         .into_iter()
         .filter(|h| info.harnesses.iter().any(|name| name == h.as_str()))
@@ -670,6 +684,7 @@ mod tests {
             bearer: "Bearer test".into(),
             tier: Tier::Admin,
             actor,
+            body_cap: crate::config::EngineReads::DEFAULT.body_max_bytes,
         }
     }
 

@@ -42,6 +42,7 @@ fn config(env: Env, jwks_url: &str, dev_secret: Option<&str>) -> Config {
         host_url: "http://host.invalid".into(),
         host_secret: wheel_api::crypto::Secret::new("unused"),
         engine_port: 7000,
+        engine_reads: wheel_api::config::EngineReads::DEFAULT,
         public_base_url: "http://localhost".into(),
         max_projects_per_user: 20,
         project_creates: wheel_api::config::CreateLimits::DEFAULT,

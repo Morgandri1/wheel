@@ -36,6 +36,10 @@ enum Engine {
     /// its addendum) and the pre-existing vault-overlap warning: the wire is
     /// real, not an error, and the operator still needs to see why.
     WarnsWires,
+    /// Wires are refused with an error body far larger than any real engine error.
+    FloodsWireErrors,
+    /// The board read answers with more than the engine body ceiling.
+    FloodsBoard,
 }
 
 /// A mock engine that REMEMBERS what it created, so a second apply is a genuine "improve" against
@@ -68,8 +72,12 @@ async fn mock_engine(behaviour: Engine) -> String {
             .route(
                 "/v1/board",
                 get(|State(s): State<EngineState>| async move {
+                    if matches!(s.behaviour, Engine::FloodsBoard) {
+                        let flood = "x".repeat(wheel_api::config::EngineReads::DEFAULT.body_max_bytes);
+                        return axum::Json(json!({"nodes": [], "flood": flood})).into_response();
+                    }
                     let nodes = s.nodes.lock().unwrap().clone();
-                    axum::Json(json!({"nodes": nodes, "project": {}}))
+                    axum::Json(json!({"nodes": nodes, "project": {}})).into_response()
                 }),
             )
             .route(
@@ -127,7 +135,7 @@ async fn mock_engine(behaviour: Engine) -> String {
                     |State(s): State<EngineState>,
                      axum::Json(body): axum::Json<serde_json::Value>| async move {
                         match s.behaviour {
-                            Engine::Accepts | Engine::AcceptsCodex => {
+                            Engine::Accepts | Engine::AcceptsCodex | Engine::FloodsBoard => {
                                 let from = body["from"].as_str().unwrap_or_default().to_string();
                                 let mut nodes = s.nodes.lock().unwrap();
                                 for node in nodes.iter_mut() {
@@ -140,6 +148,9 @@ async fn mock_engine(behaviour: Engine) -> String {
                                     }
                                 }
                                 StatusCode::NO_CONTENT.into_response()
+                            }
+                            Engine::FloodsWireErrors => {
+                                (StatusCode::BAD_REQUEST, "y".repeat(100 * 1024)).into_response()
                             }
                             Engine::RefusesWires => {
                                 (StatusCode::BAD_REQUEST, "wire refused by the engine")
@@ -178,6 +189,7 @@ fn cfg(db_url: &str) -> Config {
         host_url: "http://host.invalid".into(),
         host_secret: Secret::new("host-secret"),
         engine_port: 7000,
+        engine_reads: wheel_api::config::EngineReads::DEFAULT,
         public_base_url: "https://api.wheel.test".into(),
         max_projects_per_user: 20,
         project_creates: wheel_api::config::CreateLimits::DEFAULT,
@@ -209,6 +221,9 @@ async fn app(behaviour: Engine) -> Router {
         orch: Arc::new(NoopOrchestrator) as Arc<dyn Orchestrator>,
         ingress_limiter: wheel_api::http::ratelimit::RateLimiter::new(600),
         auth_limiter: wheel_api::http::authlimit::AuthLimiter::new(1000, 1000),
+        mcp_reads: tokio::sync::Semaphore::new(
+            wheel_api::config::EngineReads::DEFAULT.mcp_max_in_flight,
+        ),
         engine_base_override: Some(mock_engine(behaviour).await),
         membership: wheel_api::membership::MembershipEvents::new(),
         external_jwks: None,
@@ -778,4 +793,30 @@ async fn a_codex_board_applies_when_the_target_engine_advertises_it() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["applied"], true);
+}
+
+/// An engine's error body is agent-controlled. Past the small-reply ceiling it is named as too
+/// large rather than buffered or relayed, and the apply still reports what landed.
+#[tokio::test]
+async fn an_engine_error_body_over_the_ceiling_is_named_not_relayed() {
+    let app = app(Engine::FloodsWireErrors).await;
+    let (token, id) = project(&app).await;
+
+    let (status, body) = apply(&app, &token, &id, legal_board()).await;
+    assert_eq!(status, StatusCode::MULTI_STATUS, "{body}");
+    let failures = body["report"]["failures"].as_array().unwrap();
+    let error = failures[0]["error"].as_str().unwrap_or_default();
+    assert!(error.contains("larger than 65536 bytes"), "{body}");
+    assert!(!error.contains("yyyy"), "no part of the flood is relayed");
+}
+
+/// The board read is bounded by the engine body ceiling, and a breach is a named 502.
+#[tokio::test]
+async fn a_board_read_over_the_ceiling_is_a_named_502() {
+    let app = app(Engine::FloodsBoard).await;
+    let (token, id) = project(&app).await;
+
+    let (status, body) = apply(&app, &token, &id, legal_board()).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert_eq!(body["error"]["code"], "engine_response_too_large", "{body}");
 }

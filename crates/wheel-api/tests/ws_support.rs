@@ -43,6 +43,7 @@ pub fn cfg(db_url: &str) -> Config {
         host_url: "http://host.invalid".into(),
         host_secret: Secret::new("host-secret"),
         engine_port: 7000,
+        engine_reads: wheel_api::config::EngineReads::DEFAULT,
         public_base_url: "http://localhost".into(),
         max_projects_per_user: 20,
         project_creates: wheel_api::config::CreateLimits::DEFAULT,

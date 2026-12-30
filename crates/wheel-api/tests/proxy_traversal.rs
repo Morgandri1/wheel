@@ -109,6 +109,7 @@ fn cfg(db_url: &str, host_url: &str) -> Config {
         host_url: host_url.into(),
         host_secret: Secret::new("host-secret"),
         engine_port: 7000,
+        engine_reads: wheel_api::config::EngineReads::DEFAULT,
         public_base_url: "https://api.wheel.test".into(),
         max_projects_per_user: 20,
         project_creates: wheel_api::config::CreateLimits::DEFAULT,
@@ -231,6 +232,9 @@ async fn harness() -> Harness {
         ingress_limiter: wheel_api::http::ratelimit::RateLimiter::new(10_000),
         auth_limiter: wheel_api::http::authlimit::AuthLimiter::new(1000, 1000),
         // The real host URL layout, not a direct engine: that layout is what the bug escaped.
+        mcp_reads: tokio::sync::Semaphore::new(
+            wheel_api::config::EngineReads::DEFAULT.mcp_max_in_flight,
+        ),
         engine_base_override: None,
         membership: wheel_api::membership::MembershipEvents::new(),
         external_jwks: None,

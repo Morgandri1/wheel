@@ -193,7 +193,14 @@ impl Orchestrator for HostClient {
             bail!("host returned {} for status", r.status());
         }
 
-        let body: HostProjectStatus = r.json().await.context("host: malformed status body")?;
+        let body: HostProjectStatus = crate::http::bounded::json_capped(
+            r,
+            crate::http::bounded::SMALL_REPLY,
+            "host: project status",
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("host: {e}"))?
+        .context("host: malformed status body")?;
         if let Some(err) = &body.last_error {
             tracing::warn!(%project_id, host_error = %err, "host reports project error");
         }
@@ -326,7 +333,11 @@ async fn ensure_ok(r: reqwest::Response) -> Result<()> {
         return Ok(());
     }
     // Read a bounded amount of the body for the *log*; it never reaches the client.
-    let body = r.text().await.unwrap_or_default();
+    let body =
+        crate::http::bounded::read_capped(r, crate::http::bounded::SMALL_REPLY, "host: error")
+            .await
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
     let snippet: String = body.chars().take(500).collect();
     if status == reqwest::StatusCode::INSUFFICIENT_STORAGE {
         return Err(

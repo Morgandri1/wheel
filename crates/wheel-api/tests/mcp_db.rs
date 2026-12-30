@@ -89,6 +89,10 @@ async fn mock_engine() -> (String, Seen) {
                 .as_ref()
                 .and_then(|b| b.get("await_secs"))
                 .and_then(Value::as_u64);
+            let hang = body.as_ref().and_then(|b| b.get("body")) == Some(&json!("hang"));
+            if hang {
+                std::future::pending::<()>().await;
+            }
             if path.ends_with("/send") {
                 return axum::Json(match awaited {
                     Some(_) => json!({"id": "m1", "outcome": "consumed", "result": "forty-two"}),
@@ -130,6 +134,7 @@ fn cfg(db_url: &str) -> Config {
         host_url: "http://host.invalid".into(),
         host_secret: Secret::new(HOST_SECRET),
         engine_port: 7000,
+        engine_reads: wheel_api::config::EngineReads::DEFAULT,
         public_base_url: "http://localhost".into(),
         max_projects_per_user: 20,
         project_creates: wheel_api::config::CreateLimits::DEFAULT,
@@ -153,16 +158,23 @@ struct Board {
 }
 
 async fn board() -> Board {
+    board_with(wheel_api::config::EngineReads::DEFAULT).await
+}
+
+async fn board_with(reads: wheel_api::config::EngineReads) -> Board {
     let (engine_url, engine) = mock_engine().await;
     let path = std::env::temp_dir().join(format!("wheel-mcp-{}.db", uuid::Uuid::new_v4()));
     let url = format!("sqlite://{}", path.display());
     let db = Db::connect(&url).await.expect("connect and migrate");
+    let mut cfg = cfg(&url);
+    cfg.engine_reads = reads;
     let state = AppState::new(Inner {
         jwks: wheel_api::auth::jwks::JwksCache::new(
             "http://unused.invalid/jwks".into(),
             reqwest::Client::new(),
         ),
-        cfg: cfg(&url),
+        mcp_reads: tokio::sync::Semaphore::new(reads.mcp_max_in_flight),
+        cfg,
         db: db.clone(),
         http: reqwest::Client::new(),
         orch: Arc::new(NoopOrchestrator) as Arc<dyn Orchestrator>,
@@ -726,4 +738,76 @@ async fn every_project_scoped_mcp_tool_is_refused_or_allowed_exactly_as_policy_s
             "{tool}: expected allowed={allowed}, got {result:?}"
         );
     }
+}
+
+/// Whatever answers on an engine socket is agent-controlled, and this replica serves every tenant:
+/// an engine body over the ceiling is refused with a named error, never buffered or truncated.
+#[tokio::test]
+async fn an_engine_answer_over_the_ceiling_is_refused_by_name() {
+    let b = board_with(wheel_api::config::EngineReads {
+        body_max_bytes: 16,
+        ..wheel_api::config::EngineReads::DEFAULT
+    })
+    .await;
+    let token = b.token().await;
+    let project = b.project(&token).await;
+
+    let result = b.call(&token, "board", json!({"project": project})).await;
+    assert_eq!(result["isError"], true, "{result}");
+    let said = text(&result);
+    assert!(said.contains("16 bytes"), "{said}");
+    assert!(
+        !said.contains("\"pm\""),
+        "nothing of the body is relayed: {said}"
+    );
+}
+
+/// The ceiling is per read, so parallel calls would multiply it; a replica holds at most
+/// `mcp_max_in_flight` engine reads at once and the rest wait their turn.
+#[tokio::test]
+async fn engine_reads_beyond_the_in_flight_limit_wait() {
+    let b = Arc::new(
+        board_with(wheel_api::config::EngineReads {
+            mcp_max_in_flight: 1,
+            ..wheel_api::config::EngineReads::DEFAULT
+        })
+        .await,
+    );
+    let token = b.token().await;
+    let project = b.project(&token).await;
+    let agent = uuid::Uuid::new_v4();
+
+    let hung = {
+        let (b, token, project) = (b.clone(), token.clone(), project.clone());
+        tokio::spawn(async move {
+            b.call(
+                &token,
+                "send",
+                json!({"project": project, "agent": agent, "body": "hang"}),
+            )
+            .await
+        })
+    };
+    while b.engine.calls().len() < 1 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let waiting = {
+        let (b, token, project) = (b.clone(), token.clone(), project.clone());
+        tokio::spawn(async move { b.call(&token, "board", json!({"project": project})).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(
+        b.engine.calls().len(),
+        1,
+        "the second read must wait for the first"
+    );
+
+    hung.abort();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+        .await
+        .expect("the slot frees when the first call ends")
+        .unwrap();
+    assert_eq!(result["isError"], false, "{result}");
+    assert_eq!(b.engine.calls().len(), 2);
 }

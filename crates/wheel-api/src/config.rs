@@ -112,6 +112,8 @@ pub struct Config {
     pub host_url: String,
     pub host_secret: Secret,
     pub engine_port: u16,
+    /// Ceilings on reading an engine's responses (`ENGINE_*`, see [`EngineReads`]).
+    pub engine_reads: EngineReads,
 
     // Limits
     pub public_base_url: String,
@@ -666,6 +668,62 @@ impl CreateLimits {
     }
 }
 
+/// Ceilings on reading what a project's engine sends back.
+///
+/// The engine socket answers for a project whose agents share its uid, so these bodies are
+/// agent-controlled, and every replica serves every tenant. The ceilings keep one project from
+/// exhausting a replica's memory for all of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineReads {
+    /// `ENGINE_BODY_MAX_BYTES`: a buffered engine body (an MCP call's answer, the board read).
+    pub body_max_bytes: usize,
+    /// `ENGINE_MCP_MAX_IN_FLIGHT`: MCP engine reads one replica buffers at once, so the body
+    /// ceiling cannot be multiplied by parallel calls.
+    pub mcp_max_in_flight: usize,
+    /// `ENGINE_WS_MESSAGE_MAX_BYTES`: one message (and frame) on the events bridge, either way.
+    pub ws_message_max_bytes: usize,
+}
+
+impl EngineReads {
+    pub const DEFAULT: Self = Self {
+        body_max_bytes: 16 * 1024 * 1024,
+        mcp_max_in_flight: 8,
+        ws_message_max_bytes: 8 * 1024 * 1024,
+    };
+
+    fn from_env() -> Result<Self> {
+        Self::parse(|key| std::env::var(key).ok())
+    }
+
+    /// Zero is refused: no ceiling is not a setting this accepts.
+    pub fn parse(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let positive = |key: &str, default: usize| -> Result<usize> {
+            let value = match get(key) {
+                Some(raw) if !raw.trim().is_empty() => raw
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| anyhow!("{key} must be a whole number, got {raw:?}"))?,
+                _ => default,
+            };
+            if value == 0 {
+                bail!("{key} must be at least 1");
+            }
+            Ok(value)
+        };
+        Ok(Self {
+            body_max_bytes: positive("ENGINE_BODY_MAX_BYTES", Self::DEFAULT.body_max_bytes)?,
+            mcp_max_in_flight: positive(
+                "ENGINE_MCP_MAX_IN_FLIGHT",
+                Self::DEFAULT.mcp_max_in_flight,
+            )?,
+            ws_message_max_bytes: positive(
+                "ENGINE_WS_MESSAGE_MAX_BYTES",
+                Self::DEFAULT.ws_message_max_bytes,
+            )?,
+        })
+    }
+}
+
 fn parse_or<T: std::str::FromStr>(key: &str, default: T) -> Result<T> {
     match std::env::var(key) {
         Ok(v) => v.parse::<T>().map_err(|_| {
@@ -794,6 +852,7 @@ impl Config {
             host_url: var("WHEEL_HOST_URL")?.trim_end_matches('/').to_string(),
             host_secret: Secret::new(var("WHEEL_HOST_SECRET")?),
             engine_port: parse_or("ENGINE_PORT", 7000u16)?,
+            engine_reads: EngineReads::from_env()?,
             public_base_url: var_or("PUBLIC_BASE_URL", "http://localhost:8080"),
             max_projects_per_user: parse_or("MAX_PROJECTS_PER_USER", 20i64)?,
             project_creates: CreateLimits::from_env()?,
@@ -854,6 +913,7 @@ impl Config {
             host_url: "http://host.invalid".into(),
             host_secret: Secret::new("host-secret"),
             engine_port: 7000,
+            engine_reads: EngineReads::DEFAULT,
             public_base_url: "https://api.wheel.test".into(),
             max_projects_per_user: 20,
             project_creates: CreateLimits::DEFAULT,
@@ -1002,6 +1062,30 @@ fn flags_env(raw: Option<&str>) -> Result<wheel_core::flags::EnvFlags> {
 #[cfg(test)]
 mod tests {
     use super::{CreateLimits, SignupPolicy};
+
+    #[test]
+    fn engine_read_ceilings_default_override_and_refuse_zero_or_junk() {
+        use super::EngineReads;
+        assert_eq!(EngineReads::parse(|_| None).unwrap(), EngineReads::DEFAULT);
+        let set =
+            |k: &'static str, v: &'static str| move |key: &str| (key == k).then(|| v.to_string());
+        let r = EngineReads::parse(set("ENGINE_BODY_MAX_BYTES", " 1024 ")).unwrap();
+        assert_eq!(r.body_max_bytes, 1024);
+        let r = EngineReads::parse(set("ENGINE_MCP_MAX_IN_FLIGHT", "2")).unwrap();
+        assert_eq!(r.mcp_max_in_flight, 2);
+        let r = EngineReads::parse(set("ENGINE_WS_MESSAGE_MAX_BYTES", "4096")).unwrap();
+        assert_eq!(r.ws_message_max_bytes, 4096);
+        for key in [
+            "ENGINE_BODY_MAX_BYTES",
+            "ENGINE_MCP_MAX_IN_FLIGHT",
+            "ENGINE_WS_MESSAGE_MAX_BYTES",
+        ] {
+            let zero = EngineReads::parse(|k: &str| (k == key).then(|| "0".to_string()));
+            assert!(zero.unwrap_err().to_string().contains(key));
+            let junk = EngineReads::parse(|k: &str| (k == key).then(|| "lots".to_string()));
+            assert!(junk.unwrap_err().to_string().contains(key));
+        }
+    }
 
     #[test]
     fn create_limits_default_parse_and_refuse_zero() {

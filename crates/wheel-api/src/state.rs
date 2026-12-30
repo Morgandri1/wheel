@@ -36,6 +36,9 @@ pub struct Inner {
     /// Per-project ceiling on live WebSocket bridges (ADVERSARY 011).
     pub bridges: crate::http::bridges::BridgeCounter,
     pub auth_limiter: crate::http::authlimit::AuthLimiter,
+    /// MCP engine reads this replica buffers at once (`ENGINE_MCP_MAX_IN_FLIGHT`), so the body
+    /// ceiling cannot be multiplied by parallel calls.
+    pub mcp_reads: tokio::sync::Semaphore,
     /// Test hook: when set, every project's engine resolves to this base URL instead of the
     /// docker-network hostname. Only ever populated by the test harness.
     pub engine_base_override: Option<String>,

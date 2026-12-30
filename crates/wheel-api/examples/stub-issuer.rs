@@ -136,6 +136,7 @@ fn base_config(jwks_url: &str) -> Config {
         host_url: "http://host.invalid".into(),
         host_secret: wheel_api::crypto::Secret::new("unused"),
         engine_port: 7000,
+        engine_reads: wheel_api::config::EngineReads::DEFAULT,
         public_base_url: "http://127.0.0.1".into(),
         max_projects_per_user: 20,
         project_creates: wheel_api::config::CreateLimits::DEFAULT,

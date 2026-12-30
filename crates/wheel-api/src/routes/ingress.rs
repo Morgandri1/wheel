@@ -30,6 +30,7 @@ use crate::state::AppState;
 use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
+use futures_util::StreamExt;
 use uuid::Uuid;
 
 /// Headers the caller may never set on an ingress request; we own this namespace.
@@ -113,15 +114,27 @@ pub async fn ingress(
     // `/ingress/*` route — nothing is wrong with the caller's path, the feature is not there — and
     // relaying it unchanged tells the operator they made a typo. 501 says which it is. A 404 that
     // does carry a body is the endpoint's own answer and passes through untouched.
+    // Only the first non-empty chunk is read to tell the two apart; the rest streams like any
+    // other answer, so an endpoint's 404 body is never buffered whole (it is agent-controlled).
     let body = if status == axum::http::StatusCode::NOT_FOUND {
-        let bytes = resp.bytes().await.map_err(|e| {
-            tracing::warn!(error = ?e, "reading the ingress response failed");
-            ApiError::BadGateway("engine response truncated")
-        })?;
-        if bytes.is_empty() {
+        let mut resp = resp;
+        let first = loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) if chunk.is_empty() => continue,
+                Ok(next) => break next,
+                Err(e) => {
+                    tracing::warn!(error = ?e, "reading the ingress response failed");
+                    return Err(ApiError::BadGateway("engine response truncated"));
+                }
+            }
+        };
+        let Some(first) = first else {
             return Err(ApiError::IngressUnavailable);
-        }
-        Body::from(bytes)
+        };
+        let rest = resp.bytes_stream();
+        Body::from_stream(
+            futures_util::stream::once(async move { Ok::<_, reqwest::Error>(first) }).chain(rest),
+        )
     } else {
         Body::from_stream(resp.bytes_stream())
     };

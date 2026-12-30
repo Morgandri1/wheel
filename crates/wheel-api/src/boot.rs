@@ -106,6 +106,7 @@ pub async fn build_state(cfg: Config, db: Db, http: reqwest::Client) -> AppState
     let membership = crate::membership::MembershipEvents::new();
     crate::membership::spawn_listener(&db, membership.clone());
 
+    let mcp_reads = tokio::sync::Semaphore::new(cfg.engine_reads.mcp_max_in_flight);
     for warning in &cfg.flags_env.warnings {
         tracing::warn!(warning = %warning, "WHEEL_FLAGS");
     }
@@ -120,6 +121,7 @@ pub async fn build_state(cfg: Config, db: Db, http: reqwest::Client) -> AppState
         membership,
         bridges: crate::http::bridges::BridgeCounter::new(),
         auth_limiter: crate::http::authlimit::AuthLimiter::new(10, 50),
+        mcp_reads,
         engine_base_override: None,
     });
     start_flags(&state).await;

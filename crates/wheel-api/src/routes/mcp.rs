@@ -333,6 +333,13 @@ async fn engine(
     if let Some(body) = body {
         req = req.json(&body);
     }
+    // Held across the call and the read: buffered engine bodies on this replica are bounded by
+    // in-flight × the body ceiling, not by the ceiling alone.
+    let _permit = state
+        .mcp_reads
+        .acquire()
+        .await
+        .map_err(|_| ApiError::ServiceUnavailable("mcp engine reads closed"))?;
     let resp = req.send().await.map_err(|e| {
         if e.is_timeout() {
             ApiError::GatewayTimeout
@@ -342,7 +349,13 @@ async fn engine(
         }
     })?;
     let status = resp.status();
-    let value: Value = resp.json().await.unwrap_or(Value::Null);
+    let value: Value = crate::http::bounded::json_capped(
+        resp,
+        state.cfg.engine_reads.body_max_bytes,
+        "mcp engine call",
+    )
+    .await?
+    .unwrap_or(Value::Null);
     if status.is_success() {
         return Ok(value);
     }
