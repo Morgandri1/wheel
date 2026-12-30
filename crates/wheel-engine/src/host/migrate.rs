@@ -2,7 +2,7 @@
 // Licensed under the PolyForm Noncommercial License 1.0.0.
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
-//! The uid-split migration's root step (finding 070 H5, plan `engine-uid-split.md` Mechanism 11).
+//! The uid-split migration's root step (plan H5, plan `engine-uid-split.md` Mechanism 11).
 //!
 //! Before the split everything under a project's data dir was one uid, so ownership cannot tell an
 //! agent's plant from engine state. The engine, run once with `--migrate-uids`, says which node owns
@@ -1277,7 +1277,7 @@ pub fn reset_scratch_root(
 /// At every host boot, after [`reset_scratch_root`] and before any project starts: every
 /// per-project `S` under the scratch root is moved, whatever its owner or mode, into one fresh
 /// root-only `.reset-<random>` dir under the root, so no scratch survives into a block the host may
-/// hand out again after losing `host.db` (finding 069). Each project's start makes its `S` anew.
+/// hand out again after losing `host.db`. Each project's start makes its `S` anew.
 /// Dot names are not scratches and stay: only the host makes entries in its own root (adversary
 /// on dc68c9ea). A holding dir an earlier boot left is removed by the caller ([`leftover_resets`]).
 /// An entry that cannot be moved is named in `failed`, the others still move, and the caller

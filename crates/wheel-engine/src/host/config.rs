@@ -156,10 +156,10 @@ pub const SCRATCH_ROOT: &str = "/tmp/wheel-scratch";
 /// Uids are never reissued, so the range has to outlast every project the host will ever have.
 const DEFAULT_UID_RANGE_END: u32 = 1 << 30;
 
-/// Uids per project block (finding 070 layout).
+/// Uids per project block (plan layout).
 pub const UID_BLOCK: u32 = 64;
 
-/// The block the boot self-probe uses (finding 070 S0): just under the 31-bit limit, so a uid
+/// The block the boot self-probe uses (plan S0): just under the 31-bit limit, so a uid
 /// never reads as negative to anything that holds it signed. Never a project's, whatever the config
 /// says: the range must end below it, and the allocator skips it.
 pub const PROBE_BLOCK_BASE: u32 = i32::MAX as u32 - 2 * UID_BLOCK;

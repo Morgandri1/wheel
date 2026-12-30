@@ -246,7 +246,7 @@ async fn the_container_we_ask_for_is_the_locked_down_one() {
     let host = &body["HostConfig"];
 
     // Root for `wheel-host engine-entry` only, which drops to the block's engine before the engine
-    // runs (finding 070 H7). Every capability dropped, and back only what that step needs: the
+    // runs (plan H7). Every capability dropped, and back only what that step needs: the
     // engine keeps SETUID/SETGID for its children, the rest go with the drop.
     assert_eq!(body["User"], serde_json::json!("0:0"));
     assert_eq!(host["CapDrop"], serde_json::json!(["ALL"]));

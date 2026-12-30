@@ -27,7 +27,7 @@ use uuid::Uuid;
 const ENGINE_STOP_GRACE_SECS: i32 = 30;
 
 /// The container starts as root so `wheel-host engine-entry` can lay out and migrate the volume,
-/// then drops to the block's engine uid before the engine runs (finding 070 H7). Root here holds
+/// then drops to the block's engine uid before the engine runs (plan H7). Root here holds
 /// only [`CAP_ADD`], and the drop trims the bounding set to SETUID/SETGID.
 pub(crate) const CONTAINER_USER: &str = "0:0";
 
@@ -342,7 +342,7 @@ impl DockerSandbox {
             // treated as hostile: hard resource caps so one project cannot starve the machine every
             // other tenant shares, every capability dropped and only CAP_ADD given back, for the
             // root entry step. Docker's default seccomp profile stays on; the engine's block filter
-            // stacks under it (finding 070 H7, plan U6).
+            // stacks under it (plan H7, U6).
             cap_drop: Some(vec!["ALL".into()]),
             cap_add: Some(CAP_ADD.iter().map(|c| c.to_string()).collect()),
             // no_new_privs blocks privilege gain through execve (setuid bits, file capabilities);
@@ -586,7 +586,7 @@ mod tests {
         );
     }
 
-    /// Fail closed (finding 070 gate): the engine learns its block and is never told it may run
+    /// Fail closed (plan gate): the engine learns its block and is never told it may run
     /// every node under one uid. Only wheeld sets `WHEEL_ISOLATION`.
     #[test]
     fn the_engine_is_told_its_uid_block_and_never_that_it_may_share_a_uid() {

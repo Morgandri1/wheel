@@ -1,4 +1,4 @@
-# Uid split, host side (finding 070, steps S0 and S2)
+# Uid split, host side (steps S0 and S2)
 
 Work breakdown for api's share of `docs/plans/engine-uid-split.md` (sdk, plan of record,
 origin `sdk/engine-uid-split-plan` f06373e7). That document is binding. This one only says how S0
