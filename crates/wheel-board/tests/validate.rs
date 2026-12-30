@@ -595,20 +595,23 @@ fn extension_settings_are_checked_for_version_and_size_only() {
     assert!(wheel_board::validate_config(&too_big).is_err());
 }
 
-fn agent_with_workspaces(paths: &[&str]) -> NodeConfig {
-    let workspaces: Vec<_> = paths
-        .iter()
-        .map(|p| serde_json::json!({"path": p}))
-        .collect();
+fn agent_config(workspaces: serde_json::Value) -> NodeConfig {
     serde_json::from_value(serde_json::json!({
         "type": "agent",
-        "harness": "claude",
-        "system_prompt": "",
-        "run_on_startup": false,
-        "ephemeral_context": false,
-        "workspaces": workspaces,
+        "config": {
+            "harness": "claude",
+            "system_prompt": "",
+            "run_on_startup": false,
+            "ephemeral_context": false,
+            "workspaces": workspaces,
+        }
     }))
     .unwrap()
+}
+
+fn agent_with_workspaces(paths: &[&str]) -> NodeConfig {
+    let workspaces = paths.iter().map(|p| serde_json::json!({"path": p}));
+    agent_config(workspaces.collect())
 }
 
 #[test]
@@ -629,16 +632,10 @@ fn duplicate_workspace_paths_are_refused_after_normalisation() {
 
 #[test]
 fn hidden_characters_in_a_workspace_are_refused_by_field_and_code_point() {
-    let agent = |path: &str, url: &str, vault_ref: &str| -> NodeConfig {
-        serde_json::from_value(serde_json::json!({
-            "type": "agent",
-            "harness": "claude",
-            "system_prompt": "",
-            "run_on_startup": false,
-            "ephemeral_context": false,
-            "workspaces": [{"path": path, "git": {"url": url, "vault_ref": vault_ref}}],
-        }))
-        .unwrap()
+    let agent = |path: &str, url: &str, vault_ref: &str| {
+        agent_config(serde_json::json!([
+            {"path": path, "git": {"url": url, "vault_ref": vault_ref}}
+        ]))
     };
     let (path, url, vault_ref) = ("repo", "https://example.com/org/repo.git", "git/TOKEN");
     assert_eq!(validate_config(&agent(path, url, vault_ref)), Ok(()));
@@ -665,8 +662,12 @@ fn hidden_characters_in_a_workspace_are_refused_by_field_and_code_point() {
     for c in "\0\u{001F}\u{007F}\u{009F}\u{061C}\u{200D}\u{200E}\u{200F}\u{202A}\u{2060}\u{2066}\u{2069}\u{FEFF}"
         .chars()
     {
-        assert!(
-            validate_config(&agent(&format!("a{c}"), url, vault_ref)).is_err(),
+        assert_eq!(
+            validate_config(&agent(&format!("a{c}"), url, vault_ref)),
+            Err(ConfigError::ForbiddenWorkspaceCharacter {
+                field: "path",
+                code_point: c.into(),
+            }),
             "{c:?}"
         );
     }
@@ -674,19 +675,11 @@ fn hidden_characters_in_a_workspace_are_refused_by_field_and_code_point() {
 
 #[test]
 fn a_hidden_character_in_a_git_ref_is_refused() {
-    let agent = |git_ref: &str| -> NodeConfig {
-        serde_json::from_value(serde_json::json!({
-            "type": "agent",
-            "harness": "claude",
-            "system_prompt": "",
-            "run_on_startup": false,
-            "ephemeral_context": false,
-            "workspaces": [{
-                "path": "repo",
-                "git": {"url": "https://example.com/org/repo.git", "ref": git_ref},
-            }],
-        }))
-        .unwrap()
+    let agent = |git_ref: &str| {
+        agent_config(serde_json::json!([{
+            "path": "repo",
+            "git": {"url": "https://example.com/org/repo.git", "ref": git_ref},
+        }]))
     };
     assert_eq!(validate_config(&agent("release/v1.2")), Ok(()));
     for c in ['\u{0007}', '\u{0085}', '\u{202E}', '\u{200B}'] {
@@ -702,18 +695,10 @@ fn a_hidden_character_in_a_git_ref_is_refused() {
 }
 
 fn agent_with_git(path: &str, url: &str, git_ref: &str, vault_ref: &str) -> NodeConfig {
-    serde_json::from_value(serde_json::json!({
-        "type": "agent",
-        "harness": "claude",
-        "system_prompt": "",
-        "run_on_startup": false,
-        "ephemeral_context": false,
-        "workspaces": [{
-            "path": path,
-            "git": {"url": url, "ref": git_ref, "vault_ref": vault_ref},
-        }],
-    }))
-    .unwrap()
+    agent_config(serde_json::json!([{
+        "path": path,
+        "git": {"url": url, "ref": git_ref, "vault_ref": vault_ref},
+    }]))
 }
 
 const URL: &str = "https://example.com/org/repo.git";
