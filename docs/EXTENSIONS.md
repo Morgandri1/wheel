@@ -208,11 +208,12 @@ Board apply refuses them (`wire_needs_user`), whether or not `allow_wire` is set
 your node only if you declare it placeable and it has no such cell. On a hosted deployment, making such a wire takes a
 `wheel login` or UI session signed in within the last hour: an API token is refused.
 
-A node with an `inject` wire is closed to agents: nothing it sends or writes may reach one, directly or through other nodes,
-and no agent may wire into it or into what feeds it, except over the paths the user consented to. The consent on the
-`inject` wire names the vault, the keys and the agents reachable at that moment. A path completed later needs the user
-again. Design your node so it is useful that way. A node an agent created takes no vault wire, and the engine redacts your
-node's vault values from what it outputs.
+A node with an `inject` wire can answer agents like any other: what it returns is the point of it, as with a tool node.
+The engine masks your node's vault values in what it outputs, which catches accidents and is not containment, so do not
+return a secret. A node an agent created takes no vault wire.
+
+**Prompting an agent.** Your node may send an agent a message if you build that in. The user wires your node to the agent
+with `send`, an ordinary wire, and the message arrives as `type="extension"` with your node type.
 
 **Secrets come by `inject` only.** Your handler gets the keys the user selected on the wire, at call time. There is no vault
 read, no `secret_get`, no vault handle and no secret store of your own. That is what the API offers, not a sandbox: your code
