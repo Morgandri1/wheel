@@ -219,8 +219,8 @@ made by the loader at engine start. A duplicate id (built-in or another extensio
 **Rules for the callback (M1a; a new capability, with its own adversary review there).**
 - **The token (adversary L1)** is per run and scoped to the script node's wires. It is revoked when the run ends, on
   timeout and when the process group is killed, and is not reusable by another run. It is never on argv or in env. A CLI
-  interpreter gets it as a 0600 file. **The WASM runner gets it over an inherited descriptor, not `WHEEL_TOKEN_FILE`**:
-  it sets `PR_SET_DUMPABLE=0` first, and the engine writes the token only after checking the mark as in §8.2 (S1).
+  interpreter gets it as a 0600 file. **The WASM runner gets it over an inherited descriptor, not `WHEEL_TOKEN_FILE`**,
+  under §8.2's S1 rule: the runner is installed root-owned and exec-only, so it is non-dumpable from `execve`.
 - **Recursion and fan-out (adversary L2).** With a callback a script can `wheel run` itself, or A → B → A, and an
   endpoint → script wire makes that reachable from public ingress. The run token carries a call depth (default limit 4), and a
   project has a cap on concurrent script runs (default 8). They refuse with `script_depth_exceeded` and
@@ -701,9 +701,15 @@ extension:
     may keep, or a path relative to the working directory); the only config is the root-owned one above;
   - take no behaviour from the inherited environment beyond a fixed allowlist; proxy variables are ignored;
   - `install` and `remove` write only under the root-owned store; `enable` and `disable` write only the root config.
-- **Residual on a single-uid wheeld:** the daemon's other data and settings stay user-writable. An agent cannot add to
-  the installed code or switch which version a project has enabled: keeping the enabled list in the root config closes
-  the earlier residual.
+- **X2: the binary is checked, not just recommended.** With euid 0, every `wheeld extension` subcommand refuses, naming
+  the reason, unless `/proc/self/exe` and every ancestor pass the C1 test (root-owned, not writable by group or other,
+  weakest item decides). Test with a user-writable copy. **Open (sdk):** the self-updater (task 28) swaps binaries in a
+  directory the daemon's uid can write and cannot swap a root-owned one. Either the root commands are a separate binary
+  installed by root in its own root-owned path (recommended: the updater then never touches it), or a root-owned wheeld
+  is updated through sudo.
+- **Residual on a single-uid wheeld (X3):** the agent shares a uid with the daemon and engine, whose own binaries and
+  data that uid can write. So it **can choose among installed, operator-approved versions, but cannot add or change
+  extension code.**
 - **Default limits (sdk ruling), operator-configurable in the root config:** archive 64 MiB, unpacked 256 MiB,
   10,000 files; WASM memory 256 MiB, with an epoch deadline equal to the script's `timeout_secs` (default 60, max 300);
   8 concurrent script runs per project. Refusal codes: `script_depth_exceeded`, `script_concurrency_exceeded`.
@@ -731,16 +737,23 @@ separate uid, or a non-dumpable process plus private 0700 files.
 |---|---|---|
 | Provider child (M2) | Its env, and its node's 0700 config and credential directory, as for built-in harnesses | **Only the project boundary, until task 26 V3.** Every agent in a project shares a uid, so 0700 does not separate them, and another agent can read both the directory and `/proc/<pid>/environ` |
 | Dialer or listener with injected vault keys (M5, Q11), or anything else not acting as the agent | At rest in the engine's encrypted vault; in transit on the descriptor the engine already speaks to it on; then in that process's memory. Never argv, env or a file | A separate uid, or the process is non-dumpable (as task 26 V1 does for the engine) |
-| WASM runner child (M2) | The script node's run token, in memory | The runner is non-dumpable before the token arrives on its inherited descriptor (L1) |
+| WASM runner child (M2) | The script node's run token, in memory | The runner is non-dumpable from `execve` (root-owned, exec-only) and takes the token on an inherited descriptor (L1). Where it cannot be installed so, the project boundary only |
 
-For the second and third rows, `execve` makes a process dumpable again, so the engine cannot set this for a child from
-outside. Where there is no separate uid (single-uid wheeld, the process backend), the process marks itself non-dumpable
-and only then is sent the secret, over an inherited pipe, never env or argv. **The engine's check is structural:** it
-stats `/proc/<pid>/environ` and requires the owner to be root, or at least not the component's uid, which is what a
-non-dumpable process shows. Trying to open the file proves nothing from an engine that may hold other privileges. A
-component running as root cannot be checked this way. If the check fails, no secret is sent and the process fails with
-a named reason. This also assumes the engine itself is non-dumpable (task 26 V1), since it holds the other end of the
-pipe. Test both outcomes.
+**X1: marking itself after `execve` is not enough.** For the second and third rows a separate uid is the first choice.
+Without one (single-uid wheeld, the process backend), the process must be **non-dumpable from `execve` onward**. A
+`PR_SET_DUMPABLE=0` made later leaves a window in which a same-uid sibling opens `/proc/<pid>/mem`, `environ` or a
+pipe, or attaches with ptrace, and those handles keep working after the mark (adversary, run-verified).
+
+- The kernel does this when the uid cannot read the executable: a **root-owned, exec-only (0711)** binary. This is an
+  exception to §8.1's 0755 normalisation, for these files only. An interpreter-based component (node, python) cannot use
+  this route, and neither can any binary in a directory agents can write.
+- Before sending anything the engine checks structurally that `/proc/<pid>/environ` is owned by root, or at least not by
+  the component's uid, and that `TracerPid` in `/proc/<pid>/status` is 0. A component running as root cannot be checked
+  this way.
+- The secret then goes over an inherited pipe, never env or argv. This assumes the engine itself is non-dumpable
+  (task 26 V1), since it holds the other end.
+- If none of this can be met, **the component gets no secret** and fails with a named reason.
+- Test: a sibling that opens `/proc/<pid>/mem` before the secret is sent reads nothing.
 
 **Store location (C8).** Project uids must read the store, so it must not loosen the host data dir: it lives outside the
 directory holding `host.db` and host secrets. Where a platform gives one volume (Railway `/data`), it is a subdirectory,
@@ -750,7 +763,7 @@ and a test proves traversal grants nothing else: `host.db` is 0600 and no secret
 uid can read, including sibling nodes' credential dirs, with built-in providers as with installed ones. For interpreters Wheel
 does not control (python, node and extension CLIs calling `wheel`), the run's token file is readable by the same uid
 while the run lasts. That waits for task 26; **setting `WHEEL_SCRIPT_EXEC=trusted` is the operator accepting it.** The
-WASM runner does not have this gap. Scripts are trusted (Q16): **a script can read the project's secrets, and so can any agent allowed to write scripts**
+WASM runner closes this gap only where it is installed root-owned and exec-only (X1). Scripts are trusted (Q16): **a script can read the project's secrets, and so can any agent allowed to write scripts**
 (`may_write_scripts`, operator-set, default false). Morgan's assumption is that at most one or two agents have it.
 
 ### 8.3 Credential keys and vault rules
@@ -810,6 +823,8 @@ write to the store or the root config; any load from a store that fails the prec
 | W2 | `wheel.call` responses go to `wheel_alloc`, whole or `-4`; a call is never re-sent | M2 | §3.4 |
 | W3 | `wheel.call` request is method, path, body only; strict path check; method allowlist | M2 | §3.4 |
 | W4 | `wheel.call` pointers bounds-checked; request body cap | M2 | §3.4 |
+| X1 | A secret-holding process without a separate uid is non-dumpable from `execve`, untraced, else gets no secret | M2 (runner), M5 | §8.2 |
+| X2 | Root extension commands refuse a binary that fails the C1 test | M2 | §8.1 |
 | L1 | Script callback token: per run, revoked at end, file only | M1a | §3.4 |
 | L2 | Script call depth and concurrent-run caps (robustness) | M1a | §3.4 |
 | L3 | Compile cache only root-owned, keyed by module sha256 | M2 | §3.4 |
