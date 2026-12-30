@@ -299,7 +299,10 @@ How a run maps, the same for both shapes:
   `-1`. The query never takes part in routing; it may hold percent-encoded values, which is how the CLI's reads pass
   their address.
 - **Memory and size (W4).** Every pointer and length, the one `wheel_alloc` returns included, is bounds-checked against
-  guest memory; a violation traps the guest, and host memory is never read. A request body over 256 KiB is `-1`.
+  guest memory; a violation traps the guest, and host memory is never read. A request over 1 MiB is `-1`,
+  refused before sending. The engine still applies each route's own limit (message 256 KiB, ctx or table row 1 MiB), so
+  a chest blob over 1 MiB cannot go through `wheel.call` in v1, in either direction; the `wheel` CLI and chest routes
+  carry it.
 - Tests: `/v1/cli/../agents/x/start`, `/v1/cli/%2e%2e/x` and `/v1//cli/` each give `-1`; a bad pointer traps; an
   oversize request gives `-1`; an oversize response gives `-4` and the call happened once; `/v1/cli/read?addr=notes%2Frow`
   passes and `/v1/cli/%2e%2e/x?y` is refused.
