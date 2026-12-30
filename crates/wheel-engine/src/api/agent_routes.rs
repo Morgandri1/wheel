@@ -508,7 +508,7 @@ async fn complete_auth(
     // `api-key-only`: refused at the door, before anything is stored or any
     // login child is fed a code, so a cloud project never holds an OAuth
     // credential even briefly. The spawn gate still backs this up.
-    if api_key_only(&s) {
+    if api_key_only(s) {
         if body.codex_auth.is_some() {
             return Err(ApiError::policy_denied("a Codex OAuth login"));
         }
