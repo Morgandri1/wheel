@@ -680,6 +680,12 @@ pub struct EngineReads {
     /// `ENGINE_MCP_MAX_IN_FLIGHT`: MCP engine reads one replica buffers at once, so the body
     /// ceiling cannot be multiplied by parallel calls.
     pub mcp_max_in_flight: usize,
+    /// `ENGINE_MCP_MAX_IN_FLIGHT_PER_PROJECT`: how many of those one project may hold, so a project
+    /// whose engine trickles its answers cannot starve every other tenant's calls. Never above
+    /// `mcp_max_in_flight`.
+    pub mcp_max_in_flight_per_project: usize,
+    /// `ENGINE_MCP_WAIT_MS`: how long a call waits for a free read before a 503 asking to retry.
+    pub mcp_wait_ms: u64,
     /// `ENGINE_WS_MESSAGE_MAX_BYTES`: one message (and frame) on the events bridge, either way.
     pub ws_message_max_bytes: usize,
 }
@@ -688,6 +694,8 @@ impl EngineReads {
     pub const DEFAULT: Self = Self {
         body_max_bytes: 16 * 1024 * 1024,
         mcp_max_in_flight: 8,
+        mcp_max_in_flight_per_project: 2,
+        mcp_wait_ms: 10_000,
         ws_message_max_bytes: 8 * 1024 * 1024,
     };
 
@@ -710,12 +718,17 @@ impl EngineReads {
             }
             Ok(value)
         };
+        let mcp_max_in_flight =
+            positive("ENGINE_MCP_MAX_IN_FLIGHT", Self::DEFAULT.mcp_max_in_flight)?;
         Ok(Self {
             body_max_bytes: positive("ENGINE_BODY_MAX_BYTES", Self::DEFAULT.body_max_bytes)?,
-            mcp_max_in_flight: positive(
-                "ENGINE_MCP_MAX_IN_FLIGHT",
-                Self::DEFAULT.mcp_max_in_flight,
-            )?,
+            mcp_max_in_flight,
+            mcp_max_in_flight_per_project: positive(
+                "ENGINE_MCP_MAX_IN_FLIGHT_PER_PROJECT",
+                Self::DEFAULT.mcp_max_in_flight_per_project,
+            )?
+            .min(mcp_max_in_flight),
+            mcp_wait_ms: positive("ENGINE_MCP_WAIT_MS", Self::DEFAULT.mcp_wait_ms as usize)? as u64,
             ws_message_max_bytes: positive(
                 "ENGINE_WS_MESSAGE_MAX_BYTES",
                 Self::DEFAULT.ws_message_max_bytes,
@@ -1075,9 +1088,22 @@ mod tests {
         assert_eq!(r.mcp_max_in_flight, 2);
         let r = EngineReads::parse(set("ENGINE_WS_MESSAGE_MAX_BYTES", "4096")).unwrap();
         assert_eq!(r.ws_message_max_bytes, 4096);
+        let r = EngineReads::parse(set("ENGINE_MCP_MAX_IN_FLIGHT_PER_PROJECT", "3")).unwrap();
+        assert_eq!(r.mcp_max_in_flight_per_project, 3);
+        let r = EngineReads::parse(|k: &str| match k {
+            "ENGINE_MCP_MAX_IN_FLIGHT" => Some("1".into()),
+            "ENGINE_MCP_MAX_IN_FLIGHT_PER_PROJECT" => Some("4".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(r.mcp_max_in_flight_per_project, 1, "never above the pool");
+        let r = EngineReads::parse(set("ENGINE_MCP_WAIT_MS", "250")).unwrap();
+        assert_eq!(r.mcp_wait_ms, 250);
         for key in [
             "ENGINE_BODY_MAX_BYTES",
             "ENGINE_MCP_MAX_IN_FLIGHT",
+            "ENGINE_MCP_MAX_IN_FLIGHT_PER_PROJECT",
+            "ENGINE_MCP_WAIT_MS",
             "ENGINE_WS_MESSAGE_MAX_BYTES",
         ] {
             let zero = EngineReads::parse(|k: &str| (k == key).then(|| "0".to_string()));

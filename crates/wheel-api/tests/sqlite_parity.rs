@@ -78,8 +78,8 @@ async fn app() -> (Router, Db) {
         orch: Arc::new(NoopOrchestrator) as Arc<dyn Orchestrator>,
         ingress_limiter: wheel_api::http::ratelimit::RateLimiter::new(60),
         auth_limiter: wheel_api::http::authlimit::AuthLimiter::new(1000, 1000),
-        mcp_reads: tokio::sync::Semaphore::new(
-            wheel_api::config::EngineReads::DEFAULT.mcp_max_in_flight,
+        mcp_reads: wheel_api::http::bounded::McpReads::new(
+            &wheel_api::config::EngineReads::DEFAULT,
         ),
         engine_base_override: None,
         membership: wheel_api::membership::MembershipEvents::new(),
@@ -324,8 +324,8 @@ async fn the_per_user_project_cap_is_enforced_on_sqlite() {
         orch: Arc::new(NoopOrchestrator) as Arc<dyn Orchestrator>,
         ingress_limiter: wheel_api::http::ratelimit::RateLimiter::new(60),
         auth_limiter: wheel_api::http::authlimit::AuthLimiter::new(1000, 1000),
-        mcp_reads: tokio::sync::Semaphore::new(
-            wheel_api::config::EngineReads::DEFAULT.mcp_max_in_flight,
+        mcp_reads: wheel_api::http::bounded::McpReads::new(
+            &wheel_api::config::EngineReads::DEFAULT,
         ),
         engine_base_override: None,
         membership: wheel_api::membership::MembershipEvents::new(),

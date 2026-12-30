@@ -232,8 +232,8 @@ async fn harness() -> Harness {
         ingress_limiter: wheel_api::http::ratelimit::RateLimiter::new(10_000),
         auth_limiter: wheel_api::http::authlimit::AuthLimiter::new(1000, 1000),
         // The real host URL layout, not a direct engine: that layout is what the bug escaped.
-        mcp_reads: tokio::sync::Semaphore::new(
-            wheel_api::config::EngineReads::DEFAULT.mcp_max_in_flight,
+        mcp_reads: wheel_api::http::bounded::McpReads::new(
+            &wheel_api::config::EngineReads::DEFAULT,
         ),
         engine_base_override: None,
         membership: wheel_api::membership::MembershipEvents::new(),

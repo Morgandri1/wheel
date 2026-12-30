@@ -173,7 +173,7 @@ async fn board_with(reads: wheel_api::config::EngineReads) -> Board {
             "http://unused.invalid/jwks".into(),
             reqwest::Client::new(),
         ),
-        mcp_reads: tokio::sync::Semaphore::new(reads.mcp_max_in_flight),
+        mcp_reads: wheel_api::http::bounded::McpReads::new(&reads),
         cfg,
         db: db.clone(),
         http: reqwest::Client::new(),
@@ -762,52 +762,106 @@ async fn an_engine_answer_over_the_ceiling_is_refused_by_name() {
     );
 }
 
-/// The ceiling is per read, so parallel calls would multiply it; a replica holds at most
-/// `mcp_max_in_flight` engine reads at once and the rest wait their turn.
-#[tokio::test]
-async fn engine_reads_beyond_the_in_flight_limit_wait() {
-    let b = Arc::new(
-        board_with(wheel_api::config::EngineReads {
-            mcp_max_in_flight: 1,
-            ..wheel_api::config::EngineReads::DEFAULT
-        })
-        .await,
-    );
-    let token = b.token().await;
-    let project = b.project(&token).await;
-    let agent = uuid::Uuid::new_v4();
+/// A call whose engine never answers, holding its read until aborted.
+fn hang(b: &Arc<Board>, token: &str, project: &str) -> tokio::task::JoinHandle<Value> {
+    let (b, token, project) = (b.clone(), token.to_string(), project.to_string());
+    tokio::spawn(async move {
+        let agent = uuid::Uuid::new_v4();
+        b.call(
+            &token,
+            "send",
+            json!({"project": project, "agent": agent, "body": "hang"}),
+        )
+        .await
+    })
+}
 
-    let hung = {
-        let (b, token, project) = (b.clone(), token.clone(), project.clone());
-        tokio::spawn(async move {
-            b.call(
-                &token,
-                "send",
-                json!({"project": project, "agent": agent, "body": "hang"}),
-            )
-            .await
-        })
-    };
-    while b.engine.calls().len() < 1 {
+fn reads(pool: usize, share: usize, wait_ms: u64) -> wheel_api::config::EngineReads {
+    wheel_api::config::EngineReads {
+        mcp_max_in_flight: pool,
+        mcp_max_in_flight_per_project: share,
+        mcp_wait_ms: wait_ms,
+        ..wheel_api::config::EngineReads::DEFAULT
+    }
+}
+
+async fn wait_for_calls(b: &Board, n: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while b.engine.calls().len() < n {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the engine never saw call {n}"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+}
 
-    let waiting = {
-        let (b, token, project) = (b.clone(), token.clone(), project.clone());
-        tokio::spawn(async move { b.call(&token, "board", json!({"project": project})).await })
-    };
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    assert_eq!(
-        b.engine.calls().len(),
-        1,
-        "the second read must wait for the first"
+/// Adversary B1: the pool is shared by every tenant, so one project whose engine stalls its answers
+/// must not hold all of it. A project at its share is told to retry at once; another project's call
+/// still goes through.
+#[tokio::test]
+async fn a_project_at_its_share_of_engine_reads_does_not_starve_another() {
+    let b = Arc::new(board_with(reads(2, 1, 5_000)).await);
+    let token = b.token().await;
+    let stalled = b.project(&token).await;
+    let other = b.project(&token).await;
+
+    let hung = hang(&b, &token, &stalled);
+    wait_for_calls(&b, 1).await;
+
+    let started = std::time::Instant::now();
+    let refused = b.call(&token, "board", json!({"project": stalled})).await;
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(
+        text(&refused).contains("Try again shortly"),
+        "{}",
+        text(&refused)
     );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "a project at its share is refused at once, not queued"
+    );
+    assert_eq!(b.engine.calls().len(), 1, "nothing more reached the engine");
+
+    let result = b.call(&token, "board", json!({"project": other})).await;
+    assert_eq!(result["isError"], false, "{result}");
+    hung.abort();
+}
+
+/// The pool's own ceiling: past it a call waits, but only so long, then is told to retry; and the
+/// read is released when the call holding it ends.
+#[tokio::test]
+async fn a_full_pool_waits_a_bounded_time_then_frees_with_the_call() {
+    let b = Arc::new(board_with(reads(1, 1, 300)).await);
+    let token = b.token().await;
+    let stalled = b.project(&token).await;
+    let other = b.project(&token).await;
+
+    let hung = hang(&b, &token, &stalled);
+    wait_for_calls(&b, 1).await;
+
+    let started = std::time::Instant::now();
+    let refused = b.call(&token, "board", json!({"project": other})).await;
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(
+        text(&refused).contains("Try again shortly"),
+        "{}",
+        text(&refused)
+    );
+    assert!(started.elapsed() >= std::time::Duration::from_millis(250));
+    assert_eq!(b.engine.calls().len(), 1);
 
     hung.abort();
-    let result = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
-        .await
-        .expect("the slot frees when the first call ends")
-        .unwrap();
-    assert_eq!(result["isError"], false, "{result}");
-    assert_eq!(b.engine.calls().len(), 2);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let result = b.call(&token, "board", json!({"project": other})).await;
+        if result["isError"] == false {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the read was never released: {result}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 }

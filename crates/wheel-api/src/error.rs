@@ -71,6 +71,11 @@ pub enum ApiError {
     #[error("temporarily unavailable")]
     ServiceUnavailable(&'static str),
 
+    /// Every engine read this replica may buffer for MCP is taken, or the project holds its share
+    /// of them. A concurrency ceiling, so the caller retries; nothing upstream is wrong.
+    #[error("mcp engine reads busy")]
+    EngineReadsBusy,
+
     /// The engine answered an ingress request with a bodiless 404: it has no `/ingress/*` route at
     /// all. A blank 404 is indistinguishable from a mistyped path, which is exactly the confusion
     /// this replaces.
@@ -181,6 +186,11 @@ impl ApiError {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "service_unavailable",
                 "This project has too many live connections. Try again shortly.".into(),
+            ),
+            ApiError::EngineReadsBusy => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "engine_reads_busy",
+                "Too many calls to this project's engine are in flight. Try again shortly.".into(),
             ),
             ApiError::IngressUnavailable => (
                 StatusCode::NOT_IMPLEMENTED,

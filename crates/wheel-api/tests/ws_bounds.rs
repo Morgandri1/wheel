@@ -151,8 +151,8 @@ async fn serve_with(
         orch: Arc::new(NoopOrchestrator) as Arc<dyn Orchestrator>,
         ingress_limiter: wheel_api::http::ratelimit::RateLimiter::new(10_000),
         auth_limiter: wheel_api::http::authlimit::AuthLimiter::new(10_000, 10_000),
-        mcp_reads: tokio::sync::Semaphore::new(
-            wheel_api::config::EngineReads::DEFAULT.mcp_max_in_flight,
+        mcp_reads: wheel_api::http::bounded::McpReads::new(
+            &wheel_api::config::EngineReads::DEFAULT,
         ),
         engine_base_override: Some(engine_base),
         membership: membership.clone(),
