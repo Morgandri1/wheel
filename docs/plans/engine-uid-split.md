@@ -66,7 +66,10 @@ copied per node. Each node's new objects go into its own `repos/<node>`. The mir
   the §3d SSRF policy, else that workspace refuses with `workspace_url_refused`. One mirror per canonical
   (URL, credential) at `mirror/<first 32 hex of HMAC-SHA256(mirror salt, canonical url + "\n" + credential id)>/`,
   where credential id is `vault:<vault node id>/<key>` for a `vault_ref` or `anon` without one, so a node never
-  borrows objects fetched with a credential it was not given; where the mirror salt is 32 random bytes
+  borrows objects fetched with a credential it was not given;
+  a `vault_ref` counts as given only while that agent holds a `read` wire to that vault at fetch time; a
+  `vault_ref` naming a vault the agent is not wired to refuses that workspace (`workspace_vault_unwired`, test)
+  rather than borrowing another node's credentialed mirror; where the mirror salt is 32 random bytes
   the engine creates once in `engine-tmp/` (0600). Since `mirror/` is 0711, a node finds only the mirrors its own
   gitdir's `objects/info/alternates` names, so a node with no workspace on a private repo cannot read its objects
   (S3 review note; residual: the path can show in a live fetch's `/proc/<pid>/cmdline` without `hidepid`). The `vault_ref` token is offered by askpass only
