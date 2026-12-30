@@ -146,7 +146,9 @@ wires, and the engine handle are a **separate context argument** to `Program::ru
 path for "run this CLI".
 
 **Vault values and in-process programs (S1, adversary; applies the inject-only ruling of §12.2).** A `Program` registered by a
-crate runs in the engine, so it is extension code. For its Script nodes the engine puts **no vault-derived value** in
+crate runs in the engine, so it is extension code. **This is decided at each run, on the runner the language resolves to
+then**, not on the node's config, so a crate update or a newly enabled extension that turns a language into an in-process
+`Program` still gets no vault env; refusing the language change (below) is only the second line. For its Script nodes the engine puts **no vault-derived value** in
 `ProgramInput.env`: a script→vault `read` wire gives it nothing, however the wire was made (by hand, `grant` or `place`).
 Secrets reach it only over an `inject` wire on the script node, under the extension-node rules: Session consent (§7.4), the
 selected keys only, T1 taint, and no vault wire on an owned node (T3). Changing a Script node's language to such a program
@@ -629,7 +631,9 @@ The two properties kept are about agents:
 - **Precondition (K6):** the 070 split and per-node uids. Until both hold, the engine gives **no agent credential** to an
   extension's provider and refuses to start its agents with a named reason.
 - Children an extension spawns are started through the engine handle (§3.4): cleared environment, the node's uid, only that
-  node's wires and vault values. It takes no `wheel-kernel` dependency.
+  node's wires and vault values. **For an extension node, or a Script node run by an in-process extension `Program`, those
+  values are the `inject`-selected keys only**: the extension chooses what the child runs, so the child is extension code.
+  It takes no `wheel-kernel` dependency.
 - A crate that spawns a child holding secrets that are not the agent's own follows S1: a separate uid, or non-dumpable from
   `execve` (root-owned, exec-only) with the secret sent over an inherited descriptor (X1). Before sending, it checks all
   of: the executable is root-owned and not readable by its uid; `/proc/<pid>/environ` has `st_uid == 0`; `TracerPid` in
