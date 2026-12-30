@@ -747,8 +747,8 @@ pipe, or attaches with ptrace, and those handles keep working after the mark (ad
 - The kernel does this when the uid cannot read the executable: a **root-owned, exec-only (0711)** binary. This is an
   exception to §8.1's 0755 normalisation, for these files only. An interpreter-based component (node, python) cannot use
   this route, and neither can any binary in a directory agents can write.
-- Before sending anything the engine checks structurally that `/proc/<pid>/environ` is owned by root, or at least not by
-  the component's uid, and that `TracerPid` in `/proc/<pid>/status` is 0. A component running as root cannot be checked
+- Before sending anything the engine checks structurally that `/proc/<pid>/environ` has `st_uid == 0` (a non-dumpable
+  process's `/proc` files are root-owned), and that `TracerPid` in `/proc/<pid>/status` is 0. A component running as root cannot be checked
   this way.
 - The secret then goes over an inherited pipe, never env or argv. This assumes the engine itself is non-dumpable
   (task 26 V1), since it holds the other end.
