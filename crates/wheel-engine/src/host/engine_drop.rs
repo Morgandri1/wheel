@@ -59,15 +59,36 @@ fn refuse(what: &'static str) -> io::Error {
 /// report an exec failure still works.
 const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
 
+/// Every open fd from `first` up to the soft `RLIMIT_NOFILE` gets `FD_CLOEXEC`, one `fcntl` each:
+/// the fallback for kernels before 5.11, which lack `close_range` (adversary on adf02fcb).
+/// Async-signal-safe: no `/proc` walk, no allocation.
+pub(crate) fn mark_cloexec_from(first: libc::c_int) -> io::Result<()> {
+    // SAFETY: raw syscalls on plain values and a stack struct.
+    unsafe {
+        let mut lim: libc::rlimit = std::mem::zeroed();
+        check(libc::getrlimit(libc::RLIMIT_NOFILE as _, &mut lim))?;
+        let end = lim.rlim_cur.min(libc::c_int::MAX as libc::rlim_t) as libc::c_int;
+        for fd in first..end {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags < 0 {
+                continue;
+            }
+            check(libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC))?;
+        }
+    }
+    Ok(())
+}
+
 pub fn become_engine(base: u32) -> io::Result<()> {
     // SAFETY: raw syscalls on plain values and stack structs.
     unsafe {
         // Nothing the host holds open reaches the engine, whatever flags it was opened with; and
         // no core dump of the engine, which holds the project's secrets (adversary notes).
-        if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, CLOSE_RANGE_CLOEXEC) != 0
-            && *libc::__errno_location() != libc::ENOSYS
-        {
-            return Err(io::Error::last_os_error());
+        if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, CLOSE_RANGE_CLOEXEC) != 0 {
+            if *libc::__errno_location() != libc::ENOSYS {
+                return Err(io::Error::last_os_error());
+            }
+            mark_cloexec_from(3)?;
         }
         let no_core = libc::rlimit {
             rlim_cur: 0,
@@ -135,6 +156,23 @@ pub fn become_engine(base: u32) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::process::CommandExt;
+
+    /// The pre-5.11 fallback marks an fd opened without close-on-exec, and skips gaps.
+    #[test]
+    fn the_close_range_fallback_marks_every_open_fd_close_on_exec() {
+        // SAFETY: plain opens and fcntls on fds this test owns.
+        unsafe {
+            let path = c"/dev/null";
+            let a = libc::open(path.as_ptr(), libc::O_RDONLY);
+            let b = libc::open(path.as_ptr(), libc::O_RDONLY);
+            assert!(a >= 0 && b > a);
+            libc::close(a);
+            assert_eq!(libc::fcntl(b, libc::F_GETFD) & libc::FD_CLOEXEC, 0);
+            mark_cloexec_from(a).unwrap();
+            assert_ne!(libc::fcntl(b, libc::F_GETFD) & libc::FD_CLOEXEC, 0);
+            libc::close(b);
+        }
+    }
 
     /// With CAP_SETUID the engine can send SCM credentials naming any uid, so nothing in the
     /// workspace may authenticate a peer that way (adversary U2). SO_PEERCRED, taken by the

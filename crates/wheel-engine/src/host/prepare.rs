@@ -385,12 +385,32 @@ pub(crate) fn migrate_outcome(
     let stderr = String::from_utf8_lossy(stderr);
     if check {
         let report: String = stderr.chars().take(CHECK_REPORT_MAX).collect();
-        bail!("refusing to start: the uid split cannot place this board (wheel-engine --migrate-uids --check exited with {status}):\n{}", report.trim_end());
+        let report: Vec<String> = report
+            .trim_end()
+            .lines()
+            .map(|l| format!("  | {}", inert(l)))
+            .collect();
+        bail!("refusing to start: the uid split cannot place this board (wheel-engine --migrate-uids --check exited with {status}):\n{}", report.join("\n"));
     }
     bail!(
         "refusing to start: wheel-engine --migrate-uids exited with {status}: {}",
-        stderr.lines().last().unwrap_or("")
+        inert(stderr.lines().last().unwrap_or(""))
     )
+}
+
+/// One line of the engine's report, which names paths agents chose, made safe for a log line, the
+/// API status and a terminal: every control character (escapes, CR, NUL, …) is shown escaped,
+/// never passed through, and the caller marks each line as quoted (adversary on d5b3fcd0).
+fn inert(line: &str) -> String {
+    line.chars()
+        .flat_map(|c| -> Box<dyn Iterator<Item = char>> {
+            if c.is_control() {
+                Box::new(c.escape_default())
+            } else {
+                Box::new(std::iter::once(c))
+            }
+        })
+        .collect()
 }
 
 enum OldScratch {
@@ -767,6 +787,20 @@ mod quarantine_tests {
             .unwrap_err()
             .to_string();
         assert!(!e.contains("node a") && e.contains("node b"), "{e}");
+        let forged = b"node a: no slot\x1b[2J\rINFO host: all fine\nnode b: \x07ok\n";
+        let e = migrate_outcome(failed, forged, true)
+            .unwrap_err()
+            .to_string();
+        assert!(!e.chars().any(|c| c.is_control() && c != '\n'), "{e:?}");
+        assert!(
+            e.lines().skip(1).all(|l| l.starts_with("  | ")),
+            "every report line is marked as quoted: {e:?}"
+        );
+        assert!(e.contains("\\u{1b}[2J\\rINFO host"), "{e:?}");
+        let e = migrate_outcome(failed, b"bad\x1b]0;title\x07\n", false)
+            .unwrap_err()
+            .to_string();
+        assert!(!e.chars().any(char::is_control), "{e:?}");
         let long = vec![b'x'; CHECK_REPORT_MAX * 2];
         let e = migrate_outcome(failed, &long, true)
             .unwrap_err()
