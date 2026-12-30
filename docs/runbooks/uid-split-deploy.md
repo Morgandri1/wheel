@@ -62,6 +62,10 @@ wheeld (`WHEEL_ISOLATION=shared_uid`) does not migrate.
      `creds/builder` token over: it is quarantined (the host logs "the old Builder credential;
      re-store the Builder credential"), so every project that had a Builder needs its credential
      stored again before the Builder works.
+   - **Set `vault_ref` on private git workspaces.** The preflight lists every git workspace without
+     a `git.vault_ref` as INFO, "fetched anonymously". That is fine for a public repo. A private
+     repo stops fetching after the split until the operator sets `vault_ref` on that workspace, so
+     go through the INFO lines and set it on each private one before or right after the deploy.
 1. Before deploying, run the host's self-probe on the target image (`/host/v1/healthz` →
    `uid_split_probe`). Every line must PASS. Read the `residuals` too: G1 and the per-uid
    `RLIMIT_NPROC`.
