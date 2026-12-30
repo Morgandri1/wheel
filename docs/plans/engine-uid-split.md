@@ -270,7 +270,10 @@ host's root step at each project start, because the engine is not in the agent g
 `CAP_CHOWN`, so it cannot create a group-owned or other-uid directory: the agent-group parents
 (`creds/`, `run/`, `oauth-staging/`, `tmp/`, `ws/`, `repos/`, `sock/`), `engine-tmp/`, the system-uid
 dirs (`builder-run/`, `oauth-refresh/`, `fetch-run/`, `mirror/`), `/tmp/wheel-scratch` and `S`. The
-host passes `S` (= `/tmp/wheel-scratch/<project id>`) to the engine as `WHEEL_SCRATCH_DIR`. The engine
+host passes `S` (= `/tmp/wheel-scratch/<project id>`) to the engine as `WHEEL_SCRATCH_DIR`. The engine treats it as
+untrusted input: it must equal exactly `/tmp/wheel-scratch/<its own WHEEL_PROJECT_ID>` (else boot refuses with
+`scratch_root_untrusted`), and then passes the owner/mode check like every other entry; the path alone is
+never trusted (adversary). The engine
 verifies all of them with `lstat` (wheel-kernel `layout::verify_chain`). A parent that exists with the wrong
 owner or mode refuses boot. Without this order, the first child to need a parent would own it.
 
