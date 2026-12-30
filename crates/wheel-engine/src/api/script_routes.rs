@@ -327,7 +327,8 @@ struct RunDirs {
 /// split another uid has to read the source; otherwise only this one does.
 fn modes(run_as: NodeUid) -> (u32, u32) {
     match run_as.uid() {
-        Some(_) => (0o755, 0o644),
+        // Passed through, not listed: a sibling that learns a run's path still finds nothing.
+        Some(_) => (0o711, 0o644),
         None => (0o700, 0o600),
     }
 }
