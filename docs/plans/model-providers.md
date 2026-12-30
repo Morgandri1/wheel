@@ -846,6 +846,14 @@ engine conditions (W2 to W4 move to Appendix A), L3.
 
 Every milestone: adversary and QA review, coverage at least 90 % per touched crate. Code waits for the uid split.
 
+**Per-milestone review list** (items code review must check, beyond the tests above):
+
+| Milestone | Check |
+|---|---|
+| M1a | S1 (§3.4): a language that becomes an in-process `Program` after a script→vault wire exists still gets no vault env |
+| M1b | R1, agent program path (§5.5): resolved with the engine's fixed `PATH`; refused if an agent uid can write it, counting the agent group, shared-workspace groups, world write and a symlink in an ancestor |
+| M2 | R3, wheeld child-engine IPC (§5.4): reachable only by wheeld and that engine (inherited descriptor, or a socket no agent uid or gid can reach), no secret on argv, and the child binary's hash checked before exec |
+
 ## 11. Questions
 
 Answered, still in force:
