@@ -368,7 +368,8 @@ its previous binary (floor permitting) until the operator rebuilds with `sudo`.
 **wheeld (O3, ruled).** Today wheeld runs every project's engine inside its own process (`embedded.rs`), so it cannot give two
 projects different sets. A project with a set runs its built engine as a child process; other projects stay embedded. This
 replaces "rebuild wheeld" and leaves the self-updated daemon binary alone. **Cost, in M2:** embedded engines get the update
-hook (`UpdateHook`) and shutdown in-process, so a child needs an IPC equivalent of both, plus a health check, restart, and a
+hook (`UpdateHook`) and shutdown in-process, so a child needs an IPC equivalent of both (reachable only by wheeld and that
+engine: an inherited descriptor, or a socket no agent uid or gid can reach; no secret on argv), plus a health check, restart, and a
 drain before a daemon update.
 
 ### 5.5 Runtime (sdk-runtime; rulings by sdk)
@@ -392,14 +393,19 @@ such an agent does not loop; a rate-limit resume timer ends the same way.
 docker mounts it read-only. Sources and vendor trees are never visible to it. The sha256 is checked before every exec by
 whoever execs it; an engine checking its own hash proves nothing. **A provider's agent program is not covered by that
 hash:** the operator installs it at a pinned version, the engine resolves it to an absolute path at start and, hosted,
-refuses one whose file or any ancestor an agent uid can write. A missing program is a named start error. On single-uid
+refuses one whose file or any ancestor an agent uid can write. It resolves with the engine's own fixed `PATH`, never one the
+node or an agent can influence, and "can write" counts the agent group, any shared-workspace group, world write and a
+symlink in an ancestor, not only the owner. Test: a program in a shared-workspace-writable directory, and one reached
+through a symlink in an agent-writable directory, are refused. A missing program is a named start error. On single-uid
 wheeld this is the X3 residual.
 
 **Sandbox profile**, the same as a built-in harness: cleared environment plus the platform allowlist, per-node 0700 config
 directory, per-node token file, workspace cwd, own process group, one stdin writer, and the engine's uid restrictions and
 rlimits. **The engine sets the process group and owns the kill** (`as_node::KillGuard::group` as the node's uid under the
 split), not each driver and not `kill_on_drop`. A built-in driver only adds to the `Command`; a crate's session spawns
-through the engine handle, which does both. This is a convention for trusted code, not containment. K6 stands.
+through the engine handle, which does both. This is a convention for trusted code, not containment. K6 stands. A child that
+calls `setsid` or forks twice leaves the group, so under the split **stop and park also kill every process of the node's
+uid** (`as_node::signal_all`). Test: a `setsid`'d grandchild survives neither.
 
 **Sessions, restarts and upgrades.** An upgrade is a restart: the running turn drains, children stop, and parked and queued
 agents continue on the new binary at their next message; ephemeral agents start fresh. With the same provider id at a new
@@ -610,17 +616,19 @@ Session reaches them; a project ApiToken gets 404 on enable and disable.
 **E1 also covers the consent wires (adversary).** Wherever §12 says a user consents, "a user, through the UI or API" means an
 **interactive Session**, never an ApiToken (`wht_`) or a node token, with the same one hour `auth_time` bound:
 
-- creating, or widening, the `inject` wire to a vault of an extension node, or of a Script node an in-process extension
-  program runs (§3.4, S1), through the wire routes;
+- creating the `inject` wire to a vault of an extension node, or of a Script node an in-process extension program runs
+  (§3.4, S1), through the wire routes;
+- **widening an inject wire's keys** on such a wire;
 - creating an extension-to-agent `write` wire through the wire routes;
-- creating a wire that completes a path from a tainted node to an agent (T1).
+- creating **a path-completing wire**: one that completes a path from a tainted node to an agent (T1).
 
-Board apply never creates the first two, whatever the credential and whether `allow_wire` is set: it accepts ApiTokens, so
+Board apply never creates an extension's vault or agent `write` wire, whatever the credential and whether `allow_wire` is set: it accepts ApiTokens, so
 `allow_wire` is not a user's consent (§12.2).
 
 The API knows the credential and the engine knows the cell, so the API tells the engine the credential class on every
 proxied call, and drops any such claim a client sends (api to confirm the mechanism). Test: an ApiToken, and a Session
-older than 1 h, get 403 on each of the three; a fresh Session succeeds; a node token stays refused.
+older than 1 h, get 403 on each of the four, each with its own test: creating the inject wire, widening its keys, the
+agent `write` wire, and the path-completing wire; a fresh Session succeeds; a node token stays refused.
 
 Unchanged from api's design: the `Operator` and `ProjectAdmin` extractors with 404 on refusal; E1; the dedicated
 per-project route under F4's push protocol (`extensions:<project>` layer, generation counter, echo, restore/`resolve`); the
@@ -859,6 +867,8 @@ an agent what neither shows. Engine-enforced:
 
 - The extension API exposes no vault read, no `secret_get` and no `SecretStore` or vault handle.
 - A secret reaches a handler only as the keys selected on its node's `inject` wire, at call time.
+- **The engine never passes a `SecretStore` or vault handle into the extension registry or a handler context.**
+  `SecretStore` stays engine-internal. Test: neither the registry nor any handler context holds one.
 - v1 has no extension-owned secret store. A user who wants a secret for an extension puts it in a vault and wires an
   `inject`. N4 stands (§12.3).
 - "Cannot read vaults" is a contract of the API, not a boundary: the code runs in the engine process (K4).
