@@ -5,6 +5,7 @@
 use std::process::Command;
 
 use super::*;
+use std::os::unix::fs::MetadataExt;
 
 const URL: &str = "https://example.invalid/team/thing.git";
 
@@ -323,13 +324,39 @@ fn a_store_already_in_a_nodes_place_is_never_adopted() {
     std::fs::create_dir(&planted).unwrap();
     let pointer = std::fs::read_to_string(f.ws.join(".git")).unwrap();
 
-    for refused in [check(&f.data, agents), privatise(&f.data, agents).map(drop)] {
-        let why = format!("{:#}", refused.unwrap_err());
-        assert!(why.contains("adopts nothing"), "{why}");
-    }
+    let why = format!("{:#}", privatise(&f.data, agents).unwrap_err());
+    assert!(why.contains("adopts nothing"), "{why}");
     assert_eq!(std::fs::read_to_string(f.ws.join(".git")).unwrap(), pointer);
     assert_eq!(std::fs::read_dir(&planted).unwrap().count(), 0);
     assert!(!f.data.join("engine-tmp/repos-staging").exists());
+}
+
+#[test]
+fn a_store_already_in_a_nodes_place_is_quarantined_whole_and_the_real_one_is_staged() {
+    let f = fixture();
+    let agents = std::slice::from_ref(&f.agent);
+    let planted = f.data.join("repos").join(f.agent.node.to_string());
+    std::fs::create_dir(&planted).unwrap();
+    std::fs::write(planted.join("planted"), "x").unwrap();
+
+    check(&f.data, agents).unwrap();
+    assert!(planted.join("planted").exists(), "--check writes nothing");
+    quarantine_taken(&f.data).unwrap();
+    let stored = privatise(&f.data, agents).unwrap();
+
+    let aside: Vec<_> = std::fs::read_dir(&f.data)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.to_string_lossy().contains(".quarantine-engine-"))
+        .collect();
+    assert_eq!(aside.len(), 1);
+    assert!(aside[0]
+        .join(f.agent.node.to_string())
+        .join("planted")
+        .exists());
+    assert!(!planted.join("planted").exists());
+    let made = std::fs::symlink_metadata(&planted).unwrap();
+    assert_eq!(stored[&f.agent.node], (made.dev(), made.ino()));
 }
 
 #[test]

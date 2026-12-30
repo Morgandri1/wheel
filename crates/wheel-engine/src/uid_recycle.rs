@@ -80,6 +80,7 @@ fn entry(node: Uuid, uid: u32) -> NodeEntry {
             .map(|parent| format!("{parent}/{key}"))
             .collect(),
         key,
+        repos_inode: None,
     }
 }
 
