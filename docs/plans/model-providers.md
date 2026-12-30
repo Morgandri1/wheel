@@ -365,9 +365,52 @@ is gone keeps its queue and session record and takes the `provider_unavailable` 
 **Self-update on wheeld.** The daemon runs as the user and cannot start a root build, so a self-update leaves each set on
 its previous binary (floor permitting) until the operator rebuilds with `sudo`.
 
-**wheeld.** Today wheeld runs every project's engine inside its own process (`embedded.rs`), so it cannot give two projects
-different sets. Proposed: a project with a set runs its built engine as a child process; other projects stay embedded. This
-replaces "rebuild wheeld" and leaves the self-updated daemon binary alone. sdk-runtime to decide.
+**wheeld (O3, ruled).** Today wheeld runs every project's engine inside its own process (`embedded.rs`), so it cannot give two
+projects different sets. A project with a set runs its built engine as a child process; other projects stay embedded. This
+replaces "rebuild wheeld" and leaves the self-updated daemon binary alone. **Cost, in M2:** embedded engines get the update
+hook (`UpdateHook`) and shutdown in-process, so a child needs an IPC equivalent of both, plus a health check, restart, and a
+drain before a daemon update.
+
+### 5.5 Runtime (sdk-runtime; rulings by sdk)
+
+**Load order.** The generated `main` hands `EngineBuilder` the built-in `wheel-engine` registration first, then the
+extensions sorted by id. The engine hardens the process, reads `Config`, runs every `register` and freezes; a duplicate
+stops startup before anything is opened. Everything that depends on providers is then built **from that one frozen registry,
+before the supervisor exists and before any autostart or queue drain**: the driver registry (`serve` uses `with_drivers`, not
+`Supervisor::new`'s `default_registry()`), the per-provider credential and reserved name sets for the kernel,
+`/v1/primitives` and engine info. `register` only registers: **no IO, threads or environment reads**, so
+`--check-extensions` runs it with no `Config`.
+
+**Resolving a provider at spawn.** `config.harness` -> exact lookup -> driver, with no default and no fallback, before any
+token mint or credential materialisation. The engine cannot tell "disabled" from "not installed", so there is one code,
+`provider_unavailable`, naming the id. No new status: the agent is `error` with `last_error`
+`provider_unavailable: <id> ...`. Messages stay queued (neither consumed nor marked errored), the session record is kept and
+there is no retry timer, a rate-limit resume timer included. API start, create and apply answer 409. Tests: a new message to
+such an agent does not loop; a rate-limit resume timer ends the same way.
+
+**What a sandbox sees.** Only the built engine, `<store>/bin/<key>/wheel-engine`, root-owned with root-owned ancestors;
+docker mounts it read-only. Sources and vendor trees are never visible to it. The sha256 is checked before every exec by
+whoever execs it; an engine checking its own hash proves nothing. **A provider's agent program is not covered by that
+hash:** the operator installs it at a pinned version, the engine resolves it to an absolute path at start and, hosted,
+refuses one whose file or any ancestor an agent uid can write. A missing program is a named start error. On single-uid
+wheeld this is the X3 residual.
+
+**Sandbox profile**, the same as a built-in harness: cleared environment plus the platform allowlist, per-node 0700 config
+directory, per-node token file, workspace cwd, own process group, one stdin writer, and the engine's uid restrictions and
+rlimits. **The engine sets the process group and owns the kill** (`as_node::KillGuard::group` as the node's uid under the
+split), not each driver and not `kill_on_drop`. A built-in driver only adds to the `Command`; a crate's session spawns
+through the engine handle, which does both. This is a convention for trusted code, not containment. K6 stands.
+
+**Sessions, restarts and upgrades.** An upgrade is a restart: the running turn drains, children stop, and parked and queued
+agents continue on the new binary at their next message; ephemeral agents start fresh. With the same provider id at a new
+commit the engine tries the resume, and a resumed session that never initialises is cleared, with an event.
+
+- `provider_id` is stored beside `session_id` (an `agent_state` column; sdk-core). A session is **never** resumed under a
+  different provider: it is cleared, with an event.
+- Changing a running agent's provider parks it after the turn.
+- A non-built-in provider gets a config directory per (node, provider), so it never reads another's session or login files.
+  Built-ins keep their paths.
+- No background credential refresh for extension providers in v1.
 
 ## 6. Harness: built-in and extension providers (sdk-harness)
 
@@ -704,7 +747,9 @@ engine conditions (W2 to W4 move to Appendix A), L3.
 - Disable is the per-project rollback. Enabling an older installed commit is the other, usually a cache hit.
 - **Binary rollback (C6):** an engine with the closed `Harness` enum hides a node whose harness it cannot parse (§4.1).
   Tolerant loading ships before anything can create such a value, and rollback below it is refused while any agent has a
-  non-built-in harness, with an explicit override (the task 31 D1 mechanism).
+  non-built-in harness, with an explicit override (the task 31 D1 mechanism): a new `provider-ids` feature in
+  `wheeld/src/update/floor.rs`. The floor for stale per-project extension binaries is a **separate check at exec time, with
+  its own test**.
 - Integrity checks, reserved names and authorization are not flaggable.
 
 ## 10. Milestones
@@ -715,7 +760,7 @@ engine conditions (W2 to W4 move to Appendix A), L3.
 | M1a | Programs call site: the script runner asks the registry; `ProgramInput` source and board handle; callback token with depth and concurrency limits (L1, L2) | sdk-core, sdk-runtime, sdk-extensions, web, api |
 | M1b | Agents and providers: the session contract, its adapter and conformance kit, per-agent context, drivers from the registry, capability enforcement (§6.2), registrant accessor and C4 | sdk-core, sdk-harness, sdk-runtime, web, api |
 | M1c | Node types (§12) | sdk-core, sdk-runtime, sdk-extensions |
-| M2 | wheeld: `sudo` install, vendor, build, store, self-check, per-set child engine; the example crates built and tested; `docs/EXTENSIONS.md` checked against a real build | sdk-runtime, sdk-extensions, api, sdk-core |
+| M2 | wheeld: `sudo` install, vendor, build, store, self-check, per-set child engine with its IPC update hook, shutdown, health, restart and drain; the example crates built and tested; `docs/EXTENSIONS.md` checked against a real build | sdk-runtime, sdk-extensions, api, sdk-core |
 | M3 | Hosted: host store and build scheduler, API, CLI, web, self-update rebuild, `EXT-SWAP-2` | sdk-runtime, api, sdk-extensions, web |
 | M4 | Codec call sites | sdk-core, sdk-runtime, sdk-extensions |
 | M5 | Dialer and listener call sites | sdk-runtime, sdk-extensions, sdk-core |
@@ -741,7 +786,7 @@ Open, with recommendations:
 |---|---|---|
 | O1 | `register(&mut Extensions)` rather than `&mut ExtensionsBuilder` (§3.1)? | Yes: it is what compiles against task 30 M0 |
 | O2 | How do program traits get per-node context (§3.4)? Agents are ruled: the session contract | A source field and a board handle; sdk-core before M1a |
-| O3 | wheeld per-project sets (§5.4)? | Child engine process per project with a set |
+| O3 | wheeld per-project sets (§5.4)? | **Ruled yes** (sdk): child engine process per project with a set (§5.4) |
 | O6 | A Rust toolchain on a user's machine is a new requirement for wheeld extensions | State it at install; root-owned toolchain only |
 | O7 | Store a node type as `type: "extension"` with `{extension, kind}`, not a new type string (§12.1)? | **Ruled yes** (sdk): already on main, no migration, older engines that know `extension` keep loading it |
 | O8 | `NodeTypeHandler` in `wheel-core`, replacing the proposal's `NodeKind` in `wheel-kernel`? | **Ruled yes** (sdk), confirmed by sdk-core (§12.1) |
