@@ -14,8 +14,7 @@
 use std::{
     collections::HashMap,
     ffi::OsString,
-    io::{self, Read as _, Write as _},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -68,8 +67,8 @@ pub const BUILDER_DIR: &str = "builder";
 /// Where each turn's scratch directory is made.
 pub const RUN_DIR: &str = "builder-run";
 
-const TOKEN_FILE: &str = "token";
-const MAX_TOKEN_BYTES: u64 = 64 * 1024;
+/// The kernel's name for a stored token.
+const TOKEN_FILE: &str = "wheel-token";
 const MAX_BORROWED_TOKEN_BYTES: usize = 4 * 1024;
 
 const CLAUDE_CREDENTIAL_KEYS: [&str; 2] = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"];
@@ -341,85 +340,29 @@ pub fn builder_dir(cfg: &Config) -> PathBuf {
     cfg.data_dir.join(BUILDER_DIR)
 }
 
-/// Store the Builder's own credential, whole or not at all. A link planted at the token's path is
-/// replaced, never written through.
-pub fn store_credential(cfg: &Config, value: &str) -> Result<CredentialKind> {
-    let value = value.trim();
-    anyhow::ensure!(!value.is_empty(), "an empty api key is not a credential");
+fn token_file(cfg: &Config) -> PathBuf {
+    builder_dir(cfg).join(TOKEN_FILE)
+}
 
+/// Store the Builder's own credential. The engine writes it itself: no child reads this store.
+pub fn store_credential(cfg: &Config, value: &str) -> Result<CredentialKind> {
     let dir = builder_dir(cfg);
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&dir)
         .with_context(|| format!("creating {}", dir.display()))?;
-    anyhow::ensure!(
-        std::fs::symlink_metadata(&dir)?.is_dir(),
-        "{} is not a directory",
-        dir.display()
-    );
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-
-    let tmp = dir.join(format!("{TOKEN_FILE}.{}", Uuid::new_v4()));
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&tmp)
-        .and_then(|mut file| {
-            file.write_all(value.as_bytes())?;
-            file.sync_all()
-        })
-        .and_then(|()| std::fs::rename(&tmp, dir.join(TOKEN_FILE)));
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e).context("writing the builder's credential");
-    }
-    Ok(wheel_kernel::auth::classify_token(
-        value,
-        HarnessKind::Claude,
-    ))
+    wheel_kernel::auth::store_engine_token(&token_file(cfg), value, HarnessKind::Claude)
 }
 
-pub fn clear_credential(cfg: &Config) -> io::Result<()> {
-    match std::fs::remove_file(builder_dir(cfg).join(TOKEN_FILE)) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
+pub fn clear_credential(cfg: &Config) -> Result<()> {
+    wheel_kernel::auth::clear_engine_token(&token_file(cfg))
 }
 
 /// The kind of the Builder's own credential, if one is stored.
-pub fn credential_kind(cfg: &Config) -> io::Result<Option<CredentialKind>> {
-    Ok(
-        own_token(cfg)?
-            .map(|value| wheel_kernel::auth::classify_token(&value, HarnessKind::Claude)),
-    )
-}
-
-/// `Ok(None)` only when there is no token. Read by the engine itself: no child reads this store.
-fn own_token(cfg: &Config) -> io::Result<Option<String>> {
-    let file = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(builder_dir(cfg).join(TOKEN_FILE))
-    {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other(
-            "the builder's token is not a regular file",
-        ));
-    }
-    let mut value = String::new();
-    file.take(MAX_TOKEN_BYTES + 1).read_to_string(&mut value)?;
-    if value.len() as u64 > MAX_TOKEN_BYTES {
-        return Err(io::Error::other("the builder's token is too large"));
-    }
-    let value = value.trim();
-    Ok((!value.is_empty()).then(|| value.to_string()))
+pub fn credential_kind(cfg: &Config) -> Result<Option<CredentialKind>> {
+    Ok(wheel_kernel::auth::read_engine_token(&token_file(cfg))?
+        .map(|value| wheel_kernel::auth::classify_token(&value, HarnessKind::Claude)))
 }
 
 /// A credential stored by Wheel itself, routed by what the value IS rather than where it sat.
@@ -482,8 +425,8 @@ pub async fn resolve(
 ) -> Result<ResolvedCredential, CredentialError> {
     let resolved = match source {
         Source::Ready(resolved) => resolved,
-        Source::Own => own_token(cfg)
-            .map_err(|e| CredentialError::Internal(e.to_string()))?
+        Source::Own => wheel_kernel::auth::read_engine_token(&token_file(cfg))
+            .map_err(|e| CredentialError::Internal(format!("{e:#}")))?
             .map(from_token)
             .ok_or_else(|| {
                 CredentialError::NeedsAuth(
@@ -845,7 +788,15 @@ struct Scratch {
 
 impl Scratch {
     async fn create(cfg: &Config, run_as: NodeUid) -> Result<Self> {
-        let path = cfg.data_dir.join(RUN_DIR).join(Uuid::new_v4().to_string());
+        let runs = cfg.data_dir.join(RUN_DIR);
+        match run_as.uid() {
+            // The host's root step makes it under a split. The engine could only make one the
+            // Builder cannot write, so it checks and never creates.
+            Some(uid) => check_run_dir(&runs, uid)?,
+            None => std::fs::create_dir_all(&runs)
+                .with_context(|| format!("creating {}", runs.display()))?,
+        }
+        let path = runs.join(Uuid::new_v4().to_string());
         as_node::mkdir(run_as, &path, 0o700)
             .await
             .with_context(|| format!("creating {}", path.display()))?;
@@ -877,6 +828,18 @@ impl Drop for Scratch {
             });
         }
     }
+}
+
+/// A real directory, the Builder's own and closed to everyone else.
+fn check_run_dir(dir: &Path, owner: u32) -> Result<()> {
+    let found =
+        std::fs::symlink_metadata(dir).with_context(|| format!("checking {}", dir.display()))?;
+    anyhow::ensure!(
+        found.is_dir() && found.uid() == owner && found.mode() & 0o777 == 0o700,
+        "{} is not a 0700 directory owned by uid {owner}",
+        dir.display()
+    );
+    Ok(())
 }
 
 /// Start a turn under the Builder's own system uid. The frames arrive on the receiver; the
@@ -1791,9 +1754,7 @@ mod tests {
         let cfg = cfg_in(&dir, HarnessAuthPolicy::default());
         let old = cfg.creds_dir().join(BUILDER_DIR);
         std::fs::create_dir_all(&old).unwrap();
-        for name in ["wheel-token", TOKEN_FILE] {
-            std::fs::write(old.join(name), "sk-ant-api03-planted").unwrap();
-        }
+        std::fs::write(old.join(TOKEN_FILE), "sk-ant-api03-planted").unwrap();
         assert_eq!(credential_kind(&cfg).unwrap(), None);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1832,6 +1793,29 @@ mod tests {
                 other => panic!("{planted:?}: {other:?}"),
             }
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_run_directory_must_be_the_builders_own_and_private() {
+        let dir = scratch("runs");
+        let runs = dir.join(RUN_DIR);
+        let mine = std::fs::metadata(&dir).unwrap().uid();
+        let set_mode =
+            |mode| std::fs::set_permissions(&runs, std::fs::Permissions::from_mode(mode)).unwrap();
+
+        assert!(check_run_dir(&runs, mine).is_err(), "it does not exist");
+        std::fs::create_dir(&runs).unwrap();
+        set_mode(0o700);
+        check_run_dir(&runs, mine).unwrap();
+        assert!(check_run_dir(&runs, mine.wrapping_add(1)).is_err());
+        set_mode(0o711);
+        assert!(check_run_dir(&runs, mine).is_err());
+
+        set_mode(0o700);
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&runs, &link).unwrap();
+        assert!(check_run_dir(&link, mine).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 
