@@ -683,7 +683,7 @@ wheel extension rm <id>@<sha256>
 - `--sha256` is required. The CLI never trusts a hash served next to the download, and prints what was stored.
 - These are **operator commands** and must never use the node token. Today `Engine::from_env` always reads
   `WHEEL_TOKEN_FILE`; `extension` takes its own path: `--api-url` (or `WHEEL_API_URL`) and `--token-file` (or
-  `WHEEL_API_TOKEN_FILE`), an existing API token (on hosted, `fetch` and `rm` refuse it and need an interactive Session: E1, §7.4). No token on argv. `wheeld`'s operator-token file works directly.
+  `WHEEL_API_TOKEN_FILE`), an existing API token (on hosted, `fetch` and `rm` refuse it and use the interactive Session from `wheel login`: E1, §7.4). No token on argv. `wheeld`'s operator-token file works directly.
 - If `WHEEL_TOKEN_FILE` is set and no operator token file is given, the command refuses (exit 3) before any request.
 - Exit codes follow the CLI: 3 denied, 4 not found, 1 other.
 
@@ -700,7 +700,8 @@ Host operator: the F4 `Operator` extractor. `WHEEL_OPERATOR_USER_ID` exact match
 (wheel-on-wheel, bootstrap), so a token-capable install route would let an agent install host-wide code. They refuse
 ApiToken authentication; there is no new scoped token kind in v1. This narrows the extractor above for those two routes
 only. Per-project enable and disable via `ProjectAdmin` stay token-capable, since they only choose among installed
-hashes. **Consequence:** `wheel extension fetch` and `rm` with an API token do not work against a hosted deployment.
+hashes. The CLI still works: operator `wheel login` (M3 device flow) yields an interactive Session, and `wheel extension
+fetch` and `rm` use it. What is refused is a long-lived ApiToken, which can sit in a vault.
 Test: an operator ApiToken gets 404 on `POST` and `DELETE /v1/admin/extensions`.
 
 | Route | Does |
