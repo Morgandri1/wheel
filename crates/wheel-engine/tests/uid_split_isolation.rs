@@ -11,6 +11,11 @@
 use std::os::unix::fs::{chown, PermissionsExt};
 use std::path::Path;
 
+use wheel_board::{ScriptConfig, ScriptLanguage};
+use wheel_core::derived::Script;
+use wheel_engine::adapters::ScriptProgram;
+use wheel_engine::Config;
+use wheel_kernel::config::{HarnessAuthPolicy, DEFAULT_STARTUP_DEADLINE_SECS};
 use wheel_kernel::spawn::{child_command, run_children_in, NodeUid, UidBlock};
 
 const BASE: u32 = 52200;
@@ -103,5 +108,53 @@ async fn two_nodes_cannot_reach_each_other_or_the_engine() {
     assert!(out.status.success(), "reached {out:?}");
 
     running.kill().await.unwrap();
+    std::fs::remove_dir_all(&data).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs root; QA's process-backend job runs it"]
+async fn a_script_program_child_is_told_the_node_socket() {
+    // SAFETY: takes no arguments and cannot fail.
+    assert_eq!(unsafe { libc::geteuid() }, 0, "run as root");
+    run_children_in(UidBlock::new(BASE, 64).unwrap()).unwrap();
+    let node = NodeUid::for_slot(0).unwrap();
+    let uid = node.uid().unwrap();
+
+    let data = std::env::temp_dir().join(format!("wheel-socket-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&data).unwrap();
+    owned(&data, BASE, BASE, 0o711);
+    let work = data.join("work");
+    std::fs::create_dir(&work).unwrap();
+    owned(&work, uid, uid, 0o700);
+
+    let listen = format!("unix://{}", data.join("engine.sock").display());
+    let engine = Config {
+        project_id: uuid::Uuid::new_v4(),
+        engine_secret: "uid-split-socket".into(),
+        vault_key: None,
+        data_dir: data.clone(),
+        listen: wheel_board::ListenAddr::parse(&listen).unwrap(),
+        json_logs: false,
+        tool_allow_hosts: Vec::new(),
+        startup_deadline_secs: DEFAULT_STARTUP_DEADLINE_SECS,
+        harness_auth: HarnessAuthPolicy::default(),
+        script_execution: Default::default(),
+        ingress_diagnostic_logging: false,
+    };
+    let config = ScriptConfig {
+        language: ScriptLanguage::Python,
+        source: "import os\nprint(os.environ['WHEEL_ENGINE_URL'])".into(),
+        timeout_secs: Some(30),
+    };
+    let script = ScriptProgram::from_config("s", &config, work, node, &engine).unwrap();
+
+    let outcome = script.run(vec![]).await.unwrap();
+    let socket = data.join("sock").join("cli.sock");
+    assert_eq!(
+        outcome.stdout.trim(),
+        format!("unix://{}", socket.display()),
+        "{}",
+        outcome.stderr
+    );
     std::fs::remove_dir_all(&data).unwrap();
 }

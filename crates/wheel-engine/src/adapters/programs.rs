@@ -18,12 +18,15 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::Config;
+
 use wheel_board::{ScriptConfig, ScriptLanguage};
 use wheel_core::derived::Script;
 use wheel_core::program::{Program, ProgramSource};
 use wheel_core::Extensions;
 use wheel_kernel::spawn::NodeUid;
 use wheel_std_extensions::adapters::program::{CommandProgram, CommandSpec};
+use wheel_std_extensions::supervisor::node_socket;
 
 /// A `script` node's authored code, as a [`Script`].
 ///
@@ -47,18 +50,18 @@ impl ScriptProgram {
     /// fallback to a different interpreter (which would execute authored code
     /// the operator did not write for that runtime) — and `None` without a uid
     /// split that gives `run_as` a uid of its own, the same gate the engine's
-    /// script route has.
+    /// script route has. Under one the child is told `cfg`'s node socket.
     pub fn from_config(
         name: impl Into<String>,
         config: &ScriptConfig,
         work_root: PathBuf,
         run_as: NodeUid,
-        cli_socket: Option<PathBuf>,
+        cfg: &Config,
     ) -> Option<Self> {
         if wheel_kernel::spawn::uid_block().is_none() || run_as.uid().is_none() {
             return None;
         }
-        Self::ungated(name, config, work_root, run_as, cli_socket)
+        Self::ungated(name, config, work_root, run_as, node_socket(cfg))
     }
 
     fn ungated(
@@ -148,12 +151,12 @@ pub fn engine_extensions() -> Extensions {
 pub fn program_for_language(
     language: &str,
     run_as: NodeUid,
-    cli_socket: Option<PathBuf>,
+    cfg: &Config,
 ) -> Option<Arc<dyn Program>> {
     let spec = CommandSpec::for_language(language)?;
     let source = ProgramSource::inline(language, "");
     let program = CommandProgram::new(language, spec, source, std::env::temp_dir(), run_as);
-    Some(Arc::new(program.with_cli_socket(cli_socket)))
+    Some(Arc::new(program.with_cli_socket(node_socket(cfg))))
 }
 
 #[cfg(test)]
@@ -173,12 +176,13 @@ mod tests {
 
     #[test]
     fn authored_code_gets_no_program_without_a_split() {
+        let engine = crate::api::test_state().cfg;
         let cfg = ScriptConfig {
             language: ScriptLanguage::Python,
             source: "print('hi')".into(),
             timeout_secs: None,
         };
-        assert!(ScriptProgram::from_config("s", &cfg, root(), me(), None).is_none());
+        assert!(ScriptProgram::from_config("s", &cfg, root(), me(), &engine).is_none());
     }
 
     #[test]
@@ -231,7 +235,8 @@ mod tests {
     /// that program — which is the brief's "execute what it is given".
     #[tokio::test]
     async fn a_script_over_an_arbitrary_program_runs_that_program() {
-        let program = program_for_language("sh", me(), None).unwrap();
+        let engine = crate::api::test_state().cfg;
+        let program = program_for_language("sh", me(), &engine).unwrap();
         let script = ScriptProgram::over("s", "sh", "ignored", program);
         let outcome = script.run(vec![]).await.unwrap();
         // The registered `sh` program has empty source, so it succeeds with no
