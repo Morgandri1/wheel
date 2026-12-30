@@ -125,7 +125,7 @@ fn a_store_that_cannot_be_copied_whole_repoints_nothing() {
     let pointer = std::fs::read_to_string(f.ws.join(".git")).unwrap();
 
     let agents = std::slice::from_ref(&f.agent);
-    for refused in [check(&f.data, agents), privatise(&f.data, agents)] {
+    for refused in [check(&f.data, agents), privatise(&f.data, agents).map(drop)] {
         let why = format!("{:#}", refused.unwrap_err());
         assert!(why.contains("migration_workspace_failed"), "{why}");
         assert!(why.contains("refs/planted"), "{why}");
@@ -323,7 +323,7 @@ fn a_store_already_in_a_nodes_place_is_never_adopted() {
     std::fs::create_dir(&planted).unwrap();
     let pointer = std::fs::read_to_string(f.ws.join(".git")).unwrap();
 
-    for refused in [check(&f.data, agents), privatise(&f.data, agents)] {
+    for refused in [check(&f.data, agents), privatise(&f.data, agents).map(drop)] {
         let why = format!("{:#}", refused.unwrap_err());
         assert!(why.contains("adopts nothing"), "{why}");
     }

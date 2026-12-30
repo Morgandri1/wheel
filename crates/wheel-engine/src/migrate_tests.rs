@@ -77,6 +77,25 @@ fn each_node_is_given_its_own_uid_over_its_own_directories() {
     assert_eq!(migrate_uids(&data.0, block()).unwrap(), nodes);
 }
 
+/// No store can be a node's own before the split, so one found there is never claimed.
+#[test]
+fn a_store_planted_under_a_nodes_id_is_left_out_of_the_manifest() {
+    let data = data();
+    let victim = agent(&data, "victim");
+    let planted = data.0.join("repos").join(victim.to_string()).join("s.git");
+    for dir in ["hooks", "objects/info"] {
+        std::fs::create_dir_all(planted.join(dir)).unwrap();
+    }
+    for file in ["hooks/post-checkout", "config", "objects/info/alternates"] {
+        std::fs::write(planted.join(file), "planted").unwrap();
+    }
+
+    let nodes = migrate_uids(&data.0, block()).unwrap();
+
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].paths, Vec::<String>::new());
+}
+
 #[test]
 fn nodes_whose_scratch_keys_collide_are_refused_and_named() {
     let data = data();

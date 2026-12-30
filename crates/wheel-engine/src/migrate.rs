@@ -176,7 +176,7 @@ pub fn migrate_uids(data_dir: &Path, block: UidBlock) -> Result<Vec<NodeEntry>> 
     nodes.sort_by_key(|node| node.id);
     distinct_scratch_keys(&nodes)?;
     // Before the listing below, so each node's new store is in the manifest.
-    migrate_repos::privatise(data_dir, &agents(&nodes))?;
+    let stored = migrate_repos::privatise(data_dir, &agents(&nodes))?;
     for node in nodes {
         if !matches!(node.node_type(), NodeType::Agent | NodeType::Script) {
             continue;
@@ -185,7 +185,11 @@ pub fn migrate_uids(data_dir: &Path, block: UidBlock) -> Result<Vec<NodeEntry>> 
             .with_context(|| format!("giving {} a uid", node.name))?;
         let uid = block.base() + 2 + slot;
         let id = node.id.to_string();
-        let per_node = PER_NODE.iter().map(|parent| format!("{parent}/{id}"));
+        let per_node = PER_NODE
+            .iter()
+            // A store this run did not make could have been planted: the host quarantines it.
+            .filter(|parent| **parent != "repos" || stored.contains(&node.id))
+            .map(|parent| format!("{parent}/{id}"));
         let workspace = (node.node_type() == NodeType::Agent).then(|| format!("ws/{}", node.name));
         let paths = per_node
             .chain(workspace)
