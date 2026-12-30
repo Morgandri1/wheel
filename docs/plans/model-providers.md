@@ -312,7 +312,7 @@ How a run maps, the same for both shapes:
   and `Content-Type`, never guest-supplied.
 - **Memory and size (W4).** Every pointer and length, the one `wheel_alloc` returns included, is bounds-checked against
   guest memory; a violation traps the guest, and host memory is never read. A request over 1 MiB is `-1`,
-  refused before sending. The engine still applies each route's own limit (message 256 KiB, ctx or table row 1 MiB), so
+  refused before sending, and `req_len` is checked before any guest memory is copied. The engine still applies each route's own limit (message 256 KiB, ctx or table row 1 MiB), so
   a chest blob over 1 MiB cannot go through `wheel.call` in v1, in either direction; the `wheel` CLI and chest routes
   carry it.
 - Tests: `/v1/cli/../agents/x/start`, `/v1/cli/%2e%2e/x` and `/v1//cli/` each give `-1`; a bad pointer traps; an
@@ -671,7 +671,7 @@ wheel extension rm <id>@<sha256>
 - `--sha256` is required. The CLI never trusts a hash served next to the download, and prints what was stored.
 - These are **operator commands** and must never use the node token. Today `Engine::from_env` always reads
   `WHEEL_TOKEN_FILE`; `extension` takes its own path: `--api-url` (or `WHEEL_API_URL`) and `--token-file` (or
-  `WHEEL_API_TOKEN_FILE`), an existing API token. No token on argv. `wheeld`'s operator-token file works directly.
+  `WHEEL_API_TOKEN_FILE`), an existing API token (`fetch` and `rm` on hosted need more: E1, §7.4). No token on argv. `wheeld`'s operator-token file works directly.
 - If `WHEEL_TOKEN_FILE` is set and no operator token file is given, the command refuses (exit 3) before any request.
 - Exit codes follow the CLI: 3 denied, 4 not found, 1 other.
 
@@ -682,6 +682,14 @@ wheel extension rm <id>@<sha256>
 #### (1) Endpoints
 
 Host operator: the F4 `Operator` extractor. `WHEEL_OPERATOR_USER_ID` exact match, or the token-only owner via ApiToken/local Session. Every rejection, auth included, is **404 before the body is read**, and other methods get 404 too, as on the flags routes.
+
+**E1 (adversary): fetch and remove refuse an ordinary ApiToken on hosted.** `POST` and `DELETE /v1/admin/extensions`
+install code that runs in every tenant's engine, and operator API tokens are what ends up in a board's vault, so an
+agent with a read wire to one could otherwise install an extension host-wide. They accept an interactive Session, or a
+separately scoped token kind (`extensions:admin`) that is never the default, never minted implicitly and shown once.
+This narrows the extractor above for those two routes only; per-project enable and disable stay token-capable, since
+they only choose among installed hashes. **Open (api, sdk):** Session only, or also the scoped token. Recommended: the
+scoped token, so `wheel extension fetch` and `rm` keep working. Test: an operator ApiToken gets 404 on both.
 
 | Route | Does |
 |---|---|
@@ -929,8 +937,9 @@ pipe, or attaches with ptrace, and those handles keep working after the mark (ad
   installed this way; where that is not possible it stays in the project-boundary-only row.
 - **Precondition, asserted:** the component is spawned from a non-dumpable engine (task 26 V1). That is what closes the
   window between fork and exec; if the engine is dumpable, no secret is sent.
-- After start and before sending anything, the engine checks that the executable is root-owned and not readable by the
-  runtime uid, and that `TracerPid` in `/proc/<pid>/status` is 0.
+- After start and before sending anything, the engine checks all three: the executable is root-owned and not readable by
+  the runtime uid; `/proc/<pid>/environ` has `st_uid == 0`, which observes the kernel's non-dumpable state directly; and
+  `TracerPid` in `/proc/<pid>/status` is 0.
 - The secret then goes over an inherited pipe, never env or argv. This assumes the engine itself is non-dumpable
   (task 26 V1), since it holds the other end.
 - If none of this can be met, **the component gets no secret** and fails with a named reason.
@@ -1007,6 +1016,7 @@ write to the store or the root config; any load from a store that fails the prec
 | W4 | `wheel.call` pointers bounds-checked; request body cap | M2 | §3.4 |
 | X1 | A secret-holding process without a separate uid is non-dumpable from `execve`, untraced, else gets no secret | M2 (runner), M5 | §8.2 |
 | X2 | Root extension commands run from an installer-placed root-owned copy and refuse any binary that fails the C1 test; versioned store and config | M2, M3 (installer) | §8.1 |
+| E1 | Hosted fetch and remove refuse an ordinary ApiToken | M3 | §7.4 |
 | L1 | Script callback token: per run, revoked at end, file only | M1a | §3.4 |
 | L2 | Script call depth and concurrent-run caps (robustness) | M1a | §3.4 |
 | L3 | Compile cache only root-owned, keyed by module sha256 | M2 | §3.4 |
@@ -1038,7 +1048,7 @@ M0 to M2 follow sdk-harness's delivery order (§6.4).
 | M0 | Needs task 30 M0 merged. Snapshot tests taken first; then the provider registry and `ProviderId` (unknown ids load and refuse to run) with Claude and Codex as built-ins; `DriverRegistry` keyed by it, the ACP override explicit. Auth still matched by built-in id (§4.6 e). No argv, env or stored-value change. **Release boundary: the rollback floor, enforced as in task 31 D1 (C6).** | sdk-core, sdk-harness, sdk-runtime |
 | M1a | **Programs first:** task 30 M1 to M3 as task 30 defines them (language hook, engine-owned spawn, string config, web list, validate route), plus the script callback token with L1 and L2 (§3.4). Running a script needs `WHEEL_SCRIPT_EXEC=trusted`, not a task 26 sandbox (§3.4). | sdk-core, sdk-runtime, sdk-extensions, web, api |
 | M1b | Providers: capability enforcement (§6.2); session ownership by provider id; registry-derived name sets; schema string; `providers` in engine info; web reads the list. | sdk-core, sdk-harness, sdk-runtime, web, api |
-| M2 | The operator's declaration (file, then manifest), verifying loader, generic ACP provider, `WHEEL_EXTENSIONS`, behind the flag. **`languages` first** (both shapes, `wheel-wasm-run`, the two examples, `docs/EXTENSIONS.md`), then providers. Includes the digest list, the load precondition, the root config and `wheeld extension install`, `remove`, `enable` and `disable` (C1, W1, A1), per-provider reserved names (§4.5), C4's kernel withholding (sdk-core). Tested with `qa/harness/fake-acp`. Options to API and web. `EXT-SWAP-1`. CI checklist: build `greet-wasm` and check that the module exports `wheel_alloc` (its `build.rs` asks the linker for it; not yet proven). | sdk-core, sdk-extensions, sdk-harness, sdk-runtime |
+| M2 | The operator's declaration (file, then manifest), verifying loader, generic ACP provider, `WHEEL_EXTENSIONS`, behind the flag. **`languages` first** (both shapes, `wheel-wasm-run`, the two examples, `docs/EXTENSIONS.md`), then providers. Includes the digest list, the load precondition, the root config and `wheeld extension install`, `remove`, `enable` and `disable` (C1, W1, A1), per-provider reserved names (§4.5), C4's kernel withholding (sdk-core). Tested with `qa/harness/fake-acp`. Options to API and web. `EXT-SWAP-1`. CI checklist: build `greet-wasm` and check that the module exports `wheel_alloc` (its `build.rs` asks the linker for it; not yet proven). Also check that an oversize `req_len` is refused before any guest copy. | sdk-core, sdk-extensions, sdk-harness, sdk-runtime |
 | M3 | Host store and fetch, API routes, CLI, web; store location (C8); restart on enable and disable (hosted), `EXT-SWAP-2`; on wheeld the named error that points to sudo. **api:** `install.sh`, run as root, places the root-owned `wheeld` copy (X2) and refreshes it on each run; it is never in the self-updater's `bin_dir`. | sdk-runtime, api, sdk-extensions, web |
 | M4 | Engine call sites resolve codecs by name; WASM codec host with the §3.3 limits. | sdk-core, sdk-runtime, sdk-extensions |
 | M5 | WASM-socket spike; call sites for dialers and listeners; component supervisor and frame protocol; per-node dialer choice. | sdk-runtime, sdk-extensions, sdk-core |
