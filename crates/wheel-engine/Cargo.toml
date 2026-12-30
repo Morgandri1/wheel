@@ -85,3 +85,8 @@ tower = { version = "0.5", features = ["util"] }
 # still leaves them out.
 wheel-kernel = { path = "../wheel-kernel", features = ["test-support"] }
 wheel-std-extensions = { path = "../wheel-std-extensions", features = ["full", "test-support"] }
+
+# Its own main, because the supervisor re-runs the test binary to act as a node.
+[[test]]
+name = "uid_split_stop"
+harness = false

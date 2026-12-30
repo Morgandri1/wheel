@@ -2001,21 +2001,26 @@ impl Supervisor {
 
         let mut stopping = Vec::new();
         for (agent, slot) in self.all_slots().await {
-            if let Some(running) = slot.lock().await.take() {
+            // Each slot stays held until its node's last process is gone.
+            let mut guard = slot.lock_owned().await;
+            if let Some(running) = guard.take() {
                 running.signal_group(libc::SIGTERM);
-                stopping.push((agent, running));
+                stopping.push((agent, running, guard));
             }
         }
         {
             let conn = self.db.lock().unwrap();
-            for mid in stopping.iter().filter_map(|(_, running)| running.in_flight) {
+            for mid in stopping
+                .iter()
+                .filter_map(|(_, running, _)| running.in_flight)
+            {
                 messages::mark_error(&conn, mid, INTERRUPTED_BY_SHUTDOWN).ok();
                 publish_message(&self.events, &conn, mid);
             }
         }
 
         let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
-        for (agent, mut running) in stopping {
+        for (agent, mut running, _held) in stopping {
             let _ = tokio::time::timeout_at(deadline, running.wait_exit()).await;
             if let Err(e) = running.kill().await {
                 tracing::warn!(%agent, error = %e, "killing an agent at shutdown failed");
