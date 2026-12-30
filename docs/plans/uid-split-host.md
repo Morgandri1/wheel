@@ -63,7 +63,7 @@ recycling keeps that slot retired, and changes nothing.
     "shared_workspaces": [{"path": "ws/<name>", "uid": U, "gid": G}],
     "retired": [U, ...]}
    ```
-   `uid` and `gid` are node slots in `[B+2, B+61)`. `uid`, `node`, `key` and `scratch_key` are each
+   H5 targets only node slots: every `uid` (and a share's `gid`) is in `[B+2, B+61)`. `uid`, `node`, `key` and `scratch_key` are each
    unique. `key` is one path component and never `builder`. Each path is `<parent>/<name>` with
    `parent` in `creds run oauth-staging tmp ws repos`, and the name is the node's own `key` outside
    `ws/`. Every path and shared workspace is claimed once. A share is owned by a node's uid.
@@ -73,8 +73,11 @@ recycling keeps that slot retired, and changes nothing.
    0600) at every retire and at boot (sdk-runtime 7d1bed55):
    `{"version": 1, "base": B, "nodes": [<node entry as in the manifest>]}`. Each entry's `paths`
    are its disposable dirs, `creds run oauth-staging tmp`/`<key>`. `ws/` and `repos/` are work,
-   and are handed to the engine rather than removed. Checked with the manifest's node rules
-   (slot uid; unique uid, node, key and scratch_key; paths only its own).
+   and are handed to the engine rather than removed. Checked with the manifest's node rules except
+   uniqueness: only `uid` must be unique. A node id deleted, re-created and deleted again retires
+   two slots under the same `node`, `key` and `scratch_key`, and refusing that would refuse the
+   project's start forever (sdk-runtime's review of fb6d55f7). Each entry's paths are still only
+   its own key's. A list that fails the checks frees nothing and never refuses the start.
 3. **Recycled slots** `uid-recycled.json`, written by root as a new engine-owned 0600 file under a
    random name, then renamed into place: `{"version": 1, "base": B, "recycled": [U, ...]}`. At
    boot the engine releases only uids that are both in it and retired in its DB, then deletes the

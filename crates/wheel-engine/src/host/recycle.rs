@@ -20,7 +20,7 @@ use serde::Deserialize;
 use super::layout::{Ids, ENGINE_TMP, NODE_PARENTS};
 use super::migrate::{
     block_process, check_header, cstr, fstat, kind, last_os, lstat_at, names, open_dir,
-    open_dir_at, read_engine_file, rm_at, validate_nodes, walk, Chown, NodeEntry,
+    open_dir_at, read_engine_file, rm_at, validate_nodes, walk, Chown, Distinct, NodeEntry,
 };
 
 /// Written by the engine at every retire and at boot.
@@ -53,7 +53,7 @@ pub fn read(data_dir: &Path, ids: Ids) -> Result<Option<Retired>> {
     };
     let r: Retired = serde_json::from_slice(&text).context("parsing the retired slots")?;
     check_header(r.version, r.base, ids.engine_uid)
-        .and_then(|()| validate_nodes(&r.nodes, ids.engine_uid, &mut HashSet::new()))
+        .and_then(|()| validate_nodes(&r.nodes, ids.engine_uid, &mut HashSet::new(), Distinct::Uid))
         .map_err(|e| anyhow::anyhow!("retired slots: {e}"))?;
     Ok(Some(r))
 }
@@ -544,6 +544,34 @@ mod tests {
             std::fs::write(&path, &bad).unwrap();
             assert!(read(&data, Ids::for_block(me())).is_err(), "{bad}");
         }
+
+        // A node id deleted, re-created and deleted again: two slots, same node, key and scratch
+        // key. Only the uid has to differ, or that project could never start again.
+        let node = uuid::Uuid::new_v4();
+        let entry = |uid: u32| {
+            format!(
+                r#"{{"node":"{node}","key":"gone","scratch_key":"0123456789ab","uid":{uid},"paths":["creds/gone"]}}"#
+            )
+        };
+        let twice = |a: u32, b: u32| {
+            format!(
+                r#"{{"version":1,"base":{},"nodes":[{},{}]}}"#,
+                me(),
+                entry(a),
+                entry(b)
+            )
+        };
+        std::fs::write(&path, twice(me() + 2, me() + 3)).unwrap();
+        assert_eq!(
+            read(&data, Ids::for_block(me()))
+                .unwrap()
+                .unwrap()
+                .nodes
+                .len(),
+            2
+        );
+        std::fs::write(&path, twice(me() + 2, me() + 2)).unwrap();
+        assert!(read(&data, Ids::for_block(me())).is_err(), "a uid twice");
         std::fs::remove_dir_all(&data).unwrap();
     }
 

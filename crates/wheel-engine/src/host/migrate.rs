@@ -132,7 +132,7 @@ fn split_path(path: &str) -> Result<(&str, &str), String> {
 pub fn validate(m: &Manifest, base: u32) -> Result<(), String> {
     check_header(m.version, m.base, base)?;
     let mut paths = HashSet::new();
-    let uids = validate_nodes(&m.nodes, base, &mut paths)?;
+    let uids = validate_nodes(&m.nodes, base, &mut paths, Distinct::Everything)?;
     let mut gids = HashSet::new();
     for s in &m.shared_workspaces {
         let (parent, _) = split_path(&s.path)?;
@@ -177,10 +177,22 @@ pub(crate) fn check_header(version: u32, found: u32, base: u32) -> Result<(), St
 
 /// Each node: a slot uid, and a uid, node and key of its own; each path its own and claimed once.
 /// Returns the uids.
+/// What must differ between the entries of a node list.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Distinct {
+    /// The migration manifest: one entry per live node, so uid, node, key, scratch key and every
+    /// path are each unique.
+    Everything,
+    /// The retired list: only the uid. A node id deleted, re-created and deleted again retires
+    /// two slots under the same node, key and scratch key (sdk-runtime's review of fb6d55f7).
+    Uid,
+}
+
 pub(crate) fn validate_nodes(
     nodes: &[NodeEntry],
     base: u32,
     paths: &mut HashSet<String>,
+    distinct: Distinct,
 ) -> Result<HashSet<u32>, String> {
     let (mut uids, mut ids, mut keys) = (HashSet::new(), HashSet::new(), HashSet::new());
     let mut scratch_keys = HashSet::new();
@@ -191,13 +203,18 @@ pub(crate) fn validate_nodes(
                 n.node, n.uid
             ));
         }
-        if !uids.insert(n.uid) || !ids.insert(n.node) || !keys.insert(n.key.as_str()) {
-            return Err(format!("node {} repeats a uid, node or key", n.node));
+        if !uids.insert(n.uid) {
+            return Err(format!("node {} repeats a uid", n.node));
+        }
+        let live = distinct == Distinct::Everything;
+        if live && (!ids.insert(n.node) || !keys.insert(n.key.as_str())) {
+            return Err(format!("node {} repeats a node or key", n.node));
         }
         if !component_ok(&n.key) || n.key == OLD_BUILDER {
             return Err(format!("node {} has a bad key", n.node));
         }
-        if !scratch_key_ok(&n.scratch_key) || !scratch_keys.insert(n.scratch_key.as_str()) {
+        if !scratch_key_ok(&n.scratch_key) || (live && !scratch_keys.insert(n.scratch_key.as_str()))
+        {
             return Err(format!("node {} has a bad or repeated scratch_key", n.node));
         }
         for p in &n.paths {
@@ -208,7 +225,7 @@ pub(crate) fn validate_nodes(
                     n.node
                 ));
             }
-            if !paths.insert(p.clone()) {
+            if !paths.insert(p.clone()) && live {
                 return Err(format!("{p:?} is claimed twice"));
             }
         }
