@@ -133,7 +133,8 @@ could pre-create another project's `S/<P>`, or the root itself, and plant build 
   and `S`) and at `S/<node>`. Anything wrong refuses with `scratch_root_untrusted`, naming the path; it
   is never adopted.
 - Migration moves today's `/tmp/wheel-scratch` aside to `/tmp/wheel-scratch.quarantine-<ts>`
-  (root:root 0700), then recreates it.
+  (root:root 0700), then recreates it. The host renames it first, then sets owner and mode with
+  `fchown`/`fchmod` on an `O_NOFOLLOW | O_DIRECTORY` fd of the renamed dir, never by path.
 - Gate test: a root or an `S/<P>` pre-created by another uid is refused, and nothing is built in it.
 - If the platform allows a per-project private mount or a per-project directory outside `/tmp`, S2
   uses that instead; S0 reports which.
