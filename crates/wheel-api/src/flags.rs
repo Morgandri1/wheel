@@ -669,12 +669,14 @@ async fn layer_targets(db: &Db) -> ApiResult<Vec<String>> {
     Ok(rows.into_iter().map(|(t,)| t).collect())
 }
 
-/// Every layer still waiting to reach the host. A diverged layer is waiting for a person instead.
+/// Every layer with a change the host has not acknowledged, for a reconcile with no host view. A
+/// resend is marked only from a view, so it never arises there. A diverged layer is waiting for a
+/// person instead.
 async fn pending_targets(db: &Db) -> ApiResult<Vec<String>> {
     let rows: Vec<(String,)> = crate::db_fetch_all!(
         db,
         "SELECT target FROM flag_layers \
-         WHERE (pushed_generation < generation OR resend) AND diverged_generation IS NULL \
+         WHERE pushed_generation < generation AND diverged_generation IS NULL \
          ORDER BY target"
     )?;
     Ok(rows.into_iter().map(|(t,)| t).collect())
@@ -785,9 +787,6 @@ async fn step(state: &AppState, target: &str, view: Option<&HostFlags>) -> anyho
             if h.generation < snap.pushed {
                 mark_resend(db, target).await?;
             }
-        }
-        None if view.is_none() && snap.pushed >= snap.generation && !snap.resend => {
-            return Ok(Step::Done)
         }
         // The host answered but has no record of this layer at all, after acknowledging some of it.
         None if view.is_some() && snap.pushed > 0 => mark_resend(db, target).await?,
