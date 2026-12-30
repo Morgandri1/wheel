@@ -110,6 +110,11 @@ fn recycle_slot(
     owner: &mut dyn Chown,
     notes: &mut Vec<String>,
 ) -> Result<Option<String>> {
+    if let Some(path) = not_disposable(node) {
+        return Ok(Some(format!(
+            "it lists {path}, which is not one of its own disposable dirs"
+        )));
+    }
     if let Some(pid) = block_process(places.proc_root, node.uid, 1)? {
         return Ok(Some(format!("pid {pid} still runs as it")));
     }
@@ -122,6 +127,23 @@ fn recycle_slot(
     }
     recycle_one(places, node, ids, owner, notes)?;
     Ok(None)
+}
+
+/// The only paths recycle removes for a retired node: `<parent>/<key>` for each of these, derived
+/// from its own key (sdk's condition on 43312741). `ws/` and `repos/` hold work and are never
+/// removed; what the uid still owns there is handed to the engine. The engine lists the same set.
+pub const DISPOSABLE: [&str; 4] = ["creds", "run", "oauth-staging", "tmp"];
+
+/// The first listed path that is not one of the node's own disposable dirs.
+fn not_disposable(node: &NodeEntry) -> Option<&str> {
+    node.paths
+        .iter()
+        .find(|p| {
+            !DISPOSABLE
+                .iter()
+                .any(|parent| p.as_str() == format!("{parent}/{}", node.key))
+        })
+        .map(String::as_str)
 }
 
 /// A per-node dir the retired uid owns under a key other than its own: the slot is already
@@ -824,6 +846,63 @@ mod tests {
             proc_root,
             temp,
             sysvipc: proc_root.join("sysvipc"),
+        }
+    }
+
+    /// A retired entry acts only on paths derived from its own key: one that lists a workspace or
+    /// a store keeps its slot retired and touches nothing, and the other slots still go free.
+    #[test]
+    fn a_retired_entry_listing_anything_but_its_own_disposable_dirs_stays_retired() {
+        let (data, scratch, proc_root) = (tempdir(), tempdir(), tempdir());
+        let ids = ids();
+        std::fs::create_dir(data.join(ENGINE_TMP)).unwrap();
+        write(&data.join("ws/team/work"), "x");
+        write(&data.join("repos/gone/HEAD"), "x");
+        for (listed, kept) in [
+            ("ws/team", "ws/team/work"),
+            ("repos/gone", "repos/gone/HEAD"),
+        ] {
+            let retired: Retired = serde_json::from_str(&format!(
+                r#"{{"version":1,"base":{b},"nodes":[
+                    {{"node":"{}","key":"gone","scratch_key":"0123456789ab","uid":{mine},"paths":["creds/gone","{listed}"]}},
+                    {{"node":"{}","key":"other","scratch_key":"0123456789ac","uid":{free},"paths":["creds/other"]}}]}}"#,
+                uuid::Uuid::new_v4(),
+                uuid::Uuid::new_v4(),
+                b = ids.engine_uid,
+                mine = me(),
+                free = me() + 1,
+            ))
+            .unwrap();
+            let (mut rec, mut notes) = (Recorder::default(), Vec::new());
+            let freed = recycle(
+                &places(&data, &scratch, &proc_root, vec![]),
+                &retired,
+                ids,
+                &mut rec,
+                &mut notes,
+            )
+            .unwrap();
+            assert_eq!(freed, [me() + 1], "{listed}");
+            assert!(data.join(kept).exists(), "{listed}");
+            assert!(rec.0.is_empty(), "{listed}: {:?}", rec.0);
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n.contains("kept retired") && n.contains(listed)),
+                "{notes:?}"
+            );
+        }
+        // Another node's dir under its own parent is refused with the whole list (the name must
+        // be the entry's key), so nothing at all is freed or touched.
+        let path = data.join(ENGINE_TMP).join(RETIRED);
+        std::fs::write(
+            &path,
+            retired_json(ids.engine_uid, me()).replace("tmp/gone", "creds/newer"),
+        )
+        .unwrap();
+        assert!(read(&data, ids).is_err());
+        for d in [data, scratch, proc_root] {
+            std::fs::remove_dir_all(d).unwrap();
         }
     }
 
