@@ -509,6 +509,22 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn allocation_never_hands_out_the_probe_block() {
+        let probe = crate::host::config::PROBE_BLOCK_BASE;
+        let (mut s, _) = store();
+        s.floor_uids_from(Vec::new(), probe - 64..probe + 192, 64)
+            .unwrap();
+        let mut bases = Vec::new();
+        for _ in 0..3 {
+            let id = project(&s).await;
+            bases.push(s.allocate_uid(&id, probe - 64, 64).await.unwrap());
+        }
+        assert_eq!(bases, [probe - 64, probe + 64, probe + 128]);
+        let id = project(&s).await;
+        assert!(s.allocate_uid(&id, probe - 64, 64).await.is_err());
+    }
+
     #[test]
     fn the_range_is_nearly_exhausted_from_four_fifths() {
         let uids = 20_000..20_640;
