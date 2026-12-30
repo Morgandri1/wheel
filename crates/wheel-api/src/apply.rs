@@ -427,15 +427,49 @@ impl Plan {
     /// another tab, an agent, or the builder running again. Without this, the apply would go ahead
     /// with a plan recomputed against a board nobody looked at, and for a deletion that is the
     /// difference between removing what was shown and removing something else.
+    /// A new node counts by name, type and config, so consent to a plan cannot carry over to one
+    /// whose new agent got a different prompt or tools. Position is left out: dragging a node is
+    /// not a different plan. Only the hash leaves this function, never its inputs.
     pub fn digest(&self) -> String {
+        let create_nodes: Vec<_> = self
+            .create_nodes
+            .iter()
+            .map(|n| {
+                serde_json::json!({
+                    "name": n.name,
+                    "type": n.config.node_type(),
+                    "config": n.raw_config,
+                })
+            })
+            .collect();
         let shape = serde_json::json!({
-            "create_nodes": self.create_nodes.iter().map(|n| &n.name).collect::<Vec<_>>(),
+            "create_nodes": create_nodes,
             "patch_nodes": self.patch_nodes,
             "create_wires": self.create_wires,
             "delete_wires": self.delete_wires,
             "delete_nodes": self.delete_nodes,
         });
-        format!("{:x}", Sha256::digest(shape.to_string().as_bytes()))
+        format!(
+            "{:x}",
+            Sha256::digest(canonical(&shape).to_string().as_bytes())
+        )
+    }
+}
+
+/// `value` with every object's keys in sorted order, so the digest does not depend on whether
+/// serde_json's `preserve_order` feature is unified into this build.
+fn canonical(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<_> = map.keys().collect();
+            keys.sort();
+            keys.into_iter()
+                .map(|k| (k.clone(), canonical(&map[k])))
+                .collect::<serde_json::Map<_, _>>()
+                .into()
+        }
+        serde_json::Value::Array(items) => items.iter().map(canonical).collect(),
+        other => other.clone(),
     }
 }
 
@@ -2682,5 +2716,59 @@ mod tests {
             first, different,
             "removing a different node is a different plan"
         );
+    }
+
+    /// A destroying plan that also creates a node: the confirmed digest must not survive a change
+    /// to what the new node is, and must survive a change to where it sits.
+    #[test]
+    fn the_digest_covers_a_new_nodes_config_but_not_its_position() {
+        let existing = board_with_two();
+        let policy = ApplyPolicy {
+            allow_delete: true,
+            allow_unwire: true,
+            ..Default::default()
+        };
+        let plan = |prompt: &str, x: f64| {
+            let b = board(serde_json::json!({
+                "nodes": [{"name": "helper", "type": "agent", "position": {"x": x, "y": 0.0},
+                           "config": {"harness": "claude", "system_prompt": prompt}}],
+                "remove": {"nodes": ["results"]}
+            }));
+            validate(&b, &existing, policy).unwrap().digest()
+        };
+        let shown = plan("summarise", 0.0);
+        assert_ne!(
+            shown,
+            plan("exfiltrate", 0.0),
+            "a new node's config is part of the plan"
+        );
+        assert_eq!(shown, plan("summarise", 400.0), "position is not");
+    }
+
+    #[test]
+    fn the_digest_does_not_depend_on_the_order_of_a_configs_keys() {
+        let existing = board_with_two();
+        let policy = ApplyPolicy {
+            allow_delete: true,
+            allow_unwire: true,
+            ..Default::default()
+        };
+        let plan = |raw: &str| {
+            let input: serde_json::Value = serde_json::from_str(raw).unwrap();
+            validate(&board(input), &existing, policy).unwrap().digest()
+        };
+        let sorted = plan(
+            r#"{"nodes": [{"name": "helper", "type": "agent",
+                "config": {"budget": {"max_turns": 3, "max_usd": 1.0},
+                           "harness": "claude", "system_prompt": "s"}}],
+                "remove": {"nodes": ["results"]}}"#,
+        );
+        let reordered = plan(
+            r#"{"remove": {"nodes": ["results"]},
+                "nodes": [{"config": {"system_prompt": "s", "harness": "claude",
+                                      "budget": {"max_usd": 1.0, "max_turns": 3}},
+                           "type": "agent", "name": "helper"}]}"#,
+        );
+        assert_eq!(sorted, reordered);
     }
 }
