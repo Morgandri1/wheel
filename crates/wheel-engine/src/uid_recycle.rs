@@ -163,6 +163,73 @@ mod tests {
         std::fs::remove_dir_all(&data).unwrap();
     }
 
+    /// Both files, each written by one side and read by the other's own code.
+    #[test]
+    fn the_hosts_recycle_pass_reads_the_engines_list_and_the_engine_reads_its_report() {
+        use crate::host::layout::Ids;
+        use crate::host::migrate::Chown;
+        use crate::host::recycle;
+        use std::ffi::CStr;
+        use std::os::fd::BorrowedFd;
+
+        /// Both sides are this test's own uid, so there is nothing to hand over.
+        struct Keep;
+        impl Chown for Keep {
+            fn chown(&mut self, _: BorrowedFd, _: Option<&CStr>, _: u32, _: u32) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        // SAFETY: neither takes arguments or can fail.
+        let (me, mine) = unsafe { (libc::geteuid(), libc::getegid()) };
+        if me == 0 {
+            return; // no block starts at root
+        }
+        let root = std::env::temp_dir().join(format!("wheel-recycle-{}", Uuid::new_v4()));
+        let (data, scratch, proc_root) = (root.join("data"), root.join("s"), root.join("proc"));
+        for dir in DISPOSABLE.iter().chain([&layout::ENGINE_TMP.name]) {
+            std::fs::create_dir_all(data.join(dir)).unwrap();
+        }
+        for dir in [&scratch, &proc_root] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let data = data.canonicalize().unwrap();
+        let conn = db::open(&data.join("wheel.db")).unwrap();
+        let block = UidBlock::new(me, 64).unwrap();
+        let gone = Uuid::new_v4();
+        let slot = slots::slot_for(&conn, gone, block.slots()).unwrap();
+        slots::retire(&conn, gone).unwrap();
+        let ids = Ids {
+            engine_gid: mine,
+            ..Ids::for_block(me)
+        };
+
+        list_retired(&conn, &data, block).unwrap();
+        let retired = recycle::read(&data, ids).unwrap().expect("a list");
+        assert_eq!(retired.nodes[0].node, gone);
+
+        let places = recycle::Places {
+            data_dir: &data,
+            scratch: &scratch,
+            proc_root: &proc_root,
+            temp: Vec::new(),
+            sysvipc: proc_root.join("sysvipc"),
+        };
+        let mut notes = Vec::new();
+        let freed = recycle::recycle(&places, &retired, ids, &mut Keep, &mut notes).unwrap();
+        assert_eq!(freed, [me + 2 + slot], "{notes:?}");
+
+        free_recycled(&conn, &data, block).unwrap();
+        assert!(slots::all(&conn).unwrap().is_empty());
+        assert!(!data.join(layout::ENGINE_TMP.name).join(RECYCLED).exists());
+        assert!(recycle::read(&data, ids)
+            .unwrap()
+            .expect("a list")
+            .nodes
+            .is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn a_crash_between_the_list_and_the_release_never_leaves_a_free_uid_listed() {
         let data = std::env::temp_dir().join(format!("wheel-recycle-{}", Uuid::new_v4()));
