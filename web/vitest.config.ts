@@ -22,6 +22,7 @@ export default defineConfig({
       // with no branches, and asserting its contents against itself would be theatre.
       include: [
         "src/lib/wire-matrix.ts",
+        "src/components/inspector/vault-panel.tsx",
         "src/lib/limits.ts",
         "src/lib/local-auth.ts",
         "src/lib/auth-session.ts",
