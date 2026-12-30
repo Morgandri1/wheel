@@ -298,9 +298,17 @@ pub(crate) fn names(dir: BorrowedFd) -> std::io::Result<Vec<CString>> {
     unsafe { libc::rewinddir(stream) };
     let mut out = Vec::new();
     loop {
+        // SAFETY: errno is this thread's; readdir sets it only on an error, so a NULL with it
+        // still 0 is the end of the stream (adversary L10).
+        unsafe { *libc::__errno_location() = 0 };
         // SAFETY: stream is open; the entry is copied before the next call.
         let entry = unsafe { libc::readdir(stream) };
         if entry.is_null() {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error().is_some_and(|n| n != 0) {
+                unsafe { libc::closedir(stream) };
+                return Err(e);
+            }
             break;
         }
         let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
@@ -310,6 +318,16 @@ pub(crate) fn names(dir: BorrowedFd) -> std::io::Result<Vec<CString>> {
     }
     unsafe { libc::closedir(stream) };
     Ok(out)
+}
+
+/// `<n>.<the original name's raw bytes>`, cut to fit NAME_MAX; the full name is in the log line
+/// (adversary L12: a lossy name could grow past NAME_MAX and refuse the migration forever).
+pub(crate) fn quarantine_entry_name(n: u32, name: &CStr) -> CString {
+    let mut out = format!("{n}.").into_bytes();
+    let room = 255usize.saturating_sub(out.len());
+    let raw = name.to_bytes();
+    out.extend_from_slice(&raw[..raw.len().min(room)]);
+    CString::new(out).expect("a CStr has no interior nul")
 }
 
 /// The only way the migration changes an owner, so a test can see every change without root.
@@ -446,7 +464,7 @@ impl<'a> Migration<'a> {
     fn quarantine(&mut self, dir: BorrowedFd, name: &CStr, why: &str) -> Result<()> {
         self.moved += 1;
         let shown = name.to_string_lossy().into_owned();
-        let to = cstr(&format!("{}.{}", self.moved, shown.replace('\0', "")))?;
+        let to = quarantine_entry_name(self.moved, name);
         let q = self.quarantine_dir()?.as_raw_fd();
         // SAFETY: valid fds and names; rename never follows the link it moves.
         if unsafe { libc::renameat(dir.as_raw_fd(), name.as_ptr(), q, to.as_ptr()) } != 0 {
@@ -457,12 +475,33 @@ impl<'a> Migration<'a> {
     }
 
     /// Deletes `rel` under the data dir as the engine uid, which owns every pre-split tree, never as
-    /// root (plan, adversary Q6): `rm` neither follows a link nor leaves the filesystem.
+    /// root (plan, adversary Q6): `rm` neither follows a link nor leaves the filesystem. Each
+    /// directory on the way is opened without following a link, and rm is given the leaf only
+    /// (adversary RM-L1): a planted `run` link cannot aim it elsewhere.
     fn remove_as_engine(&self, rel: &str) -> Result<()> {
-        let data = open_dir(&self.data_dir)?;
+        let mut dir = open_dir(self.data_dir)?;
+        let mut parts: Vec<&str> = rel.split('/').collect();
+        let leaf = parts.pop().unwrap_or_default();
+        anyhow::ensure!(
+            component_ok(leaf) && parts.iter().all(|p| component_ok(p)),
+            "{rel} is not a plain relative path"
+        );
+        for part in parts {
+            dir = match open_dir_at(dir.as_fd(), &cstr(part)?) {
+                Ok(fd) => fd,
+                // Missing, or not a real directory (a link, a file): nothing of ours is under it.
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        || matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) =>
+                {
+                    return Ok(())
+                }
+                Err(e) => return Err(e).with_context(|| format!("opening {part} of {rel}")),
+            };
+        }
         rm_at(
-            data.as_fd(),
-            &cstr(rel)?,
+            dir.as_fd(),
+            &cstr(leaf)?,
             Some((self.ids.engine_uid, self.ids.engine_gid)),
         )
         .context("as the engine uid")
@@ -900,17 +939,40 @@ fn marker_owner() -> u32 {
 
 /// Whether the data dir has been brought to (or created in) the split layout: the marker is a
 /// single-link regular file the migration's owner wrote, read through a no-follow fd. Anything
-/// else at that name is a plant, and the migration runs (and quarantines it).
-pub fn is_marked(data_dir: &Path) -> bool {
-    let Ok(data) = open_dir(data_dir) else {
-        return false;
+/// else at that name is a plant, and the migration runs (and quarantines it). Only a missing dir
+/// or marker reads as unmarked; any other error is an error, so running out of fds never re-runs
+/// the migration on a split dir (adversary L9).
+pub fn is_marked(data_dir: &Path) -> Result<bool> {
+    let data = match open_dir(data_dir) {
+        Ok(d) => d,
+        Err(e) if is_not_found(&e) => return Ok(false),
+        Err(e) => return Err(e),
     };
-    match open_nofollow(data.as_fd(), MARKER) {
-        Ok(Some(fd)) => fstat(fd.as_fd()).is_ok_and(|st| {
+    let marked = match open_nofollow(data.as_fd(), MARKER) {
+        Ok(Some(fd)) => {
+            let st = fstat(fd.as_fd())?;
             kind(&st) == libc::S_IFREG && st.st_nlink == 1 && st.st_uid == marker_owner()
-        }),
-        _ => false,
-    }
+        }
+        Ok(None) => false,
+        // A link at the marker's name: O_NOFOLLOW refuses it, and a plant is not a marker.
+        Err(e)
+            if e.root_cause()
+                .downcast_ref::<std::io::Error>()
+                .and_then(|io| io.raw_os_error())
+                == Some(libc::ELOOP) =>
+        {
+            false
+        }
+        Err(e) => return Err(e),
+    };
+    Ok(marked)
+}
+
+fn is_not_found(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    })
 }
 
 /// `name` in `dir` opened read-only without following a link or blocking on a fifo; `None` if
@@ -946,20 +1008,47 @@ pub(crate) const REMOVE_MAX_ENTRIES: u64 = 4_000_000;
 /// lstat, depth)` with `depth` 0 for `top`'s own entries, and returns whether to descend into that
 /// entry. A dir is opened only when its turn comes, so the fds held are bounded by the depth, not
 /// the width. Past [`REMOVE_MAX_DEPTH`] or [`REMOVE_MAX_ENTRIES`] it stops with an error naming
-/// `what`, never a panic or a stack overflow (adversary M2).
+/// `what`, never a panic or a stack overflow (adversary M2). A dir is re-opened by name when its
+/// turn comes and must still be the dir its lstat saw (same device and inode); one swapped in
+/// meanwhile stops the walk with an error (adversary 2/4 on ef07aaa7).
 pub(crate) fn walk(
     top: OwnedFd,
     what: &str,
+    visit: impl FnMut(BorrowedFd, &CStr, &libc::stat, usize) -> Result<bool>,
+) -> Result<()> {
+    walk_counting(top, what, |_| true, visit)
+}
+
+/// [`walk`], where only entries `counts` accepts count toward [`REMOVE_MAX_ENTRIES`]: a sweep of a
+/// shared dir counts only what the uid it sweeps owns, so another tenant's files can never trip
+/// the cap for it (adversary 6 on ef07aaa7).
+pub(crate) fn walk_counting(
+    top: OwnedFd,
+    what: &str,
+    counts: impl Fn(&libc::stat) -> bool,
     mut visit: impl FnMut(BorrowedFd, &CStr, &libc::stat, usize) -> Result<bool>,
 ) -> Result<()> {
     use std::rc::Rc;
     let mut seen = 0u64;
-    let mut stack: Vec<(Rc<OwnedFd>, Option<CString>, usize)> = vec![(Rc::new(top), None, 0)];
+    type Pending = (
+        Rc<OwnedFd>,
+        Option<(CString, libc::dev_t, libc::ino_t)>,
+        usize,
+    );
+    let mut stack: Vec<Pending> = vec![(Rc::new(top), None, 0)];
     while let Some((parent, name, depth)) = stack.pop() {
         let dir = match name {
             None => parent,
-            Some(n) => match open_dir_at(parent.as_fd(), &n) {
-                Ok(fd) => Rc::new(fd),
+            Some((n, dev, ino)) => match open_dir_at(parent.as_fd(), &n) {
+                Ok(fd) => {
+                    let st = fstat(fd.as_fd())?;
+                    anyhow::ensure!(
+                        st.st_dev == dev && st.st_ino == ino,
+                        "{} under {what} was replaced during the walk",
+                        n.to_string_lossy()
+                    );
+                    Rc::new(fd)
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => {
                     return Err(anyhow::Error::new(e)
@@ -971,7 +1060,9 @@ pub(crate) fn walk(
             let Some(st) = lstat_at(dir.as_fd(), &entry)? else {
                 continue;
             };
-            seen += 1;
+            if counts(&st) {
+                seen += 1;
+            }
             anyhow::ensure!(
                 seen <= REMOVE_MAX_ENTRIES,
                 "{what} holds more than {REMOVE_MAX_ENTRIES} entries"
@@ -981,7 +1072,7 @@ pub(crate) fn walk(
                     depth + 1 < REMOVE_MAX_DEPTH,
                     "{what} is deeper than {REMOVE_MAX_DEPTH} levels"
                 );
-                stack.push((dir.clone(), Some(entry), depth + 1));
+                stack.push((dir.clone(), Some((entry, st.st_dev, st.st_ino)), depth + 1));
             }
         }
     }
@@ -1001,10 +1092,7 @@ pub(crate) fn rm_at(dir: BorrowedFd, name: &CStr, owner: Option<(u32, u32)>) -> 
     let mut cmd = std::process::Command::new("/bin/rm");
     cmd.args(["-rf", "--one-file-system", "--"])
         .arg(std::ffi::OsStr::from_bytes(name.to_bytes()))
-        .env_clear()
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped());
+        .env_clear();
     // SAFETY: no arguments, cannot fail.
     if let (Some((uid, gid)), 0) = (owner, unsafe { libc::geteuid() }) {
         cmd.uid(uid).gid(gid);
@@ -1021,15 +1109,78 @@ pub(crate) fn rm_at(dir: BorrowedFd, name: &CStr, owner: Option<(u32, u32)>) -> 
             }
         });
     }
-    let out = cmd.output().with_context(|| format!("deleting {shown}"))?;
+    let out = output_within(cmd, RM_TIMEOUT)
+        .with_context(|| format!("deleting {shown}"))?
+        .with_context(|| {
+            format!(
+                "deleting {shown}: rm ran past {}s and was killed",
+                RM_TIMEOUT.as_secs()
+            )
+        })?;
     let stderr = String::from_utf8_lossy(&out.stderr);
+    // rm names paths a tenant chose; they reach the log and the project's status (RM-L2).
+    let last: String = stderr
+        .lines()
+        .last()
+        .unwrap_or("")
+        .chars()
+        .take(512)
+        .collect();
+    let last = inert(&last);
     anyhow::ensure!(
         out.status.success(),
-        "deleting {shown}: rm exited with {}: {}",
-        out.status,
-        stderr.lines().last().unwrap_or("")
+        "deleting {shown}: rm exited with {}: {last}",
+        out.status
     );
     Ok(())
+}
+
+/// One line that names paths agents chose (the engine's report, a refusal, rm's error), made safe
+/// for a log line, the API status and a terminal: every control character (escapes, CR, NUL, …)
+/// is shown escaped, never passed through. The one sanitiser for d5b3fcd0, U4-L2 and RM-L2.
+pub(crate) fn inert(line: &str) -> String {
+    line.chars()
+        .flat_map(|c| -> Box<dyn Iterator<Item = char>> {
+            if c.is_control() {
+                Box::new(c.escape_default())
+            } else {
+                Box::new(std::iter::once(c))
+            }
+        })
+        .collect()
+}
+
+/// How long one [`rm_at`] may run before its process group is killed (adversary L14).
+pub(crate) const RM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
+
+/// Runs `cmd` in a process group of its own and collects its output, or kills the whole group and
+/// returns `None` once `limit` has passed.
+pub(crate) fn output_within(
+    mut cmd: std::process::Command,
+    limit: std::time::Duration,
+) -> Result<Option<std::process::Output>> {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = cmd.spawn().context("spawning")?;
+    let pgid = child.id() as libc::pid_t;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    match rx.recv_timeout(limit) {
+        Ok(out) => Ok(Some(out.context("waiting")?)),
+        Err(_) => {
+            // SAFETY: the group this call made. It still has a member until the waiting thread
+            // finishes (the leader, or a child holding the output pipes open), so its id cannot
+            // belong to anyone else.
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            let _ = rx.recv();
+            Ok(None)
+        }
+    }
 }
 
 /// Bytes under `path`, without following a link or leaving its filesystem; 0 if it is missing.
@@ -1133,19 +1284,61 @@ pub fn reset_scratch_root(
 /// per-project `S` under the scratch root is moved, whatever its owner or mode, into one fresh
 /// root-only `.reset-<random>` dir under the root, so no scratch survives into a block the host may
 /// hand out again after losing `host.db` (finding 069). Each project's start makes its `S` anew.
-/// Returns the holding dir's name, `None` when there was nothing to move; the caller removes it.
+/// Dot names are not scratches and stay: only the host makes entries in its own root (adversary
+/// on dc68c9ea). A holding dir an earlier boot left is removed by the caller ([`leftover_resets`]).
+/// An entry that cannot be moved is named in `failed`, the others still move, and the caller
+/// refuses that project's start until a later boot moves it.
+#[derive(Debug, Default, PartialEq)]
+pub struct ScratchReset {
+    /// The holding dir's name, `None` when there was nothing to move; the caller removes it.
+    pub hold: Option<String>,
+    pub failed: Vec<String>,
+}
+
 pub fn reset_project_scratches(
     root: &Path,
     owner: &mut dyn Chown,
     root_uid: u32,
-) -> Result<Option<String>> {
+) -> Result<ScratchReset> {
+    reset_with(root, owner, root_uid, &mut move_noreplace)
+}
+
+/// The move [`reset_project_scratches`] makes for each entry: `name` from `from` to `to`, as
+/// itself (a link stays a link), never replacing anything.
+type Renamer<'a> = dyn FnMut(BorrowedFd, &CStr, BorrowedFd) -> std::io::Result<()> + 'a;
+
+fn move_noreplace(from: BorrowedFd, name: &CStr, to: BorrowedFd) -> std::io::Result<()> {
+    // SAFETY: valid fds and names; the rename moves a link as itself, and never replaces.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            from.as_raw_fd(),
+            name.as_ptr(),
+            to.as_raw_fd(),
+            name.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn reset_with(
+    root: &Path,
+    owner: &mut dyn Chown,
+    root_uid: u32,
+    rename: &mut Renamer,
+) -> Result<ScratchReset> {
     let root_fd = open_dir(root)?;
     let entries: Vec<CString> = names(root_fd.as_fd())?
         .into_iter()
         .filter(|n| !n.to_bytes().starts_with(b"."))
         .collect();
     if entries.is_empty() {
-        return Ok(None);
+        return Ok(ScratchReset::default());
     }
     let hold = format!("{RESET_PREFIX}{}", Uuid::new_v4().simple());
     let hold_c = cstr(&hold)?;
@@ -1156,52 +1349,225 @@ pub fn reset_project_scratches(
     let hold_fd = open_dir_at(root_fd.as_fd(), &hold_c)?;
     owner.chown(hold_fd.as_fd(), None, root_uid, root_uid)?;
     fchmod(hold_fd.as_fd(), 0o700)?;
+    let mut failed = Vec::new();
     for name in entries {
-        // SAFETY: valid fds and names; the rename moves a link as itself, and never replaces.
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
-                root_fd.as_raw_fd(),
-                name.as_ptr(),
-                hold_fd.as_raw_fd(),
-                name.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
-        if rc != 0 {
-            return Err(last_os(format_args!(
-                "moving scratch {} aside",
-                name.to_string_lossy()
-            )));
+        if let Err(e) = rename(root_fd.as_fd(), &name, hold_fd.as_fd()) {
+            let shown = name.to_string_lossy().into_owned();
+            tracing::error!(scratch = %shown, error = %e, "could not move a project scratch aside");
+            failed.push(shown);
         }
     }
-    Ok(Some(hold))
+    Ok(ScratchReset {
+        hold: Some(hold),
+        failed,
+    })
+}
+
+/// A holding dir an earlier boot left: a `.reset-*` dir root owns, 0700, not a link. Nothing else
+/// of that name is ever removed.
+fn is_own_reset(dir: BorrowedFd, name: &CStr, root_uid: u32) -> Result<bool> {
+    if !name.to_bytes().starts_with(RESET_PREFIX.as_bytes()) {
+        return Ok(false);
+    }
+    Ok(lstat_at(dir, name)?.is_some_and(|st| {
+        kind(&st) == libc::S_IFDIR && st.st_uid == root_uid && st.st_mode & 0o7777 == 0o700
+    }))
 }
 
 /// Prefix of the holding dirs [`reset_project_scratches`] makes.
 pub const RESET_PREFIX: &str = ".reset-";
 
-/// Removes a holding dir made by [`reset_project_scratches`], or one an earlier boot left, with
-/// [`rm_at`]. It runs as root: the scratches inside belong to many uids (each project's engine,
-/// and each node's 0700 dir under it), so no one owner could. The holding dir is root's 0700, so
-/// nothing a project runs can reach it by path.
-pub fn remove_reset(root: &Path, hold: &str) -> Result<()> {
+/// The entries of a holding dir made by [`reset_project_scratches`] (or left by an earlier boot)
+/// that root may delete now: nothing is alive in the block an entry's name gives (a base uid)
+/// nor under the uid that owns it (sdk d8a824f7, condition 2). Run while the holding dir is
+/// already root's 0700, so passing once is passing for good: the tree is reachable only through
+/// an fd opened before, and no process that could hold one is left. Must run at boot before any
+/// project starts. What fails stays in the holding dir and is logged by name.
+pub fn quiet_reset_entries(
+    root: &Path,
+    hold: &str,
+    proc_root: &Path,
+    stride: u32,
+) -> Result<Vec<CString>> {
+    let hold_fd = open_reset(root, hold)?;
+    let mut quiet = Vec::new();
+    for name in names(hold_fd.as_fd()).context("listing a holding dir")? {
+        let Some(st) = lstat_at(hold_fd.as_fd(), &name)? else {
+            continue;
+        };
+        let mut blocks = vec![(st.st_uid, 1)];
+        if let Ok(base) = name.to_string_lossy().parse::<u32>() {
+            blocks.push((base, stride));
+        }
+        match alive_in(proc_root, &blocks)? {
+            None => quiet.push(name),
+            Some(pid) => tracing::error!(
+                held = %hold,
+                entry = %name.to_string_lossy(),
+                pid,
+                "a process of its uid block is alive; left in the holding dir"
+            ),
+        }
+    }
+    Ok(quiet)
+}
+
+/// Deletes `entries` of a holding dir with [`rm_at`], each starting from the holding dir's own fd
+/// (sdk d8a824f7, condition 1), then the dir itself once empty. Root runs it, a named M2
+/// exception: the scratches belong to many uids, so no one owner could. `entries` are what
+/// [`quiet_reset_entries`] passed.
+pub fn remove_reset(root: &Path, hold: &str, entries: &[CString]) -> Result<()> {
+    let hold_fd = open_reset(root, hold)?;
+    for entry in entries {
+        rm_at(hold_fd.as_fd(), entry, None)?;
+    }
+    let kept = names(hold_fd.as_fd()).context("listing a holding dir")?;
+    anyhow::ensure!(
+        kept.is_empty(),
+        "{} entries stay in {hold}: a process of their uid block was alive",
+        kept.len()
+    );
+    let root_fd = open_dir(root)?;
+    // SAFETY: valid fd and name; removes an empty dir, follows nothing.
+    if unsafe {
+        libc::unlinkat(
+            root_fd.as_raw_fd(),
+            cstr(hold)?.as_ptr(),
+            libc::AT_REMOVEDIR,
+        )
+    } != 0
+    {
+        return Err(last_os(format!("removing {hold}")));
+    }
+    Ok(())
+}
+
+fn open_reset(root: &Path, hold: &str) -> Result<OwnedFd> {
     anyhow::ensure!(
         hold.starts_with(RESET_PREFIX) && component_ok(hold),
         "{hold} is not a reset dir"
     );
     let root_fd = open_dir(root)?;
-    rm_at(root_fd.as_fd(), &cstr(hold)?, None)
+    open_dir_at(root_fd.as_fd(), &cstr(hold)?).with_context(|| format!("opening {hold}"))
 }
 
-/// Holding dirs an earlier boot did not finish removing.
-pub fn leftover_resets(root: &Path) -> Result<Vec<String>> {
+/// The first process alive in any of `blocks` (`(first uid, count)`), uid 0 never counted.
+fn alive_in(proc_root: &Path, blocks: &[(u32, u32)]) -> Result<Option<i32>> {
+    for &(first, count) in blocks {
+        let (first, count) = if first == 0 {
+            (1, count.saturating_sub(1))
+        } else {
+            (first, count)
+        };
+        if count == 0 {
+            continue;
+        }
+        if let Some(pid) = block_process(proc_root, first, count)? {
+            return Ok(Some(pid));
+        }
+    }
+    Ok(None)
+}
+
+/// Prefix of the holding dir [`remove_held`] makes beside what it deletes.
+pub const REMOVE_PREFIX: &str = ".remove-";
+
+/// Root's own delete of a tree no one uid owns (the named M2 exceptions: a destroyed project,
+/// what a new block must not inherit), on sdk's two conditions (d8a824f7). The tree is first
+/// renamed into a fresh root 0700 holding dir beside it, so [`rm_at`] starts from that dir's fd
+/// and root resolves nothing a tenant can reach. Then nothing of `blocks` may be alive: checked
+/// after the rename, passing once is passing for good. A live process refuses, and the tree
+/// stays in the holding dir, named in the error. A missing tree is nothing to do.
+pub fn remove_held(path: &Path, proc_root: &Path, blocks: &[(u32, u32)]) -> Result<()> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        bail!("{} has no parent", path.display());
+    };
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("looking at {}", path.display())),
+        Ok(_) => {}
+    }
+    let parent_fd = open_dir(parent)?;
+    let name = CString::new(name.as_encoded_bytes()).context("a nul in the name")?;
+    let hold = format!("{REMOVE_PREFIX}{}", uuid::Uuid::new_v4().simple());
+    let hold_c = cstr(&hold)?;
+    // SAFETY: valid fd and name.
+    if unsafe { libc::mkdirat(parent_fd.as_raw_fd(), hold_c.as_ptr(), 0o700) } != 0 {
+        return Err(last_os(format!("making {hold}")));
+    }
+    let hold_fd =
+        open_dir_at(parent_fd.as_fd(), &hold_c).with_context(|| format!("opening {hold}"))?;
+    fchmod(hold_fd.as_fd(), 0o700)?;
+    let held = parent.join(&hold);
+    if let Err(e) = move_noreplace(parent_fd.as_fd(), &name, hold_fd.as_fd()) {
+        // SAFETY: valid fd and name; the dir is still empty.
+        unsafe { libc::unlinkat(parent_fd.as_raw_fd(), hold_c.as_ptr(), libc::AT_REMOVEDIR) };
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        return Err(e).with_context(|| format!("setting {} aside", path.display()));
+    }
+    if let Some(pid) = alive_in(proc_root, blocks)? {
+        bail!(
+            "refusing to delete {}: pid {pid} of its uid block is alive; it stays in {}",
+            path.display(),
+            held.display()
+        );
+    }
+    rm_at(hold_fd.as_fd(), &name, None)?;
+    // SAFETY: valid fd and name; removes the now empty dir, follows nothing.
+    if unsafe { libc::unlinkat(parent_fd.as_raw_fd(), hold_c.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+        return Err(last_os(format!("removing {}", held.display())));
+    }
+    Ok(())
+}
+
+/// Holding dirs an earlier boot did not finish removing: only root's own 0700 `.reset-*` dirs.
+pub fn leftover_resets(root: &Path, root_uid: u32) -> Result<Vec<String>> {
     let root_fd = open_dir(root)?;
-    Ok(names(root_fd.as_fd())?
-        .into_iter()
-        .filter_map(|n| n.into_string().ok())
-        .filter(|n| n.starts_with(RESET_PREFIX))
-        .collect())
+    let mut out = Vec::new();
+    for n in names(root_fd.as_fd())? {
+        if is_own_reset(root_fd.as_fd(), &n, root_uid)? {
+            out.extend(n.into_string().ok());
+        }
+    }
+    Ok(out)
+}
+
+/// Project scratches the last boot could not set aside: `None` = every one could be, `Some(None)`
+/// = the reset itself failed, so no project's is known clean. Set once per boot by the host, read
+/// at every start: the host's state, never anything in a data dir.
+static SCRATCH_UNRESET: std::sync::Mutex<Option<Option<HashSet<String>>>> =
+    std::sync::Mutex::new(None);
+
+/// Records this boot's reset outcome, in memory until the next boot (adversary R1 on dc68c9ea).
+pub fn record_scratch_reset(outcome: Result<&ScratchReset, ()>) {
+    let state = match outcome {
+        Ok(r) if r.failed.is_empty() => None,
+        Ok(r) => Some(Some(r.failed.iter().cloned().collect())),
+        Err(()) => Some(None),
+    };
+    *SCRATCH_UNRESET.lock().unwrap_or_else(|p| p.into_inner()) = state;
+}
+
+/// Why the project whose scratch is `/<root>/<base>` may not start this boot, if it may not.
+pub fn scratch_reset_refusal(base: u32) -> Option<String> {
+    refusal_for(
+        &SCRATCH_UNRESET.lock().unwrap_or_else(|p| p.into_inner()),
+        base,
+    )
+}
+
+fn refusal_for(unreset: &Option<Option<HashSet<String>>>, base: u32) -> Option<String> {
+    match unreset {
+        None => None,
+        Some(None) => Some(
+            "refusing to start: scratch_not_reset: this boot could not set the project scratches aside; restart the host once the scratch root is fixed".into(),
+        ),
+        Some(Some(failed)) => failed.contains(&base.to_string()).then(|| {
+            format!("refusing to start: scratch_not_reset: this boot could not set scratch {base} aside; restart the host once it can be moved")
+        }),
+    }
 }
 
 /// Renames `name` in `parent` to `<name>.quarantine-<random>`, never replacing anything, then
@@ -1241,6 +1607,28 @@ pub fn move_aside(
         fchmod(fd.as_fd(), 0o700)?;
     }
     Ok(aside)
+}
+
+/// Every quarantine [`reset_scratch_root`] has made of `<parent>/<name>`, this boot's and earlier
+/// ones': root's own 0700 `<name>.quarantine-*` dirs, never a link or anyone else's look-alike.
+/// Each boot clears them all, so a quarantine whose entries could not go yet does not leak disk
+/// (sdk on 98102a3f).
+pub fn leftover_quarantines(parent: &Path, name: &str, root_uid: u32) -> Result<Vec<String>> {
+    let prefix = format!("{name}.quarantine-");
+    let parent_fd = open_dir(parent)?;
+    let mut out = Vec::new();
+    for n in names(parent_fd.as_fd())? {
+        if !n.to_bytes().starts_with(prefix.as_bytes()) {
+            continue;
+        }
+        let own = lstat_at(parent_fd.as_fd(), &n)?.is_some_and(|st| {
+            kind(&st) == libc::S_IFDIR && st.st_uid == root_uid && st.st_mode & 0o7777 == 0o700
+        });
+        if own {
+            out.extend(n.into_string().ok());
+        }
+    }
+    Ok(out)
 }
 
 /// Prefix of the dirs [`clear_quarantine`] hands to one owner for its delete.
@@ -1710,7 +2098,7 @@ mod tests {
         assert_eq!(mode(DB), 0o600);
         assert_eq!(mode(""), 0o711);
         assert_eq!(mode(MARKER), 0o600);
-        assert!(is_marked(&data));
+        assert!(is_marked(&data).unwrap());
         std::fs::remove_dir_all(&data).unwrap();
     }
 
@@ -1746,7 +2134,7 @@ mod tests {
         assert!(err.contains("wheel.db has 2 links"), "{err}");
         assert!(notes.iter().any(|n| n.contains("db-link")), "{notes:?}");
         assert!(chowns.iter().all(|(p, ..)| !p.ends_with("db-link")));
-        assert!(!is_marked(&data), "a refused migration runs again");
+        assert!(!is_marked(&data).unwrap(), "a refused migration runs again");
         std::fs::remove_dir_all(&data).unwrap();
     }
 
@@ -1782,7 +2170,7 @@ mod tests {
             drop(mig);
             assert!(rec.0.is_empty(), "{extra}: {:?}", rec.0);
             assert!(data.join("ws/team/src/notes").exists());
-            assert!(!is_marked(&data));
+            assert!(!is_marked(&data).unwrap());
             std::fs::remove_dir_all(&data).unwrap();
         }
     }
@@ -1797,7 +2185,7 @@ mod tests {
         mig.apply(&Manifest::empty(me())).unwrap();
         assert_eq!(mig.notes.len(), 2, "{:?}", mig.notes);
         drop(mig);
-        assert!(is_marked(&data));
+        assert!(is_marked(&data).unwrap());
         assert!(!data.join("creds/someone").exists());
         std::fs::remove_dir_all(&data).unwrap();
     }
@@ -2032,6 +2420,53 @@ mod tests {
         std::fs::remove_dir_all(&parent).unwrap();
     }
 
+    /// sdk on 98102a3f: quarantines left by earlier boots are found and cleared like this one's;
+    /// a link or a dir not root's 0700 under that name is not one.
+    #[test]
+    fn quarantines_from_earlier_boots_are_found_and_cleared_too() {
+        let parent = tempdir();
+        let root = parent.join("wheel-scratch");
+        let mut rec = Recorder::default();
+        let mut made = Vec::new();
+        for _ in 0..2 {
+            write(&root.join("20000/a"), "x");
+            made.push(reset_scratch_root(&root, &mut rec, me()).unwrap().unwrap());
+            std::fs::remove_dir_all(&root).ok();
+        }
+        let outside = tempdir();
+        std::os::unix::fs::symlink(&outside, parent.join("wheel-scratch.quarantine-link")).unwrap();
+        std::fs::create_dir(parent.join("wheel-scratch.quarantine-open")).unwrap();
+        std::fs::set_permissions(
+            parent.join("wheel-scratch.quarantine-open"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        let mut found = leftover_quarantines(&parent, "wheel-scratch", me()).unwrap();
+        found.sort();
+        let mut want: Vec<String> = made
+            .iter()
+            .map(|p| p.file_name().unwrap().to_str().unwrap().to_string())
+            .collect();
+        want.sort();
+        assert_eq!(found, want, "both boots' quarantines, nothing else");
+
+        let ours = |u: u32| (u == me()).then_some((me(), me()));
+        for aside in &found {
+            assert!(clear_quarantine(&parent, aside, &ours, &mut rec)
+                .unwrap()
+                .is_empty());
+        }
+        for m in &made {
+            assert!(!m.exists(), "{} cleared", m.display());
+        }
+        assert!(parent.join("wheel-scratch.quarantine-link").exists());
+        assert!(parent.join("wheel-scratch.quarantine-open").exists());
+        for d in [parent, outside] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
     #[test]
     fn an_empty_block_has_no_process_and_a_live_one_is_found() {
         let root = tempdir();
@@ -2091,38 +2526,108 @@ mod tests {
         std::fs::remove_dir_all(data).unwrap();
     }
 
+    /// A reset that could not run at all refuses every start; checked on the rule alone, since the
+    /// record is shared with every other test's starts.
+    #[test]
+    fn a_reset_that_could_not_run_refuses_every_start() {
+        assert!(
+            refusal_for(&Some(None), 20_000).is_some_and(|why| why.contains("scratch_not_reset"))
+        );
+        let some: HashSet<String> = ["20064".to_string()].into();
+        assert_eq!(refusal_for(&Some(Some(some)), 20_000), None);
+        assert_eq!(refusal_for(&None, 20_000), None);
+    }
+
+    /// Adversary's R1 path end to end: one rename fails, the other scratches still move, the hold
+    /// is removed, and only the project whose scratch stayed is refused this boot. Bases far
+    /// above any test's uid range, since the record is shared with every other test's starts.
+    #[test]
+    fn a_scratch_that_cannot_be_moved_refuses_only_its_project_and_the_rest_still_go() {
+        let root = tempdir();
+        write(&root.join("4000000000/x"), "x");
+        write(&root.join("4000000064/x"), "x");
+        let mut rename = |from: BorrowedFd, name: &CStr, to: BorrowedFd| {
+            if name.to_bytes() == b"4000000064" {
+                return Err(std::io::Error::from_raw_os_error(libc::EBUSY));
+            }
+            move_noreplace(from, name, to)
+        };
+        let reset = reset_with(&root, &mut Recorder::default(), me(), &mut rename).unwrap();
+        assert_eq!(reset.failed, ["4000000064"]);
+        assert!(
+            std::fs::symlink_metadata(root.join("4000000000")).is_err(),
+            "moved"
+        );
+        assert!(root.join("4000000064/x").exists(), "left where it was");
+        let hold = reset.hold.clone().unwrap();
+        assert!(root.join(&hold).join("4000000000/x").exists());
+
+        record_scratch_reset(Ok(&reset));
+        let why = scratch_reset_refusal(4_000_000_064).unwrap();
+        assert!(why.contains("scratch_not_reset"), "{why}");
+        assert_eq!(scratch_reset_refusal(4_000_000_000), None);
+        record_scratch_reset(Ok(&ScratchReset::default()));
+        assert_eq!(
+            scratch_reset_refusal(4_000_000_064),
+            None,
+            "a later boot that moves it"
+        );
+
+        clear_reset(&root, &hold).unwrap();
+        assert!(!root.join(&hold).exists(), "the hold is removed");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn every_project_scratch_is_set_aside_at_boot_whatever_it_looks_like() {
         let root = tempdir();
         assert_eq!(
             reset_project_scratches(&root, &mut Recorder::default(), me()).unwrap(),
-            None
+            ScratchReset::default()
         );
         let outside = tempdir();
         write(&outside.join("keep"), "x");
         write(&root.join("20000/0123456789ab/target/x"), "x");
         std::fs::create_dir(root.join("20064")).unwrap();
         std::os::unix::fs::symlink(&outside, root.join("20128")).unwrap();
-        write(&root.join(".quarantine-old/x"), "x");
+        // A crashed boot's holding dir is listed for removal; a look-alike that is not root's 0700
+        // dir, or is a link, is not (and, like every dot name, is not a scratch).
+        let stale = ".reset-0123456789abcdef0123456789abcdef";
+        std::fs::create_dir(root.join(stale)).unwrap();
+        std::fs::set_permissions(root.join(stale), std::fs::Permissions::from_mode(0o700)).unwrap();
+        write(&root.join(".reset-open/x"), "x");
+        std::os::unix::fs::symlink(&outside, root.join(".reset-link")).unwrap();
 
-        let hold = reset_project_scratches(&root, &mut Recorder::default(), me())
-            .unwrap()
-            .unwrap();
+        let reset = reset_project_scratches(&root, &mut Recorder::default(), me()).unwrap();
+        assert!(reset.failed.is_empty(), "{reset:?}");
+        let hold = reset.hold.unwrap();
         for s in ["20000", "20064", "20128"] {
             assert!(std::fs::symlink_metadata(root.join(s)).is_err(), "{s} kept");
+            assert!(
+                std::fs::symlink_metadata(root.join(&hold).join(s)).is_ok(),
+                "{s} lost"
+            );
+        }
+        for s in [".reset-open", ".reset-link"] {
+            assert!(std::fs::symlink_metadata(root.join(s)).is_ok(), "{s} moved");
         }
         assert!(
-            root.join(".quarantine-old/x").exists(),
-            "dot entries are not scratches"
+            root.join(stale).exists(),
+            "the stale holding dir is left for removal"
         );
         assert_eq!(
             std::fs::metadata(root.join(&hold)).unwrap().mode() & 0o7777,
             0o700
         );
-        assert_eq!(leftover_resets(&root).unwrap(), [hold.clone()]);
-        remove_reset(&root, &hold).unwrap();
+        let mut left = leftover_resets(&root, me()).unwrap();
+        left.sort();
+        let mut want = vec![hold.clone(), stale.to_string()];
+        want.sort();
+        assert_eq!(left, want);
+        clear_reset(&root, stale).unwrap();
+        clear_reset(&root, &hold).unwrap();
         assert!(!root.join(&hold).exists());
-        assert!(remove_reset(&root, "../etc").is_err(), "only a reset dir");
+        assert!(clear_reset(&root, "../etc").is_err(), "only a reset dir");
         assert!(
             outside.join("keep").exists(),
             "a link is removed, never followed"
@@ -2155,6 +2660,93 @@ mod tests {
         rm_at(data.as_fd(), &cstr("t").unwrap(), None).unwrap();
         assert!(!root.join("t").exists(), "rm has no such cap");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A dir swapped in under a name the walk already lstat'ed is never entered as if it were the
+    /// one it saw (adversary 2/4 on ef07aaa7).
+    #[test]
+    fn a_dir_replaced_between_its_lstat_and_its_open_stops_the_walk() {
+        let root = tempdir();
+        write(&root.join("a/keep"), "x");
+        write(&root.join("other/secret"), "x");
+        let fd = open_dir(&root).unwrap();
+        let mut entered = Vec::new();
+        let e = walk(fd, "root", |_, entry, _, depth| {
+            entered.push((depth, entry.to_string_lossy().into_owned()));
+            if depth == 0 && entry.to_bytes() == b"a" {
+                std::fs::rename(root.join("a"), root.join("a-old")).unwrap();
+                std::fs::rename(root.join("other"), root.join("a")).unwrap();
+                return Ok(true);
+            }
+            Ok(false)
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("replaced during the walk"), "{e}");
+        assert!(!entered.iter().any(|(_, n)| n == "secret"), "{entered:?}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Only what `counts` accepts counts toward the entry cap, so the visit still sees the rest.
+    #[test]
+    fn a_counting_walk_visits_what_it_does_not_count() {
+        let root = tempdir();
+        write(&root.join("a/b"), "x");
+        let mut seen = 0;
+        walk_counting(
+            open_dir(&root).unwrap(),
+            "root",
+            |_| false,
+            |_, _, st, _| {
+                seen += 1;
+                Ok(kind(st) == libc::S_IFDIR)
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, 2);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_quarantine_name_keeps_the_raw_bytes_and_never_passes_name_max() {
+        let long = CString::new(vec![0xffu8; 255]).unwrap();
+        let to = quarantine_entry_name(12, &long);
+        assert_eq!(to.to_bytes().len(), 255);
+        assert!(to.to_bytes().starts_with(b"12."));
+        assert!(to.to_bytes()[3..].iter().all(|b| *b == 0xff));
+        let short = quarantine_entry_name(1, &cstr("x").unwrap());
+        assert_eq!(short.to_bytes(), b"1.x");
+    }
+
+    /// Absent reads as unmarked, a planted link at the marker's name is not a marker, and any
+    /// other failure is an error rather than a reason to migrate a split dir again (adversary L9).
+    #[test]
+    fn only_a_missing_marker_reads_as_unmarked_and_other_failures_are_errors() {
+        let root = tempdir();
+        assert!(!is_marked(&root.join("absent")).unwrap());
+        assert!(!is_marked(&root).unwrap());
+        std::os::unix::fs::symlink("/etc/hostname", root.join(MARKER)).unwrap();
+        assert!(!is_marked(&root).unwrap());
+        write(&root.join("file"), "x");
+        assert!(is_marked(&root.join("file")).is_err(), "not a dir");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A child past its limit is killed with its whole group, and the call returns promptly.
+    #[test]
+    fn a_command_past_its_limit_is_killed_with_its_group() {
+        let started = std::time::Instant::now();
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 30 & sleep 30"]);
+        let out = output_within(cmd, std::time::Duration::from_millis(200)).unwrap();
+        assert!(out.is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "echo done"]);
+        let out = output_within(cmd, std::time::Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.stdout, b"done\n");
     }
 
     /// A chain `depth` deep, made one level at a time through fds: no path is ever that long.
@@ -2190,10 +2782,128 @@ mod tests {
         assert!(!root.join("scripts").exists());
 
         deep_chain(&root, ".reset-deep", 100_000);
-        remove_reset(&root, ".reset-deep").unwrap();
+        clear_reset(&root, ".reset-deep").unwrap();
         assert!(!root.join(".reset-deep").exists());
-        assert!(remove_reset(&root, "../etc").is_err(), "only a reset dir");
+        assert!(clear_reset(&root, "../etc").is_err(), "only a reset dir");
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Adversary RM-L1: a planted `run` link never aims the engine-uid rm elsewhere.
+    #[test]
+    fn a_multi_part_delete_never_follows_a_planted_parent() {
+        let data = tempdir();
+        let outside = tempdir();
+        write(&outside.join(OLD_BUILDER).join("token"), "x");
+        std::os::unix::fs::symlink(&outside, data.join("run")).unwrap();
+        let mut rec = Recorder::default();
+        let m = Migration::new(&data, ids(), &mut rec).unwrap();
+        m.remove_as_engine(&format!("run/{OLD_BUILDER}")).unwrap();
+        assert!(outside.join(OLD_BUILDER).join("token").exists());
+        assert!(m.remove_as_engine("../x").is_err());
+
+        std::fs::remove_file(data.join("run")).unwrap();
+        write(&data.join("run").join(OLD_BUILDER).join("token"), "x");
+        m.remove_as_engine(&format!("run/{OLD_BUILDER}")).unwrap();
+        assert!(!data.join("run").join(OLD_BUILDER).exists());
+        assert!(data.join("run").exists(), "only the leaf goes");
+        for d in [data, outside] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    #[test]
+    fn rm_reports_tenant_names_escaped() {
+        let dir = tempdir();
+        let fd = open_dir(&dir).unwrap();
+        // rm cannot delete what is under a dir it may not write; the name it prints is the tenant's.
+        write(&dir.join("t/a\x1b[2J\nb"), "x");
+        std::fs::set_permissions(dir.join("t"), std::fs::Permissions::from_mode(0o500)).unwrap();
+        // SAFETY: no arguments, cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            let e = rm_at(fd.as_fd(), &cstr("t").unwrap(), None)
+                .unwrap_err()
+                .to_string();
+            assert!(!e.chars().any(char::is_control), "{e:?}");
+        }
+        std::fs::set_permissions(dir.join("t"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A /proc with one live process under `uid`.
+    fn proc_with(uid: u32) -> std::path::PathBuf {
+        let proc_root = tempdir();
+        write(
+            &proc_root.join("4242/status"),
+            &format!("Name:\tx\nState:\tS (sleeping)\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+        );
+        proc_root
+    }
+
+    /// A boot reset's holding dir checked against a /proc with nothing alive, then removed.
+    fn clear_reset(root: &Path, hold: &str) -> Result<()> {
+        let proc_root = tempdir();
+        let quiet = quiet_reset_entries(root, hold, &proc_root, 64);
+        std::fs::remove_dir_all(proc_root).unwrap();
+        remove_reset(root, hold, &quiet?)
+    }
+
+    /// sdk d8a824f7: root deletes a tree no one uid owns only once it sits in root's own 0700
+    /// holding dir, and only while nothing of its block is alive; otherwise it stays held.
+    #[test]
+    fn root_deletes_a_tree_only_from_its_own_holding_dir_and_only_with_the_block_quiet() {
+        let parent = tempdir();
+        let outside = tempdir();
+        write(&outside.join("keep"), "x");
+        write(&parent.join("20000/target/x"), "x");
+        std::os::unix::fs::symlink(&outside, parent.join("20000/out")).unwrap();
+        let quiet = tempdir();
+        remove_held(&parent.join("20000"), &quiet, &[(20_000, 64)]).unwrap();
+        assert_eq!(
+            std::fs::read_dir(&parent).unwrap().count(),
+            0,
+            "the tree and its holding dir are gone"
+        );
+        assert!(outside.join("keep").exists(), "a link is never followed");
+        remove_held(&parent.join("20000"), &quiet, &[(20_000, 64)]).unwrap();
+
+        write(&parent.join("20000/x"), "x");
+        let busy = proc_with(20_063);
+        let e = remove_held(&parent.join("20000"), &busy, &[(20_000, 64)]).unwrap_err();
+        assert!(e.to_string().contains("pid 4242"), "{e}");
+        assert!(
+            std::fs::symlink_metadata(parent.join("20000")).is_err(),
+            "set aside all the same"
+        );
+        let held: Vec<_> = std::fs::read_dir(&parent)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .collect();
+        assert_eq!(held.len(), 1);
+        let name = held[0].file_name().into_string().unwrap();
+        assert!(name.starts_with(REMOVE_PREFIX), "{name}");
+        assert_eq!(held[0].metadata().unwrap().mode() & 0o7777, 0o700);
+        assert!(held[0].path().join("20000/x").exists(), "kept, not deleted");
+        for d in [parent, outside, quiet, busy] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_boot_reset_entry_whose_block_is_alive_stays_held_and_the_rest_go() {
+        let root = tempdir();
+        let hold = ".reset-0123456789abcdef0123456789abcdef";
+        write(&root.join(hold).join("20000/x"), "x");
+        write(&root.join(hold).join("20064/x"), "x");
+        let busy = proc_with(20_070);
+        let quiet = quiet_reset_entries(&root, hold, &busy, 64).unwrap();
+        assert_eq!(quiet, [cstr("20000").unwrap()]);
+        let e = remove_reset(&root, hold, &quiet).unwrap_err();
+        assert!(e.to_string().contains("1 entries stay"), "{e}");
+        assert!(!root.join(hold).join("20000").exists());
+        assert!(root.join(hold).join("20064/x").exists());
+        for d in [root, busy] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
     }
 
     #[test]

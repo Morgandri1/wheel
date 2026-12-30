@@ -54,6 +54,9 @@ impl Block<'_> {
     /// `recorded` is root's own record that the dir was migrated (host.db); the in-dir marker
     /// only counts when it is root's single-link file. `explicit` is a start someone asked for
     /// (the host's start or restart route), the only kind that retries a refused migration (U4).
+    /// The back-off record lives in the data dir ([`backoff::RECORD`]): the docker backend's
+    /// only place, a named residual since the engine owns that dir and can delete it. The
+    /// process backend keeps it in host.db ([`Self::migrate_with_backoff`]).
     pub async fn migrate_if_needed<F, Fut>(
         &self,
         recorded: bool,
@@ -65,31 +68,108 @@ impl Block<'_> {
         Fut: Future<Output = Result<()>>,
     {
         let data = self.data;
-        if recorded || std::fs::symlink_metadata(data).is_err() || migrate::is_marked(data) {
+        let persist = |r: Option<backoff::Record>| {
+            let done = match r {
+                Some(r) => backoff::write(data, &r),
+                None => {
+                    backoff::clear(data);
+                    Ok(())
+                }
+            };
+            std::future::ready(done)
+        };
+        self.migrate_with_backoff(
+            recorded,
+            explicit,
+            backoff::read(data),
+            persist,
+            run_migrate_uids,
+        )
+        .await
+    }
+
+    /// [`Self::migrate_if_needed`] with the back-off record kept wherever the caller keeps it:
+    /// `prior` is the record as it stands, and `persist` stores a new one (`Some`) or clears it
+    /// (`None`, after a migration went through).
+    pub async fn migrate_with_backoff<F, Fut, P, PFut>(
+        &self,
+        recorded: bool,
+        explicit: bool,
+        prior: Option<backoff::Record>,
+        persist: P,
+        run_migrate_uids: F,
+    ) -> Result<()>
+    where
+        F: Fn(bool) -> Fut,
+        Fut: Future<Output = Result<()>>,
+        P: Fn(Option<backoff::Record>) -> PFut,
+        PFut: Future<Output = Result<()>>,
+    {
+        let data = self.data;
+        if recorded || std::fs::symlink_metadata(data).is_err() || migrate::is_marked(data)? {
             return Ok(());
         }
+        let has_db = std::fs::symlink_metadata(data.join("wheel.db")).is_ok();
+        let now = unix_now();
+        if let Some(held) = backoff::holds_in(prior.as_ref(), explicit, now) {
+            bail!("refusing to start: {held}");
+        }
+        let refused = |e: anyhow::Error| {
+            let next = backoff::refusal(prior.as_ref(), &e, now);
+            let persisted = next.map(|r| persist(Some(r)));
+            async move {
+                match persisted {
+                    None => e,
+                    Some(p) => match p.await {
+                        Ok(()) => {
+                            e.context("held: no migration of this project until an explicit start")
+                        }
+                        Err(w) => e.context(format!("could not record the refusal: {w:#}")),
+                    },
+                }
+            }
+        };
+        if has_db {
+            if let Err(e) = run_migrate_uids(true).await {
+                return Err(refused(e).await);
+            }
+        }
+        self.ensure_quiet()?;
+        // Only once nothing of the block runs, so no live agent can grow what is measured
+        // (adversary 4 on ef07aaa7).
+        crate::host::blocking(|| self.check_space())?;
+        let repos_before = migrate::repos_snapshot(data)?;
+        let quarantines_before = migrate::quarantines_snapshot(data)?;
+        if has_db {
+            layout::ensure_dir(&self.engine_tmp(), self.base, self.base, 0o700)?;
+            if let Err(e) = run_migrate_uids(false).await {
+                return Err(refused(e).await);
+            }
+            self.ensure_quiet()?;
+        }
+        crate::host::blocking(|| self.split(has_db, repos_before, quarantines_before))?;
+        persist(None).await
+    }
+
+    fn check_space(&self) -> Result<()> {
+        let data = self.data;
         let needed = migrate::space_needed(data)?;
         let free = crate::host::disk::space(data)?.free_bytes;
         if free < needed {
             bail!("refusing to start: migration_disk_low: the uid split migration needs {needed} bytes free on the data volume and {free} are");
         }
-        let has_db = std::fs::symlink_metadata(data.join("wheel.db")).is_ok();
-        let now = unix_now();
-        if let Some(held) = backoff::holds(data, explicit, now) {
-            bail!("refusing to start: {held}");
-        }
-        let backed_off = |e: anyhow::Error| backoff::on_refusal(data, e, now);
-        if has_db {
-            run_migrate_uids(true).await.map_err(backed_off)?;
-        }
-        self.ensure_quiet()?;
-        let repos_before = migrate::repos_snapshot(data)?;
-        let quarantines_before = migrate::quarantines_snapshot(data)?;
-        if has_db {
-            layout::ensure_dir(&self.engine_tmp(), self.base, self.base, 0o700)?;
-            run_migrate_uids(false).await.map_err(backed_off)?;
-            self.ensure_quiet()?;
-        }
+        Ok(())
+    }
+
+    /// The migration's own steps, once the engine has written its manifest: all of it blocking
+    /// file work and `rm` children, so the async caller runs it off its worker (adversary L14).
+    fn split(
+        &self,
+        has_db: bool,
+        repos_before: std::collections::HashSet<(u64, u64)>,
+        quarantines_before: std::collections::HashSet<(u64, u64)>,
+    ) -> Result<()> {
+        let data = self.data;
         let mut owner = migrate::Kernel;
         let mut mig = migrate::Migration::new(data, self.ids(), &mut owner)?
             .with_repos_before(repos_before)
@@ -104,7 +184,6 @@ impl Block<'_> {
             tracing::warn!(project = %self.label, "uid split migration: {note}");
         }
         applied.context("refusing to start: the uid split migration failed")?;
-        backoff::clear(data);
         // The old scratch was the engine uid's and may hold gigabytes of build output: it is
         // deleted as that uid. Owned by anyone else, it is quarantined whole. The layout step
         // makes the split one.
@@ -133,7 +212,7 @@ impl Block<'_> {
         let ids = self.ids();
         layout::ensure(self.data, ids)?;
         migrate::check_engine_files(self.data, ids.engine_uid)?;
-        if !migrate::is_marked(self.data) {
+        if !migrate::is_marked(self.data)? {
             let fd = migrate::open_dir(self.data)?;
             migrate::write_marker(std::os::fd::AsFd::as_fd(&fd), &mut migrate::Kernel)?;
         }
@@ -204,20 +283,56 @@ pub(crate) mod backoff {
     /// What the host says when the migration ran past its timeout and was killed.
     pub const TIMED_OUT: &str = "migration_timeout";
     pub const DEBOUNCE_SECS: u64 = 30;
+    pub const DEBOUNCE_CAP_SECS: u64 = 1800;
     const REASON_MAX: usize = 2048;
     const RECORD_MAX: i64 = 8192;
 
-    #[derive(Debug, Serialize, Deserialize, PartialEq)]
+    /// A refusal the host holds back, classified from the engine's own refusal code or the
+    /// host's own timeout, never by searching the text: that text quotes names agents chose.
+    #[derive(Debug)]
+    pub struct Holdable {
+        pub code: &'static str,
+        pub message: String,
+    }
+
+    impl std::fmt::Display for Holdable {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.message)
+        }
+    }
+
+    impl std::error::Error for Holdable {}
+
+    /// The code the engine put first in its refusal line on stderr, if it is one the host holds.
+    /// The first such line is the engine's own: what it logs goes to stdout, and the names
+    /// quoted in the refusal (even with a newline in them) all come after its code.
+    pub fn engine_code(stderr: &str) -> Option<&'static str> {
+        const PREFIXES: [&str; 2] = [
+            "wheel-engine: migration refused: ",
+            "wheel-engine: migration would be refused: ",
+        ];
+        let rest = stderr
+            .lines()
+            .find_map(|l| PREFIXES.iter().find_map(|p| l.strip_prefix(p)))?;
+        rest.strip_prefix(WORKSPACE_FAILED)
+            .filter(|r| r.starts_with(':'))
+            .map(|_| WORKSPACE_FAILED)
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
     pub struct Record {
         pub refusals: u32,
         /// When the last refusal was recorded, unix seconds.
         pub at: u64,
+        #[serde(default)]
+        pub code: String,
+        /// One line, control characters escaped: it is shown on the project's status.
         pub reason: String,
     }
 
     impl std::fmt::Display for Record {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            let code = if self.reason.contains(TIMED_OUT) {
+            let code = if self.code == TIMED_OUT {
                 TIMED_OUT
             } else {
                 WORKSPACE_FAILED
@@ -251,20 +366,45 @@ pub(crate) mod backoff {
     /// The refusal that keeps this start from migrating, if any: every one that is not explicit,
     /// and an explicit one within the debounce of the last refusal.
     pub fn holds(data: &Path, explicit: bool, now: u64) -> Option<Record> {
-        read(data).filter(|r| !explicit || now < r.at.saturating_add(DEBOUNCE_SECS))
+        holds_in(read(data).as_ref(), explicit, now)
     }
 
-    /// A refusal from the engine's migration: a workspace failure is recorded and held; anything
-    /// else passes through as it was.
-    pub fn on_refusal(data: &Path, e: anyhow::Error, now: u64) -> anyhow::Error {
-        let text = format!("{e:#}");
-        if !text.contains(WORKSPACE_FAILED) && !text.contains(TIMED_OUT) {
-            return e;
-        }
-        let record = Record {
-            refusals: read(data).map_or(0, |r| r.refusals).saturating_add(1),
+    /// How long after a refusal an explicit start is still held: [`DEBOUNCE_SECS`] after the
+    /// first, doubling with each refusal after it up to [`DEBOUNCE_CAP_SECS`], so a tenant
+    /// scripting the start route cannot make the shared host re-copy every store twice a minute
+    /// (adversary U4-L4, sdk's ruling). A migration that goes through drops the record, and with
+    /// it the count.
+    pub fn debounce(refusals: u32) -> u64 {
+        let doublings = refusals.saturating_sub(1).min(16);
+        DEBOUNCE_SECS
+            .saturating_mul(1 << doublings)
+            .min(DEBOUNCE_CAP_SECS)
+    }
+
+    /// [`holds`], for a record kept anywhere.
+    pub fn holds_in(prior: Option<&Record>, explicit: bool, now: u64) -> Option<Record> {
+        prior
+            .filter(|r| !explicit || now < r.at.saturating_add(debounce(r.refusals)))
+            .cloned()
+    }
+
+    /// The record a refusal from the engine's migration leaves: a workspace failure or a timeout
+    /// is held; anything else (`None`) passes through as it was.
+    pub fn refusal(prior: Option<&Record>, e: &anyhow::Error, now: u64) -> Option<Record> {
+        let code = e.chain().find_map(|c| c.downcast_ref::<Holdable>())?.code;
+        let reason: Vec<String> = format!("{e:#}").lines().map(migrate::inert).collect();
+        Some(Record {
+            refusals: prior.map_or(0, |r| r.refusals).saturating_add(1),
             at: now,
-            reason: text.chars().take(REASON_MAX).collect(),
+            code: code.to_string(),
+            reason: reason.join(" | ").chars().take(REASON_MAX).collect(),
+        })
+    }
+
+    /// A refusal recorded in the data dir (the docker backend).
+    pub fn on_refusal(data: &Path, e: anyhow::Error, now: u64) -> anyhow::Error {
+        let Some(record) = refusal(read(data).as_ref(), &e, now) else {
+            return e;
         };
         match write(data, &record) {
             Ok(()) => e.context("held: no migration of this project until an explicit start"),
@@ -282,7 +422,7 @@ pub(crate) mod backoff {
         }
     }
 
-    fn write(data: &Path, record: &Record) -> Result<()> {
+    pub fn write(data: &Path, record: &Record) -> Result<()> {
         let dir = migrate::open_dir(data)?;
         let staged = migrate::cstr(&format!("{RECORD}.{}", uuid::Uuid::new_v4().simple()))?;
         // SAFETY: valid fd and name; O_EXCL with O_NOFOLLOW never opens anything already there.
@@ -334,45 +474,27 @@ pub(crate) fn migration_timed_out(limit: std::time::Duration, check: bool) -> an
     } else {
         "wheel-engine --migrate-uids"
     };
-    anyhow::anyhow!(
-        "refusing to start: {}: {what} did not finish within {} s and was killed with its \
-         process group (raise WHEEL_MIGRATE_TIMEOUT_SECS for a large board)",
-        backoff::TIMED_OUT,
-        limit.as_secs()
-    )
+    anyhow::Error::new(backoff::Holdable {
+        code: backoff::TIMED_OUT,
+        message: format!(
+            "refusing to start: {}: {what} did not finish within {} s and was killed with its \
+             process group (raise WHEEL_MIGRATE_TIMEOUT_SECS for a large board)",
+            backoff::TIMED_OUT,
+            limit.as_secs()
+        ),
+    })
 }
 
 /// Runs `cmd` in its own process group, at most `limit`. Past it, the whole group is killed (a
 /// copy the engine started must not outlive it) and the error is [`migration_timed_out`].
 pub(crate) fn run_bounded(
-    mut cmd: std::process::Command,
+    cmd: std::process::Command,
     limit: std::time::Duration,
     check: bool,
 ) -> Result<std::process::Output> {
-    use std::os::unix::process::CommandExt;
-    cmd.process_group(0)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let child = cmd
-        .spawn()
-        .context("spawning wheel-engine --migrate-uids")?;
-    let pgid = child.id() as libc::pid_t;
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output());
-    });
-    match rx.recv_timeout(limit) {
-        Ok(out) => out.context("waiting for wheel-engine --migrate-uids"),
-        Err(_) => {
-            // SAFETY: the group this call made. It still has a member until the waiting thread
-            // finishes (the leader, or a child holding the output pipes open), so its id cannot
-            // belong to anyone else.
-            unsafe { libc::killpg(pgid, libc::SIGKILL) };
-            let _ = rx.recv();
-            Err(migration_timed_out(limit, check))
-        }
-    }
+    migrate::output_within(cmd, limit)
+        .context("running wheel-engine --migrate-uids")?
+        .ok_or_else(|| migration_timed_out(limit, check))
 }
 
 pub(crate) fn migrate_outcome(
@@ -384,13 +506,26 @@ pub(crate) fn migrate_outcome(
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(stderr);
+    let message = outcome_message(status, &stderr, check);
+    match backoff::engine_code(&stderr) {
+        Some(code) => Err(anyhow::Error::new(backoff::Holdable { code, message })),
+        None => Err(anyhow::anyhow!(message)),
+    }
+}
+
+fn outcome_message(status: std::process::ExitStatus, stderr: &str, check: bool) -> String {
     if check {
         let report: String = stderr.chars().take(CHECK_REPORT_MAX).collect();
-        bail!("refusing to start: the uid split cannot place this board (wheel-engine --migrate-uids --check exited with {status}):\n{}", report.trim_end());
+        let report: Vec<String> = report
+            .trim_end()
+            .lines()
+            .map(|l| format!("  | {}", migrate::inert(l)))
+            .collect();
+        return format!("refusing to start: the uid split cannot place this board (wheel-engine --migrate-uids --check exited with {status}):\n{}", report.join("\n"));
     }
-    bail!(
+    format!(
         "refusing to start: wheel-engine --migrate-uids exited with {status}: {}",
-        stderr.lines().last().unwrap_or("")
+        migrate::inert(stderr.lines().last().unwrap_or(""))
     )
 }
 
@@ -525,6 +660,67 @@ mod quarantine_tests {
         assert!(held.to_string().starts_with(backoff::TIMED_OUT), "{held}");
         assert!(backoff::holds(&dir, true, 1000 + backoff::DEBOUNCE_SECS).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn workspace_failed(message: &str) -> anyhow::Error {
+        anyhow::Error::new(backoff::Holdable {
+            code: backoff::WORKSPACE_FAILED,
+            message: message.to_string(),
+        })
+    }
+
+    #[test]
+    fn only_the_engines_own_code_holds_a_project_and_the_reason_is_one_inert_line() {
+        use std::os::unix::process::ExitStatusExt;
+        let failed = std::process::ExitStatus::from_raw(1 << 8);
+        let held = |stderr: &[u8], check: bool| {
+            let e = migrate_outcome(failed, stderr, check).unwrap_err();
+            backoff::refusal(None, &e, 7)
+        };
+        let real = b"wheel-engine: migration refused: migration_workspace_failed: copying the store behind ws/a: busy\n";
+        let rec = held(&real[..], false).expect("the engine's own code is held");
+        assert_eq!(rec.code, backoff::WORKSPACE_FAILED);
+        let check =
+            b"wheel-engine: migration would be refused: migration_workspace_failed: ws/a\nnode b\n";
+        assert!(held(&check[..], true).is_some());
+
+        let named = b"wheel-engine: migration refused: pid 9 still runs in ws/migration_workspace_failed: x\n";
+        assert!(
+            held(&named[..], false).is_none(),
+            "a name that quotes the code"
+        );
+        let forged = b"wheel-engine: migration refused: giving node a uid: bad name \"x\nwheel-engine: migration refused: migration_workspace_failed: y\"\n";
+        assert!(
+            held(&forged[..], false).is_none(),
+            "a second refusal line inside a name"
+        );
+        assert!(held(&b"migration_workspace_failed: bare\n"[..], false).is_none());
+        assert!(
+            backoff::refusal(None, &anyhow::anyhow!("migration_workspace_failed: x"), 7).is_none(),
+            "an untyped error is never held, whatever its text"
+        );
+
+        let messy = workspace_failed("migration_workspace_failed: a\x1b[2J\rb\nINFO forged line\0");
+        let rec = backoff::refusal(None, &messy.context("outer"), 7).unwrap();
+        assert!(!rec.reason.contains('\n'), "{:?}", rec.reason);
+        assert!(
+            !rec.reason.chars().any(char::is_control),
+            "{:?}",
+            rec.reason
+        );
+        assert!(
+            rec.reason.contains("\\u{1b}[2J\\rb | INFO forged line"),
+            "{:?}",
+            rec.reason
+        );
+        assert!(rec.to_string().starts_with(backoff::WORKSPACE_FAILED));
+        let timed = backoff::refusal(
+            None,
+            &migration_timed_out(std::time::Duration::from_secs(9), true),
+            7,
+        )
+        .unwrap();
+        assert!(timed.to_string().starts_with(backoff::TIMED_OUT), "{timed}");
     }
 
     fn me() -> (u32, u32) {
@@ -681,7 +877,11 @@ mod quarantine_tests {
         let attempt = |explicit| {
             rt.block_on(block.migrate_if_needed(false, explicit, |_| {
                 calls.set(calls.get() + 1);
-                async { anyhow::bail!("migration_workspace_failed: node a: .git is a directory") }
+                async {
+                    Err(workspace_failed(
+                        "migration_workspace_failed: node a: .git is a directory",
+                    ))
+                }
             }))
             .unwrap_err()
             .to_string()
@@ -725,11 +925,21 @@ mod quarantine_tests {
         );
         let e = backoff::on_refusal(
             &data,
-            anyhow::anyhow!("migration_workspace_failed: x"),
+            workspace_failed("migration_workspace_failed: x"),
             later,
         );
         assert!(format!("{e:#}").contains("held"));
         assert_eq!(backoff::read(&data).unwrap().refusals, 2);
+        assert!(
+            backoff::holds(&data, true, later + backoff::DEBOUNCE_SECS).is_some(),
+            "after a second refusal the wait has doubled"
+        );
+        assert!(backoff::holds(&data, true, later + 2 * backoff::DEBOUNCE_SECS).is_none());
+        assert_eq!(
+            [1, 2, 3, 6, 7, 40, u32::MAX].map(backoff::debounce),
+            [30, 60, 120, 960, 1800, 1800, 1800],
+            "30 s, doubling, capped at 30 min"
+        );
 
         backoff::clear(&data);
         assert!(backoff::read(&data).is_none());
@@ -768,6 +978,20 @@ mod quarantine_tests {
             .unwrap_err()
             .to_string();
         assert!(!e.contains("node a") && e.contains("node b"), "{e}");
+        let forged = b"node a: no slot\x1b[2J\rINFO host: all fine\nnode b: \x07ok\n";
+        let e = migrate_outcome(failed, forged, true)
+            .unwrap_err()
+            .to_string();
+        assert!(!e.chars().any(|c| c.is_control() && c != '\n'), "{e:?}");
+        assert!(
+            e.lines().skip(1).all(|l| l.starts_with("  | ")),
+            "every report line is marked as quoted: {e:?}"
+        );
+        assert!(e.contains("\\u{1b}[2J\\rINFO host"), "{e:?}");
+        let e = migrate_outcome(failed, b"bad\x1b]0;title\x07\n", false)
+            .unwrap_err()
+            .to_string();
+        assert!(!e.chars().any(char::is_control), "{e:?}");
         let long = vec![b'x'; CHECK_REPORT_MAX * 2];
         let e = migrate_outcome(failed, &long, true)
             .unwrap_err()

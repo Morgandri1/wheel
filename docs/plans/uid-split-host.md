@@ -77,7 +77,10 @@ recycling keeps that slot retired, and changes nothing.
    uniqueness: only `uid` must be unique. A node id deleted, re-created and deleted again retires
    two slots under the same `node`, `key` and `scratch_key`, and refusing that would refuse the
    project's start forever (sdk-runtime's review of fb6d55f7). Each entry's paths are still only
-   its own key's. A list that fails the checks frees nothing and never refuses the start.
+   its own key's, and the host acts on nothing else: an entry listing any path other than
+   `<parent>/<key>` for those four parents (a `ws/` or `repos/` path included) keeps that slot
+   retired and touches nothing, while the other slots still go free. A list that fails the checks
+   frees nothing and never refuses the start.
 3. **Recycled slots** `uid-recycled.json`, written by root as a new engine-owned 0600 file under a
    random name, then renamed into place: `{"version": 1, "base": B, "recycled": [U, ...]}`. At
    boot the engine releases only uids that are both in it and retired in its DB, then deletes the

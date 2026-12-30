@@ -53,9 +53,6 @@ pub struct ProcessSandbox {
     /// `ENGINE_STOP_GRACE_SECS` in production; a test shrinks it so proving the SIGKILL fallback
     /// actually fires doesn't mean waiting out a 30s production budget.
     stop_grace_secs: u64,
-    /// Projects whose next start someone asked for (plan U4): only such a start retries a
-    /// migration the engine refused. Taken by that start.
-    explicit: std::sync::Mutex<std::collections::HashSet<Uuid>>,
 }
 
 impl ProcessSandbox {
@@ -66,7 +63,6 @@ impl ProcessSandbox {
             proc_root: PathBuf::from("/proc"),
             children: Mutex::new(HashMap::new()),
             stop_grace_secs: ENGINE_STOP_GRACE_SECS,
-            explicit: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -240,19 +236,42 @@ impl ProcessSandbox {
 
     /// The one-time uid split migration ([`crate::host::prepare::Block::migrate_if_needed`]).
     #[cfg(target_os = "linux")]
-    async fn migrate_if_needed(&self, id: &Uuid, secrets: &Secrets, uid: u32) -> Result<()> {
+    async fn migrate_if_needed(
+        &self,
+        id: &Uuid,
+        secrets: &Secrets,
+        uid: u32,
+        how: super::Start,
+    ) -> Result<()> {
         let (data, scratch, label) = (self.project_dir(id), self.scratch_dir(uid), id.to_string());
         let recorded = self.store.uid_split(id).await?;
-        let explicit = self
-            .explicit
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(id);
+        let explicit = how == super::Start::Asked;
+        // Root's own record in host.db, never the in-dir file: the data dir is the engine's, and
+        // it could unlink even a root-owned file there to reset the back-off (sdk on U4).
+        let prior = self.migrate_backoff(id).await?;
+        let store = &self.store;
+        let persist = |r: Option<crate::host::prepare::backoff::Record>| async move {
+            let json = r.map(|r| serde_json::to_string(&r)).transpose()?;
+            store.set_migrate_backoff(id, json.as_deref()).await
+        };
         self.block(&data, &scratch, &label, uid)
-            .migrate_if_needed(recorded, explicit, |check| {
+            .migrate_with_backoff(recorded, explicit, prior, persist, |check| {
                 self.run_migrate_uids(id, secrets, uid, check)
             })
             .await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn migrate_backoff(
+        &self,
+        id: &Uuid,
+    ) -> Result<Option<crate::host::prepare::backoff::Record>> {
+        match self.store.migrate_backoff(id).await? {
+            None => Ok(None),
+            Some(text) => Ok(Some(
+                serde_json::from_str(&text).context("reading the migration back-off in host.db")?,
+            )),
+        }
     }
 
     /// Frees the slots of deleted nodes ([`crate::host::prepare::Block::recycle_retired`]).
@@ -268,7 +287,13 @@ impl ProcessSandbox {
     }
 
     #[cfg(not(target_os = "linux"))]
-    async fn migrate_if_needed(&self, _: &Uuid, _: &Secrets, _: u32) -> Result<()> {
+    async fn migrate_if_needed(
+        &self,
+        _: &Uuid,
+        _: &Secrets,
+        _: u32,
+        _: super::Start,
+    ) -> Result<()> {
         Ok(())
     }
 
@@ -287,7 +312,7 @@ impl ProcessSandbox {
             };
             let data = self.project_dir(&id);
             if self.store.uid_split(&id).await?
-                || crate::host::migrate::is_marked(&data)
+                || crate::host::migrate::is_marked(&data)?
                 || std::fs::symlink_metadata(data.join("wheel.db")).is_err()
             {
                 continue;
@@ -357,8 +382,12 @@ impl ProcessSandbox {
     async fn uid_for(&self, id: &Uuid) -> Result<u32> {
         let clear = |uid| {
             for dir in [self.scratch_dir(uid), self.run_dir(id)] {
-                crate::host::uid_floor::remove(&dir)
-                    .with_context(|| format!("clearing {}", dir.display()))?;
+                crate::host::migrate::remove_held(
+                    &dir,
+                    &self.proc_root,
+                    &[(uid, self.cfg.uid_stride)],
+                )
+                .with_context(|| format!("clearing {}", dir.display()))?;
             }
             Ok(())
         };
@@ -619,7 +648,7 @@ impl Sandbox for ProcessSandbox {
         #[cfg(target_os = "linux")]
         if std::fs::symlink_metadata(&data).is_ok()
             && !self.store.uid_split(id).await?
-            && !crate::host::migrate::is_marked(&data)
+            && !crate::host::migrate::is_marked(&data)?
         {
             // From before the uid split: the next start migrates it, once it has stopped
             // everything the project runs.
@@ -632,7 +661,7 @@ impl Sandbox for ProcessSandbox {
         {
             // Every start, before the engine (adversary B2).
             crate::host::migrate::check_engine_files(&data, ids.engine_uid)?;
-            if !crate::host::migrate::is_marked(&data) {
+            if !crate::host::migrate::is_marked(&data)? {
                 let fd = crate::host::migrate::open_dir(&data)?;
                 crate::host::migrate::write_marker(
                     std::os::fd::AsFd::as_fd(&fd),
@@ -650,6 +679,10 @@ impl Sandbox for ProcessSandbox {
     }
 
     async fn start(&self, id: &Uuid, secrets: &Secrets) -> Result<()> {
+        self.start_as(id, secrets, super::Start::Reconcile).await
+    }
+
+    async fn start_as(&self, id: &Uuid, secrets: &Secrets, how: super::Start) -> Result<()> {
         {
             // Idempotent: a second start while running returns the existing process rather than
             // spawning a rival supervisor for the same project.
@@ -666,11 +699,15 @@ impl Sandbox for ProcessSandbox {
         {
             bail!("refusing to start: {reason}");
         }
+        #[cfg(target_os = "linux")]
+        if let Some(why) = crate::host::migrate::scratch_reset_refusal(uid) {
+            bail!("{why}");
+        }
         // Leftovers first: nothing of an earlier run may be alive while the layout is checked.
         self.reap_leftovers(id, uid).await?;
-        self.migrate_if_needed(id, secrets, uid).await?;
+        self.migrate_if_needed(id, secrets, uid, how).await?;
         self.provision(id, secrets).await?;
-        self.recycle_retired(id, uid)?;
+        crate::host::blocking(|| self.recycle_retired(id, uid))?;
 
         let socket = self.socket_path(id);
         // A stale socket from an unclean shutdown would make bind fail.
@@ -739,23 +776,42 @@ impl Sandbox for ProcessSandbox {
     }
 
     async fn restart(&self, id: &Uuid, secrets: &Secrets) -> Result<()> {
+        self.restart_as(id, secrets, super::Start::Reconcile).await
+    }
+
+    async fn restart_as(&self, id: &Uuid, secrets: &Secrets, how: super::Start) -> Result<()> {
         self.stop(id).await?;
-        self.start(id, secrets).await
+        self.start_as(id, secrets, how).await
     }
 
     async fn destroy(&self, id: &Uuid) -> Result<()> {
         self.stop(id).await?;
         // rm in a child, never a walk by the host, and it follows no link (adversary M2): a
-        // tenant can neither aim this elsewhere nor take the host down with a deep tree.
-        if let Some(uid) = self.store.get(id).await?.and_then(|r| r.uid_base) {
+        // tenant can neither aim this elsewhere nor take the host down with a deep tree. Each
+        // tree is set aside in root's own 0700 dir first, and goes only once nothing of the
+        // block is alive (sdk d8a824f7).
+        let base = self.store.get(id).await?.and_then(|r| r.uid_base);
+        let blocks: Vec<(u32, u32)> = base.map(|b| (b, self.cfg.uid_stride)).into_iter().collect();
+        // `stop` ends only the engine. A node process that outlived it (setsid, or an engine
+        // killed before it signalled its children) would still be writing the tree root deletes
+        // (adversary D-1): the whole block is ended first, and if anything survives nothing goes.
+        if let Some(uid) = base {
+            self.reap_leftovers(id, uid).await.with_context(|| {
+                format!(
+                    "not deleting the project's dirs while its uid block {uid} is alive; \
+                     remove them by hand once it is not"
+                )
+            })?;
+        }
+        if let Some(uid) = base {
             let scratch = self.scratch_dir(uid);
-            crate::host::uid_floor::remove(&scratch)
+            crate::host::migrate::remove_held(&scratch, &self.proc_root, &blocks)
                 .with_context(|| format!("removing {}", scratch.display()))?;
         }
         // The uid allocation deliberately survives in the store: see `Store::allocate_uid`, a
         // recycled uid would inherit any file this project left behind.
         for dir in [self.project_dir(id), self.run_dir(id)] {
-            if let Err(e) = crate::host::uid_floor::remove(&dir) {
+            if let Err(e) = crate::host::migrate::remove_held(&dir, &self.proc_root, &blocks) {
                 tracing::error!(project = %id, path = %dir.display(), error = %e, "could not remove it");
             }
         }
@@ -778,15 +834,11 @@ impl Sandbox for ProcessSandbox {
     }
 
     #[cfg(target_os = "linux")]
-    fn held_back(&self, id: &Uuid) -> Option<String> {
-        crate::host::prepare::backoff::read(&self.project_dir(id)).map(|r| r.to_string())
-    }
-
-    fn asked_to_start(&self, id: &Uuid) {
-        self.explicit
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(*id);
+    async fn held_back(&self, id: &Uuid) -> Option<String> {
+        match self.migrate_backoff(id).await {
+            Ok(r) => r.map(|r| r.to_string()),
+            Err(e) => Some(format!("{e:#}")),
+        }
     }
 
     fn engine_base(&self, id: &Uuid) -> String {
@@ -837,7 +889,8 @@ fn leftover_pids(proc_root: &Path, range: &std::ops::Range<u32>) -> Result<Vec<i
     })?;
 
     let mut out = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.with_context(|| format!("listing {}", proc_root.display()))?;
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
             continue;
         };
@@ -845,7 +898,7 @@ fn leftover_pids(proc_root: &Path, range: &std::ops::Range<u32>) -> Result<Vec<i
             continue;
         }
         let status = entry.path().join("status");
-        if let Some(uid) = real_uid(&status) {
+        if let Some(uid) = real_uid(&status)? {
             if range.contains(&uid) && !is_dead(&status) {
                 out.push(pid);
             }
@@ -865,12 +918,15 @@ fn stray_pids(
     Ok(leftover_pids(proc_root, given_out)?
         .into_iter()
         .filter(|pid| {
-            real_uid(&proc_root.join(pid.to_string()).join("status")).is_some_and(|uid| {
-                !crate::host::uid_floor::is_reserved(uid)
-                    && !restoring
-                        .iter()
-                        .any(|&base| uid >= base && uid - base < stride)
-            })
+            real_uid(&proc_root.join(pid.to_string()).join("status"))
+                .ok()
+                .flatten()
+                .is_some_and(|uid| {
+                    !crate::host::uid_floor::is_reserved(uid)
+                        && !restoring
+                            .iter()
+                            .any(|&base| uid >= base && uid - base < stride)
+                })
         })
         .collect())
 }
@@ -904,15 +960,29 @@ pub(crate) async fn kill_strays(cfg: &Config, store: &Store) -> Result<()> {
 }
 
 /// The real uid from a `/proc/<pid>/status` file — field 1 of the `Uid:` line (real, not effective:
-/// a process that dropped privileges is still the project's to clean up).
-fn real_uid(status: &Path) -> Option<u32> {
-    let text = std::fs::read_to_string(status).ok()?;
-    text.lines()
-        .find_map(|l| l.strip_prefix("Uid:"))?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()
+/// a process that dropped privileges is still the project's to clean up). `None` only when the
+/// process is gone; a status that cannot be read or parsed is an error, never "not this uid"
+/// (adversary L2/L11).
+fn real_uid(status: &Path) -> Result<Option<u32>> {
+    let text = match std::fs::read_to_string(status) {
+        Ok(t) => t,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            return Ok(None)
+        }
+        Err(e) => {
+            return Err(anyhow::Error::new(e).context(format!("reading {}", status.display())))
+        }
+    };
+    let uid = text
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .and_then(|l| l.split_whitespace().next())
+        .and_then(|u| u.parse().ok())
+        .with_context(|| format!("no real uid in {}", status.display()))?;
+    Ok(Some(uid))
 }
 
 /// A zombie waiting to be collected: nothing SIGKILL can do to it, and nothing it can do. A leader
@@ -1177,9 +1247,99 @@ mod tests {
             std::fs::metadata(&creds).unwrap().permissions().mode() & 0o7777,
             0o700
         );
-        assert!(!crate::host::migrate::is_marked(&sb.project_dir(&id)));
+        assert!(!crate::host::migrate::is_marked(&sb.project_dir(&id)).unwrap());
         std::fs::remove_dir_all(&dir).ok();
         std::fs::remove_dir_all(&run).ok();
+    }
+
+    /// Every start of a split project checks the engine's database files on the process backend
+    /// too, not only in the docker entry: a second link to wheel.db refuses before any engine runs
+    /// (adversary B2, item 1 on ef07aaa7).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn provision_refuses_a_split_project_whose_database_has_a_second_link() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::host::skip_unless_root() {
+            return;
+        }
+        let dir = tempdir();
+        let mut cfg = Config::for_tests(&dir.display().to_string());
+        let run = std::path::PathBuf::from(format!(
+            "/tmp/wr-{}",
+            &Uuid::new_v4().simple().to_string()[..8]
+        ));
+        cfg.run_dir = run.display().to_string();
+        let store = Arc::new(Store::open(&dir.join("host.db").display().to_string()).unwrap());
+        let sb = ProcessSandbox::new(cfg, store);
+        let id = Uuid::new_v4();
+        sb.store.upsert(&id, "s", "k").await.unwrap();
+        let base = sb.uid_for(&id).await.unwrap();
+        sb.store.mark_uid_split(&id).await.unwrap();
+        let data = sb.project_dir(&id);
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o711)).unwrap();
+        let db = data.join("wheel.db");
+        std::fs::write(&db, "x").unwrap();
+        std::os::unix::fs::chown(&db, Some(base), Some(base)).unwrap();
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let secrets = Secrets {
+            engine_secret: "s".into(),
+            vault_key: "k".into(),
+        };
+        sb.provision(&id, &secrets).await.unwrap();
+        std::fs::hard_link(&db, data.join("creds").join("planted")).unwrap();
+        let e = format!("{:#}", sb.provision(&id, &secrets).await.unwrap_err());
+        assert!(e.contains("wheel.db is 2 links"), "{e}");
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&run).ok();
+    }
+
+    /// On the process backend the migration back-off is root's record in host.db: the engine
+    /// owns the data dir and could unlink an in-dir file to reset it, and that changes nothing
+    /// (sdk on U4). Only an explicit start retries.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn deleting_an_in_dir_backoff_file_does_not_lift_a_process_backend_hold() {
+        use crate::host::prepare::backoff;
+        let dir = tempdir();
+        let sb = sandbox_in(&dir);
+        let id = Uuid::new_v4();
+        sb.store.upsert(&id, "s", "k").await.unwrap();
+        let uid = sb.uid_for(&id).await.unwrap();
+        let data = sb.project_dir(&id);
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("wheel.db"), "x").unwrap();
+        let held = backoff::Record {
+            refusals: 1,
+            at: u64::MAX / 2,
+            code: backoff::WORKSPACE_FAILED.into(),
+            reason: format!("{}: ws/a cannot be split", backoff::WORKSPACE_FAILED),
+        };
+        sb.store
+            .set_migrate_backoff(&id, Some(&serde_json::to_string(&held).unwrap()))
+            .await
+            .unwrap();
+        // Whatever the engine does to the data dir: write the file, then delete it.
+        backoff::write(&data, &held).unwrap();
+        std::fs::remove_file(data.join(backoff::RECORD)).unwrap();
+
+        let secrets = Secrets {
+            engine_secret: "s".into(),
+            vault_key: "k".into(),
+        };
+        let e = format!(
+            "{:#}",
+            sb.migrate_if_needed(&id, &secrets, uid, super::super::Start::Reconcile)
+                .await
+                .unwrap_err()
+        );
+        assert!(e.contains(backoff::WORKSPACE_FAILED), "{e}");
+        assert!(sb
+            .held_back(&id)
+            .await
+            .unwrap()
+            .contains(backoff::WORKSPACE_FAILED));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The layout the supervisor puts under the directory this names, `tmp/<12 hex>`, and a
@@ -1568,16 +1728,23 @@ mod tests {
         assert_eq!(leftover_pids(&proc, &(20_000..20_064)).unwrap(), vec![4242]);
     }
 
+    /// A process that is gone is skipped; a status that is there but has no real uid is never
+    /// guessed to be someone else's: it refuses (adversary L11).
     #[test]
-    fn unreadable_and_malformed_entries_are_skipped_rather_than_guessed() {
+    fn a_gone_process_is_skipped_and_a_malformed_status_refuses() {
         let proc = fake_proc(&[
-            ("100", "Name:\tx\nPPid:\t1\n"),
-            ("101", "Uid:\tnot-a-number\n"),
-            ("102", ""),
             ("kthreadd", &status_for(20_000)),
             ("103", &status_for(20_001)),
         ]);
+        std::fs::create_dir(proc.join("104")).unwrap();
         assert_eq!(leftover_pids(&proc, &(20_000..20_064)).unwrap(), vec![103]);
+        for bad in ["Name:\tx\nPPid:\t1\n", "Uid:\tnot-a-number\n", ""] {
+            let proc = fake_proc(&[("100", bad), ("103", &status_for(20_001))]);
+            assert!(
+                leftover_pids(&proc, &(20_000..20_064)).is_err(),
+                "{bad:?} was read as some uid"
+            );
+        }
     }
 
     #[test]
@@ -1595,7 +1762,8 @@ mod tests {
             "Name:\tx\nUid:\t20005\t20009\t20009\t20009\n",
         )
         .unwrap();
-        assert_eq!(real_uid(&root.join("status")), Some(20_005));
+        assert_eq!(real_uid(&root.join("status")).unwrap(), Some(20_005));
+        assert_eq!(real_uid(&root.join("absent")).unwrap(), None);
     }
 
     // Liveness of a child is `wait`, never `kill(pid, 0)`: an exited child we have not reaped is a
@@ -1648,6 +1816,102 @@ mod tests {
             !exited.success(),
             "the victim should have died by signal, not exited cleanly: {exited:?}"
         );
+    }
+
+    /// Adversary D-1: a node process that outlived its engine and will not die keeps every one of
+    /// the project's dirs from root's rm.
+    #[tokio::test]
+    async fn destroy_deletes_nothing_while_a_process_of_the_block_survives() {
+        let proc = fake_proc(&[]);
+        let base = 3_000_000_000;
+        let sb = reaper(proc.clone(), base);
+        let id = Uuid::new_v4();
+        sb.store.upsert(&id, "s", "k").await.unwrap();
+        assert_eq!(sb.uid_for(&id).await.unwrap(), base);
+        let (data, scratch) = (sb.project_dir(&id), sb.scratch_dir(base));
+        for d in [&data, &scratch] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("x"), "x").unwrap();
+        }
+        // No such pid exists, so the signals land nowhere and it never leaves the table.
+        let ghost = proc.join("2147483000");
+        std::fs::create_dir_all(&ghost).unwrap();
+        std::fs::write(ghost.join("status"), status_for(base)).unwrap();
+
+        let e = format!("{:#}", sb.destroy(&id).await.unwrap_err());
+        assert!(e.contains("not deleting"), "{e}");
+        assert!(
+            data.join("x").exists() && scratch.join("x").exists(),
+            "nothing deleted"
+        );
+        let left: Vec<_> = std::fs::read_dir(scratch.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(
+            !left
+                .iter()
+                .any(|n| n.to_string_lossy().starts_with(".remove-")),
+            "nothing even set aside: {left:?}"
+        );
+        std::fs::remove_dir_all(&proc).ok();
+    }
+
+    /// Adversary U4-L3: whether a start was asked for travels with the call. An asked-for
+    /// start that returns early, before the migration, leaves nothing behind, so the next start
+    /// nobody asked for still finds the project held.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_asked_for_start_that_returns_early_leaves_nothing_for_the_next_one() {
+        use crate::host::prepare::backoff;
+        let dir = tempdir();
+        // A /proc without protected_hardlinks: every start is refused before the migration.
+        let proc = tempdir();
+        let sb = sandbox_in(&dir).with_proc_root(proc.clone());
+        let id = Uuid::new_v4();
+        sb.store.upsert(&id, "s", "k").await.unwrap();
+        let uid = sb.uid_for(&id).await.unwrap();
+        let data = sb.project_dir(&id);
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("wheel.db"), "x").unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // Past the first debounce: an asked-for start would retry it.
+        let held = backoff::Record {
+            refusals: 1,
+            at: now - 2 * backoff::DEBOUNCE_SECS,
+            code: backoff::WORKSPACE_FAILED.into(),
+            reason: "migration_workspace_failed: ws/a".into(),
+        };
+        sb.store
+            .set_migrate_backoff(&id, Some(&serde_json::to_string(&held).unwrap()))
+            .await
+            .unwrap();
+        let secrets = Secrets {
+            engine_secret: "s".into(),
+            vault_key: "k".into(),
+        };
+        let early = sb
+            .start_as(&id, &secrets, super::super::Start::Asked)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{early:#}").contains("refusing to start"),
+            "{early:#}"
+        );
+
+        let e = format!(
+            "{:#}",
+            sb.migrate_if_needed(&id, &secrets, uid, super::super::Start::Reconcile)
+                .await
+                .unwrap_err()
+        );
+        assert!(e.contains(backoff::WORKSPACE_FAILED), "still held: {e}");
+        for d in [dir, proc] {
+            std::fs::remove_dir_all(&d).ok();
+        }
     }
 
     fn reaper(proc: PathBuf, uid: u32) -> ProcessSandbox {

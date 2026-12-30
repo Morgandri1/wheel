@@ -26,8 +26,11 @@ wheeld (`WHEEL_ISOLATION=shared_uid`) does not migrate.
    - deletes the old shared caches (`.cargo`, `.rustup` …) as the engine uid;
    - writes the root-owned `.uid-split` marker last.
    - **Held, not retried (plan U4).** If step 2 or 4 refuses with `migration_workspace_failed`
-     (the engine names every failing workspace in one error), root records
-     `<data>/.uid-split-refused` (its own single-link file) and the project is held: no start
+     (the engine names every failing workspace in one error), root records the refusal and the
+     project is held. Process backend: the record is in host.db (`projects.migrate_backoff`), root's
+     own, which nothing in the data dir can reset. Docker backend, which has no host.db: in
+     `<data>/.uid-split-refused` (root's single-link file); a named residual, since the engine owns
+     that dir and can delete the file to lift the hold. Held means: no start
      nobody asked for migrates it again. That covers the boot reconcile and docker's restart policy;
      each is refused at once with the recorded reason, and nothing is copied. Only an explicit start
      (`POST /host/v1/projects/:id/start` or `/restart`, which is what the UI's start and the API's
@@ -69,8 +72,10 @@ wheeld (`WHEEL_ISOLATION=shared_uid`) does not migrate.
      stored again before the Builder works.
    - **Set `vault_ref` on private git workspaces.** The preflight lists every git workspace without
      a `git.vault_ref` as INFO, "fetched anonymously". That is fine for a public repo. A private
-     repo stops fetching after the split until the operator sets `vault_ref` on that workspace, so
-     go through the INFO lines and set it on each private one before or right after the deploy.
+     repo stops fetching after the split until the operator sets `vault_ref` on that workspace AND
+     the agent has a `read` wire to that vault (without the wire the engine refuses it as
+     `workspace_vault_unwired`). Go through the INFO lines and do both for each private one,
+     before or right after the deploy.
 1. Before deploying, run the host's self-probe on the target image (`/host/v1/healthz` →
    `uid_split_probe`). Every line must PASS. Read the `residuals` too: G1 and the per-uid
    `RLIMIT_NPROC`.
@@ -83,6 +88,21 @@ wheeld (`WHEEL_ISOLATION=shared_uid`) does not migrate.
    - `migration_disk_low`: grow the volume, then start the project.
    - `pid … still runs in the project's uid block`: a process survived the reap. Find it and stop
      it, then start the project.
+   - `scratch_not_reset`: this boot could not move the project's scratch
+     (`/tmp/wheel-scratch/<base uid>`) aside, so it would carry over. Find why in the host log
+     ("could not move a project scratch aside"), fix it, and restart the host. The next boot
+     retries; the project stays refused until then. If the message says every start is refused,
+     the scratch root itself could not be reset.
+   - The host log line "could not remove old project scratch" for a `.reset-*` dir under `/tmp/wheel-scratch` means a
+     holding dir from a scratch reset was not fully deleted. It is root's 0700, so no project can
+     reach it and it only costs disk. The next boot tries again; delete it by hand if it stays.
+   - `.remove-*` dirs (root's 0700) beside a project's data, run or scratch dir: a destroy or a new
+     block's clear found a process of the block still alive and left the tree set aside. Stop
+     that process, then delete the dir by hand.
+   - The scratch root is now pinned to `/tmp/wheel-scratch`; the old host defaulted to
+     `/var/lib/wheel/s`. The boot reset only covers the new root. On Railway the old one was
+     container filesystem and is gone after the redeploy. On a host where it sat on a persistent
+     volume, delete `/var/lib/wheel/s` by hand after the deploy.
 4. **Rollback.** Redeploy the previous image. Projects whose start was refused were not changed,
    so the old host runs them as before. Projects that did migrate do NOT run on a pre-split host:
    their data dir is 0711 and their files belong to slot uids. Roll back only before any project

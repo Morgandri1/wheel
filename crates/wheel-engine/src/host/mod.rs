@@ -524,28 +524,65 @@ async fn clear_leftovers(state: &HostState) {
 /// rest stays and is named in the log for the operator.
 #[cfg(target_os = "linux")]
 fn reset_scratch_root(root: &std::path::Path, bases: Vec<u32>, stride: u32) {
+    let mut root_ok = true;
     match migrate::reset_scratch_root(root, &mut migrate::Kernel, 0) {
         Ok(None) => {}
-        Ok(Some(old)) => {
-            tracing::warn!(
-                quarantine = %old.display(),
-                "quarantined a scratch root the host did not make"
-            );
-            std::thread::spawn(move || clear_quarantine(&old, &bases, stride));
+        Ok(Some(old)) => tracing::warn!(
+            quarantine = %old.display(),
+            "quarantined a scratch root the host did not make"
+        ),
+        Err(e) => {
+            root_ok = false;
+            tracing::error!(error = ?e, "could not make the scratch root the host's own")
         }
-        Err(e) => tracing::error!(error = ?e, "could not make the scratch root the host's own"),
     }
-    let unfinished = migrate::leftover_resets(root).unwrap_or_default();
+    // This boot's quarantine and every earlier one's, so none leaks disk (sdk on 98102a3f).
+    if let (Some(parent), Some(name)) = (root.parent(), root.file_name().and_then(|n| n.to_str())) {
+        match migrate::leftover_quarantines(parent, name, 0) {
+            Ok(quarantines) if !quarantines.is_empty() => {
+                let parent = parent.to_path_buf();
+                std::thread::spawn(move || {
+                    for aside in quarantines {
+                        clear_quarantine(&parent.join(aside), &bases, stride);
+                    }
+                });
+            }
+            Ok(_) => {}
+            Err(e) => tracing::error!(error = ?e, "could not list old scratch quarantines"),
+        }
+    }
+    let unfinished = migrate::leftover_resets(root, 0).unwrap_or_default();
     // Unconditionally, every boot: a block may be handed out again after a lost host.db
     // (finding 069), and no scratch may carry over into it. Removal runs in the background;
     // the holding dir is root's 0700, so nothing a project runs can reach it meanwhile.
+    // Fails closed (sdk on dc68c9ea): a scratch that could not be set aside refuses its
+    // project's start this boot, and a reset that could not run refuses every start.
     match migrate::reset_project_scratches(root, &mut migrate::Kernel, 0) {
-        Ok(Some(hold)) => {
-            tracing::info!(held = %hold, "set every project scratch aside; each start makes it anew");
-            remove_in_background(root, std::iter::once(hold).chain(unfinished).collect());
+        Ok(reset) if root_ok => {
+            migrate::record_scratch_reset(Ok(&reset));
+            if let Some(hold) = &reset.hold {
+                tracing::info!(held = %hold, "set every project scratch aside; each start makes it anew");
+            }
+            remove_in_background(
+                root,
+                reset.hold.into_iter().chain(unfinished).collect(),
+                stride,
+            );
         }
-        Ok(None) => remove_in_background(root, unfinished),
-        Err(e) => tracing::error!(error = ?e, "could not set project scratch aside"),
+        Ok(reset) => {
+            migrate::record_scratch_reset(Err(()));
+            remove_in_background(
+                root,
+                reset.hold.into_iter().chain(unfinished).collect(),
+                stride,
+            );
+        }
+        Err(e) => {
+            migrate::record_scratch_reset(Err(()));
+            tracing::error!(error = ?e, "could not set project scratch aside; every start is refused this boot");
+            // Earlier boots' holding dirs are still removed (adversary nit on d7032d38).
+            remove_in_background(root, unfinished, stride);
+        }
     }
 }
 
@@ -573,6 +610,18 @@ pub(crate) fn clear_quarantine(old: &std::path::Path, bases: &[u32], stride: u32
     }
 }
 
+/// Runs blocking file work and `rm` children from async code without stalling the runtime's
+/// worker: on a multi-thread runtime the worker hands its tasks off first; anywhere else (a
+/// current-thread test runtime, or no runtime) it simply runs (adversary L14).
+pub(crate) fn blocking<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
 /// The uid and gid a delete runs as for a file `uid` owns: the block's engine for its base, the
 /// agent group for any other uid of the block; `None` outside every block.
 #[cfg(unix)]
@@ -591,14 +640,28 @@ pub(crate) fn block_owner(uid: u32, bases: &[u32], stride: u32) -> Option<(u32, 
 }
 
 #[cfg(target_os = "linux")]
-fn remove_in_background(root: &std::path::Path, holds: Vec<String>) {
-    if holds.is_empty() {
+fn remove_in_background(root: &std::path::Path, holds: Vec<String>, stride: u32) {
+    // Which entries are quiet is decided here, at boot before any project starts (sdk
+    // d8a824f7); only the deleting runs in the background.
+    let checked: Vec<_> = holds
+        .into_iter()
+        .filter_map(|hold| {
+            match migrate::quiet_reset_entries(root, &hold, std::path::Path::new("/proc"), stride) {
+                Ok(quiet) => Some((hold, quiet)),
+                Err(e) => {
+                    tracing::error!(error = ?e, held = %hold, "could not check old project scratch is unreachable; left in root's 0700 holding dir");
+                    None
+                }
+            }
+        })
+        .collect();
+    if checked.is_empty() {
         return;
     }
     let root = root.to_path_buf();
     std::thread::spawn(move || {
-        for hold in holds {
-            if let Err(e) = migrate::remove_reset(&root, &hold) {
+        for (hold, quiet) in checked {
+            if let Err(e) = migrate::remove_reset(&root, &hold, &quiet) {
                 tracing::error!(error = ?e, held = %hold, "could not remove old project scratch; root's 0700, delete it by hand");
             }
         }
@@ -831,7 +894,7 @@ pub async fn get_project(State(state): State<HostState>, Path(id): Path<Uuid>) -
         Err(e) => internal(e, "reading project record"),
         Ok(None) => (StatusCode::NOT_FOUND, Json(json!({"error": "not_found"}))).into_response(),
         Ok(Some(_)) => match state.sandbox.status(&id).await {
-            Ok(status) if status != Status::Running => match state.sandbox.held_back(&id) {
+            Ok(status) if status != Status::Running => match state.sandbox.held_back(&id).await {
                 Some(why) => (
                     StatusCode::OK,
                     Json(json!({ "status": "error", "last_error": why })),
@@ -875,8 +938,11 @@ pub async fn start(State(state): State<HostState>, Path(id): Path<Uuid>) -> Resp
         engine_secret: rec.engine_secret,
         vault_key: rec.vault_key,
     };
-    state.sandbox.asked_to_start(&id);
-    match state.sandbox.start(&id, &secrets).await {
+    match state
+        .sandbox
+        .start_as(&id, &secrets, sandbox::Start::Asked)
+        .await
+    {
         Ok(()) => {
             // Record intent only after the sandbox is actually up, so a failed start does not make
             // us try to resurrect a broken project on every future boot.
@@ -917,8 +983,11 @@ pub async fn restart(State(state): State<HostState>, Path(id): Path<Uuid>) -> Re
         engine_secret: rec.engine_secret,
         vault_key: rec.vault_key,
     };
-    state.sandbox.asked_to_start(&id);
-    match state.sandbox.restart(&id, &secrets).await {
+    match state
+        .sandbox
+        .restart_as(&id, &secrets, sandbox::Start::Asked)
+        .await
+    {
         Ok(()) => (StatusCode::OK, Json(json!({"status": "running"}))).into_response(),
         Err(e) => internal(e, "restarting sandbox"),
     }
