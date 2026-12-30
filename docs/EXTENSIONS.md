@@ -9,6 +9,7 @@
 | M0 | The `register` entry point and the registry |
 | M1a | Script languages (`Program`) actually run |
 | M1b | Agents and model providers actually run |
+| M1c | Node types |
 | M2 | Install and build on your own machine (`wheeld`) |
 | M3 | Install and build on a hosted deployment; API, CLI and web |
 | M4, M5 | Codecs; dialers and listeners |
@@ -66,6 +67,7 @@ pub fn register(ext: &mut Extensions) -> Result<(), RegistryError> {
 | `register_program` | `Program` | a Script-node language | M1a |
 | `register_agent` | `agent::Agent` | an agent source | M1b |
 | `register_provider` (not defined yet) | `Provider` (not defined yet) | a model provider with its agents | M1b |
+| `register_node_type` (not defined yet) | `NodeTypeHandler` | a new kind of node | M1c |
 | `register_codec` | `PacketCodec` | a packet codec | M4 |
 | `register_dialer`, `register_listener` | `SocketDialer`, `SocketListener` | a transport | M5 |
 
@@ -131,7 +133,69 @@ them.
 
 **Claude subscription logins are never given to an extension's agents**, under any variable name. Use an API key.
 
-## 6. Testing locally
+## 6. Node types (M1c)
+
+> Not built, and the types below do not exist. There is no example crate yet.
+
+A node type is something new to put on the board, such as a queue. You declare its settings, which wires it may have, and
+what happens when a wired node uses it.
+
+```rust
+ext.register_node_type(NodeTypeDecl {
+    name: "acme.queue",                 // <your extension id>.<kind>
+    config_schema,                      // JSON Schema, the subset tool nodes use
+    wires: vec![WireDecl::from_builtin("agent", WireKind::Write)],
+    handler: Arc::new(Queue),
+})?;
+```
+
+The kind is `^[a-z0-9][a-z0-9-]{0,31}$`. You can declare types only under your own id.
+
+### 6.1 Wires
+
+Everything is denied unless a cell allows it. You may add cells with at least one end on your own types; the other end is
+your own type or a built-in. Each is `read`, `write` or `send`. A cell that breaks one of these fails the build:
+
+- between two built-in types, or involving another extension's type;
+- writing to a vault, wiring to an endpoint, or a `vault`, `table`, `chest` or `mcp` node as the source.
+
+The engine checks the wire. **Your handler never decides whether a caller is allowed**, and never sees a call that is not.
+
+A user cannot give one of your nodes both a vault wire and a wire from an agent. Wires from your node to a vault, or that
+manage an agent, ask the user for confirmation. Agents cannot create or grant your node types.
+
+### 6.2 The handler
+
+| A wired node does | Needs | Your method |
+|---|---|---|
+| `wheel read`, `wheel ls` | `read` | `read`, `ls` |
+| `wheel write`, `wheel rm` | `write` | `write`, `rm` |
+| `wheel msg` | `send` | `msg` |
+| `wheel tool ls`, `wheel tool call` | `read` | `tool_list`, `tool_call` |
+
+The same calls arrive from agents' MCP tools. Implement what makes sense; the rest answer `405 verb_not_supported`.
+
+Through the context the engine passes you:
+
+- **settings and caller.** The caller's identity comes from the engine;
+- **storage:** keys with JSON values, and blobs, private to the node. You get no paths and no database, and anything kept
+  elsewhere is lost or shared between nodes. One handler instance serves every node of the type, so keep nothing per node in
+  it;
+- **sending a message** to an agent your node has a `send` wire to. It is from your node; you cannot set another sender;
+- **publishing state** for the board. No secrets in it, or in settings.
+
+A reply can hand an agent whatever your node can reach through its other wires. Return only what a caller of that wire
+should see, and treat every input as written by a hostile agent. A panic fails that call; your code shares the engine's
+process.
+
+### 6.3 When your extension is disabled
+
+The node, its wires, settings and stored data stay. It shows `extension_unavailable` and calls answer
+`409 node_type_unavailable`. Enabling you again restores it, if the stored settings still pass your schema; otherwise it
+shows `config_invalid`. So keep new versions accepting old settings. If a new version drops a wire cell, existing wires of
+that kind stop working but are not deleted.
+
+## 7. Testing locally
 
 The examples need the registry from task 30 M0, which is **not on `main` yet**. With a Wheel checkout that has it:
 
@@ -159,13 +223,13 @@ fn main() -> std::process::ExitCode {
 
 **The examples have never been compiled**, so they carry no `Cargo.lock` yet; your crate needs one.
 
-## 7. Publishing and pinning
+## 8. Publishing and pinning
 
 Push your crate to an `https` git URL. The operator installs **one full 40-character commit**, never a branch or tag, and
 that choice is the trust decision. A new version is a new commit to install and enable. Private repositories are not
 supported in v1.
 
-## 8. What the operator runs
+## 9. What the operator runs
 
 On your own machine (M2):
 
@@ -198,7 +262,7 @@ Agents, scripts and node tokens can do none of this, and importing a board never
 engine for the project's set, without network access, as a user with no secrets. The project shows `building`, finishes the
 running turn and restarts once. Projects with the same set share one binary. When Wheel updates, each set is rebuilt.
 
-## 9. When something fails
+## 10. When something fails
 
 Only the codes in `code` are fixed by the plan.
 
