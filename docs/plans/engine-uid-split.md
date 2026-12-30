@@ -49,7 +49,8 @@ copied per node. Each node's new objects go into its own `repos/<node>`. The mir
   keys), never a node uid, never root.
 - Its `hooks/` is empty and its config is fetcher-owned. It fetches only from a fixed remote URL in
   engine config, never from a URL a node supplies, with `env_clear`, no global or system git config
-  (`GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL=/dev/null`), and no credential in the URL.
+  (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`), `HOME` set to an empty fetcher-owned dir,
+  `protocol.allow=never` with `protocol.https.allow=always`, and no credential in the URL.
 - It is never pruned: an object referenced only by a node's clone would vanish.
 - No group-writable git config or hooks exist anywhere.
 Crates (PM disk ruling, mandatory): one shared, read-only crate store `S/crates/`, written only by
