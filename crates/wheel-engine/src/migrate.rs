@@ -329,7 +329,8 @@ fn other_names(data_dir: &Path, old: &std::fs::Metadata) -> Vec<std::path::PathB
 }
 
 /// A new file of the engine's own, renamed into place: whatever was at `path`
-/// is replaced, never written through.
+/// is replaced, never written through. Both the file and the rename are on disk
+/// on return.
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
     let mut file = std::fs::OpenOptions::new()
@@ -340,7 +341,13 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         .with_context(|| format!("creating {}", temp.display()))?;
     file.write_all(bytes)?;
     file.sync_all()?;
-    std::fs::rename(&temp, path).with_context(|| format!("writing {}", path.display()))
+    std::fs::rename(&temp, path).with_context(|| format!("writing {}", path.display()))?;
+    let dir = path
+        .parent()
+        .with_context(|| format!("{} is in no directory", path.display()))?;
+    std::fs::File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .with_context(|| format!("syncing {}", dir.display()))
 }
 
 #[cfg(test)]
