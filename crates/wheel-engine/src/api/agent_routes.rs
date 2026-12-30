@@ -478,7 +478,19 @@ pub async fn auth_complete(
     Path(id): Path<Uuid>,
     Json(body): Json<AuthComplete>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let harness = agent_harness(&s, id)?;
+    let done = complete_auth(&s, id, body).await;
+    // A sign-in saved to a vault rotates what its readers receive. Asked even
+    // after an error, which can follow the write.
+    s.supervisor.vault_env_changed().await;
+    done
+}
+
+async fn complete_auth(
+    s: &AppState,
+    id: Uuid,
+    body: AuthComplete,
+) -> ApiResult<Json<serde_json::Value>> {
+    let harness = agent_harness(s, id)?;
 
     let supplied = [
         body.api_key.is_some(),
@@ -529,7 +541,7 @@ pub async fn auth_complete(
         let config_dir = s.cfg.creds_dir().join(id.to_string());
         crate::auth::store_codex_oauth(&config_dir, &auth)
             .map_err(|e| ApiError::invalid(e.to_string()))?;
-        resume_if_blocked(&s, id).await?;
+        resume_if_blocked(s, id).await?;
         return Ok(Json(
             serde_json::json!({"authenticated":true, "mode":"oauth_session", "refreshable":true}),
         ));
@@ -539,7 +551,7 @@ pub async fn auth_complete(
     // waiting, and the CLI writes its own credentials into the staging dir.
     if let Some(code) = body.code {
         return finish_paste_code(
-            &s,
+            s,
             id,
             body.session,
             &code,
@@ -552,7 +564,7 @@ pub async fn auth_complete(
 
     if let Some(token) = body.setup_token {
         return finish_setup_token(
-            &s,
+            s,
             id,
             harness,
             &token,
@@ -586,7 +598,7 @@ pub async fn auth_complete(
         Some(vault) => {
             let found = crate::auth::StoredOauth::durable(key.trim());
             Some(save_credential_to_vault(
-                &s,
+                s,
                 id,
                 harness,
                 vault,
@@ -600,7 +612,7 @@ pub async fn auth_complete(
         None => None,
     };
 
-    resume_if_blocked(&s, id).await?;
+    resume_if_blocked(s, id).await?;
 
     let mut out = serde_json::json!(wheel_board::AuthStatus {
         authenticated: true,

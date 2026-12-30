@@ -275,3 +275,81 @@ async fn a_refused_selection_is_a_denied_wire_that_names_the_reason() {
         .unwrap()
         .is_empty());
 }
+
+/// A state whose agents really start, on the fake harness.
+fn running_state() -> AppState {
+    let script = std::env::temp_dir().join(format!("wheel-inject-fake-{}.json", Uuid::new_v4()));
+    std::fs::write(&script, "{}").unwrap();
+    crate::api::test_state_with(
+        crate::config::HarnessAuthPolicy::default(),
+        Some(std::sync::Arc::new(crate::harness::fake::FakeClaude {
+            config: script,
+        })),
+        |_| {},
+    )
+}
+
+fn parked(state: &AppState, agent: Uuid) -> bool {
+    let conn = state.db.lock().unwrap();
+    board::agent_state(&conn, agent).unwrap().status == wheel_board::AgentStatus::Parked
+}
+
+/// Every operator route that can change what a running agent's vaults give it
+/// parks that agent; a write that changes nothing does not.
+#[tokio::test]
+async fn each_change_to_a_running_agents_vault_environment_parks_it() {
+    let state = running_state();
+    let holder = mk(&state, "holder", NodeConfig::Agent(AgentConfig::default()));
+    let worker = agent(&state);
+    let store = vault(&state, "store", &["TOKEN", "OTHER"]);
+    let read = |from: Uuid| json!({ "from": from, "to": store, "type": "read" });
+    let grant = || {
+        let conn = state.db.lock().unwrap();
+        board::add_wire(&conn, worker, store, WireType::Read, Some(holder)).unwrap();
+    };
+    let running = || async {
+        state.supervisor.start(worker).await.unwrap();
+        assert!(!parked(&state, worker));
+    };
+    let change = |method: &'static str, uri: String, body: Value| {
+        let state = &state;
+        async move {
+            let (status, reply) = operator(state, method, &uri, body).await;
+            assert!(status.is_success(), "{method} {uri}: {status} {reply}");
+        }
+    };
+    let token = format!("/v1/vault/{store}/TOKEN");
+
+    operator(&state, "POST", "/v1/wires", read(holder)).await;
+    grant();
+    running().await;
+    change("PUT", token.clone(), json!({ "value": "the-value" })).await;
+    assert!(!parked(&state, worker), "the same value changes nothing");
+    change("PUT", token.clone(), json!({ "value": "rotated" })).await;
+    assert!(parked(&state, worker), "a rotated value");
+
+    running().await;
+    change("DELETE", token, Value::Null).await;
+    assert!(parked(&state, worker), "a deleted key");
+
+    running().await;
+    let mut narrowed = read(holder);
+    narrowed["inject"] = json!([]);
+    change("PATCH", "/v1/wires".into(), narrowed).await;
+    assert!(parked(&state, worker), "a grant clamped with its grantor");
+
+    let mut widened = read(holder);
+    widened["inject"] = Value::Null;
+    change("PATCH", "/v1/wires".into(), widened.clone()).await;
+    operator(&state, "DELETE", "/v1/wires", read(worker)).await;
+    grant();
+    running().await;
+    change("DELETE", format!("/v1/nodes/{holder}"), Value::Null).await;
+    assert!(parked(&state, worker), "a deleted grantor");
+
+    change("POST", "/v1/wires".into(), read(worker)).await;
+    running().await;
+    change("DELETE", "/v1/wires".into(), read(worker)).await;
+    assert!(parked(&state, worker), "a removed wire");
+    state.supervisor.shutdown().await;
+}

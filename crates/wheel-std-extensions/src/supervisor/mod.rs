@@ -5827,6 +5827,9 @@ dir=$(dirname "$0")
 n=$(ls "$dir" | grep -c '^env-')
 env > "$dir/env.tmp"
 mv "$dir/env.tmp" "$dir/env-$((n + 1))"
+# Stands in for an MCP server: a child of the harness holding its environment.
+sh -c 'env > "$1"; echo $$ > "$2"; exec sleep 120' mcp \
+  "$dir/mcp-env-$((n + 1))" "$dir/mcp-pid-$((n + 1))" >/dev/null 2>&1 &
 resumed=no
 while [ $# -gt 0 ]; do
   if [ "$1" = "--resume" ]; then resumed=yes; fi
@@ -5896,6 +5899,20 @@ done
         let env = |n: u32| std::fs::read_to_string(dir.join(format!("env-{n}"))).unwrap();
         assert!(env(1).contains("SERVICE_TOKEN=narrowed-away"));
         assert!(!env(2).contains("narrowed-away"), "{}", env(2));
+        let written = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        until("the new child's server", || {
+            !written("mcp-pid-2").is_empty()
+        })
+        .await;
+        assert!(written("mcp-env-1").contains("narrowed-away"));
+        assert!(!written("mcp-env-2").contains("narrowed-away"));
+        let old = written("mcp-pid-1").trim().to_string();
+        until("the old server to be gone", || {
+            // Gone, or a zombie its new parent has not collected yet.
+            std::fs::read_to_string(format!("/proc/{old}/stat"))
+                .map_or(true, |stat| stat.contains(") Z "))
+        })
+        .await;
         let resumes = std::fs::read_to_string(dir.join("resumes")).unwrap();
         assert_eq!(resumes, "no\nyes\n", "the session is kept");
         assert!(!state_of(&sup, id).env_pending);
