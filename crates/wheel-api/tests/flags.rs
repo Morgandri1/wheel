@@ -3216,6 +3216,50 @@ async fn a_layer_the_host_lost_stays_pending_until_a_resend_lands() {
     );
 }
 
+/// QA (F4 36def7f): the likelier loss is a host with no record of the project at all (a rebuilt
+/// host.db), not one holding an older generation of its layer. A host that knows a project answers a
+/// layer it never received as generation 0; one that lost the project leaves it out of its view.
+/// Same rule: pending until a push is acknowledged, after the project is provisioned again, and the
+/// acknowledged mark never moved back.
+#[tokio::test]
+async fn a_project_layer_the_host_has_no_record_of_stays_pending_until_a_resend_lands() {
+    let w = world().await;
+    let p = w.project.clone();
+    let (status, got) = call(
+        &w.app,
+        "PUT",
+        &format!("/v1/projects/{p}/flags/trial"),
+        Some(&w.owner),
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    settle(&w.host).await;
+    let acknowledged = pushed_generation(&w.state, &p).await;
+    assert_eq!(
+        w.host.holds(&p),
+        Some((acknowledged, json!({"trial": true})))
+    );
+
+    w.host.0.held.lock().unwrap().remove(&p);
+    w.host.0.projects.lock().unwrap().remove(&p);
+    wheel_api::flags::sync_all(&w.state).await;
+    assert!(
+        wheel_api::flags::is_pending(&w.state.db, &p).await.unwrap(),
+        "a layer the host has no record of read as delivered"
+    );
+    assert_eq!(pushed_generation(&w.state, &p).await, acknowledged);
+
+    w.host.0.projects.lock().unwrap().insert(p.clone());
+    wheel_api::flags::sync_all(&w.state).await;
+    assert_eq!(
+        w.host.holds(&p),
+        Some((acknowledged, json!({"trial": true}))),
+        "the next reconcile did not resend it"
+    );
+    assert!(!wheel_api::flags::is_pending(&w.state.db, &p).await.unwrap());
+}
+
 /// Adversary (Low on ecbb55b): keep=host decides the host's env lock from resolve's own read of the
 /// host. A second read that fails must not turn a host-locked value into an adoptable one.
 #[tokio::test]
