@@ -20,12 +20,9 @@ enum Proof {
     Test(&'static str),
     /// Why the child needs none.
     NoTempFiles(&'static str),
-    /// No such test yet; whose it is to write. Unused while every caller has one.
-    #[allow(dead_code)]
-    Todo(&'static str),
 }
 
-use Proof::{NoTempFiles, Test, Todo};
+use Proof::{NoTempFiles, Test};
 
 /// `(file under crates/, function, proof)`.
 const ALLOWED: &[(&str, &str, Proof)] = &[
@@ -201,9 +198,6 @@ fn every_child_command_caller_is_listed_with_its_tmpdir_test() {
                         .is_ok_and(|t| t.lines().any(|l| declared_fn(l) == Some(name)));
                     !declared && wrong.insert(format!("{shown}:{function}: no test `{test}`"))
                 }
-                Some((_, _, Todo(owner))) => wrong.insert(format!(
-                    "{shown}:{function}: no TMPDIR test yet, {owner} to write it"
-                )),
                 Some((_, _, NoTempFiles(why))) => {
                     assert!(!why.is_empty());
                     false
