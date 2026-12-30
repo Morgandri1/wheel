@@ -690,6 +690,7 @@ wheel extension revoke <id>@<sha256>           emergency: disable everywhere and
   A1).** A root-owned binary is necessary but not sufficient. These subcommands:
   - read no config file or plugin from a user-writable location: nothing under `~/.config/wheeld`, `$HOME` (sudo may
     keep it) or a path relative to the working directory;
+  - read only one configuration file, the root-owned one under `/etc/wheel` described below;
   - take no behaviour from the inherited environment beyond a fixed allowlist. Proxy variables are ignored; the command
     resolves and fetches by the SSRF rules itself;
   - write only under the root-owned store;
