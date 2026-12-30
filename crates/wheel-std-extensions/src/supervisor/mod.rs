@@ -533,8 +533,8 @@ pub struct Supervisor {
     /// Here because a sweep of a node's uid has to know about its sign-in.
     logins: Arc<wheel_kernel::oauth::LoginSessions>,
     sweeper: Mutex<Sweeper>,
-    /// Live runs of each script node.
-    script_runs: Mutex<HashMap<Uuid, Arc<AsyncMutex<usize>>>>,
+    /// Each script node's turn to run.
+    script_runs: Mutex<HashMap<Uuid, Arc<AsyncMutex<()>>>>,
     /// Bumped by every `stop`. `start` releases the slot across a renewal, so
     /// without this a stop that lands in that window takes the empty slot, sets
     /// `stopped`, and the renewal then spawns a child anyway: the operator's

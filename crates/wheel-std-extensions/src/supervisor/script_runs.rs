@@ -2,85 +2,79 @@
 // Licensed under the PolyForm Noncommercial License 1.0.0.
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
-//! What a script leaves running is swept when the node's LAST live run ends.
+//! The runs of one script node happen one at a time, and each ends by sweeping
+//! the node's uid, so that nothing a run left outlives it or sees the next.
 
 use std::{path::PathBuf, sync::Arc};
 
-use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
+use tokio::{sync::OwnedMutexGuard, task::JoinHandle};
 use uuid::Uuid;
 use wheel_kernel::spawn::NodeUid;
 
 use super::{Supervisor, Sweep};
 
-/// One run of a script node, counted until [`LiveRun::end`] or drop.
-pub struct LiveRun {
+/// One run of a script node: the only one until [`ScriptRun::end`] or drop.
+pub struct ScriptRun {
     supervisor: Arc<Supervisor>,
     node: Uuid,
     run_as: NodeUid,
-    /// Held across the sweep, so that no run starts while it is killing.
-    live: Arc<AsyncMutex<usize>>,
+    /// Taken by the task that ends the run, and held by it to the last.
+    turn: Option<OwnedMutexGuard<()>>,
     scratch: Option<PathBuf>,
-    ended: bool,
 }
 
-impl LiveRun {
+impl ScriptRun {
     /// A directory to remove, as the node, when this run ends.
     pub fn remove_at_end(&mut self, scratch: PathBuf) {
         self.scratch = Some(scratch);
     }
 
     pub async fn end(mut self) {
-        let _ = self.release().await;
+        if let Some(ending) = self.release() {
+            let _ = ending.await;
+        }
     }
 
     /// Its own task, so that an abandoned request still finishes it.
-    fn release(&mut self) -> JoinHandle<()> {
-        self.ended = true;
+    fn release(&mut self) -> Option<JoinHandle<()>> {
+        let turn = self.turn.take()?;
         let (supervisor, node, run_as) = (self.supervisor.clone(), self.node, self.run_as);
-        let (live, scratch) = (self.live.clone(), self.scratch.take());
-        tokio::spawn(async move {
-            let mut live = live.lock().await;
-            *live -= 1;
-            if *live == 0 {
-                supervisor.sweep(node, run_as, Sweep::Everything).await;
-            }
-            // Still locked: the removal runs as the node, and a sweep would
-            // kill it.
+        let scratch = self.scratch.take();
+        Some(tokio::spawn(async move {
+            let _turn = turn;
+            supervisor.sweep(node, run_as, Sweep::Everything).await;
+            // After the sweep, which would kill a removal running as the node.
             let Some(scratch) = scratch else { return };
             if let Err(e) = wheel_kernel::as_node::remove_tree(run_as, &scratch).await {
                 tracing::warn!(dir = %scratch.display(), error = %e, "could not remove a run's scratch");
             }
-        })
+        }))
     }
 }
 
-impl Drop for LiveRun {
+impl Drop for ScriptRun {
     fn drop(&mut self) {
-        if !self.ended {
-            drop(self.release());
-        }
+        drop(self.release());
     }
 }
 
 impl Supervisor {
-    /// Waits out a sweep of this node's uid, so call it before anything runs
-    /// as the node.
-    pub async fn begin_script_run(self: &Arc<Self>, node: Uuid, run_as: NodeUid) -> LiveRun {
-        let live = self
+    /// Waits for the node's earlier run to have ended and been swept, so call
+    /// it before anything runs as the node.
+    pub async fn begin_script_run(self: &Arc<Self>, node: Uuid, run_as: NodeUid) -> ScriptRun {
+        let turns = self
             .script_runs
             .lock()
             .unwrap()
             .entry(node)
             .or_default()
             .clone();
-        *live.lock().await += 1;
-        LiveRun {
+        ScriptRun {
             supervisor: self.clone(),
             node,
             run_as,
-            live,
+            turn: Some(turns.lock_owned().await),
             scratch: None,
-            ended: false,
         }
     }
 }
@@ -130,21 +124,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_the_last_of_two_overlapping_runs_sweeps() {
-        let (supervisor, swept, permits) = rig();
-        let node = Uuid::new_v4();
-        let first = supervisor.begin_script_run(node, me()).await;
-        let second = supervisor.begin_script_run(node, me()).await;
-        permits.add_permits(1);
-
-        first.end().await;
-        assert_eq!(swept.load(Ordering::SeqCst), 0);
-        second.end().await;
-        assert_eq!(swept.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn a_run_cannot_start_until_the_sweep_is_over() {
+    async fn a_nodes_next_run_waits_out_the_last_ones_sweep_and_others_do_not() {
         let (supervisor, swept, permits) = rig();
         let node = Uuid::new_v4();
         // Dropped, as an abandoned request's run is.
@@ -157,11 +137,54 @@ mod tests {
             let supervisor = supervisor.clone();
             async move { supervisor.begin_script_run(node, me()).await }
         });
+        let other = supervisor.begin_script_run(Uuid::new_v4(), me()).await;
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert!(!next.is_finished(), "a run started during the sweep");
 
-        permits.add_permits(2);
+        permits.add_permits(3);
         next.await.unwrap().end().await;
-        assert_eq!(swept.load(Ordering::SeqCst), 2);
+        other.end().await;
+        assert_eq!(swept.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn what_a_run_left_is_gone_before_the_next_one_starts() {
+        use std::os::unix::process::CommandExt;
+
+        let (supervisor, _, _) = rig();
+        let mut command = std::process::Command::new("sleep");
+        command.arg("60");
+        // SAFETY: setsid is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let left = Arc::new(std::sync::Mutex::new(command.spawn().unwrap()));
+        let victim = left.clone();
+        *supervisor.sweeper.lock().unwrap() = Arc::new(move |_| {
+            let victim = victim.clone();
+            Box::pin(async move {
+                let mut victim = victim.lock().unwrap();
+                victim.kill().ok();
+                victim.wait().ok();
+            })
+        });
+        let node = Uuid::new_v4();
+        let first = supervisor.begin_script_run(node, me()).await;
+        let second = tokio::spawn({
+            let (supervisor, left) = (supervisor.clone(), left.clone());
+            async move {
+                let run = supervisor.begin_script_run(node, me()).await;
+                let gone = left.lock().unwrap().try_wait().unwrap().is_some();
+                run.end().await;
+                gone
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!second.is_finished(), "two runs of one script at once");
+        first.end().await;
+        assert!(second.await.unwrap(), "the leftover outlived its run");
     }
 }
