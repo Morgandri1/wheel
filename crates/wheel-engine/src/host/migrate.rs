@@ -21,7 +21,7 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::layout::{self, Ids, ENGINE_TMP, NODE_PARENTS};
+use super::layout::{Ids, ENGINE_TMP, NODE_PARENTS};
 
 /// Written by the engine into its own `engine-tmp/`, which no agent can create in.
 pub const MANIFEST: &str = "uid-manifest.json";
@@ -658,7 +658,7 @@ impl<'a> Migration<'a> {
             for child in names(fd.as_fd())? {
                 let key = (parent.to_string(), child.to_string_lossy().into_owned());
                 if claims.contains_key(&key) {
-                    if *parent == "repos" && self.existed_before(fd.as_fd(), &child)? {
+                    if parent == "repos" && self.existed_before(fd.as_fd(), &child)? {
                         self.quarantine(
                             fd.as_fd(),
                             &child,
