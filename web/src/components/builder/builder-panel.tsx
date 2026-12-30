@@ -12,6 +12,7 @@ import {
   deletionCost,
   patchSummary,
   planHasUnshowable,
+  workspaceGitHost,
   workspaceGitLine,
   planDestroys,
   planSummary,
@@ -443,10 +444,17 @@ function WorkspaceSources({ plan }: { plan: ApplyPlan }) {
   return (
     <div className="mt-1 border-l-2 border-[var(--wire-write)] pl-2" data-testid="builder-plan-workspace-git">
       <p className="text-micro text-ink">Workspace sources this sets:</p>
-      {plan.workspace_git.map((c) => (
-        <p key={`${c.node}|${c.path}|${c.field}`} className="break-all text-micro text-ink-faint" data-testid="builder-plan-workspace-git-row">
-          {workspaceGitLine(c)}
-        </p>
+      {plan.workspace_git.map((c, i) => (
+        <div key={i}>
+          {workspaceGitHost(c) ? (
+            <p className="break-all text-micro font-semibold text-ink" data-testid="builder-plan-workspace-git-host">
+              {workspaceGitHost(c)}
+            </p>
+          ) : null}
+          <p className="break-all text-micro text-ink-faint" data-testid="builder-plan-workspace-git-row">
+            {workspaceGitLine(c)}
+          </p>
+        </div>
       ))}
       {planHasUnshowable(plan) ? (
         <p className="text-micro text-[var(--danger)]" data-testid="builder-plan-unshowable">

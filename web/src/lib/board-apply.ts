@@ -205,54 +205,89 @@ function isWire(w: unknown): w is PlanWire {
 }
 
 function normaliseWorkspaceGit(raw: unknown): Pick<ApplyPlan, "workspace_git" | "workspace_git_unreadable"> {
-  const rows: unknown[] = Array.isArray(raw) ? raw : [];
-  const workspace_git = rows.flatMap((r) => {
+  if (raw === undefined) return { workspace_git: [], workspace_git_unreadable: 0 };
+  if (!Array.isArray(raw)) return { workspace_git: [], workspace_git_unreadable: 1 };
+  const workspace_git = raw.flatMap((r) => {
     const c = readWorkspaceGitChange(r);
     return c ? [c] : [];
   });
-  const unchanged = rows.filter(isUnchangedSource).length;
-  return { workspace_git, workspace_git_unreadable: rows.length - workspace_git.length - unchanged };
+  return { workspace_git, workspace_git_unreadable: raw.length - workspace_git.length };
 }
 
 function readValue(v: unknown): WorkspaceGitValue | undefined {
   return v === null || typeof v === "string" ? v : undefined;
 }
 
+/** A url entry is only showable when every URL in it parses to a host that can be shown on its own. */
 function readWorkspaceGitChange(r: unknown): WorkspaceGitChange | null {
   const w = (r ?? {}) as Record<string, unknown>;
   const before = readValue(w.old);
   const after = readValue(w.new);
   if (typeof w.node !== "string" || typeof w.path !== "string") return null;
   if (w.field !== "url" && w.field !== "ref" && w.field !== "vault_ref") return null;
-  if (before === undefined || after === undefined || isUnchangedSource(r)) return null;
+  if (before === undefined || after === undefined) return null;
+  if (w.field === "url" && [before, after].some((u) => u !== null && urlHost(u) === null)) return null;
   return { node: w.node, path: w.path, field: w.field, old: before, new: after };
 }
 
-/** Same plain value on both sides: not a change, so there is nothing to show or count. */
-function isUnchangedSource(r: unknown): boolean {
-  const w = (r ?? {}) as Record<string, unknown>;
-  return (typeof w.old === "string" || w.old === null) && w.old === w.new;
+function urlHost(url: string): string | null {
+  try {
+    return new URL(url).host || null;
+  } catch {
+    return null;
+  }
 }
+
+/**
+ * Every character outside printable ASCII as a visible escape. A bidi override, a zero-width space
+ * or a lookalike letter can make a hostile URL read as a trusted one; escaped, it can't.
+ */
+export function visible(text: string): string {
+  let out = "";
+  for (const ch of text) {
+    const code = ch.codePointAt(0)!;
+    out += code >= 0x20 && code <= 0x7e ? ch : `⟨U+${code.toString(16).toUpperCase().padStart(4, "0")}⟩`;
+  }
+  return out;
+}
+
+const FIELD_LABEL: Record<WorkspaceGitChange["field"], string> = {
+  url: "repository",
+  ref: "branch/ref",
+  vault_ref: "token vault",
+};
 
 /**
  * One workspace source change, old → new, so a swapped repository or token vault is read before
  * anyone consents to it. Never a generic "workspaces replaced".
  */
 export function workspaceGitLine(c: WorkspaceGitChange): string {
-  const where = `${c.node} ${c.path}`;
+  const where = `${visible(c.node)} ${visible(c.path)}`;
+  const before = c.old === null ? null : visible(c.old);
+  const after = c.new === null ? null : visible(c.new);
+  if (c.old === c.new) return `${where}: ${FIELD_LABEL[c.field]} ${before ?? "none"} (unchanged)`;
   if (c.field === "url") {
-    if (c.old === null) return `${where}: clones ${c.new}`;
-    if (c.new === null) return `${where}: no longer clones ${c.old}`;
-    return `${where}: repository ${c.old} → ${c.new}`;
+    if (before === null) return `${where}: clones ${after}`;
+    if (after === null) return `${where}: no longer clones ${before}`;
+    return `${where}: repository ${before} → ${after}`;
   }
   if (c.field === "ref") {
-    if (c.old === null) return `${where}: checks out branch/ref ${c.new}`;
-    if (c.new === null) return `${where}: no longer pins branch/ref ${c.old} (default branch)`;
-    return `${where}: branch/ref ${c.old} → ${c.new}`;
+    if (before === null) return `${where}: checks out branch/ref ${after}`;
+    if (after === null) return `${where}: no longer pins branch/ref ${before} (default branch)`;
+    return `${where}: branch/ref ${before} → ${after}`;
   }
-  if (c.old === null) return `${where}: clone token from vault ${c.new}`;
-  if (c.new === null) return `${where}: no clone token (was vault ${c.old})`;
-  return `${where}: token vault changed: ${c.old} → ${c.new}`;
+  if (before === null) return `${where}: clone token from vault ${after}`;
+  if (after === null) return `${where}: no clone token (was vault ${before})`;
+  return `${where}: token vault changed: ${before} → ${after}`;
+}
+
+/** The host a url entry points at, said on its own and before the URL, so it can't hide inside one. */
+export function workspaceGitHost(c: WorkspaceGitChange): string | null {
+  if (c.field !== "url") return null;
+  const hosts = [c.old, c.new].flatMap((u) => (u === null ? [] : [visible(urlHost(u) ?? "")]));
+  const [first, second] = hosts;
+  if (second === undefined || first === second) return `repository host: ${first}`;
+  return `repository host: ${first} → ${second}`;
 }
 
 /** Apply stays disabled while the plan holds workspace changes this page can't show. */
