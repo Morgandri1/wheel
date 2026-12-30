@@ -138,7 +138,8 @@ checkout is 12–14 MiB; `creds/` (harness transcripts) is 2.2 GiB. No workspace
 | `CARGO_TARGET_DIR` | `S/<node>/target` | 2–6 GiB for a wheel workspace build | capped |
 | `TMPDIR` | `S/<node>/tmp` | small | emptied at each park |
 
-Caps. The defaults are per node 8 GiB of `S/<node>` and per project 48 GiB of `S`, both set by env. At
+Caps. The defaults are per node 8 GiB of `S/<node>` and per project 48 GiB of `S`, both set by env (`WHEEL_SCRATCH_NODE_CAP_BYTES`,
+`WHEEL_SCRATCH_PROJECT_CAP_BYTES`; host config only, passed through by the host when set). At
 each park, and before each spawn, the engine measures `S/<node>` through as_node (a new `usage(run_as,
 path)` op: a non-following byte total, capped at 10M entries and 30 s). Reaching either bound counts
 as over the cap (Q3), so many small files cannot hide usage. Over the node cap, it removes
@@ -198,7 +199,7 @@ pre-built or pre-fetched; each node fetches and builds on demand. The git mirror
 survives. Targets are never persisted back onto `/data`.
 
 `/data` guard. Before a spawn, a clone or a workspace materialisation, the engine checks the free space
-on `/data`. Below 256 MiB (env) it refuses with `data_disk_low`, naming the free bytes, instead of
+on `/data`. Below 256 MiB (`WHEEL_DATA_MIN_FREE_BYTES`, host config) it refuses with `data_disk_low`, naming the free bytes, instead of
 failing with ENOSPC partway through a write. Nothing on `/data` is auto-deleted: `creds/` transcript
 growth is reported in the UI as disk use per node, and its retention is a separate task (outside 070).
 
