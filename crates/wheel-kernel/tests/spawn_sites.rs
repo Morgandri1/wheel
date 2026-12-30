@@ -82,6 +82,11 @@ const ALLOWED: &[(&str, &str, Proof)] = &[
     ),
     (
         "wheel-std-extensions/src/supervisor/workspace.rs",
+        "set_aside_bad_packs",
+        NoTempFiles("mv within one store renames, and writes no temporary file"),
+    ),
+    (
+        "wheel-std-extensions/src/supervisor/workspace.rs",
         "git_command",
         Test(
             "wheel-engine/tests/uid_split_stop.rs::a_workspace_git_childs_tmpdir_is_the_nodes_own",

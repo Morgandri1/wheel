@@ -234,6 +234,60 @@ pub enum Source<'a> {
     Mirrored(&'a Mirrors),
 }
 
+/// Checks every pack of a store the migration copied, as the node, and moves a failing one out of
+/// git's sight. The copy came from a store any agent could write.
+async fn set_aside_bad_packs(
+    run_as: NodeUid,
+    run_dir: &Path,
+    store: &Path,
+    quarantined: &mut Vec<String>,
+) -> Result<()> {
+    let packs = store.join("objects").join("pack");
+    let found = match as_node::list(run_as, &packs).await {
+        Ok(found) => found,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).context("listing a store's packs"),
+    };
+    for entry in found {
+        let pack = packs.join(&entry.name);
+        if pack.extension().is_none_or(|ext| ext != "pack") {
+            continue;
+        }
+        let mut verify = git_command(run_as, run_dir);
+        verify
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", "core.hooksPath=/dev/null", "-C"])
+            .arg(store)
+            .args(["index-pack", "--verify"])
+            .arg(&pack);
+        let checked = run_capped(verify, run_as, GIT_TIMEOUT, "git index-pack --verify").await?;
+        if checked.status.success() {
+            continue;
+        }
+        let aside = store.join("objects").join("pack-quarantine");
+        make_dir(run_as, &aside).await?;
+        let mut mv = super::child_command("mv", run_as, run_dir);
+        mv.arg("-f").arg("--").arg(&pack);
+        let index = pack.with_extension("idx");
+        if exists(run_as, &index).await? {
+            mv.arg(&index);
+        }
+        mv.arg(&aside);
+        let moved = run_capped(mv, run_as, GIT_TIMEOUT, "mv").await?;
+        if !moved.status.success() {
+            bail!("could not quarantine the bad pack {}", pack.display());
+        }
+        tracing::warn!(event = "pack_quarantined", pack = %pack.display());
+        quarantined.push(format!(
+            "pack_quarantined: {} failed verification and was moved to {}",
+            pack.display(),
+            aside.display()
+        ));
+    }
+    Ok(())
+}
+
 /// The node's own store over a mirror: its refs and config, the mirror's objects.
 async fn ensure_borrowing_store(
     run_as: NodeUid,
@@ -241,12 +295,14 @@ async fn ensure_borrowing_store(
     run_dir: &Path,
     url: &str,
     mirror: &Path,
+    quarantined: &mut Vec<String>,
 ) -> Result<PathBuf> {
     let store = store_dir(stores, url);
     let (at, from) = (store.to_string_lossy(), mirror.to_string_lossy());
     // The mirror belongs to the fetch uid, which git otherwise refuses to read.
     let safe = format!("safe.directory={from}");
-    if !exists(run_as, &store.join("HEAD")).await? {
+    let cloned = !exists(run_as, &store.join("HEAD")).await?;
+    if cloned {
         make_dir(run_as, stores).await?;
         git(
             run_as,
@@ -262,26 +318,30 @@ async fn ensure_borrowing_store(
             &["-C", &at, "remote", "set-url", "origin", url],
         )
         .await?;
-        return Ok(store);
     }
-    // A store the migration copied has its own objects and no alternates yet.
+    // Neither call below follows a link, so a linked `objects/info` fails here.
     let info = store.join("objects").join("info");
     make_dir(run_as, &info).await?;
     let file = info.join("alternates");
-    // Added to, never replaced: what an earlier mirror lent this store it still needs.
-    let mut alternates = match as_node::read(run_as, &file, 64 * 1024).await {
-        Ok(found) => String::from_utf8_lossy(&found).into_owned(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e).context("reading a store's alternates"),
-    };
-    let lender = mirror.join("objects").display().to_string();
-    if !alternates.lines().any(|line| line == lender) {
-        alternates.push_str(&lender);
-        alternates.push('\n');
+    match as_node::stat(run_as, &file).await {
+        Ok(found) if found.kind != as_node::Kind::File => {
+            bail!("{} is not a plain file", file.display())
+        }
+        Ok(_) => {}
+        // Only a store the migration copied has none: its packs are checked before use.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            set_aside_bad_packs(run_as, run_dir, &store, quarantined).await?
+        }
+        Err(e) => return Err(e).context("inspecting a store's alternates"),
     }
-    as_node::write(run_as, &file, 0o600, alternates.as_bytes())
+    // Written whole: nothing already in the file is kept.
+    let lender = format!("{}\n", mirror.join("objects").display());
+    as_node::write(run_as, &file, 0o600, lender.as_bytes())
         .await
         .with_context(|| format!("borrowing from the mirror in {}", store.display()))?;
+    if cloned {
+        return Ok(store);
+    }
     let refs = "+refs/heads/*:refs/remotes/origin/*";
     if let Err(e) = git(
         run_as,
@@ -304,6 +364,7 @@ async fn materialise_one(
     run_dir: &Path,
     ws: &Workspace,
     source: Source<'_>,
+    quarantined: &mut Vec<String>,
 ) -> Result<PathBuf> {
     let rel = wheel_board::normalize_chest_key(&ws.path)
         .map_err(|_| anyhow::anyhow!("workspace path {:?} is not a safe relative path", ws.path))?;
@@ -332,7 +393,9 @@ async fn materialise_one(
                 Some(Err(why)) => bail!("{why}"),
                 None => bail!("no mirror was fetched for {}", src.url),
             };
-            let store = ensure_borrowing_store(run_as, stores, run_dir, &src.url, mirror).await?;
+            let store =
+                ensure_borrowing_store(run_as, stores, run_dir, &src.url, mirror, quarantined)
+                    .await?;
             (store, None)
         }
     };
@@ -395,6 +458,8 @@ pub async fn reconnect(run_as: NodeUid, run_dir: &Path, ws_root: &Path, workspac
 pub struct Materialised {
     pub cwd: Option<PathBuf>,
     pub failures: Vec<String>,
+    /// Packs moved out of a store because they did not verify.
+    pub quarantined: Vec<String>,
 }
 
 /// Materialise every workspace an agent declares. Returns the child's cwd —
@@ -409,8 +474,19 @@ pub async fn materialise(
 ) -> Result<Materialised> {
     let mut cwd = None;
     let mut failures = Vec::new();
+    let mut quarantined = Vec::new();
     for ws in workspaces {
-        match materialise_one(run_as, stores, ws_root, run_dir, ws, source).await {
+        let one = materialise_one(
+            run_as,
+            stores,
+            ws_root,
+            run_dir,
+            ws,
+            source,
+            &mut quarantined,
+        )
+        .await;
+        match one {
             Ok(dir) => {
                 if cwd.is_none() {
                     cwd = Some(dir);
@@ -429,7 +505,11 @@ pub async fn materialise(
             }
         }
     }
-    Ok(Materialised { cwd, failures })
+    Ok(Materialised {
+        cwd,
+        failures,
+        quarantined,
+    })
 }
 
 #[cfg(test)]
@@ -659,81 +739,162 @@ mod tests {
     /// Two agents cannot both hold one branch — `git worktree` refuses it — so
     /// checkouts are detached. If this ever became a branch checkout, the
     /// SECOND agent on a repo would fail to start.
-    /// Migration copies a store with its own objects and no alternates, because
-    /// no mirror exists yet. The next checkout after one does must borrow from it.
+    fn git_in(at: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(at)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// A store as the migration leaves it (its own packed objects, no alternates), and a mirror
+    /// holding one commit more.
+    struct Migrated {
+        root: PathBuf,
+        url: String,
+        store: PathBuf,
+        mirror: PathBuf,
+    }
+
+    impl Migrated {
+        fn new(name: &str) -> Self {
+            let root = scratch(name);
+            let origin = root.join("origin");
+            seed_repo(&origin);
+            let url = format!("file://{}", origin.display());
+            let (mirror, repos) = (root.join("mirror"), root.join("repos"));
+            std::fs::create_dir_all(root.join("run")).unwrap();
+            std::fs::create_dir_all(&repos).unwrap();
+            let store = store_dir(&repos, &url);
+            let at = store.to_str().unwrap();
+            git_in(&root, &["clone", "-q", "--bare", "--no-local", &url, at]);
+            git_in(&store, &["repack", "-adq"]);
+            std::fs::write(origin.join("README"), "newer").unwrap();
+            git_in(&origin, &["commit", "-qam", "second"]);
+            let at = mirror.to_str().unwrap();
+            git_in(&root, &["clone", "-q", "--bare", &url, at]);
+            Self {
+                root,
+                url,
+                store,
+                mirror,
+            }
+        }
+
+        fn alternates(&self) -> PathBuf {
+            self.store.join("objects/info/alternates")
+        }
+
+        fn lender(&self) -> String {
+            format!("{}\n", self.mirror.join("objects").display())
+        }
+
+        async fn checkout(&self) -> Materialised {
+            let ws = vec![Workspace {
+                path: "r".into(),
+                git: Some(GitSource {
+                    url: self.url.clone(),
+                    git_ref: Some("origin/main".into()),
+                    vault_ref: None,
+                }),
+            }];
+            let mirrors = Mirrors::from([((self.url.clone(), None), Ok(self.mirror.clone()))]);
+            materialise(
+                me(),
+                &self.root.join("repos"),
+                &self.root.join("ws"),
+                &self.root.join("run"),
+                &ws,
+                Source::Mirrored(&mirrors),
+            )
+            .await
+            .unwrap()
+        }
+    }
+
+    impl Drop for Migrated {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.root).ok();
+        }
+    }
+
+    /// Migration writes no alternates, because no mirror exists yet. The next checkout after one
+    /// does must borrow from it.
     #[tokio::test]
     async fn a_migrated_store_borrows_from_the_mirror_at_the_next_checkout() {
-        let root = scratch("migrated-alternates");
-        let origin = root.join("origin");
-        seed_repo(&origin);
-        let url = format!("file://{}", origin.display());
-        let (mirror, repos, run) = (root.join("mirror"), root.join("repos"), root.join("run"));
-        std::fs::create_dir_all(&run).unwrap();
-        let git_in = |at: &Path, args: &[&str]| {
-            let status = std::process::Command::new("git")
-                .args(args)
-                .current_dir(at)
-                .env("GIT_AUTHOR_NAME", "t")
-                .env("GIT_AUTHOR_EMAIL", "t@example.com")
-                .env("GIT_COMMITTER_NAME", "t")
-                .env("GIT_COMMITTER_EMAIL", "t@example.com")
-                .status()
-                .unwrap();
-            assert!(status.success(), "git {args:?}");
-        };
-        let store = store_dir(&repos, &url);
-        std::fs::create_dir_all(&repos).unwrap();
-        git_in(
-            &root,
-            &[
-                "clone",
-                "-q",
-                "--bare",
-                "--no-local",
-                &url,
-                store.to_str().unwrap(),
-            ],
-        );
-        let alternates = store.join("objects/info/alternates");
-        assert!(!alternates.exists());
-
-        // Only the mirror ever has this commit, so checking it out proves the borrow.
-        std::fs::write(origin.join("README"), "newer").unwrap();
-        git_in(&origin, &["commit", "-qam", "second"]);
-        git_in(
-            &root,
-            &["clone", "-q", "--bare", &url, mirror.to_str().unwrap()],
-        );
-
-        let ws = vec![Workspace {
-            path: "r".into(),
-            git: Some(GitSource {
-                url: url.clone(),
-                git_ref: Some("origin/main".into()),
-                vault_ref: None,
-            }),
-        }];
-        let mirrors = Mirrors::from([((url, None), Ok(mirror.clone()))]);
-        let out = materialise(
-            me(),
-            &repos,
-            &root.join("ws"),
-            &run,
-            &ws,
-            Source::Mirrored(&mirrors),
-        )
-        .await
-        .unwrap();
+        let m = Migrated::new("migrated-alternates");
+        assert!(!m.alternates().exists());
+        let out = m.checkout().await;
         assert!(out.failures.is_empty(), "{:?}", out.failures);
-        assert_eq!(
-            std::fs::read_to_string(&alternates).unwrap(),
-            format!("{}\n", mirror.join("objects").display())
-        );
-        assert_eq!(
-            std::fs::read_to_string(out.cwd.unwrap().join("README")).unwrap(),
-            "newer"
-        );
-        std::fs::remove_dir_all(&root).ok();
+        assert!(out.quarantined.is_empty(), "{:?}", out.quarantined);
+        assert_eq!(std::fs::read_to_string(m.alternates()).unwrap(), m.lender());
+        // Only the mirror ever had this commit, so reading it proves the borrow.
+        let readme = out.cwd.unwrap().join("README");
+        assert_eq!(std::fs::read_to_string(readme).unwrap(), "newer");
+    }
+
+    #[tokio::test]
+    async fn what_was_already_in_alternates_is_replaced() {
+        let m = Migrated::new("alternates-replaced");
+        std::fs::create_dir_all(m.store.join("objects/info")).unwrap();
+        std::fs::write(m.alternates(), "/planted/objects\n").unwrap();
+        let out = m.checkout().await;
+        assert!(out.failures.is_empty(), "{:?}", out.failures);
+        assert_eq!(std::fs::read_to_string(m.alternates()).unwrap(), m.lender());
+    }
+
+    #[tokio::test]
+    async fn a_linked_alternates_file_is_refused() {
+        let m = Migrated::new("alternates-link");
+        std::fs::create_dir_all(m.store.join("objects/info")).unwrap();
+        let outside = m.root.join("outside");
+        std::fs::write(&outside, "kept").unwrap();
+        std::os::unix::fs::symlink(&outside, m.alternates()).unwrap();
+        let out = m.checkout().await;
+        assert!(out.cwd.is_none() && out.failures.len() == 1);
+        assert_eq!(std::fs::read_to_string(outside).unwrap(), "kept");
+    }
+
+    #[tokio::test]
+    async fn a_linked_objects_info_is_refused() {
+        let m = Migrated::new("info-link");
+        let (info, outside) = (m.store.join("objects/info"), m.root.join("outside"));
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::remove_dir_all(&info).ok();
+        std::os::unix::fs::symlink(&outside, &info).unwrap();
+        let out = m.checkout().await;
+        assert!(out.cwd.is_none() && out.failures.len() == 1);
+        assert_eq!(std::fs::read_dir(outside).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_corrupted_pack_is_quarantined_before_the_store_borrows() {
+        use std::os::unix::fs::PermissionsExt;
+        let m = Migrated::new("bad-pack");
+        let pack = std::fs::read_dir(m.store.join("objects/pack"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|e| e == "pack"))
+            .unwrap();
+        let mut bytes = std::fs::read(&pack).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0xff;
+        std::fs::set_permissions(&pack, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&pack, bytes).unwrap();
+
+        let out = m.checkout().await;
+        assert_eq!(out.quarantined.len(), 1, "{:?}", out.quarantined);
+        assert!(!pack.exists() && !pack.with_extension("idx").exists());
+        assert!(m
+            .store
+            .join("objects/pack-quarantine")
+            .join(pack.file_name().unwrap())
+            .exists());
     }
 
     #[tokio::test]

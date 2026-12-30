@@ -1334,6 +1334,7 @@ impl Supervisor {
         .unwrap_or(workspace::Materialised {
             cwd: None,
             failures: Vec::new(),
+            quarantined: Vec::new(),
         });
         // The only other await in this guarded span (ADVERSARY, tracing the
         // same lock #64 added the check above for): `stop`'s `note_stop` bumps
@@ -1352,9 +1353,13 @@ impl Supervisor {
         // The agent still starts without a workspace it could not have — but on
         // its own log stream, next to whatever it does next, rather than only in
         // an engine log nobody is reading during a wake.
-        if !materialised.failures.is_empty() {
+        if !materialised.failures.is_empty() || !materialised.quarantined.is_empty() {
             let conn = self.db.lock().unwrap();
-            for failure in &materialised.failures {
+            for failure in materialised
+                .failures
+                .iter()
+                .chain(&materialised.quarantined)
+            {
                 log_line_bus(&self.events, &conn, agent, "engine", failure);
             }
         }
