@@ -713,7 +713,14 @@ choice that merges the sharers' trust domains.
 
   A new node therefore never inherits an old node's files, processes or IPC. Retired slots count
   toward the cap until they are recycled.
-- **Shared workspaces (V1).** A workspace is private unless the operator configures the same path on
+- **Shared workspaces (V1) — DEFERRED out of this range (sdk ruling, S3).** Today every workspace is
+  `ws/<agent name>/<path>`, so two agents with the same path already get separate trees; turning that into one
+  2770 tree would silently merge existing agents into one trust domain. In this range every workspace stays
+  private and nothing is refused. Shares come later behind an explicit opt-in flag on the workspace, built as
+  described below. Until then the manifest's `shared_workspaces` is always empty and the `g_ws` rows of the
+  layout table and the setgroups list do not apply.
+
+  Later design: a workspace is private unless the operator opts the same path in on
   several agents. Then it gets its own gid `g_ws`, held only by those agents.
   - The UI and the docs state plainly that agents sharing a workspace share ONE trust domain for
     secrets: code one of them leaves there (git hooks, `build.rs`, Makefiles, `.cargo/config.toml`,
@@ -790,3 +797,8 @@ in parallel, but it means little until this lands.
 - A sign-in in progress runs as the node uid: stop, delete, recycle and shutdown end it; self-exit, park,
   env-park, interrupt, clear and restart skip `signal_all` while a sign-in is active for that node (the
   harness's own group is still killed).
+- **Mirror tokens (S3 C).** The mirror fetch uses only the workspace's `git.vault_ref`. A git workspace with no
+  `vault_ref` is fetched anonymously (a public repo still works; a private one stops fetching after the split).
+  `--migrate-uids --check` lists every git workspace without a `vault_ref` as a warning (it cannot tell a private
+  repo offline), and the release runbook tells the operator to set `vault_ref` on the wheel-dev board before
+  the release. A node's own push/fetch with its vault token in env is unchanged.
