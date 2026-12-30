@@ -361,7 +361,8 @@ fn set_aside_unfit_wal(data_dir: &Path, database: &mut Database) -> Result<()> {
         return Ok(());
     };
     let suffix = Uuid::new_v4().simple().to_string();
-    for name in ["wheel.db-wal", "wheel.db-shm"] {
+    // The index first: a run that stops in between leaves the log to be judged again.
+    for name in ["wheel.db-shm", "wheel.db-wal"] {
         let aside = data_dir.join(format!("{name}.set-aside-{suffix}"));
         match std::fs::rename(data_dir.join(name), &aside) {
             Ok(()) => {}
