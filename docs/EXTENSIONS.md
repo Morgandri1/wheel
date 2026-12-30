@@ -136,6 +136,10 @@ A provider runs agents over [ACP](https://agentclientprotocol.com).
 
 - `probe` is not supported in v1 and is refused if present. An agent counts as
   authenticated when an accepted credential is wired to it.
+- You cannot declare `CLAUDE_OAUTH_SESSION` or `CLAUDE_CODE_OAUTH_TOKEN`. The
+  engine never gives a Claude subscription credential to an installed provider,
+  under any variable name, including an OAuth token stored under another key.
+  (Under review; assume it holds.)
 - Login flows and fallback credentials are not available. Credentials come from
   vaults wired to the agent.
 
@@ -328,8 +332,8 @@ Build a WASI preview 1 **command** module (`wasm32-wasip1`, entry `_start`).
 |---|---|
 | arguments | WASI argv: `argv[0]` is your language id, then `argv_before_file`, the file, `argv_after_file`, the caller's arguments |
 | files | only the run's directory, **read-only**, at `/work`; the file argument is `/work/<main_file>` |
-| environment | not part of the v1 contract; do not rely on any |
-| network | WASI preview 1 opens no sockets; use `wheel.call` |
+| environment | nothing from the host |
+| network | none: no sockets; use `wheel.call` |
 | limits | 256 MiB of memory; CPU bounded by the script's time limit (`timeout_secs`, default 60, at most 300) |
 | exit | your `proc_exit` code; a trap is a failed run with one line on stderr |
 
@@ -375,7 +379,8 @@ Your extension is trusted code. The limits below protect the project from its
 
 A **provider** starts the way any agent does: its node's own token and therefore
 its node's wires, vault values wired to that node, and none of the engine's
-secrets. It receives the prompts and conversation of every agent that uses it.
+secrets, and no Claude subscription credential (under review). It receives the
+prompts and conversation of every agent that uses it.
 Treat those agents' text as untrusted input.
 
 The boundary today is the project, not the node: a process can read what any
