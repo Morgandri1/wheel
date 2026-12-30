@@ -17,9 +17,9 @@ pub mod config;
 pub mod disk;
 pub mod docker_proxy;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub mod engine_entry;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod engine_drop;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod engine_entry;
 pub mod kernel;
 #[cfg(unix)]
 pub mod layout;
@@ -678,6 +678,8 @@ pub async fn healthz(State(state): State<HostState>) -> Json<serde_json::Value> 
         "start_refusal": kernel::start_refusal(std::path::Path::new(kernel::PROTECTED_HARDLINKS)),
         // What this platform grants the uid split, probed once at boot (finding 070 S0).
         "uid_split_probe": self_probe::to_json(),
+        // Plan G1 option 3: what the split does not yet contain, stated rather than implied.
+        "residuals": self_probe::residuals(state.cfg.backend),
     }))
 }
 

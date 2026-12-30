@@ -207,4 +207,40 @@ mod tests {
             ["['denied', 'denied', 'denied', 'denied']", "ok"]
         );
     }
+
+    /// Root only. Residual-tracking test for plan G1 option 3: the filter cannot see the gid list,
+    /// so the engine CAN join another project's agent group today. This asserts that it can, so
+    /// adopting the per-project user namespace (option 1) flips this test and the residual cannot
+    /// silently outlive the follow-up.
+    #[test]
+    fn g1_residual_the_engine_can_still_join_another_projects_group() {
+        // SAFETY: no arguments, cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: needs root");
+            return;
+        }
+        let base = 61_128;
+        let other_agent_group = base + 64 + 1;
+        let filter = crate::host::seccomp::block_filter(base).unwrap();
+        let script = format!(
+            "import os\n\
+             try:\n\
+             \x20   os.setgroups([{other_agent_group}])\n\
+             \x20   print('joined')\n\
+             except PermissionError:\n\
+             \x20   print('denied')\n"
+        );
+        let mut cmd = std::process::Command::new("python3");
+        cmd.args(["-I", "-c", &script]);
+        // SAFETY: as above.
+        unsafe {
+            cmd.pre_exec(move || {
+                become_engine(base)?;
+                crate::host::seccomp::install(&filter)
+            });
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "joined");
+    }
 }

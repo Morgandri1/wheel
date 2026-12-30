@@ -88,8 +88,31 @@ fn finish(stdout: &str, exited: Result<bool, String>) -> Report {
     Report::Done { passed, lines }
 }
 
+/// Plan G1, option 3 (PM): shipped as a named residual until a per-project user namespace closes
+/// it in a later range. Stated on healthz and in the host log, never silent.
+pub const G1_RESIDUAL: &str = "G1 (medium, accepted): a compromised engine can join any group, \
+including other projects' agent and shared-workspace groups and system groups, and reach their \
+group-permitted files; containment against that rests on the engine not being compromised";
+
+/// The residuals this host runs with, for healthz. Only the process backend splits uids, so only
+/// it carries G1.
+pub fn residuals(backend: Backend) -> Value {
+    match backend {
+        Backend::Process => {
+            serde_json::json!([{ "id": "G1", "severity": "medium", "detail": G1_RESIDUAL }])
+        }
+        _ => serde_json::json!([]),
+    }
+}
+
 /// Starts the probe in the background. Returns at once; healthz shows `running` until it ends.
 pub fn spawn(backend: Backend) {
+    if backend == Backend::Process {
+        tracing::warn!(
+            residual = G1_RESIDUAL,
+            "uid split runs with a named residual"
+        );
+    }
     // SAFETY: no arguments, cannot fail.
     let euid = unsafe { libc::geteuid() };
     if let Some(why) = skip_reason(backend, euid) {
@@ -143,6 +166,17 @@ fn log(report: &Report) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_splitting_backend_states_the_g1_residual() {
+        let process = residuals(Backend::Process);
+        assert_eq!(process[0]["id"], "G1");
+        assert!(process[0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("other projects' agent"));
+        assert_eq!(residuals(Backend::Docker), serde_json::json!([]));
+    }
 
     #[test]
     fn only_a_root_process_backend_host_probes() {
