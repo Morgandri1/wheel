@@ -119,8 +119,8 @@ hostile to your interpreter:
 
 - an in-process panic, loop or runaway allocation is the **engine's**, and the vault key is in the same process;
 - so run source in a child process, or in an embedded runtime with memory and time limits;
-- a child you start must get a cleared environment and the agent's user id. **Open:** whether you use
-  `wheel-kernel`'s `child_command` or the engine spawns for you.
+- a child you start must get a cleared environment and the agent's user id. The engine will spawn it for you; you take no
+  `wheel-kernel` dependency. **Open:** the handle a program does that with.
 
 A language that is just a command line (like `python3`) needs no code: task 30's data-only registration covers it.
 
@@ -139,10 +139,26 @@ guests call the board, the plan's Appendix A suggests a call shape, so guests ca
   `Closed` is last.
 - `ask` comes for free and is a convenient test.
 
-**Open, and it limits what you can build today:** `open` gets no credential, private directory, system prompt or wired
-context. Until the engine passes a per-agent context, an agent crate cannot use a node's vault values or the board's
-instructions. Do not work around this with your own keys in process-wide state: every agent in the project would share
-them.
+**Today `open` gets no context**: no credential, private directory, system prompt or wired context. So an agent crate
+cannot yet use a node's vault values or the board's instructions. Do not work around this with your own keys in
+process-wide state: every agent in the project would share them.
+
+**Planned (M1b, not built; the exact types are not settled).** `wheel-core` will have one session contract: `AgentSession`
+plus signals for a rate limit, a startup failure and a rejected resume, opened with a context for that agent:
+
+- node and run ids, resume id, model, system prompt, MCP servers, cwd, config directory and `TMPDIR`;
+- your credential environment, already filtered. Do not filter it again;
+- a **spawn handle** from the engine. Start child processes and read or write the config directory through it. You cannot
+  do either yourself: your agent's files and processes belong to another user id.
+
+When you write one:
+
+- report cost and turns as totals **for this child process only**. If your tool restores its total on resume, subtract it;
+- `ToolCall` and `Delta` events are only shown to people. The engine runs no tool because you reported it;
+- `wheel-core` will export a **conformance kit** (one-line framing, session id match, turn completion). Run it in your
+  tests.
+
+A provider's credentials come from a **vault** wired to the node. In v1 there is no login flow and no `fallback_vault`.
 
 **Claude subscription logins are never given to an extension's agents**, under any variable name. Use an API key.
 
