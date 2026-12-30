@@ -833,6 +833,60 @@ impl Supervisor {
         })
     }
 
+    /// Make a new node's own directories as that node, so that under a split
+    /// no other node can take those names first. Failure is only logged: the
+    /// spawn makes them again, and refuses anything it does not own.
+    pub async fn provision_node(&self, node: &wheel_board::Node) {
+        if wheel_kernel::spawn::uid_block().is_none()
+            || !matches!(node.node_type(), NodeType::Agent | NodeType::Script)
+        {
+            return;
+        }
+        if let Err(e) = self.make_own_dirs(node).await {
+            tracing::warn!(node = %node.name, error = %format!("{e:#}"), "could not prepare this node's directories");
+        }
+    }
+
+    async fn make_own_dirs(&self, node: &wheel_board::Node) -> Result<()> {
+        let run_as = node_uid(&self.db.lock().unwrap(), node.id)?;
+        let id = node.id.to_string();
+        let mut dirs = vec![
+            self.cfg.creds_dir().join(&id),
+            self.cfg.node_run_dir(node.id),
+            self.cfg.data_dir.join("tmp").join(&id),
+        ];
+        if node.node_type() == NodeType::Agent {
+            dirs.push(self.cfg.workspace_dir(node.name.as_str()));
+        }
+        for dir in dirs {
+            make_node_dir(run_as, &dir).await?;
+        }
+        Ok(())
+    }
+
+    /// The uid `node` holds, if it holds one of its own. Never allocates. Ask
+    /// before deleting the node: deletion retires the slot.
+    pub fn held_uid(&self, node: Uuid) -> Result<Option<NodeUid>> {
+        if wheel_kernel::spawn::uid_block().is_none() {
+            return Ok(None);
+        }
+        let held = wheel_kernel::db::slots::all(&self.db.lock().unwrap())?
+            .into_iter()
+            .find(|slot| slot.node == node && !slot.retired);
+        Ok(held.map(|slot| NodeUid::for_slot(slot.slot)).transpose()?)
+    }
+
+    /// Kill every process a deleted node left, backgrounded ones included: a
+    /// survivor would be the next node given its uid.
+    pub async fn kill_all_of(&self, run_as: NodeUid) {
+        match wheel_kernel::as_node::signal_all(run_as, libc::SIGKILL).await {
+            Err(e) if e.raw_os_error() != Some(libc::ESRCH) => {
+                tracing::error!(uid = ?run_as.uid(), error = %e, "could not kill a deleted node's processes");
+            }
+            _ => {}
+        }
+    }
+
     pub fn supports_harness(&self, harness: wheel_board::Harness) -> bool {
         self.drivers.has(harness)
     }

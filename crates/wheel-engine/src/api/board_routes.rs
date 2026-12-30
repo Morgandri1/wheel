@@ -135,8 +135,12 @@ pub async fn create_node(
         wires: Vec::new(),
         config: body.config,
     };
-    let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
-    board::create_with(&conn, &node, &s.cfg.tool_allow_hosts)?;
+    {
+        let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
+        board::create_with(&conn, &node, &s.cfg.tool_allow_hosts)?;
+    }
+    // Before anything announces the id.
+    s.supervisor.provision_node(&node).await;
     s.events.publish(Event::BoardChanged {
         at: Timestamp::now(),
     });
@@ -381,9 +385,18 @@ fn rename_is_refused(node_type: NodeType, status: wheel_board::AgentStatus) -> b
 /// `DELETE /v1/nodes/:id` — cascades wires in both directions, plus the node's
 /// rows, blobs and queued messages.
 pub async fn delete_node(State(s): State<AppState>, Path(id): Path<Uuid>) -> ApiResult<StatusCode> {
-    let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
-    let existed = board::delete(&conn, id).map_err(|e| ApiError::internal(e.to_string()))?;
+    let run_as = s
+        .supervisor
+        .held_uid(id)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let existed = {
+        let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
+        board::delete(&conn, id).map_err(|e| ApiError::internal(e.to_string()))?
+    };
     if existed {
+        if let Some(run_as) = run_as {
+            s.supervisor.kill_all_of(run_as).await;
+        }
         s.events.publish(Event::BoardChanged {
             at: Timestamp::now(),
         });
