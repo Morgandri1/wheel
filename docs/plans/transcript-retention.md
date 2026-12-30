@@ -133,7 +133,8 @@ Checking first and sweeping afterwards would let a run start in between and lose
    nothing can swap a path mid-walk or refill the cache: `remove_tree` of the cache rows above. Also set `features.plugins=false` for
    codex agents if nothing needs plugins (separate decision: it changes behaviour).
 2. **Superseded sessions**, after `WHEEL_TRANSCRIPT_KEEP_DAYS` (default 14; 30 for `resume_failed` and
-   `replaced`), counted from `superseded_at`, subject to the two exceptions in §3.
+   `replaced`), counted from `superseded_at`, subject to the two exceptions in §3. `ephemeral` sessions have their own
+   keep, `WHEEL_TRANSCRIPT_KEEP_EPHEMERAL_DAYS` (default 2).
 3. **Over the per-node cap** (`WHEEL_CREDS_NODE_CAP`, default 512 MiB): that node's superseded
    sessions, oldest first, ignoring the keep period except for the newest one. If nothing is eligible,
    warn `creds_over_cap` with used and cap (rate-limited per node). Never refuse a spawn and never touch the current session.
@@ -213,5 +214,5 @@ the agent's own account. The numbers are `u64` and are never summed into a proje
 |---|---|---|
 | R1 | Delete or keep by default? | Delete superseded after 14 days; keep unknown |
 | R2 | Who owns the layout table? | A method on each harness driver; a driver without one gets no removal |
-| R4 | A shorter keep for `ephemeral` sessions? An ephemeral agent makes one every turn, likely the bulk | Yes: 2 days, its own setting. They are discarded by design; the 24 h floor still holds |
+| R4 | A shorter keep for `ephemeral` sessions? An ephemeral agent makes one every turn, likely the bulk | **Decided (sdk): yes**, 2 days, its own setting; the 24 h floor still holds |
 | R3 | Caps per node only? | Yes; project pressure from `statvfs` |
