@@ -5,14 +5,10 @@
 //! Bundled adapter implementations.
 //!
 //! Each submodule is gated on the feature that pulls in what it needs, so a
-//! build that only names the traits carries none of these. This is the whole
-//! point of the feature split: [`wheel_core::Agent`] is a trait with no
-//! dependency, and [`agent::OpenAiAgent`] is one implementation that needs an
-//! HTTP client.
+//! build that only names the traits carries none of these.
 //!
 //! | adapter | primitive | feature |
 //! |---------|-----------|---------|
-//! | [`agent::OpenAiAgent`] | [`Agent`](wheel_core::Agent) | `http` |
 //! | [`program::CommandProgram`] | [`Program`](wheel_core::Program) | `process` |
 //! | [`socket::MemorySocket`] | [`Socket`](wheel_core::Socket) | `net` |
 //! | [`socket::TcpSocket`]/[`UdpSocket`]/[`UnixSocket`] | [`Socket`](wheel_core::Socket) | `net` |
@@ -29,9 +25,6 @@
 //! Cargo unifies features workspace-wide, so `wheel-core`'s `http` feature
 //! (which pulls `reqwest`) leaked through `wheel-board` into `wheel-cli` —
 //! which must never link an HTTP client, and whose dependency ceiling said so.
-
-#[cfg(feature = "adapters-http")]
-pub mod agent;
 
 #[cfg(feature = "adapters-process")]
 pub mod program;

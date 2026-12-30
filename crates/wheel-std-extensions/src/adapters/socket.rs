@@ -669,9 +669,24 @@ mod tests {
         assert!(matches!(err, SocketError::Framing { .. }), "{err:?}");
     }
 
+    /// `sun_path` holds 107 bytes, and the `TMPDIR` an engine hands its agents
+    /// can use most of that, so this takes whichever of it and `/tmp` is
+    /// shorter (BUG-044).
+    fn short_socket_path() -> std::path::PathBuf {
+        let tmpdir = std::env::temp_dir();
+        let root = if tmpdir.as_os_str().len() < "/tmp".len() {
+            tmpdir
+        } else {
+            "/tmp".into()
+        };
+        let path = root.join(format!("wheel-sock-{}", uuid::Uuid::new_v4()));
+        assert!(path.as_os_str().len() <= 107, "{}", path.display());
+        path
+    }
+
     #[tokio::test]
     async fn a_unix_listener_and_dialer_move_a_packet() {
-        let path = std::env::temp_dir().join(format!("wheel-sock-{}", uuid::Uuid::new_v4()));
+        let path = short_socket_path();
         let path_str = path.to_string_lossy().to_string();
         let mut listener = UnixSocketListener::bind(&path_str).await.unwrap();
         assert_eq!(SocketListener::kind(&listener), "unix");

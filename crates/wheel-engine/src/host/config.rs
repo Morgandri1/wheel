@@ -38,6 +38,8 @@ pub struct Config {
     pub uid_range_start: u32,
     /// How many consecutive uids each project owns: the engine at `base`, its nodes above it.
     pub uid_stride: u32,
+    /// Project uids are below this. Files owned at or above it are not a tenant's.
+    pub uid_range_end: u32,
     /// Where per-project engine sockets live. One 0700 directory per project underneath.
     pub run_dir: String,
     // Per-child rlimits. Defaults are sized so a cargo/pnpm build inside a sandbox completes;
@@ -106,6 +108,16 @@ fn parse_oauth_allowlist() -> Result<Vec<uuid::Uuid>> {
 /// Shortest secret accepted for a host that has a public domain.
 const PUBLIC_SECRET_MIN_LEN: usize = 32;
 
+/// A socket path holds 107 bytes: `<root>/<uid, 10>/tmp/<agent, 12>/` takes 29 past the root, and
+/// a tool's own socket name is allowed 40.
+const MAX_SCRATCH_ROOT_LEN: usize = 107 - 29 - 40;
+
+/// Uids are never reissued, so the range has to outlast every project the host will ever have.
+const DEFAULT_UID_RANGE_END: u32 = 1 << 30;
+
+/// Past this a uid reads as negative to anything that holds it signed.
+const MAX_UID_RANGE_END: u32 = i32::MAX as u32;
+
 impl Config {
     pub fn from_env() -> Result<Self> {
         let secret = var("WHEEL_HOST_SECRET")?;
@@ -168,6 +180,36 @@ impl Config {
             ),
         };
 
+        let scratch_dir = var_or(
+            "WHEEL_SCRATCH_ROOT",
+            crate::supervisor::DEFAULT_HOST_SCRATCH_ROOT,
+        );
+        if backend == Backend::Process && scratch_dir.len() > MAX_SCRATCH_ROOT_LEN {
+            bail!(
+                "WHEEL_SCRATCH_ROOT is {} bytes, over the {MAX_SCRATCH_ROOT_LEN} that leave room \
+                 for a unix socket under an agent's TMPDIR",
+                scratch_dir.len()
+            );
+        }
+
+        let uid_range_start = parse_or("UID_RANGE_START", 20_000u32)?;
+        let uid_stride = parse_or("UID_STRIDE", 64u32)?;
+        let uid_range_end = parse_or("UID_RANGE_END", DEFAULT_UID_RANGE_END)?;
+        if backend == Backend::Process
+            && uid_range_start
+                .checked_add(uid_stride)
+                .is_none_or(|first_block_end| uid_range_end <= first_block_end)
+        {
+            bail!(
+                "UID_RANGE_END ({uid_range_end}) must be greater than UID_RANGE_START + \
+                 UID_STRIDE ({uid_range_start} + {uid_stride})"
+            );
+        }
+
+        if backend == Backend::Process && uid_range_end > MAX_UID_RANGE_END {
+            bail!("UID_RANGE_END ({uid_range_end}) must be at most {MAX_UID_RANGE_END}");
+        }
+
         Ok(Config {
             // BIND_ADDR wins if set; otherwise $PORT, which is what the platform's health
             // checker probes. Binding 7100 while the platform checks $PORT means every probe
@@ -188,8 +230,9 @@ impl Config {
             nano_cpus: (parse_or("CONTAINER_CPUS", 1.0f64)? * 1e9) as i64,
             pids_limit: parse_or("CONTAINER_PIDS_LIMIT", 512i64)?,
             start_timeout_secs: parse_or("START_TIMEOUT_SECS", 30u64)?,
-            uid_range_start: parse_or("UID_RANGE_START", 20_000u32)?,
-            uid_stride: parse_or("UID_STRIDE", 64u32)?,
+            uid_range_start,
+            uid_stride,
+            uid_range_end,
             run_dir: var_or("WHEEL_RUN_DIR", DEFAULT_RUN_DIR),
             rlimit_nproc: parse_or("RLIMIT_NPROC", 4096u64)?,
             // 0 means unlimited, which is the default: a virtual-address-space cap is what kills
@@ -209,7 +252,7 @@ impl Config {
             reconcile_concurrency: parse_or("RECONCILE_CONCURRENCY", 8usize)?,
             engine_base_url: var_or("ENGINE_BASE_URL", "http://127.0.0.1:7000"),
             oauth_allowed_projects: parse_oauth_allowlist()?,
-            scratch_dir: var_or("WHEEL_SCRATCH_ROOT", "/var/lib/wheel/scratch"),
+            scratch_dir,
         })
     }
 
@@ -231,6 +274,7 @@ impl Config {
             start_timeout_secs: 30,
             uid_range_start: 20_000,
             uid_stride: 64,
+            uid_range_end: DEFAULT_UID_RANGE_END,
             run_dir: format!("{data_dir}/run"),
             rlimit_nproc: 4096,
             rlimit_address_space_bytes: None,

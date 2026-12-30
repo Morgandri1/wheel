@@ -5,7 +5,7 @@ the derivation is in the type system rather than in a convention:
 
 | primitive | what it is | trait | crate |
 |-----------|------------|-------|-------|
-| **Agent**  | an agnostic handle on any OpenAI-compatible source | `wheel_core::Agent` | `wheel-core` |
+| **Agent**  | an agnostic handle on any agent source | `wheel_core::Agent` | `wheel-core` |
 | **Socket** | any line of communication — a shell pipe, a TCP/UDP tunnel, a unix socket, an in-process channel | `wheel_core::Socket` | `wheel-core` |
 | **Packet** | any finite, addressable piece of data | `wheel_core::Packet` | `wheel-core` |
 | **Program** | any deterministic, authored compute object | `wheel_core::Program` | `wheel-core` |
@@ -43,7 +43,7 @@ registration is produced, not how it is consumed.
 ```
 wheel-core    (traits + registry)     ← the four primitives
    |            default = []           → the 4 traits + the identity codec
-   |            full                 → derived + http + process + net
+   |            full                 → derived
 wheel-board   (pure data, no I/O)     ← the board's canonical shapes
 wheel-kernel  (infrastructure)        ← config, sqlite, vault, auth, events, caps, tools, mcp
 wheel-std-extensions (the extensions Wheel ships with)

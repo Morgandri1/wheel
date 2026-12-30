@@ -150,6 +150,7 @@ impl ProcessSandbox {
         id: &Uuid,
         secrets: &Secrets,
         socket: &Path,
+        uid: u32,
     ) -> Vec<(&'static str, String)> {
         vec![
             ("WHEEL_ROLE", "engine".to_string()),
@@ -167,7 +168,7 @@ impl ProcessSandbox {
             ("WHEEL_LISTEN", format!("unix://{}", socket.display())),
             (
                 crate::supervisor::ENV_HOST_SCRATCH,
-                self.scratch_dir(id).display().to_string(),
+                self.scratch_dir(uid).display().to_string(),
             ),
             ("WHEEL_LOG", "json".to_string()),
             ("TMPDIR", self.tmp_dir(id).display().to_string()),
@@ -190,8 +191,9 @@ impl ProcessSandbox {
         self.project_dir(id).join("tmp")
     }
 
-    pub fn scratch_dir(&self, id: &Uuid) -> PathBuf {
-        PathBuf::from(&self.cfg.scratch_dir).join(id.to_string())
+    /// Named for the project's base uid, which is short and is never given to another project.
+    pub fn scratch_dir(&self, uid: u32) -> PathBuf {
+        PathBuf::from(&self.cfg.scratch_dir).join(uid.to_string())
     }
 
     pub fn run_dir(&self, id: &Uuid) -> PathBuf {
@@ -202,9 +204,19 @@ impl ProcessSandbox {
         self.run_dir(id).join("engine.sock")
     }
 
+    /// This project's base uid. A new one has been used by nothing yet, so whatever sits under
+    /// its scratch and socket names was left by someone else and is cleared. The data directory
+    /// is not touched: after a lost `host.db` that is the tenant's work.
     async fn uid_for(&self, id: &Uuid) -> Result<u32> {
+        let clear = |uid| {
+            for dir in [self.scratch_dir(uid), self.run_dir(id)] {
+                crate::host::uid_floor::remove(&dir)
+                    .with_context(|| format!("clearing {}", dir.display()))?;
+            }
+            Ok(())
+        };
         self.store
-            .allocate_uid(id, self.cfg.uid_range_start, self.cfg.uid_stride)
+            .allocate_uid_after(id, self.cfg.uid_range_start, self.cfg.uid_stride, clear)
             .await
     }
 }
@@ -460,7 +472,7 @@ impl Sandbox for ProcessSandbox {
         {
             // SAFETY: geteuid takes no arguments and cannot fail.
             prepare_scratch_parent(self.cfg.scratch_dir.as_ref(), unsafe { libc::geteuid() })?;
-            prepare_scratch_dir(&self.scratch_dir(id), uid, gid)?;
+            prepare_scratch_dir(&self.scratch_dir(uid), uid, gid)?;
         }
         Ok(())
     }
@@ -487,7 +499,7 @@ impl Sandbox for ProcessSandbox {
         let limits = Rlimits::from(&self.cfg);
         let mut cmd = tokio::process::Command::new("wheel-engine");
         cmd.env_clear().kill_on_drop(false);
-        for (k, v) in self.engine_env(id, secrets, &socket) {
+        for (k, v) in self.engine_env(id, secrets, &socket, uid) {
             cmd.env(k, v);
         }
 
@@ -571,12 +583,14 @@ impl Sandbox for ProcessSandbox {
     async fn destroy(&self, id: &Uuid) -> Result<()> {
         self.stop(id).await?;
         // Does not follow symlinks, so a tenant cannot aim this at anything else.
-        let scratch = self.scratch_dir(id);
-        match std::fs::remove_dir_all(&scratch) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(e).with_context(|| format!("removing {}", scratch.display()))
+        if let Some(uid) = self.store.get(id).await?.and_then(|r| r.uid_base) {
+            let scratch = self.scratch_dir(uid);
+            match std::fs::remove_dir_all(&scratch) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(e).with_context(|| format!("removing {}", scratch.display()))
+                }
+                _ => {}
             }
-            _ => {}
         }
         // The uid allocation deliberately survives in the store: see `Store::allocate_uid`, a
         // recycled uid would inherit any file this project left behind.
@@ -659,6 +673,55 @@ fn leftover_pids(proc_root: &Path, range: &std::ops::Range<u32>) -> Vec<i32> {
         }
     }
     out
+}
+
+/// Processes running under a uid that has been given out, other than those of a project about to
+/// be restored: its start asks its old engine to exit first.
+fn stray_pids(
+    proc_root: &Path,
+    given_out: &std::ops::Range<u32>,
+    restoring: &[u32],
+    stride: u32,
+) -> Vec<i32> {
+    leftover_pids(proc_root, given_out)
+        .into_iter()
+        .filter(|pid| {
+            real_uid(&proc_root.join(pid.to_string()).join("status")).is_some_and(|uid| {
+                !crate::host::uid_floor::is_reserved(uid)
+                    && !restoring
+                        .iter()
+                        .any(|&base| uid >= base && uid - base < stride)
+            })
+        })
+        .collect()
+}
+
+/// Kill what no restored project will account for, before any engine starts: after a lost
+/// `host.db` nothing else remembers these uids.
+pub(crate) async fn kill_strays(cfg: &Config, store: &Store) -> Result<()> {
+    let given_out = cfg.uid_range_start..store.watermark(cfg.uid_range_start).await?;
+    let mut restoring = Vec::new();
+    for rec in store.all_desired_running().await? {
+        restoring.extend(store.get(&rec.id).await?.and_then(|r| r.uid_base));
+    }
+    let proc_root = Path::new("/proc");
+    let deadline = Instant::now() + Duration::from_secs(cfg.reap_grace_secs + 1);
+    loop {
+        let strays = stray_pids(proc_root, &given_out, &restoring, cfg.uid_stride);
+        if strays.is_empty() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "{} stray processes survived SIGKILL",
+            strays.len()
+        );
+        for pid in strays {
+            tracing::warn!(pid, "killing a process no project accounts for");
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// The real uid from a `/proc/<pid>/status` file — field 1 of the `Uid:` line (real, not effective:
@@ -796,6 +859,52 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn what_was_left_under_a_new_projects_names_is_cleared_once() {
+        let dir = tempdir();
+        let sb = sandbox_in(&dir);
+        let id = Uuid::new_v4();
+        sb.store.upsert(&id, "s", "k").await.unwrap();
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("kept"), "").unwrap();
+        let start = sb.cfg.uid_range_start;
+        let next = sb.store.watermark(start).await.unwrap();
+        let planted = sb.scratch_dir(next);
+        std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&planted).unwrap();
+        std::os::unix::fs::symlink(&outside, planted.join("link")).unwrap();
+
+        sb.uid_for(&id).await.unwrap();
+        assert!(!planted.exists());
+        assert!(outside.join("kept").exists(), "the link was followed");
+
+        std::fs::create_dir_all(&planted).unwrap();
+        sb.uid_for(&id).await.unwrap();
+        assert!(planted.exists(), "a project's own scratch was wiped");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The layout the supervisor puts under the directory this names, `tmp/<12 hex>`, and a
+    /// tool's socket name still have to fit in a socket path.
+    #[test]
+    fn a_socket_in_an_agents_tmpdir_fits_under_the_default_root() {
+        let dir = tempdir();
+        let mut sb = sandbox_in(&dir);
+        sb.cfg.scratch_dir = crate::supervisor::DEFAULT_HOST_SCRATCH_ROOT.into();
+
+        let socket = sb
+            .scratch_dir(u32::MAX)
+            .join("tmp")
+            .join("0123456789ab")
+            .join("s".repeat(40));
+
+        let len = socket.as_os_str().len();
+        assert!(len <= 107, "a socket path of {len} bytes does not fit");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_project_directory_is_private_whether_it_is_new_or_was_left_open() {
         use std::os::unix::fs::PermissionsExt;
@@ -880,6 +989,25 @@ mod tests {
         assert_eq!(mode_of(&dir), 0o755, "a refused directory was changed");
     }
 
+    /// The names are short because they are uids, so two projects cannot arrive at one. A
+    /// directory already there under a project's name but owned by someone else is still refused:
+    /// see `a_project_scratch_dir_that_is_not_as_the_host_makes_it_is_refused_untouched`.
+    #[tokio::test]
+    async fn no_two_projects_share_a_scratch_name_even_when_their_ids_start_alike() {
+        let dir = tempdir();
+        let sb = sandbox_in(&dir);
+        let ids = [
+            Uuid::from_u128(0x0123_4567_0000_0000_0000_0000_0000_0001),
+            Uuid::from_u128(0x0123_4567_0000_0000_0000_0000_0000_0002),
+        ];
+        let mut names = Vec::new();
+        for id in ids {
+            sb.store.upsert(&id, "s", "v").await.unwrap();
+            names.push(sb.scratch_dir(sb.uid_for(&id).await.unwrap()));
+        }
+        assert_ne!(names[0], names[1]);
+    }
+
     #[tokio::test]
     async fn the_engine_is_told_its_scratch_dir_and_destroy_takes_it_away() {
         let dir = tempdir();
@@ -889,16 +1017,18 @@ mod tests {
             engine_secret: "engine-secret-at-least-16-chars".into(),
             vault_key: "dmF1bHQta2V5".into(),
         };
-        let env = sb.engine_env(&id, &secrets, std::path::Path::new("/run/x.sock"));
+        sb.store.upsert(&id, "s", "v").await.unwrap();
+        let uid = sb.uid_for(&id).await.unwrap();
+        let env = sb.engine_env(&id, &secrets, std::path::Path::new("/run/x.sock"), uid);
         let told = env
             .iter()
             .find(|(k, _)| *k == crate::supervisor::ENV_HOST_SCRATCH)
             .map(|(_, v)| v.clone());
-        assert_eq!(told, Some(sb.scratch_dir(&id).display().to_string()));
+        assert_eq!(told, Some(sb.scratch_dir(uid).display().to_string()));
 
-        std::fs::create_dir_all(sb.scratch_dir(&id).join("cargo-target")).unwrap();
+        std::fs::create_dir_all(sb.scratch_dir(uid).join("cargo-target")).unwrap();
         sb.destroy(&id).await.expect("destroy");
-        assert!(!sb.scratch_dir(&id).exists());
+        assert!(!sb.scratch_dir(uid).exists());
     }
 
     /// The bug this pins: the vault key reached the host and stopped there, so every vault write in
@@ -914,7 +1044,12 @@ mod tests {
             vault_key: "dmF1bHQta2V5LTMyLWJ5dGVzLWV4YWN0bHkhIQ==".into(),
         };
         let env: HashMap<_, _> = sb
-            .engine_env(&id, &secrets, std::path::Path::new("/run/wheel/x.sock"))
+            .engine_env(
+                &id,
+                &secrets,
+                std::path::Path::new("/run/wheel/x.sock"),
+                20_000,
+            )
             .into_iter()
             .collect();
 
@@ -953,6 +1088,7 @@ mod tests {
                 &Uuid::new_v4(),
                 &secrets,
                 std::path::Path::new("/run/x.sock"),
+                20_000,
             )
             .into_iter()
             .map(|(k, _)| k)
@@ -995,7 +1131,12 @@ mod tests {
         };
 
         let allowed_env: std::collections::HashMap<_, _> = sb
-            .engine_env(&allowed, &secrets, std::path::Path::new("/run/x.sock"))
+            .engine_env(
+                &allowed,
+                &secrets,
+                std::path::Path::new("/run/x.sock"),
+                20_000,
+            )
             .into_iter()
             .collect();
         assert_eq!(
@@ -1004,7 +1145,12 @@ mod tests {
         );
 
         let other_env: std::collections::HashMap<_, _> = sb
-            .engine_env(&other, &secrets, std::path::Path::new("/run/x.sock"))
+            .engine_env(
+                &other,
+                &secrets,
+                std::path::Path::new("/run/x.sock"),
+                20_000,
+            )
             .into_iter()
             .collect();
         assert_eq!(
@@ -1022,6 +1168,29 @@ mod tests {
             std::fs::write(d.join("status"), status).unwrap();
         }
         root
+    }
+
+    #[test]
+    fn only_processes_no_restored_project_accounts_for_are_strays() {
+        let entries: Vec<(&str, String)> = [
+            ("101", 19_999),
+            ("102", 20_000),
+            ("103", 20_064),
+            ("104", 20_127),
+            ("105", 20_128),
+            ("106", 65_534),
+        ]
+        .into_iter()
+        .map(|(pid, uid)| (pid, status_for(uid)))
+        .collect();
+        let entries: Vec<(&str, &str)> = entries.iter().map(|(p, s)| (*p, s.as_str())).collect();
+        let proc = fake_proc(&entries);
+
+        let mut strays = stray_pids(&proc, &(20_000..70_000), &[20_064], 64);
+        strays.sort_unstable();
+
+        assert_eq!(strays, vec![102, 105]);
+        std::fs::remove_dir_all(&proc).ok();
     }
 
     fn status_for(uid: u32) -> String {
