@@ -65,10 +65,10 @@ NO_OUTGOING = {
     "table": "table has no outgoing wires",
     "vault": "vault has no outgoing wires",
     "chest": "chest has no outgoing wires",
-    "mcp":   "mcp's only outgoing wire is read->vault, inject only",
 }
 
 TOOL_ONLY = "tool's only outgoing wire is read->vault"  # same rule as endpoint
+MCP_ONLY = "mcp's only outgoing wire is read->vault, and only with inject (task 31)"
 EXTENSION_ONLY = "extension's only outgoing wire is send->agent; a kind narrows the core table, never widens it"
 
 def deny_reason(f, t, w):
@@ -76,6 +76,8 @@ def deny_reason(f, t, w):
         return TOOL_ONLY
     if f == "extension":
         return EXTENSION_ONLY
+    if f == "mcp":
+        return MCP_ONLY
     if f in NO_OUTGOING:
         return NO_OUTGOING[f]
     if f == "endpoint":
