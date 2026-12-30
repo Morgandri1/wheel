@@ -17,6 +17,7 @@
 //! | [`auth`] | credential classification and the OAuth session model |
 //! | [`oauth`] | the login/refresh flow, driven through [`spawn`] |
 //! | [`events`] | the `/v1/events` fan-out |
+//! | [`layout`] | the host-made directories and the check before trusting one |
 //! | [`caps`] | the wire-capability check every `/v1/cli/*` call runs |
 //! | [`tools`] | imported HTTP tool specs and their agent view |
 //! | [`mcp`] | the MCP stdio server's request handling |
@@ -36,6 +37,7 @@ pub mod caps;
 pub mod config;
 pub mod db;
 pub mod events;
+pub mod layout;
 pub mod mcp;
 pub mod oauth;
 pub mod peercred;
