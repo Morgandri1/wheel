@@ -756,6 +756,17 @@ impl Supervisor {
         })
     }
 
+    /// The credential workspaces are cloned with. Taken from what the agent's
+    /// vault wires put in its environment, so a wire never lends the clone more
+    /// than it gives the agent.
+    fn git_token(&self, agent: Uuid) -> Option<String> {
+        let conn = self.db.lock().unwrap();
+        let env = wheel_kernel::vault::env_for_agent(&conn, self.vault_key()?, agent).ok()?;
+        env.into_iter()
+            .find(|(k, _)| k == "GITHUB_TOKEN" || k == "GH_TOKEN")
+            .map(|(_, v)| v)
+    }
+
     pub fn supports_harness(&self, harness: wheel_board::Harness) -> bool {
         self.drivers.has(harness)
     }
@@ -939,18 +950,7 @@ impl Supervisor {
         // how three agents' full copies of one repository filled a 4.6 GB
         // volume. The credential goes through the askpass helper's environment
         // and every agent on a repo shares one object store.
-        let git_token = {
-            let conn = self.db.lock().unwrap();
-            self.vault_key().and_then(|vk| {
-                wheel_kernel::vault::env_for_agent(&conn, vk, agent)
-                    .ok()
-                    .and_then(|env| {
-                        env.into_iter()
-                            .find(|(k, _)| k == "GITHUB_TOKEN" || k == "GH_TOKEN")
-                            .map(|(_, v)| v)
-                    })
-            })
-        };
+        let git_token = self.git_token(agent);
         let materialised = workspace::materialise(
             &self.cfg.data_dir,
             &workspace,
@@ -5950,6 +5950,44 @@ done
         let after = state_of(&sup, id);
         assert_eq!(after.status, AgentStatus::Parked);
         assert!(!after.env_pending);
+    }
+
+    #[tokio::test]
+    async fn a_clone_gets_no_token_its_agents_vault_wire_does_not_give() {
+        let (sup, id, _dir) = shim_supervisor("clone-token", ECHO_HARNESS);
+        let vault = {
+            let conn = sup.db.lock().unwrap();
+            let vault = wheel_board::Node::new(
+                Uuid::new_v4(),
+                "git".parse().unwrap(),
+                wheel_board::Position::default(),
+                wheel_board::NodeConfig::Vault(wheel_board::VaultConfig { keys: vec![] }),
+            );
+            board::create(&conn, &vault).unwrap();
+            let vk = sup.vault_key().unwrap();
+            for key in ["GITHUB_TOKEN", "OTHER"] {
+                wheel_kernel::vault::put(&conn, vk, vault.id, key, "the-token").unwrap();
+            }
+            board::add_wire(&conn, id, vault.id, wheel_board::WireType::Read, None).unwrap();
+            vault.id
+        };
+        assert_eq!(sup.git_token(id).as_deref(), Some("the-token"));
+
+        let select = |key: &str, env: Option<&str>| {
+            let keys = vec![wheel_board::InjectKey {
+                key: key.into(),
+                env: env.map(Into::into),
+            }];
+            let conn = sup.db.lock().unwrap();
+            let read = wheel_board::WireType::Read;
+            board::set_wire_inject(&conn, id, vault, read, Some(Some(keys))).unwrap();
+        };
+        select("OTHER", None);
+        assert_eq!(sup.git_token(id), None, "the key is not selected");
+        select("GITHUB_TOKEN", Some("DEPLOY_TOKEN"));
+        assert_eq!(sup.git_token(id), None, "given under another name");
+        select("GITHUB_TOKEN", None);
+        assert_eq!(sup.git_token(id).as_deref(), Some("the-token"));
     }
 
     const ENV_DUMP_HARNESS: &str = r#"#!/bin/sh
