@@ -301,10 +301,12 @@ fn a_copy_stops_at_its_caps() {
         Budget {
             bytes: 1,
             files: 1000,
+            inflated: 1 << 30,
         },
         Budget {
             bytes: 1 << 30,
             files: 0,
+            inflated: 1 << 30,
         },
     ] {
         let open = open_one(&objects).unwrap();
@@ -318,6 +320,62 @@ fn a_copy_stops_at_its_caps() {
         );
         assert!(copied.is_err());
     }
+}
+
+/// The first loose object of the fixture's store, by path.
+fn loose_object(f: &Fixture) -> PathBuf {
+    let objects = f.store.join("objects");
+    std::fs::read_dir(&objects)
+        .unwrap()
+        .map(|dir| dir.unwrap().path())
+        .filter(|dir| dir.file_name().unwrap().len() == 2)
+        .find_map(|dir| std::fs::read_dir(dir).unwrap().next())
+        .expect("a local clone keeps loose objects")
+        .unwrap()
+        .path()
+}
+
+#[test]
+fn a_loose_object_that_is_not_what_its_name_says_is_refused() {
+    let refused = |f: &Fixture, what: &str| {
+        let agents = std::slice::from_ref(&f.agent);
+        for outcome in [check(&f.data, agents), privatise(&f.data, agents).map(drop)] {
+            let why = format!("{:#}", outcome.expect_err(what));
+            assert!(why.contains("migration_workspace_failed"), "{what}: {why}");
+        }
+        let node = f.data.join("repos").join(f.agent.node.to_string());
+        assert!(!node.exists(), "{what}");
+    };
+    // git writes objects read-only.
+    let write = |path: &Path, bytes: &[u8]| {
+        let _ = std::fs::remove_file(path);
+        std::fs::write(path, bytes).unwrap();
+    };
+
+    let f = fixture();
+    let object = loose_object(&f);
+    let sound = std::fs::read(&object).unwrap();
+    let elsewhere = f.store.join("objects/ab");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    write(&elsewhere.join("c".repeat(38)), &sound);
+    refused(&f, "another object's bytes");
+
+    let f = fixture();
+    let object = loose_object(&f);
+    let mut longer = std::fs::read(&object).unwrap();
+    longer.push(0);
+    write(&object, &longer);
+    refused(&f, "bytes after the stream");
+
+    let f = fixture();
+    write(&loose_object(&f), b"not zlib");
+    refused(&f, "no stream");
+
+    let f = fixture();
+    let sha256 = f.store.join("objects/ab");
+    std::fs::create_dir_all(&sha256).unwrap();
+    write(&sha256.join("c".repeat(62)), &sound);
+    refused(&f, "a sha-256 object");
 }
 
 #[test]

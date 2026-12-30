@@ -20,6 +20,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use flate2::read::ZlibDecoder;
+use sha1::{Digest, Sha1};
 use uuid::Uuid;
 use wheel_std_extensions::supervisor::workspace::store_dir;
 
@@ -55,6 +57,8 @@ const DEPTH_MAX: usize = 64;
 struct Budget {
     bytes: u64,
     files: u64,
+    /// What its loose objects may inflate to, so a few small files cannot hold the migration up.
+    inflated: u64,
 }
 
 impl Default for Budget {
@@ -62,6 +66,7 @@ impl Default for Budget {
         Self {
             bytes: 4 << 30,
             files: 200_000,
+            inflated: 16 << 30,
         }
     }
 }
@@ -85,9 +90,54 @@ fn is_object(rel: &Path) -> bool {
     let parts: Vec<_> = rel.iter().filter_map(OsStr::to_str).collect();
     match parts.as_slice() {
         ["pack", name] => name.ends_with(".pack") || name.ends_with(".idx"),
-        [dir, name] => hex(dir, 2) && hex(name, 38),
-        _ => false,
+        _ => loose_id(rel).is_some(),
     }
+}
+
+/// The id a loose object's path gives it; `None` for anything that is not a loose object.
+fn loose_id(rel: &Path) -> Option<String> {
+    let parts: Vec<_> = rel.iter().filter_map(OsStr::to_str).collect();
+    match parts.as_slice() {
+        [dir, name] if hex(dir, 2) && (hex(name, 38) || hex(name, 62)) => {
+            Some(format!("{dir}{name}"))
+        }
+        _ => None,
+    }
+}
+
+/// The file at `path` is one zlib stream and nothing after it, and what it inflates to hashes to
+/// `id`. SHA-1 only: the config written for the copy cannot describe a SHA-256 repository.
+fn check_loose(path: &Path, shown: &Path, id: &str, budget: &mut Budget) -> Result<()> {
+    anyhow::ensure!(
+        id.len() == 40,
+        "{} belongs to a SHA-256 repository, which the migration cannot carry over",
+        shown.display()
+    );
+    let file = File::open(path).with_context(|| format!("opening {}", shown.display()))?;
+    let length = file.metadata()?.len();
+    let mut inflating = ZlibDecoder::new(file);
+    let mut hash = Sha1::new();
+    let mut chunk = vec![0; 64 * 1024];
+    loop {
+        let read = inflating
+            .read(&mut chunk)
+            .with_context(|| format!("{} does not inflate", shown.display()))?;
+        if read == 0 {
+            break;
+        }
+        budget.inflated = budget
+            .inflated
+            .checked_sub(read as u64)
+            .context("the store's objects inflate to too much")?;
+        hash.update(&chunk[..read]);
+    }
+    let actual: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    anyhow::ensure!(
+        inflating.total_in() == length && actual == id,
+        "{} is not the object its name says",
+        shown.display()
+    );
+    Ok(())
 }
 
 /// `git check-ref-format`, for a name under `refs/`.
@@ -674,6 +724,11 @@ fn copy(
         remove_if_there(to)?;
         // Through the descriptor that was judged, from its start: a ref has been read.
         std::fs::copy(fd_path(from), to).with_context(|| format!("copying {}", shown.display()))?;
+    }
+    if let (Tree::Objects, Some(id)) = (tree, loose_id(rel)) {
+        // The copy where there is one: it is what the node will read.
+        let made = to.map_or_else(|| fd_path(from), Path::to_path_buf);
+        check_loose(&made, shown, &id, budget)?;
     }
     Ok(())
 }
