@@ -20,8 +20,7 @@ use serde::Deserialize;
 use super::layout::{Ids, ENGINE_TMP, NODE_PARENTS};
 use super::migrate::{
     block_process, check_header, cstr, fstat, kind, last_os, lstat_at, names, open_dir,
-    open_dir_at, read_engine_file, remove_tree, validate_nodes, Chown, NodeEntry, REMOVE_MAX_DEPTH,
-    REMOVE_MAX_ENTRIES,
+    open_dir_at, read_engine_file, remove_tree, validate_nodes, walk, Chown, NodeEntry,
 };
 
 /// Written by the engine at every retire and at boot.
@@ -214,63 +213,48 @@ fn hand_to_engine(
     notes: &mut Vec<String>,
 ) -> Result<()> {
     let dev = fstat(data)?.st_dev;
-    let mut seen = 0u64;
-    let mut stack = vec![(open_dir_at(data, &cstr(".")?)?, 0usize)];
-    while let Some((dir, depth)) = stack.pop() {
-        for entry in names(dir.as_fd())? {
-            // A quarantine, the engine's or the host's, stays as it was moved: engine-only 0700.
-            if depth == 0
-                && entry
-                    .to_bytes()
-                    .starts_with(super::migrate::QUARANTINE_PREFIX.as_bytes())
-            {
-                continue;
-            }
-            let Some(st) = lstat_at(dir.as_fd(), &entry)? else {
-                continue;
-            };
-            seen += 1;
-            anyhow::ensure!(
-                seen <= REMOVE_MAX_ENTRIES,
-                "the data dir holds more than {REMOVE_MAX_ENTRIES} entries"
-            );
-            let mine = st.st_uid == uid;
-            match kind(&st) {
-                libc::S_IFDIR if st.st_dev != dev => {}
-                libc::S_IFDIR => {
-                    anyhow::ensure!(
-                        depth + 1 < REMOVE_MAX_DEPTH,
-                        "the data dir is deeper than {REMOVE_MAX_DEPTH} levels"
-                    );
-                    let sub = open_dir_at(dir.as_fd(), &entry)?;
-                    if mine {
-                        owner.chown(sub.as_fd(), None, ids.engine_uid, ids.engine_gid)?;
-                        defang(sub.as_fd(), st.st_mode)?;
-                    }
-                    stack.push((sub, depth + 1));
+    let top = open_dir_at(data, &cstr(".")?)?;
+    walk(top, "the data dir", |dir, entry, st, depth| {
+        // A quarantine, the engine's or the host's, stays as it was moved: engine-only 0700.
+        if depth == 0
+            && entry
+                .to_bytes()
+                .starts_with(super::migrate::QUARANTINE_PREFIX.as_bytes())
+        {
+            return Ok(false);
+        }
+        let mine = st.st_uid == uid;
+        match kind(st) {
+            libc::S_IFDIR if st.st_dev != dev => Ok(false),
+            libc::S_IFDIR => {
+                if mine {
+                    let sub = open_dir_at(dir, entry)?;
+                    owner.chown(sub.as_fd(), None, ids.engine_uid, ids.engine_gid)?;
+                    defang(sub.as_fd(), st.st_mode)?;
                 }
-                libc::S_IFREG if mine && st.st_nlink == 1 => {
-                    let Some(file) = open_file_nofollow(dir.as_fd(), &entry)? else {
-                        continue;
-                    };
+                Ok(true)
+            }
+            libc::S_IFREG if mine && st.st_nlink == 1 => {
+                if let Some(file) = open_file_nofollow(dir, entry)? {
                     owner.chown(file.as_fd(), None, ids.engine_uid, ids.engine_gid)?;
                     defang(file.as_fd(), st.st_mode)?;
                 }
-                _ if mine => {
-                    // SAFETY: valid fd and name; unlink does not follow a link.
-                    if unsafe { libc::unlinkat(dir.as_raw_fd(), entry.as_ptr(), 0) } != 0 {
-                        return Err(last_os("removing a special file of a retired uid"));
-                    }
-                    notes.push(format!(
-                        "removed {}: a link, special or multi-link file of a retired uid",
-                        entry.to_string_lossy()
-                    ));
-                }
-                _ => {}
+                Ok(false)
             }
+            _ if mine => {
+                // SAFETY: valid fd and name; unlink does not follow a link.
+                if unsafe { libc::unlinkat(dir.as_raw_fd(), entry.as_ptr(), 0) } != 0 {
+                    return Err(last_os("removing a special file of a retired uid"));
+                }
+                notes.push(format!(
+                    "removed {}: a link, special or multi-link file of a retired uid",
+                    entry.to_string_lossy()
+                ));
+                Ok(false)
+            }
+            _ => Ok(false),
         }
-    }
-    Ok(())
+    })
 }
 
 /// Clears group/other write and setuid/setgid on what a retired uid hands over.
@@ -331,40 +315,26 @@ fn sweep_owned(
     notes: &mut Vec<String>,
 ) -> Result<()> {
     let dev = fstat(root)?.st_dev;
-    let mut seen = 0u64;
-    let mut stack = vec![(open_dir_at(root, &cstr(".")?)?, 0usize)];
-    while let Some((dir, depth)) = stack.pop() {
-        for entry in names(dir.as_fd())? {
+    let top = open_dir_at(root, &cstr(".")?)?;
+    walk(
+        top,
+        &shown.display().to_string(),
+        |dir, entry, st, depth| {
             if depth == 0 && skip.is_some_and(|s| entry.to_bytes().starts_with(s.as_bytes())) {
-                continue;
+                return Ok(false);
             }
-            let Some(st) = lstat_at(dir.as_fd(), &entry)? else {
-                continue;
-            };
-            seen += 1;
-            anyhow::ensure!(
-                seen <= REMOVE_MAX_ENTRIES,
-                "{} holds more than {REMOVE_MAX_ENTRIES} entries",
-                shown.display()
-            );
             if st.st_uid == uid {
-                remove_tree(dir.as_fd(), &entry)?;
+                remove_tree(dir, entry)?;
                 notes.push(format!(
                     "removed {} under {}",
                     entry.to_string_lossy(),
                     shown.display()
                 ));
-            } else if kind(&st) == libc::S_IFDIR && st.st_dev == dev {
-                anyhow::ensure!(
-                    depth + 1 < REMOVE_MAX_DEPTH,
-                    "{} is deeper than {REMOVE_MAX_DEPTH} levels",
-                    shown.display()
-                );
-                stack.push((open_dir_at(dir.as_fd(), &entry)?, depth + 1));
+                return Ok(false);
             }
-        }
-    }
-    Ok(())
+            Ok(kind(st) == libc::S_IFDIR && st.st_dev == dev)
+        },
+    )
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]

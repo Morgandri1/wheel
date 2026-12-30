@@ -643,36 +643,35 @@ impl<'a> Migration<'a> {
         let dev = st.st_dev;
         self.owner.chown(top.as_fd(), None, c.uid, c.gid)?;
         fchmod(top.as_fd(), c.mode)?;
-        let mut stack = vec![top];
-        while let Some(dir) = stack.pop() {
-            for entry in names(dir.as_fd())? {
-                let Some(st) = lstat_at(dir.as_fd(), &entry)? else {
-                    continue;
-                };
-                match kind(&st) {
-                    libc::S_IFDIR if st.st_dev != dev => self.notes.push(format!(
-                        "left {}/{}/…/{}: another filesystem",
-                        c.parent,
-                        c.name,
+        let what = format!("{}/{}", c.parent, c.name);
+        walk(top, &what, |dir, entry, st, _| {
+            match kind(st) {
+                libc::S_IFDIR if st.st_dev != dev => {
+                    self.notes.push(format!(
+                        "left {what}/…/{}: another filesystem",
                         entry.to_string_lossy()
-                    )),
-                    libc::S_IFDIR => {
-                        let sub = open_dir_at(dir.as_fd(), &entry)?;
-                        self.owner.chown(sub.as_fd(), None, c.uid, c.gid)?;
-                        if c.shared {
-                            fchmod(sub.as_fd(), (st.st_mode & 0o7777) | 0o2070)?;
-                        }
-                        stack.push(sub);
+                    ));
+                    Ok(false)
+                }
+                libc::S_IFDIR => {
+                    let sub = open_dir_at(dir, entry)?;
+                    self.owner.chown(sub.as_fd(), None, c.uid, c.gid)?;
+                    if c.shared {
+                        fchmod(sub.as_fd(), (st.st_mode & 0o7777) | 0o2070)?;
                     }
-                    // Any non-directory: a link, fifo or socket can be hard-linked too.
-                    _ if st.st_nlink > 1 => {
-                        self.quarantine(dir.as_fd(), &entry, "a file with more than one link")?
-                    }
-                    _ => self.owner.chown(dir.as_fd(), Some(&entry), c.uid, c.gid)?,
+                    Ok(true)
+                }
+                // Any non-directory: a link, fifo or socket can be hard-linked too.
+                _ if st.st_nlink > 1 => {
+                    self.quarantine(dir, entry, "a file with more than one link")?;
+                    Ok(false)
+                }
+                _ => {
+                    self.owner.chown(dir, Some(entry), c.uid, c.gid)?;
+                    Ok(false)
                 }
             }
-        }
-        Ok(())
+        })
     }
 
     /// Last (U1d): the database and its journal, each a single-link regular file, become the
@@ -870,6 +869,52 @@ pub(crate) fn open_nofollow(dir: BorrowedFd, name: &str) -> Result<Option<OwnedF
 pub(crate) const REMOVE_MAX_DEPTH: usize = 256;
 pub(crate) const REMOVE_MAX_ENTRIES: u64 = 4_000_000;
 
+/// Visits every entry under `top`, depth first, without following a link: `visit(dir, name,
+/// lstat, depth)` with `depth` 0 for `top`'s own entries, and returns whether to descend into that
+/// entry. A dir is opened only when its turn comes, so the fds held are bounded by the depth, not
+/// the width. Past [`REMOVE_MAX_DEPTH`] or [`REMOVE_MAX_ENTRIES`] it stops with an error naming
+/// `what`, never a panic or a stack overflow (adversary M2).
+pub(crate) fn walk(
+    top: OwnedFd,
+    what: &str,
+    mut visit: impl FnMut(BorrowedFd, &CStr, &libc::stat, usize) -> Result<bool>,
+) -> Result<()> {
+    use std::rc::Rc;
+    let mut seen = 0u64;
+    let mut stack: Vec<(Rc<OwnedFd>, Option<CString>, usize)> = vec![(Rc::new(top), None, 0)];
+    while let Some((parent, name, depth)) = stack.pop() {
+        let dir = match name {
+            None => parent,
+            Some(n) => match open_dir_at(parent.as_fd(), &n) {
+                Ok(fd) => Rc::new(fd),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(anyhow::Error::new(e)
+                        .context(format!("opening {} under {what}", n.to_string_lossy())))
+                }
+            },
+        };
+        for entry in names(dir.as_fd())? {
+            let Some(st) = lstat_at(dir.as_fd(), &entry)? else {
+                continue;
+            };
+            seen += 1;
+            anyhow::ensure!(
+                seen <= REMOVE_MAX_ENTRIES,
+                "{what} holds more than {REMOVE_MAX_ENTRIES} entries"
+            );
+            if visit(dir.as_fd(), &entry, &st, depth)? {
+                anyhow::ensure!(
+                    depth + 1 < REMOVE_MAX_DEPTH,
+                    "{what} is deeper than {REMOVE_MAX_DEPTH} levels"
+                );
+                stack.push((dir.clone(), Some(entry), depth + 1));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Deletes a tree without following links or leaving the directory's filesystem. Iterative, with
 /// [`REMOVE_MAX_DEPTH`] and [`REMOVE_MAX_ENTRIES`] as caps: past either it stops with an error and
 /// leaves the rest, so a deep tree can neither overflow the stack nor exhaust fds.
@@ -942,21 +987,17 @@ fn tree_bytes(dir: BorrowedFd, name: &CStr) -> Result<u64> {
         return Ok(st.st_size.max(0) as u64);
     }
     let mut total = 0;
-    let mut stack = vec![open_dir_at(dir, name)?];
-    while let Some(d) = stack.pop() {
-        for child in names(d.as_fd())? {
-            let Some(c) = lstat_at(d.as_fd(), &child)? else {
-                continue;
-            };
-            match kind(&c) {
-                libc::S_IFDIR if c.st_dev == st.st_dev => {
-                    stack.push(open_dir_at(d.as_fd(), &child)?)
-                }
-                libc::S_IFDIR => {}
-                _ => total += c.st_size.max(0) as u64,
+    walk(
+        open_dir_at(dir, name)?,
+        &name.to_string_lossy(),
+        |_, _, c, _| {
+            if kind(c) == libc::S_IFDIR {
+                return Ok(c.st_dev == st.st_dev);
             }
-        }
-    }
+            total += c.st_size.max(0) as u64;
+            Ok(false)
+        },
+    )?;
     Ok(total)
 }
 
@@ -1842,6 +1883,36 @@ mod tests {
         for d in [root, outside] {
             std::fs::remove_dir_all(d).unwrap();
         }
+    }
+
+    #[test]
+    fn a_tree_deeper_than_the_cap_is_refused_by_name_never_a_crash() {
+        let root = tempdir();
+        let mut deep = root.join("t");
+        for _ in 0..REMOVE_MAX_DEPTH + 2 {
+            deep.push("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let fd = open_dir(&root.join("t")).unwrap();
+        let mut visited = 0;
+        let e = walk(fd, "t", |_, _, st, _| {
+            visited += 1;
+            Ok(kind(st) == libc::S_IFDIR)
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("deeper than"), "{e}");
+        assert!(visited < REMOVE_MAX_DEPTH + 2);
+        let data = open_dir(&root).unwrap();
+        assert!(tree_bytes(data.as_fd(), &cstr("t").unwrap()).is_err());
+        let e = remove_tree(data.as_fd(), &cstr("t").unwrap()).unwrap_err();
+        assert!(e.to_string().contains("deeper than"), "{e}");
+        // The test's own cleanup has no cap.
+        std::process::Command::new("rm")
+            .arg("-rf")
+            .arg(&root)
+            .status()
+            .unwrap();
     }
 
     #[test]

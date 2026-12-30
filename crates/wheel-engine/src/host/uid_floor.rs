@@ -115,6 +115,35 @@ pub(crate) fn sweep_scratch(scratch_root: &Path, uids: &Range<u32>, bases: &[u32
 }
 
 /// Remove whatever is at `path`, without following it if it is a link. Nothing there is fine.
+/// On Linux through the capped iterative walk (adversary M2): a tree a tenant made arbitrarily
+/// deep refuses by name instead of overflowing the host's stack.
+#[cfg(target_os = "linux")]
+pub(crate) fn remove(path: &Path) -> std::io::Result<()> {
+    use std::os::fd::AsFd;
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(std::io::Error::other(format!(
+            "{} has no parent",
+            path.display()
+        )));
+    };
+    let parent = match crate::host::migrate::open_dir(parent) {
+        Ok(fd) => fd,
+        Err(e) if is_missing(&e) => return Ok(()),
+        Err(e) => return Err(std::io::Error::other(format!("{e:#}"))),
+    };
+    let name = std::ffi::CString::new(name.as_encoded_bytes())
+        .map_err(|_| std::io::Error::other("a nul in the name"))?;
+    crate::host::migrate::remove_tree(parent.as_fd(), &name)
+        .map_err(|e| std::io::Error::other(format!("{e:#}")))
+}
+
+#[cfg(target_os = "linux")]
+fn is_missing(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+}
+
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn remove(path: &Path) -> std::io::Result<()> {
     let gone = std::fs::symlink_metadata(path).and_then(|meta| {
         if meta.is_dir() {
