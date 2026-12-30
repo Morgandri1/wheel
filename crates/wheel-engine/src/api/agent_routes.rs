@@ -18,7 +18,7 @@ use uuid::Uuid;
 use wheel_board::{
     AgentStatus, MessageReceipt, MessageSender, NodeType, Timestamp, MAX_MESSAGE_BODY,
 };
-use wheel_kernel::spawn::NodeUid;
+use wheel_kernel::spawn::{NodeUid, SystemUid};
 
 use super::{ApiError, ApiResult, AppState};
 use crate::db::{board, messages};
@@ -802,16 +802,45 @@ fn login_staging(s: &AppState, id: Uuid) -> std::path::PathBuf {
     s.cfg.data_dir.join("oauth-staging").join(id.to_string())
 }
 
-/// Clears what an earlier sign-in left. The login flow makes the directory, as
-/// the node.
-async fn fresh_login_staging(
+/// The uid that handles vault credentials, which no node has.
+fn vault_uid() -> NodeUid {
+    NodeUid::system(SystemUid::VaultCredential)
+}
+
+/// Where a sign-in bound for a vault happens.
+fn vault_staging(s: &AppState, id: Uuid) -> std::path::PathBuf {
+    s.cfg
+        .data_dir
+        .join("oauth-refresh")
+        .join(format!("login-{id}"))
+}
+
+/// Where the sign-in being completed happened, and as whom.
+///
+/// Under a split a login that ran as the node can never reach a vault. Without
+/// one there is a single uid, and a caller that did not name the vault at
+/// `auth/begin` is served as before.
+async fn completed_staging(
     s: &AppState,
     id: Uuid,
-    run_as: NodeUid,
-) -> ApiResult<std::path::PathBuf> {
-    let dir = login_staging(s, id);
-    remove_as(run_as, &dir).await?;
-    Ok(dir)
+    for_vault: bool,
+) -> ApiResult<(NodeUid, std::path::PathBuf)> {
+    if for_vault {
+        let dir = vault_staging(s, id);
+        match wheel_kernel::as_node::stat(vault_uid(), &dir).await {
+            Ok(_) => return Ok((vault_uid(), dir)),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(ApiError::internal(e.to_string()))
+            }
+            Err(_) if wheel_kernel::spawn::uid_block().is_some() => {
+                return Err(ApiError::invalid(
+                    "start this sign-in again, naming save_to_vault when you start it",
+                ))
+            }
+            Err(_) => {}
+        }
+    }
+    Ok((run_as(s, id)?, login_staging(s, id)))
 }
 
 /// Remove what a node owns. Nothing there is success.
@@ -837,6 +866,14 @@ fn agent_harness(s: &AppState, id: Uuid) -> ApiResult<wheel_board::Harness> {
         .harness)
 }
 
+#[derive(Debug, Deserialize)]
+pub struct BeginLogin {
+    /// The vault the finished login will be saved to, if any. It has to be
+    /// said now: it decides whom the sign-in runs as.
+    #[serde(default)]
+    pub save_to_vault: Option<String>,
+}
+
 /// `POST /v1/agents/:id/auth/begin`
 ///
 /// Starts a real sign-in against the user's own Anthropic account and returns
@@ -849,7 +886,9 @@ fn agent_harness(s: &AppState, id: Uuid) -> ApiResult<wheel_board::Harness> {
 pub async fn auth_begin(
     State(s): State<AppState>,
     Path(id): Path<Uuid>,
+    body: Option<Json<BeginLogin>>,
 ) -> ApiResult<Json<wheel_board::AuthBegin>> {
+    let for_vault = body.is_some_and(|Json(b)| b.save_to_vault.is_some());
     let harness = agent_harness(&s, id)?;
     // Before anything is spawned: on `api-key-only` no login session may
     // exist at all, not one that is refused when it finishes.
@@ -867,8 +906,16 @@ pub async fn auth_begin(
     }
 
     s.logins.evict_expired().await;
-    let run_as = run_as(&s, id)?;
-    let staging = fresh_login_staging(&s, id, run_as).await?;
+    // A login bound for a vault is shared with every agent wired to it, so it
+    // must not sit where this node could put another account's tokens.
+    let (run_as, staging) = if for_vault {
+        (vault_uid(), vault_staging(&s, id))
+    } else {
+        (run_as(&s, id)?, login_staging(&s, id))
+    };
+    // One sign-in per agent: what either kind left goes.
+    remove_as(vault_uid(), &vault_staging(&s, id)).await?;
+    remove_as(self::run_as(&s, id)?, &login_staging(&s, id)).await?;
     let program = s.supervisor.harness_program().to_string();
 
     let (session, url) = s
@@ -906,8 +953,8 @@ async fn finish_paste_code(
         .map_err(login_error)?;
 
     let harness = agent_harness(s, id)?;
-    let run_as = run_as(s, id)?;
-    let staging = crate::auth::ScratchDir(login_staging(s, id), run_as);
+    let (run_as, dir) = completed_staging(s, id, save_to_vault.is_some()).await?;
+    let staging = crate::auth::ScratchDir(dir, run_as);
     // Read strictly, from the staging dir only: the CLI's own store file, a
     // regular file, and exactly its claude.ai login. The CLI exiting happily
     // with nothing readable there is a 502, not an agent that looks signed in
@@ -951,6 +998,7 @@ async fn finish_paste_code(
         }
         None => {
             let config_dir = s.cfg.creds_dir().join(id.to_string());
+            // Both ends are the node's: without a vault the login never left it.
             crate::auth::install_store(run_as, &staging.0, &config_dir)
                 .await
                 .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -2389,7 +2437,7 @@ mod tests {
         }
 
         async fn begin(&self) -> ApiResult<wheel_board::AuthBegin> {
-            auth_begin(State(self.state.clone()), Path(self.agent))
+            auth_begin(State(self.state.clone()), Path(self.agent), None)
                 .await
                 .map(|j| j.0)
         }
