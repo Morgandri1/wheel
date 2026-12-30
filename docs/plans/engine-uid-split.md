@@ -25,19 +25,19 @@ migration (U1e), and a test enumerates a real data dir against it.
 | `builder/` (replaces `creds/builder`) | engine : engine | 0700 |
 | `builder/token` | engine : engine | 0600 |
 | `builder-run/` (replaces `run/builder`) | engine : engine | 0711 (only so the system uid can reach its own turn dirs) |
-| `builder-run/<uuid>` (one Builder turn: HOME, CLAUDE_CONFIG_DIR, `system.md`) | system uid `base + 63` : agent group | 0700 |
+| `builder-run/<uuid>` (one Builder turn: HOME, CLAUDE_CONFIG_DIR, `system.md`) | system uid `base + 63` : its own gid `base + 63` | 0700 |
 | `oauth-refresh/` | engine : engine | 0711 |
-| `oauth-refresh/<uuid>` (one vault OAuth renewal: the CLI's config dir) | vault-credential uid `base + 62` : agent group | 0700 |
+| `oauth-refresh/<uuid>` (one vault OAuth renewal: the CLI's config dir) | vault-credential uid `base + 62` : its own gid `base + 62` | 0700 |
 | `chest/`, `scripts/` (and run dirs) | engine : engine | 0700, except `scripts/`: run dirs 0755, files 0644, set explicitly |
 | `creds/`, `run/`, `oauth-staging/`, `tmp/` (per-node scratch) | engine : agent group | 1730 (sticky, group may create, nobody lists) |
 | `creds/<node>`, `run/<node>`, `oauth-staging/<node>`, `tmp/<node>` | node uid : agent group | 0700 |
 | `ws/`, `repos/` | engine : agent group | 1730 (sticky) |
 | `ws/<workspace>` used by ONE node (the default), `repos/<node>` (that node's own git object store and common git dir: config, hooks)| node uid : agent group | 0700 (V1: private) |
 | `sock/` | engine : agent group | 0750 (`cli.sock` 0660 inside) |
-| `mirror/` (the git mirror, borrowed read-only through git alternates; `hooks/` empty) | fetch uid `base + 61` : agent group | 0755 dirs, 0644 files (read-only to nodes) |
+| `mirror/` (the git mirror, borrowed read-only through git alternates; `hooks/` empty) | fetch uid `base + 61` : its own gid `base + 61` | 0755 dirs, 0644 files (read-only to nodes) |
 | scratch root `S = /tmp/wheel-scratch/<P>` (off `/data`, on the container's large ephemeral disk) | engine : agent group | 1730 (sticky) |
 | `S/<node>/` holding `cargo/` (`CARGO_HOME`: small mutable state only, under 1 MiB: `config.toml`, cargo's lock files), `target/` (`CARGO_TARGET_DIR`) and `tmp/` (`TMPDIR`) | node uid : agent group | 0700 (V1: private) |
-| `S/crates/` (the shared crate store: one copy of every crate source the project's lockfiles name) | fetch uid `base + 61` : agent group | 0755 dirs, 0644 files (read-only to nodes) |
+| `S/crates/` (the shared crate store: one copy of every crate source the project's lockfiles name) | fetch uid `base + 61` : its own gid `base + 61` | 0755 dirs, 0644 files (read-only to nodes) |
 | `ws/<workspace>` the operator configured on SEVERAL nodes | first user's uid : that workspace's gid `g_ws` | 2770 (setgid; only the sharing nodes hold `g_ws`) |
 
 Toolchains: `RUSTUP_HOME` and the cargo/rustc proxies stay in the image's root-owned, read-only
@@ -203,8 +203,11 @@ script run dir.
 
 1. **Uids.** Each project already owns a block of `UID_STRIDE` (64) uids from `base`. The engine runs as
    `base`. The agent group is gid `base + 1`. Node `n`'s slot gives uid `base + 2 + slot`. A shared
-   workspace `k` gets gid `g_ws = base + 2 + k` from the same block. gids and uids are separate id spaces;
-   only the sharing nodes hold it. The host
+   workspace `k` gets gid `g_ws = base + 2 + k` from the same block, with `k < 59` so that `g_ws` stays
+   below `base + 61`. gids and uids are separate id spaces; only the sharing nodes hold it. The system
+   uids `base + 61` to `base + 63` each run with their OWN gid (the same number) and no supplementary groups
+   (`setgroups([])`). They are not in the agent group, so they cannot create anything in a 1730 parent or
+   a shared workspace (adversary, B1 follow-up). The host
    passes `WHEEL_UID_BASE` and `WHEEL_UID_STRIDE` to the engine. The engine refuses to start if they are
    inconsistent with its own uid. It also refuses if they are missing, unless `WHEEL_ISOLATION=shared_uid`
    is set explicitly, which only single-uid wheeld does. A host that forgets the block therefore fails
@@ -215,8 +218,8 @@ script run dir.
    - Because `CAP_SETUID` is unrestricted, the host also installs a **seccomp filter** before exec:
      - `set*uid` (all variants, -1 allowed where the call permits it) is allowed only for `base` and
        `[base + 2, base + 64)`;
-     - `set*gid` is allowed only for `base` and `base + 1`;
-     - `setgroups` is allowed only with size 0, or with every listed gid in `[base + 1, base + 64)`;
+     - `set*gid` is allowed only for `base`, `base + 1` and the system gids `base + 61` to `base + 63`;
+     - `setgroups` is allowed only with size 0, or with every listed gid in `[base + 1, base + 61)`;
      - anything else returns EPERM.
      - **U2a, user namespaces:** with `CAP_SETUID` in the parent namespace, a `uid_map` write can map any
        uid, and seccomp cannot filter that write. So `clone`, `unshare` and `setns` carrying
@@ -418,9 +421,12 @@ script run dir.
 - Every spawn site still goes through `child_command` (the existing guard test), and a spawned child
   reports its own node's uid (`base + 2 + slot`), gid `base + 1` and `CapEff == 0`; two agents get different uids, and neither can open the other's `/proc/<pid>/environ`, token file or `creds/<node>`.
 - The seccomp filter, from the engine, refuses `setuid(0)`, `setuid(base + 1)`, `setuid(base + 64)`,
-  `setuid(<another project's base>)`, a `setgid` outside `{base, base + 1}`, and a `setgroups` with a gid
-  outside `[base + 1, base + 64)`. It allows `setuid(base + 2)` as the control. A node child (no caps)
+  `setuid(<another project's base>)`, a `setgid` outside `{base, base + 1, base + 61, base + 62, base + 63}`,
+  and a `setgroups` with a gid outside `[base + 1, base + 61)`. It allows `setuid(base + 2)` as the control. A node child (no caps)
   cannot `setuid` to a sibling slot.
+- System children: a Builder, vault-credential or fetch child reports its own uid and gid (`base + 61`
+  to `base + 63`), an empty `Groups:` line and `CapEff == 0`, and gets EACCES creating anything in
+  `creds/`, `run/`, `tmp/`, `oauth-staging/` or a shared workspace.
 - V1: agent A cannot create, modify or read anything in agent B's private workspace, `repos/<B>`,
   `S/<B>` or `tmp/<B>`. A third node not configured on a shared workspace cannot enter it.
 - Script runs: a planted `usercustomize.py` or `.pth`, `~/.node_modules/x` or ancestor
