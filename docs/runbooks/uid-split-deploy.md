@@ -83,6 +83,14 @@ wheeld (`WHEEL_ISOLATION=shared_uid`) does not migrate.
    - `migration_disk_low`: grow the volume, then start the project.
    - `pid … still runs in the project's uid block`: a process survived the reap. Find it and stop
      it, then start the project.
+   - `scratch_reset_failed`: this boot could not move the project's scratch
+     (`/tmp/wheel-scratch/<base uid>`) aside, so it would carry over. Find why in the host log
+     ("could not move a project scratch aside"), fix it, and restart the host. The next boot
+     retries; the project stays refused until then. If the message says every start is refused,
+     the scratch root itself could not be reset.
+   - The host log line "could not remove old project scratch" for a `.reset-*` dir under `/tmp/wheel-scratch` means a
+     holding dir from a scratch reset was not fully deleted. It is root's 0700, so no project can
+     reach it and it only costs disk. The next boot tries again; delete it by hand if it stays.
 4. **Rollback.** Redeploy the previous image. Projects whose start was refused were not changed,
    so the old host runs them as before. Projects that did migrate do NOT run on a pre-split host:
    their data dir is 0711 and their files belong to slot uids. Roll back only before any project
