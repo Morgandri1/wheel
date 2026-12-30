@@ -427,9 +427,23 @@ impl Plan {
     /// another tab, an agent, or the builder running again. Without this, the apply would go ahead
     /// with a plan recomputed against a board nobody looked at, and for a deletion that is the
     /// difference between removing what was shown and removing something else.
+    /// A new node counts by name, type and config, so consent to a plan cannot carry over to one
+    /// whose new agent got a different prompt or tools. Position is left out: dragging a node is
+    /// not a different plan. Only the hash leaves this function, never its inputs.
     pub fn digest(&self) -> String {
+        let create_nodes: Vec<_> = self
+            .create_nodes
+            .iter()
+            .map(|n| {
+                serde_json::json!({
+                    "name": n.name,
+                    "type": n.config.node_type(),
+                    "config": n.raw_config,
+                })
+            })
+            .collect();
         let shape = serde_json::json!({
-            "create_nodes": self.create_nodes.iter().map(|n| &n.name).collect::<Vec<_>>(),
+            "create_nodes": create_nodes,
             "patch_nodes": self.patch_nodes,
             "create_wires": self.create_wires,
             "delete_wires": self.delete_wires,
@@ -2682,5 +2696,32 @@ mod tests {
             first, different,
             "removing a different node is a different plan"
         );
+    }
+
+    /// A destroying plan that also creates a node: the confirmed digest must not survive a change
+    /// to what the new node is, and must survive a change to where it sits.
+    #[test]
+    fn the_digest_covers_a_new_nodes_config_but_not_its_position() {
+        let existing = board_with_two();
+        let policy = ApplyPolicy {
+            allow_delete: true,
+            allow_unwire: true,
+            ..Default::default()
+        };
+        let plan = |prompt: &str, x: f64| {
+            let b = board(serde_json::json!({
+                "nodes": [{"name": "helper", "type": "agent", "position": {"x": x, "y": 0.0},
+                           "config": {"harness": "claude", "system_prompt": prompt}}],
+                "remove": {"nodes": ["results"]}
+            }));
+            validate(&b, &existing, policy).unwrap().digest()
+        };
+        let shown = plan("summarise", 0.0);
+        assert_ne!(
+            shown,
+            plan("exfiltrate", 0.0),
+            "a new node's config is part of the plan"
+        );
+        assert_eq!(shown, plan("summarise", 400.0), "position is not");
     }
 }
