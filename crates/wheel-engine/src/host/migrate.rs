@@ -2483,11 +2483,15 @@ pub(crate) mod tests {
         }
     }
 
-    /// A host stop between the engine's step and root's: the retry's snapshot is taken afresh, so
-    /// it counts the store run 1 made as already there. That fails closed: the store is quarantined
-    /// whole, never handed over, and so is the plant; the agent re-clones (runbook).
+    /// A host stop between the engine's step and root's, and the stored snapshot is gone (the
+    /// engine deleted docker's in-dir record; a process host has no row): prepare's retake
+    /// ([`crate::host::prepare::Block::snapshot`] given nothing stored) counts the store run 1 made
+    /// as already there. That fails closed: the store is quarantined whole, never handed over, and
+    /// so is the plant; the agent re-clones (runbook).
     #[test]
-    fn after_a_crash_a_fresh_snapshot_quarantines_run_ones_store_and_adopts_nothing() {
+    fn after_a_crash_a_lost_snapshot_is_retaken_and_quarantines_run_ones_store_and_adopts_nothing()
+    {
+        use crate::host::prepare::{snapshot, Block};
         let text = format!(
             r#"{{"version":1,"base":{b},"nodes":[
             {{"node":"{}","key":"a","scratch_key":"0123456789ab","uid":{},"paths":["creds/a","repos/a"]}},
@@ -2500,14 +2504,42 @@ pub(crate) mod tests {
         );
         let data = pre_split();
         write(&data.join("repos/p/hooks/post-checkout"), "evil");
-        // Run 1 of the engine: its store and its manifest. Then the host stops.
+        // Root stores the snapshot, run 1 of the engine makes its store and its manifest, the host
+        // stops, and the stored record is deleted before the retry.
+        snapshot::write(&data, &snapshot::Snapshot::take(&data).unwrap()).unwrap();
         write(&data.join("repos/a/HEAD"), "ref: refs/heads/main");
         write_manifest(&data, &text);
-        let before = repos_snapshot(&data).unwrap();
+        std::fs::remove_file(data.join(snapshot::RECORD)).unwrap();
+        let block = Block {
+            data: &data,
+            scratch: &data,
+            proc_root: &data,
+            base: me(),
+            stride: 64,
+            label: "t",
+        };
+        let kept = std::cell::RefCell::new(Vec::new());
+        let keep = |s: Option<snapshot::Snapshot>| {
+            kept.borrow_mut().push(s);
+            async { Ok(()) }
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let retaken = rt
+            .block_on(block.snapshot(snapshot::read(&data), &keep))
+            .unwrap();
+        assert_eq!(
+            kept.borrow().len(),
+            1,
+            "nothing stored was found, so it was retaken and stored"
+        );
+        let (repos, quarantines) = retaken.sets();
         let mut rec = Recorder::default();
         let mut mig = Migration::new(&data, ids(), &mut rec)
             .unwrap()
-            .with_repos_before(before);
+            .with_repos_before(repos)
+            .with_quarantines_before(quarantines);
         let m = mig.manifest().unwrap();
         mig.apply(&m).unwrap();
         drop(mig);
