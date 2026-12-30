@@ -949,9 +949,13 @@ Every milestone: adversary and QA review, coverage at least 90 % per touched cra
 The two M1a limits on script runs that call back into the board:
 
 - **L1, callback depth:** at most 3 nested runs (a script runs a script that runs a script). A deeper run is refused,
-  `script_depth_exceeded`.
+  `script_depth_exceeded`. The **engine** counts depth from the calling run's token: each run's minted token carries its
+  depth, never an environment variable or header the script could reset. Test: a script that clears its environment still
+  gets `script_depth_exceeded` at depth 4.
 - **L2, concurrency:** concurrent script runs per project, default 4, nested ones included. A run over it is refused,
-  `script_concurrency_exceeded`, not queued, so a nested run cannot deadlock waiting for its parent's slot.
+  `script_concurrency_exceeded`, not queued, so a nested run cannot deadlock waiting for its parent's slot. A refusal emits
+  an event naming the callers (node names) holding the slots, so one agent starving the others is visible. There is **no
+  per-caller cap in v1**: that one caller can take all of a project's slots is an accepted in-project residual.
 
 **Per-milestone review list** (items code review must check, beyond the tests above):
 
