@@ -54,7 +54,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 # The migration checks each loose git object against its name, in process: no git runs as the
 # engine uid. flate2's default backend is miniz_oxide, so no C is added.
-flate2 = "~1.1"
+flate2 = { version = "~1.1", default-features = false, features = ["rust_backend"] }
 sha1 = "0.10"
 rusqlite = { version = "0.32", features = ["bundled", "hooks", "limits"] }
 wheel-sqlite = { path = "../wheel-sqlite" }
