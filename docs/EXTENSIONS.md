@@ -245,13 +245,18 @@ sudo wheeld extension remove <id>@<sha256>    # exact arguments: open
   environment, and writes only to the store.
 - The store is then root-owned. Fetch and `rm` through the API or CLI answer
   with an error that says to use `sudo`; enable, disable and revoke work.
-- The store path must come from root-owned configuration.
+- The store path is read **only** from a root-owned config file, for example
+  `/etc/wheel/wheeld.toml` (name and keys: open). The file and its parent
+  directories must be root-owned and not writable by your user. Without it, no
+  installed extensions load.
 - Agents can still change which installed versions a project enables, or
   disable them, because the daemon's own records are yours to write. They cannot
   add code to the store.
 
-A store owned by your user is **refused** unless the daemon's environment has
-`WHEEL_EXTENSIONS_UNSEPARATED=detect`. In that mode files are checked before
+A store owned by your user is **refused** unless that same root-owned file sets
+`WHEEL_EXTENSIONS_UNSEPARATED` to `detect`. Neither setting is read from the
+environment or your user config: if either is found in the environment,
+`wheeld` logs why and loads no installed extensions. In detect mode files are checked before
 every start, but **tampering is not prevented and may not be detected**. A store
 with mixed ownership, even one user-writable file, is always refused.
 
