@@ -30,6 +30,19 @@ Non-goals (v1):
 - A marketplace, search, automatic updates, or signature infrastructure.
 - Long-running extension services. A provider runs only as an agent's child.
 
+**Acceptance criterion: hot-swappable.** The host can swap a project's set of installed extensions with **one restart of
+that project's engine and no change to engine code** (the same binary). Nothing is loaded into or unloaded from a
+running engine. It holds for providers at M2 and M3, and for codecs, dialers and listeners as M4 and M5 make them
+installable. Compiled extensions still need a build. Tests:
+- `EXT-SWAP-1` (M2, engine): start with a fake ACP provider X; restart the same binary on the same data dir with
+  provider Y instead. Y is usable; X's agent is kept and refuses with `409 provider_unavailable` naming X; the board is
+  unchanged; a built-in agent resumes its session. Swapping back restores X.
+- `EXT-SWAP-2` (M3, host): disable X and enable Y through the API and CLI. The host restarts that project's engine
+  exactly once for the swap, the engine binary's hash is unchanged, other projects are not restarted, and an idle
+  built-in agent resumes the same session id.
+
+(Names are placeholders until QA assigns IDs.)
+
 ## 2. Today
 
 | Where | What is closed |
@@ -52,14 +65,16 @@ selection per Cargo feature set.
 | | Compiled (task 30) | Installed (this plan) |
 |---|---|---|
 | Form | Rust crate linked into an engine binary | Manifest plus artifacts, each pinned by SHA-256 |
-| Arrives by | Reviewed image build | Host operator fetch, at runtime |
+| Arrives by | Reviewed image build | Fetched by the host operator at any time; **loaded only at engine start** |
 | Trust | Engine code | **Untrusted**: the same as agent-run code |
 | May register | Agents, programs, codecs, listeners, dialers, providers | Providers (M2), codecs (M4), dialers and listeners (M5) |
 | Runs | In process, natively | Child process, or (codecs only) a WASM sandbox inside the engine |
 
-**This amends task 30's M0 statement** that there is no loading at runtime and that all extension code carries engine
-trust. It stays true for **native** code. An installed extension is data that the engine reads, files that a child
-process executes, and WASM codec modules that run with no capabilities. Morgan should confirm the amendment (Q1).
+**Task 30 M0's "no runtime loading" stands** (PM ruling on Q1): extensions are loaded at engine start and at no other
+time. What this plan adds is that the set read at start can include host-fetched, out-of-process extensions, so changing
+it takes a restart of the engine rather than a new build. Task 30's statement that all extension code carries engine
+trust holds for native code; an installed extension is data the engine reads, files a child process executes, and WASM
+codec modules with no capabilities.
 
 ### 3.2 Manifest and artifacts
 
@@ -274,7 +289,7 @@ already requires. Output is untrusted and goes through the normal envelope escap
 
 ### 4.6 sdk-core's open questions, with recommendations
 a. Unknown id: carry and refuse to run (above).
-b. Hot enable without restart: no in v1.
+b. Hot enable without restart: no (ruled, Q1). Enable, disable and revoke take effect at an engine restart.
 c. Where the enable record lives (sdk ruling): the host is authoritative. The installed set
    { id, version, manifest_sha256 } is in the host's store (operator); per-project enablement is held by api (Admin) and
    handed to the engine at start through the spawn contract. The engine verifies the manifest against that sha256 and may
@@ -302,7 +317,12 @@ One path, extending `wheel_engine::EngineBuilder`:
 - **A listed extension that is missing or fails verification is skipped, loudly**, not fatal: its provider's agents
   take the `409 provider_unavailable` path, and `/v1/engine` and the board name the reason. One bad download must not
   take a whole project down (Q6).
-- The list is read once. Enabling or disabling needs an engine restart, with the existing drain.
+- The list is read once, at start. Enable, disable and revoke take effect when the host restarts that project's engine
+  through the existing restart path. Changes saved together take **one** restart.
+- **A running turn.** Revoke (C7): stopped. Ordinary enable or disable, recommended: the existing drain, so the turn
+  finishes and then the engine restarts; no turn is killed (task 28 §2.3a). Queued messages stay queued. Idle and parked
+  agents resume their sessions after the restart; an agent whose provider was removed keeps its queue and session record
+  and takes the `provider_unavailable` path.
 - The embedded wheeld runner and the host's spawn use the same builder.
 - `GET /v1/primitives` gains `providers` (id, display name, agents, models, credential key names, source and hash).
 
@@ -485,6 +505,8 @@ operator file; options to API and web.
   is only a cache (§4.6 c). The host passes each entry's digest-list hash itself; the API never supplies it (C1).
 - Public API: `GET|POST|DELETE /v1/admin/extensions`, `GET /v1/projects/:id/extensions`,
   `PUT|DELETE /v1/projects/:id/extensions/:extension {manifest_sha256}`. The response says running and saved state, as flags do.
+- Enable and disable save at once, then the host restarts that project's engine once, after drain. The response lists
+  the agents affected and whether the restart has happened.
 - Disabling a provider that agents use is allowed, and the response lists those agents. They stop being startable
   after the restart.
 - **Emergency revocation (adversary C7).** `POST /v1/admin/extensions/:extension/revoke {manifest_sha256}`, operator
@@ -650,7 +672,7 @@ Every milestone: adversary and QA review, coverage at least 90 % per touched cra
 
 | | Question | Recommendation |
 |---|---|---|
-| Q1 | **For Morgan:** may task 30 M0's "no runtime loading, reviewed build only" be amended so the host operator can fetch extensions at runtime? | **Yes, narrowly:** data, child processes and capability-free WASM; never native code in the engine. Without it, goal 3 (fetch, enable, disable) can only toggle what an image already contains. What it costs: code nobody at Wheel reviewed runs with agents' credentials, bounded by operator-only fetch, hash pins, the flag and §8. |
+| Q1 | May extensions be loaded while the engine runs? | **Answered (Morgan, ruled by PM): no; load at engine start, and swap by restart.** "The task doesn't need to be loaded at runtime so long as whatever process manages the project is able to restart it as well, otherwise it'll need to load at runtime. Whichever is easier, though I'd imagine it's the former. The whole point of this abstraction rabbit hole has been one thing: make anything hot-swappable" |
 | Q2 | Script languages from manifests? | Later; reserve the key. |
 | Q3 | wheel-core holds provider data only (§4.2). Where do drivers live, and how does a compiled extension supply one? | A driver table in the harness crates, built once from the same frozen registry. (sdk-harness, sdk-runtime) |
 | Q4 | Providers that need a custom base URL? | Built into the extension's own files or args, visible in `show`. No routing variables from vaults or manifests (§4.6 d). |
