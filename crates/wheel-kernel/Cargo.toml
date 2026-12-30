@@ -35,3 +35,8 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+
+# Its own `main`: the as-node helper is this binary run again.
+[[test]]
+name = "as_node"
+harness = false

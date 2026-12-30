@@ -2,9 +2,13 @@
 //! because the block is process-wide and set once.
 
 use std::io::ErrorKind;
+use std::os::unix::process::CommandExt;
 
+use std::path::Path;
+
+use wheel_kernel::as_node::signal_group;
 use wheel_kernel::spawn::{
-    child_command, isolation, run_children_in, signal_child, Isolation, NodeUid, UidBlock,
+    child_command, isolation, run_children_in, Isolation, NodeUid, UidBlock,
 };
 
 /// Both halves in one test: the first needs the block not yet set.
@@ -17,7 +21,10 @@ async fn once_set_every_child_and_signal_drops_first() {
     assert_eq!(isolation(), Isolation::SharedUid);
     let shared = NodeUid::for_slot(u32::MAX).unwrap();
     assert_eq!(shared.uid(), None);
-    let plain = child_command("true", shared).status().await.unwrap();
+    let plain = child_command("true", shared, Path::new("/"))
+        .status()
+        .await
+        .unwrap();
     assert!(plain.success());
 
     // SAFETY: cannot fail.
@@ -35,20 +42,22 @@ async fn once_set_every_child_and_signal_drops_first() {
     assert_eq!(node.uid(), Some(base + 2));
     assert_ne!(NodeUid::for_slot(1).unwrap(), node);
     assert!(NodeUid::for_slot(62).is_err());
-    let stale = child_command("true", shared).status().await;
+    let stale = child_command("true", shared, Path::new("/")).status().await;
     assert_eq!(stale.unwrap_err().kind(), ErrorKind::PermissionDenied);
 
     let mut sleeper = std::process::Command::new("sleep")
         .arg("30")
+        .process_group(0)
         .spawn()
         .unwrap();
-    let pid = sleeper.id() as libc::pid_t;
-    let signalled = signal_child(pid, libc::SIGKILL, node);
-    for everyone in [0, -1] {
-        assert!(signal_child(everyone, libc::SIGKILL, node).is_err());
+    let pgid = sleeper.id() as libc::pid_t;
+    let signalled = signal_group(node, pgid, libc::SIGKILL).await;
+    for everyone in [-pgid, 0, 1] {
+        let refused = signal_group(node, everyone, libc::SIGKILL).await;
+        assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EINVAL));
     }
 
-    let child = child_command("cat", node)
+    let child = child_command("cat", node, Path::new("/"))
         .arg("/proc/self/status")
         .output()
         .await;

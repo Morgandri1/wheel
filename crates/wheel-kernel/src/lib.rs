@@ -30,6 +30,7 @@
 //! needs stays in `wheel-engine`, and one that is a pluggable behaviour goes to
 //! `wheel-std-extensions`.
 
+pub mod as_node;
 pub mod auth;
 pub mod caps;
 pub mod config;

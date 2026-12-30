@@ -15,10 +15,13 @@
 //! implementation and every layer — the supervisor, the builder, the OAuth flow
 //! — reaches the same one.
 
+use std::ffi::CString;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::sync::OnceLock;
 
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 
 /// The uids one project owns (docs/plans/engine-uid-split.md). The engine runs
 /// as `base` and no child ever does, so the engine's state, which every wire
@@ -180,7 +183,11 @@ pub const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 /// from it is refused, and `Child::kill` and `kill_on_drop` with it. This
 /// signals from a short fork that has dropped to the node's uid first. It never
 /// execs, so a node at its process limit cannot stop itself being killed.
-pub fn signal_child(target: libc::pid_t, signal: libc::c_int, run_as: NodeUid) -> io::Result<()> {
+pub(crate) fn signal_child(
+    target: libc::pid_t,
+    signal: libc::c_int,
+    run_as: NodeUid,
+) -> io::Result<()> {
     // 0 and -1 mean "my group" and "everything I may signal".
     if target == 0 || target == -1 {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
@@ -219,17 +226,6 @@ pub fn signal_child(target: libc::pid_t, signal: libc::c_int, run_as: NodeUid) -
         (true, 0) => Ok(()),
         (true, errno) => Err(io::Error::from_raw_os_error(errno)),
         _ => Err(io::Error::other("the signalling process died")),
-    }
-}
-
-/// `Child::kill`, working under a split.
-pub async fn kill(child: &mut Child, run_as: NodeUid) -> io::Result<()> {
-    match (BLOCK.get(), child.id()) {
-        (Some(_), Some(pid)) => {
-            signal_child(pid as libc::pid_t, libc::SIGKILL, run_as)?;
-            child.wait().await.map(drop)
-        }
-        _ => child.kill().await,
     }
 }
 
@@ -321,13 +317,27 @@ unsafe fn drop_capabilities() -> io::Result<()> {
 /// `env_clear` first, then the platform allowlist. Every spawn site goes
 /// through here, so no caller can accidentally inherit the engine's own
 /// environment — which holds the engine secret and the vault key.
-pub fn child_command(program: impl AsRef<std::ffi::OsStr>, run_as: NodeUid) -> Command {
+pub fn child_command(program: impl AsRef<std::ffi::OsStr>, run_as: NodeUid, cwd: &Path) -> Command {
     let mut cmd = Command::new(program);
     cmd.env_clear();
     inherit_platform_env(&mut cmd);
-    if let Some(&block) = BLOCK.get() {
-        // SAFETY: `drop_to` is written for exactly this window.
-        unsafe { cmd.pre_exec(move || drop_to(block, run_as)) };
+    let block = BLOCK.get().copied();
+    // Made here: nothing may allocate after the fork.
+    let cwd = CString::new(cwd.as_os_str().as_bytes()).ok();
+    // SAFETY: `drop_to` is written for exactly this window, and `chdir` is
+    // async-signal-safe.
+    unsafe {
+        cmd.pre_exec(move || {
+            if let Some(block) = block {
+                drop_to(block, run_as)?;
+            }
+            // Here rather than `current_dir`, which std applies before this
+            // closure: the engine cannot enter a node's own directory.
+            let Some(cwd) = &cwd else {
+                return Err(io::Error::from_raw_os_error(libc::EINVAL));
+            };
+            check(libc::chdir(cwd.as_ptr()))
+        });
     }
     cmd
 }
@@ -371,7 +381,7 @@ mod tests {
     async fn a_child_does_not_inherit_the_engines_environment() {
         // A variable that is NOT on the allowlist must not survive.
         std::env::set_var("WHEEL_TEST_NOT_INHERITED", "secret");
-        let cmd = child_command("true", NodeUid::for_slot(0).unwrap());
+        let cmd = child_command("true", NodeUid::for_slot(0).unwrap(), Path::new("/"));
         let envs: Vec<String> = cmd
             .as_std()
             .get_envs()
@@ -388,7 +398,7 @@ mod tests {
     /// it can.
     #[tokio::test]
     async fn a_child_always_has_a_path() {
-        let cmd = child_command("true", NodeUid::for_slot(0).unwrap());
+        let cmd = child_command("true", NodeUid::for_slot(0).unwrap(), Path::new("/"));
         let envs: Vec<String> = cmd
             .as_std()
             .get_envs()
