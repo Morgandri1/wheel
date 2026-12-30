@@ -48,7 +48,7 @@ pub enum BootRefusal {
 type Ids<'a> = &'a dyn Fn(Owner) -> (u32, u32);
 
 /// The engine's alone, so it makes them itself.
-const OWN_DIRS: [(&str, u32); 3] = [("chest", 0o700), ("scripts", 0o755), ("builder", 0o700)];
+const OWN_DIRS: [(&str, u32); 3] = [("chest", 0o700), ("scripts", 0o711), ("builder", 0o700)];
 
 /// Creates what is the engine's to create, and checks every directory it will
 /// trust. What the host's root step made is only checked: the engine is not in

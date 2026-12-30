@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 /// exposed through a trait object rather than reached for as a concrete type.
 pub mod adapters;
 pub mod api;
+mod cli_socket;
 mod harden;
 /// The sandbox supervisor: `wheel-host` (ARCHITECTURE §4b), absorbed into this
 /// crate so a host and an engine are one library. It has no public domain — the
@@ -194,6 +195,8 @@ pub async fn serve_until_with(
     // Before serving: agents configured to run on startup come up parked, and
     // any message left queued by the previous run resumes exactly the agents
     // that have work waiting.
+    // Bound before anything starts: a child's first call must find it.
+    let nodes_socket = serve_nodes(&state)?;
     state.supervisor.start_configured_agents().await;
     // Renewals are timers, and timers do not survive a restart: every vault
     // holding a refreshable login gets its next renewal scheduled again.
@@ -218,10 +221,33 @@ pub async fn serve_until_with(
         }
     };
     supervisor.shutdown().await;
+    // Last: a turn finishing during shutdown still calls home.
+    if let Some(serving) = nodes_socket {
+        serving.abort();
+    }
     served?;
 
     tracing::info!("shutdown complete");
     Ok(())
+}
+
+/// The nodes' own socket, where a split process-mode engine needs one.
+fn serve_nodes(state: &api::AppState) -> anyhow::Result<Option<tokio::task::JoinHandle<()>>> {
+    let (Some(block), Some(path)) = (
+        wheel_kernel::spawn::uid_block(),
+        supervisor::node_socket(&state.cfg),
+    ) else {
+        return Ok(None);
+    };
+    let listener = cli_socket::NodeListener::bind(&path, block)?;
+    let app = api::cli_socket_router(state.clone())
+        .into_make_service_with_connect_info::<cli_socket::PeerUid>();
+    tracing::info!(path = %path.display(), "listening for nodes");
+    Ok(Some(tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, app).await {
+            tracing::error!(error = %e, "the nodes' socket stopped");
+        }
+    })))
 }
 
 /// Resolves `HTTP_DRAIN` after the shutdown signal fired, and never if serving ended first.

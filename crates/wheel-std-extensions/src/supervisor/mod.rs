@@ -339,6 +339,20 @@ fn name_what_is_missing(
     anyhow::Error::from(error).context(missing)
 }
 
+/// The socket nodes call the engine on, where they cannot use its control
+/// socket: a split engine listening on a unix socket. Over TCP the token alone
+/// authenticates, and they keep using that.
+pub fn node_socket(cfg: &Config) -> Option<std::path::PathBuf> {
+    let split = wheel_kernel::spawn::uid_block().is_some();
+    (split && matches!(cfg.listen, wheel_board::ListenAddr::Unix(_)))
+        .then(|| cfg.data_dir.join("sock").join("cli.sock"))
+}
+
+/// The engine's uid, which under a split is the block's base.
+fn engine_uid() -> Option<String> {
+    wheel_kernel::spawn::uid_block().map(|block| block.base().to_string())
+}
+
 /// Write a file only `run_as` can read, into a directory of its own.
 async fn write_node_file(run_as: NodeUid, path: &std::path::Path, contents: &[u8]) -> Result<()> {
     wheel_kernel::as_node::write(run_as, path, 0o600, contents)
@@ -363,7 +377,7 @@ async fn write_mcp_config(
     token_file: &std::path::Path,
 ) -> Result<(std::path::PathBuf, serde_json::Value)> {
     let path = run_dir.join("mcp.json");
-    let config = serde_json::json!({
+    let mut config = serde_json::json!({
         "mcpServers": {
             "wheel": {
                 "type": "stdio",
@@ -375,6 +389,10 @@ async fn write_mcp_config(
             }
         }
     });
+    // A harness need not hand its own environment to an MCP server.
+    if let Some(uid) = engine_uid() {
+        config["mcpServers"]["wheel"]["env"][wheel_kernel::config::ENV_UID_BASE] = uid.into();
+    }
     write_node_file(run_as, &path, &serde_json::to_vec_pretty(&config)?).await?;
     Ok((path, config))
 }
@@ -1220,9 +1238,16 @@ impl Supervisor {
         cmd.env(wheel_board::spawn::ENV_TOKEN_FILE, &token_file);
         cmd.env(
             wheel_board::spawn::ENV_ENGINE_URL,
-            self.cfg.listen.client_url(),
+            node_socket(&self.cfg).map_or_else(
+                || self.cfg.listen.client_url(),
+                |path| wheel_board::ListenAddr::Unix(path).client_url(),
+            ),
         );
         cmd.env(wheel_board::spawn::ENV_NODE, node.name.as_str());
+        // What the CLI checks the other end of the socket against.
+        if let Some(uid) = node_socket(&self.cfg).and(engine_uid()) {
+            cmd.env(wheel_kernel::config::ENV_UID_BASE, uid);
+        }
         // The cwd is already this path; the variable exists so an agent or a
         // script can NAME it without relying on not having moved. Set only when
         // a workspace was actually materialised — an empty value would read as

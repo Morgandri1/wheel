@@ -166,6 +166,7 @@ async fn execute(
         crate::supervisor::node_uid(&conn, id).map_err(|e| ApiError::internal(e.to_string()))?
     };
     let RunDirs { dir, home, tmp } = run_dirs(s, id, run_as).await?;
+    let _tmp = RemovedAfter(tmp.clone(), run_as);
     let file = dir.join(cfg.language.main_file());
     if let Err(e) = write_source(&file, &cfg.source, run_as) {
         let _ = std::fs::remove_dir_all(&dir);
@@ -277,6 +278,20 @@ async fn execute(
     })))
 }
 
+/// Removes a run's scratch, as the node, however the run ends.
+struct RemovedAfter(PathBuf, NodeUid);
+
+impl Drop for RemovedAfter {
+    fn drop(&mut self) {
+        let (path, run_as) = (std::mem::take(&mut self.0), self.1);
+        tokio::spawn(async move {
+            if let Err(e) = wheel_kernel::as_node::remove_tree(run_as, &path).await {
+                tracing::warn!(dir = %path.display(), error = %e, "could not remove a run's scratch");
+            }
+        });
+    }
+}
+
 struct RunDirs {
     /// The source and the cwd: the engine's, and only readable by the run.
     dir: PathBuf,
@@ -298,13 +313,15 @@ fn modes(run_as: NodeUid) -> (u32, u32) {
 async fn run_dirs(s: &AppState, id: Uuid, run_as: NodeUid) -> ApiResult<RunDirs> {
     let made =
         |e: std::io::Error| ApiError::internal(format!("creating the script's run directory: {e}"));
-    let tmp = s.cfg.data_dir.join("tmp").join(id.to_string());
+    let run = Uuid::new_v4().to_string();
+    // Per run, so nothing an earlier run left is waiting in it.
+    let tmp = s.cfg.data_dir.join("tmp").join(id.to_string()).join(&run);
     wheel_kernel::as_node::mkdir(run_as, &tmp, 0o700)
         .await
         .map_err(made)?;
 
     let node_dir = s.cfg.scripts_dir().join(id.to_string());
-    let dir = node_dir.join(Uuid::new_v4().to_string());
+    let dir = node_dir.join(&run);
     let home = dir.join("home");
     std::fs::create_dir_all(&home).map_err(made)?;
     let (dir_mode, _) = modes(run_as);
