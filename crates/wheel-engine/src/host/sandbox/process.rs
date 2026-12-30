@@ -152,7 +152,7 @@ impl ProcessSandbox {
         socket: &Path,
         uid: u32,
     ) -> Vec<(&'static str, String)> {
-        vec![
+        let mut env = vec![
             ("WHEEL_ROLE", "engine".to_string()),
             ("WHEEL_PROJECT_ID", id.to_string()),
             ("WHEEL_ENGINE_SECRET", secrets.engine_secret.clone()),
@@ -174,7 +174,11 @@ impl ProcessSandbox {
             ("TMPDIR", self.tmp_dir(id).display().to_string()),
             ("HOME", self.project_dir(id).display().to_string()),
             ("PATH", "/usr/local/bin:/usr/bin:/bin".to_string()),
-        ]
+        ];
+        if let Some(value) = self.cfg.script_exec.env_value() {
+            env.push((crate::config::ENV_SCRIPT_EXEC, value.to_string()));
+        }
+        env
     }
 
     pub fn project_dir(&self, id: &Uuid) -> PathBuf {
@@ -1111,6 +1115,35 @@ mod tests {
                 "WHEEL_VAULT_KEY",
             ]
         );
+    }
+
+    #[test]
+    fn the_engine_child_gets_the_operators_script_mode_only_when_one_is_set() {
+        use crate::config::ScriptExec;
+        let dir = tempdir();
+        for (mode, want) in [
+            (ScriptExec::Off, None),
+            (ScriptExec::Isolated, Some("1")),
+            (ScriptExec::Trusted, Some("trusted")),
+        ] {
+            let mut cfg = Config::for_tests(&dir.display().to_string());
+            cfg.script_exec = mode;
+            let store = Arc::new(Store::open(&dir.join("host.db").display().to_string()).unwrap());
+            let secrets = Secrets {
+                engine_secret: "s".into(),
+                vault_key: "k".into(),
+            };
+            let env: std::collections::HashMap<_, _> = ProcessSandbox::new(cfg, store)
+                .engine_env(
+                    &Uuid::new_v4(),
+                    &secrets,
+                    std::path::Path::new("/run/x.sock"),
+                    20_000,
+                )
+                .into_iter()
+                .collect();
+            assert_eq!(env.get("WHEEL_SCRIPT_EXEC").map(String::as_str), want);
+        }
     }
 
     /// `WHEEL_HARNESS_AUTH_OAUTH_PROJECTS` (wow-agent-brief task 4): the value that actually reaches

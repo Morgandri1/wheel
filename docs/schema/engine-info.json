@@ -49,6 +49,11 @@
         "type": "string"
       }
     },
+    "script_execution": {
+      "description": "Whether `script` nodes run: `off`, `isolated` or `trusted`, as the operator set it. Absent from an older engine.",
+      "default": "",
+      "type": "string"
+    },
     "version": {
       "description": "The engine crate version, compiled in.",
       "type": "string"

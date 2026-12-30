@@ -19,6 +19,8 @@ use axum::{
 };
 use serde::Deserialize;
 use uuid::Uuid;
+
+use crate::config::ScriptExec;
 use wheel_board::{NodeConfig, NodeType, ScriptConfig, ScriptLanguage};
 
 use super::{ApiError, ApiResult, AppState};
@@ -60,20 +62,18 @@ pub async fn run(
     Path(id): Path<Uuid>,
     body: Option<Json<RunBody>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    // docs/proposals/script-execution-scope.md: PM's ruling is that per-node uid
-    // isolation (F007) is a precondition of RUNNING a script, not later
-    // hardening -- every child on a project shares one uid today, so a script
-    // can read every sibling node's token file and reach whatever the host's
-    // network can, with no SSRF policy of its own. Off by default; a
-    // deployment opts in with `WHEEL_SCRIPT_EXEC=1` once that gate closes.
+    // Every child on a project shares one uid today, so a script can read every
+    // sibling node's token file and reach whatever the host's network can, with
+    // no SSRF policy of its own (docs/proposals/script-execution-scope.md). Off
+    // by default; `trusted` is the operator accepting exactly that.
     //
-    // This flag alone is discipline, not enforcement (ADVERSARY review of this
+    // `1` alone is discipline, not enforcement (ADVERSARY review of this
     // PR): nothing stops a future deploy, a copied `.env`, or someone who has
     // forgotten why it is off from flipping it on a still-single-uid box, and
     // nothing here would catch that. `execute` below checks the fact that
     // actually matters -- whether the spawned child is PROVABLY isolated --
     // against reality, not against this flag's say-so.
-    if !s.cfg.script_execution_enabled {
+    if s.cfg.script_execution == ScriptExec::Off {
         return Err(ApiError::config(
             "script execution is disabled on this deployment pending per-node isolation \
              (F007) and an adversary egress review -- see docs/proposals/script-execution-scope.md",
@@ -82,7 +82,8 @@ pub async fn run(
     let (node, cfg) = require_script(&s, id)?;
     debug_assert_eq!(node.node_type(), NodeType::Script);
     let args = body.map(|Json(b)| b.args).unwrap_or_default();
-    execute(&s, id, &cfg, &args, true).await
+    let isolate = s.cfg.script_execution != ScriptExec::Trusted;
+    execute(&s, id, &cfg, &args, isolate).await
 }
 
 /// The engine's own real uid does not survive `child_command`'s `env_clear`,
@@ -136,11 +137,9 @@ fn uids_prove_isolation(own: u32, child: Option<u32>) -> bool {
     child.is_some_and(|uid| uid != own)
 }
 
-/// `enforce_isolation` exists ONLY so the tests below can exercise the spawn/capture/timeout
-/// mechanics on their own -- every real caller is [`run`], which always passes `true`, hardcoded
-/// at its one call site above. There is no HTTP-reachable, wire-reachable, or CLI-reachable path
-/// that can pass `false`; the parameter is private to this module and this file is the only place
-/// that ever calls this function.
+/// [`run`] passes `enforce_isolation: false` only under [`ScriptExec::Trusted`], which nothing but
+/// the operator's environment can set; the tests below also pass it, to exercise the
+/// spawn/capture/timeout mechanics on their own.
 async fn execute(
     s: &AppState,
     id: Uuid,
@@ -235,7 +234,8 @@ async fn execute(
             return Err(ApiError::config(
                 "script execution refused: this engine cannot prove the spawned child would run \
                  under a different uid than its own (per-node isolation, F007, is not yet in \
-                 effect) -- see docs/proposals/script-execution-scope.md",
+                 effect). The operator can set WHEEL_SCRIPT_EXEC=trusted to run scripts without \
+                 it: a script can then read the project's secrets and every sibling node's files",
             ));
         }
     }
@@ -362,7 +362,7 @@ mod tests {
     async fn run_refuses_a_real_script_even_with_the_flag_enabled_because_isolation_is_unproven() {
         let s = test_state();
         assert!(
-            s.cfg.script_execution_enabled,
+            s.cfg.script_execution == ScriptExec::Isolated,
             "test_state() enables the flag; the isolation check must be what refuses this"
         );
         let id = script_node(&s, ScriptLanguage::Python, "print('should not run')", 10);
@@ -371,6 +371,27 @@ mod tests {
             err,
             ApiError(StatusCode::SERVICE_UNAVAILABLE, "config", _)
         ));
+        assert!(err.2.contains("WHEEL_SCRIPT_EXEC=trusted"), "{}", err.2);
+    }
+
+    #[tokio::test]
+    async fn trusted_runs_a_python_script_and_returns_its_output_and_exit_code() {
+        let mut s = test_state();
+        s.cfg = std::sync::Arc::new(crate::config::Config {
+            script_execution: ScriptExec::Trusted,
+            ..(*s.cfg).clone()
+        });
+        let source = "import sys\nprint('ran', sys.argv[1])\nsys.exit(3)";
+        let id = script_node(&s, ScriptLanguage::Python, source, 10);
+        let body = Some(Json(RunBody {
+            args: vec!["here".into()],
+        }));
+
+        let Json(out) = run(State(s), Path(id), body).await.unwrap();
+
+        assert_eq!(out["stdout"], "ran here\n", "{out}");
+        assert_eq!(out["exit_code"], 3, "{out}");
+        assert_eq!(out["timed_out"], false, "{out}");
     }
 
     /// docs/proposals/script-execution-scope.md's gate, as code: a deployment
@@ -379,7 +400,7 @@ mod tests {
     async fn script_execution_is_refused_when_the_deployment_has_not_opted_in() {
         let mut s = test_state();
         s.cfg = std::sync::Arc::new(crate::config::Config {
-            script_execution_enabled: false,
+            script_execution: ScriptExec::Off,
             ..(*s.cfg).clone()
         });
         let id = script_node(&s, ScriptLanguage::Python, "print('should not run')", 10);

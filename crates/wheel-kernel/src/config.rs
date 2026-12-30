@@ -44,17 +44,8 @@ pub struct Config {
     /// all here, and a knob a project's own owner could set would not be a
     /// policy. `wheeld`/`wheel-host` are the only things that set this.
     pub harness_auth: HarnessAuthPolicy,
-    /// `docs/proposals/script-execution-scope.md`'s acceptance gate, restated
-    /// here as code: PM's ruling is that per-node uid isolation (F007) is a
-    /// PRECONDITION of turning script execution ON, not later hardening,
-    /// because every child on a project shares one uid today — a script can
-    /// read every sibling node's token file and reach whatever the host's
-    /// network can reach, unfiltered (no SSRF policy governs a script the way
-    /// `validate.rs::host_is_denied` governs a tool/mcp URL). The runtime
-    /// itself may be built and tested regardless (`WHEEL_SCRIPT_EXEC=1`
-    /// flips this in a test's own environment); production defaults OFF
-    /// until F007 and ADVERSARY's egress PoC both close. See [`ENV_SCRIPT_EXEC`].
-    pub script_execution_enabled: bool,
+    /// Whether `script` nodes run, and on what condition. See [`ScriptExec`].
+    pub script_execution: ScriptExec,
     /// Off by default (Morgan's explicit ask, after PR #103): ingress's
     /// `resolve_secret` failure-mode logging (which of six operator-error
     /// causes stopped an `auth:bearer` endpoint from authenticating) is
@@ -105,9 +96,60 @@ pub const ENV_TOOL_ALLOW_HOST: &str = "WHEEL_TOOL_ALLOW_HOST";
 /// `prod` here makes the allowlist a boot failure rather than a warning.
 pub const ENV_ENV: &str = "WHEEL_ENV";
 
-/// Opts this engine into running `script` nodes at all. See
-/// [`Config::script_execution_enabled`] for why the default is off.
+/// Opts this engine into running `script` nodes. Only the operator's environment
+/// sets it: no API, board or flag path does.
 pub const ENV_SCRIPT_EXEC: &str = "WHEEL_SCRIPT_EXEC";
+
+/// [`ENV_SCRIPT_EXEC`]'s values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ScriptExec {
+    /// Unset or `0`: no script runs.
+    #[default]
+    Off,
+    /// `1`: a script runs only if its child is provably under another uid than
+    /// the engine, which nothing provides yet.
+    Isolated,
+    /// `trusted`: the operator trusts the board's scripts. They run under the
+    /// engine's uid, and can read what it can.
+    Trusted,
+}
+
+impl ScriptExec {
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        match raw.trim() {
+            "" | "0" => Ok(Self::Off),
+            "1" => Ok(Self::Isolated),
+            "trusted" => Ok(Self::Trusted),
+            v if v.eq_ignore_ascii_case("false") => Ok(Self::Off),
+            v if v.eq_ignore_ascii_case("true") => Ok(Self::Isolated),
+            other => Err(ConfigError::BadScriptExec(other.to_string())),
+        }
+    }
+
+    pub fn from_env() -> Result<Self, ConfigError> {
+        match std::env::var_os(ENV_SCRIPT_EXEC) {
+            None => Ok(Self::Off),
+            Some(v) => Self::parse(&v.to_string_lossy()),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Isolated => "isolated",
+            Self::Trusted => "trusted",
+        }
+    }
+
+    /// What to set [`ENV_SCRIPT_EXEC`] to for a child engine, if anything.
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Isolated => Some("1"),
+            Self::Trusted => Some("trusted"),
+        }
+    }
+}
 
 /// Set to `diagnostic` to turn on ingress's operator-error logging (PR #103).
 /// See [`Config::ingress_diagnostic_logging`].
@@ -138,6 +180,11 @@ pub enum ConfigError {
          or \"api-key-only\", or leave it unset for oauth-token's unrestricted default)"
     )]
     BadHarnessAuth(String),
+    #[error(
+        "{ENV_SCRIPT_EXEC}={0:?} is not a value this engine understands (want \"1\" or \"trusted\", \
+         or leave it unset to run no scripts)"
+    )]
+    BadScriptExec(String),
 }
 
 impl Config {
@@ -197,9 +244,7 @@ impl Config {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(DEFAULT_STARTUP_DEADLINE_SECS),
             harness_auth: harness_auth()?,
-            script_execution_enabled: std::env::var(ENV_SCRIPT_EXEC)
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false),
+            script_execution: ScriptExec::from_env()?,
             ingress_diagnostic_logging: std::env::var(ENV_LOG_MODE)
                 .map(|v| v == "diagnostic")
                 .unwrap_or(false),
@@ -623,6 +668,30 @@ mod tests {
                 assert!(matches!(err, ConfigError::BadHarnessAuth(_)), "{err}");
                 assert!(err.to_string().contains(bad), "{err}");
             });
+        }
+    }
+
+    #[test]
+    fn script_exec_takes_its_three_values_and_refuses_junk() {
+        use super::ScriptExec::{Isolated, Off, Trusted};
+        for (raw, want) in [
+            ("", Off),
+            ("0", Off),
+            ("false", Off),
+            ("1", Isolated),
+            ("TRUE", Isolated),
+            ("trusted", Trusted),
+            (" trusted\n", Trusted),
+        ] {
+            assert_eq!(super::ScriptExec::parse(raw).unwrap(), want, "{raw:?}");
+        }
+        for junk in ["yes", "2", "Trusted", "trust", "on"] {
+            let err = super::ScriptExec::parse(junk).unwrap_err().to_string();
+            assert!(err.contains("WHEEL_SCRIPT_EXEC"), "{junk}: {err}");
+        }
+        for mode in [Off, Isolated, Trusted] {
+            let value = mode.env_value().unwrap_or("");
+            assert_eq!(super::ScriptExec::parse(value).unwrap(), mode);
         }
     }
 }

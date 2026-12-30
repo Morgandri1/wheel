@@ -204,7 +204,11 @@ pub async fn dispatch_with(action: config::Action, lane: Option<Arc<update::Lane
             );
             Ok(())
         }
-        config::Action::Run(settings) => run_with_updates(settings, lane).await,
+        config::Action::Run(settings) => {
+            // Here too, so a bad value stops the daemon rather than every project's start.
+            wheel_engine::config::ScriptExec::from_env()?;
+            run_with_updates(settings, lane).await
+        }
         config::Action::Update {
             data_dir,
             status_only,

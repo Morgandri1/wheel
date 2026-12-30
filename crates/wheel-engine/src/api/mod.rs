@@ -522,7 +522,7 @@ pub(crate) fn test_state_on_disk() -> AppState {
         tool_allow_hosts: Vec::new(),
         startup_deadline_secs: crate::config::DEFAULT_STARTUP_DEADLINE_SECS,
         harness_auth: crate::config::HarnessAuthPolicy::default(),
-        script_execution_enabled: true,
+        script_execution: crate::config::ScriptExec::Isolated,
         ingress_diagnostic_logging: false,
     });
     let conn = db::open(&cfg.db_path()).expect("a file-backed database");
@@ -571,7 +571,7 @@ pub(crate) fn test_state_with(
         harness_auth,
         // The runtime is buildable and testable ahead of F007 (docs/proposals/
         // script-execution-scope.md); only PRODUCTION defaults this off.
-        script_execution_enabled: true,
+        script_execution: crate::config::ScriptExec::Isolated,
         ingress_diagnostic_logging: false,
     });
     let db = Arc::new(Mutex::new(db::open_memory().unwrap()));

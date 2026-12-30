@@ -888,7 +888,7 @@ mod tests {
                 tool_allow_hosts: Vec::new(),
                 startup_deadline_secs: crate::config::DEFAULT_STARTUP_DEADLINE_SECS,
                 harness_auth: crate::config::HarnessAuthPolicy::default(),
-                script_execution_enabled: false,
+                script_execution: Default::default(),
                 ingress_diagnostic_logging: false,
             });
             let conn = crate::db::open_memory().unwrap();
@@ -977,7 +977,7 @@ mod tests {
                     tool_allow_hosts: Vec::new(),
                     startup_deadline_secs: crate::config::DEFAULT_STARTUP_DEADLINE_SECS,
                     harness_auth: crate::config::HarnessAuthPolicy::default(),
-                    script_execution_enabled: false,
+                    script_execution: Default::default(),
                     ingress_diagnostic_logging: diagnostic,
                 });
                 let conn = crate::db::open_memory().unwrap();

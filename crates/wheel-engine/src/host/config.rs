@@ -67,6 +67,8 @@ pub struct Config {
     /// The process backend's build scratch, one directory per project. The host's alone to create
     /// in: whoever owns it can swap another project's directory for their own.
     pub scratch_dir: String,
+    /// The operator's `WHEEL_SCRIPT_EXEC`, handed on to every engine.
+    pub script_exec: crate::config::ScriptExec,
 }
 
 fn var(k: &str) -> Result<String> {
@@ -253,6 +255,7 @@ impl Config {
             engine_base_url: var_or("ENGINE_BASE_URL", "http://127.0.0.1:7000"),
             oauth_allowed_projects: parse_oauth_allowlist()?,
             scratch_dir,
+            script_exec: crate::config::ScriptExec::from_env()?,
         })
     }
 
@@ -287,6 +290,7 @@ impl Config {
             engine_base_url: "http://127.0.0.1:7000".into(),
             oauth_allowed_projects: Vec::new(),
             scratch_dir: format!("{data_dir}/scratch"),
+            script_exec: Default::default(),
         }
     }
 

@@ -27,6 +27,10 @@ pub struct EngineInfo {
     pub harnesses: Vec<String>,
     /// Spawn profiles this build supports.
     pub profiles: Vec<String>,
+    /// Whether `script` nodes run: `off`, `isolated` or `trusted`, as the operator set it.
+    /// Absent from an older engine.
+    #[serde(default)]
+    pub script_execution: String,
     /// Stable ids of the capabilities this deployment honours. Clients ignore ids they do not know.
     pub features: Vec<String>,
     /// Extension node kinds this engine can run. An `extension` node of any other kind is inert.

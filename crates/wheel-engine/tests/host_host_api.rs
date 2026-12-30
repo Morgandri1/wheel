@@ -150,6 +150,7 @@ fn test_config() -> Config {
         reconcile_concurrency: 8,
         engine_base_url: "http://127.0.0.1:1".into(),
         oauth_allowed_projects: Vec::new(),
+        script_exec: Default::default(),
         scratch_dir: std::env::temp_dir()
             .join(format!("wheel-scratch-test-{}", uuid::Uuid::new_v4()))
             .display()
