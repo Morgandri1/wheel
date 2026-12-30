@@ -129,13 +129,15 @@ that store. Deleting it destroys them and leaves `ws/<…>/.git` dangling. Migra
    same-device copy, as the engine uid, of `objects/`, `refs/` (including `refs/stash`), `packed-refs`, and
    that worktree's own `worktrees/<wt>/` HEAD, index and logs. The old `config`, `hooks/`, `info/` and every
    other worktree's metadata are NOT copied. It writes a fresh minimal config (no hooks, the fixed
-   credential-free origin URL, `objects/info/alternates` → `mirror/`) and repoints `ws/<…>/.git` at it. The
+   credential-free origin URL, no alternates) and repoints `ws/<…>/.git` at it. The
    host's root step chowns it to the node uid through the manifest. Nothing is hard-linked (nlink > 1 is
    quarantined anyway). The copy rules (adversary M1–M6):
    - M1: from `worktrees/<wt>/` only `HEAD`, `index` and `logs/`; never `config.worktree` (it can set
      `core.hooksPath`/`core.fsmonitor`), and `gitdir`/`commondir` are written fresh, never copied.
    - M2: from `objects/` only loose objects and `pack/*.pack`/`*.idx`; never `objects/info/alternates` or
-     `http-alternates` (the fresh alternates → `mirror/` is written by the engine), and `*.keep`,
+     `http-alternates`. Migration writes no alternates: `mirror/` does not exist yet (only the fetch uid
+     creates it, on first fetch) and the copy is already complete. The engine writes a fresh alternates →
+     `mirror/` at the first checkout after that mirror exists. And `*.keep`,
      `*.promisor`, `commit-graph` and `multi-pack-index` are skipped (regenerated).
    - M3: regular files and directories only; a symlink, FIFO, socket, device or nlink > 1 entry fails the
      node. Bytes are copied, never linked. Loose object names must match `[0-9a-f]{2}/[0-9a-f]{38}`; ref names
