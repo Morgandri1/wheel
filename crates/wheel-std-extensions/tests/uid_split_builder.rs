@@ -6,15 +6,14 @@
 //! `builder-run/` are exactly as the host's root step makes them.
 //!
 //! Needs root, to own directories as other uids and drop the child to one:
-//! `cargo test -p wheel-std-extensions --test uid_split_builder -- --ignored`. Its own binary
-//! because the uid block is set once per process.
-
-#![cfg(all(target_os = "linux", feature = "builder"))]
+//! `cargo test -p wheel-std-extensions --test uid_split_builder -- --ignored`. Its own `main`
+//! (no libtest), because the Builder acts as its uid by running this same binary.
 
 use std::os::unix::fs::{chown, symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use wheel_board::CredentialKind;
+use wheel_kernel::as_node;
 use wheel_kernel::config::{Config, HarnessAuthPolicy, DEFAULT_STARTUP_DEADLINE_SECS};
 use wheel_kernel::layout::LayoutError;
 use wheel_kernel::spawn::{run_children_in, UidBlock};
@@ -128,8 +127,6 @@ fn set(path: &Path, uid: u32, gid: u32, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
-#[tokio::test]
-#[ignore = "needs root and a uid block"]
 async fn the_host_made_directory_passes_and_the_turn_runs_as_the_builder() {
     let p = Project::new();
     p.runs_dir(BUILDER_UID, BUILDER_UID, 0o700);
@@ -143,8 +140,6 @@ async fn the_host_made_directory_passes_and_the_turn_runs_as_the_builder() {
     assert!(p.ran.exists());
 }
 
-#[tokio::test]
-#[ignore = "needs root and a uid block"]
 async fn a_run_directory_owned_by_the_engine_or_a_node_is_refused() {
     for owner in [BASE, NODE_UID] {
         let p = Project::new();
@@ -158,8 +153,6 @@ async fn a_run_directory_owned_by_the_engine_or_a_node_is_refused() {
     }
 }
 
-#[tokio::test]
-#[ignore = "needs root and a uid block"]
 async fn another_projects_run_directory_is_refused() {
     let p = Project::new();
     p.runs_dir(OTHER_BUILDER_UID, OTHER_BUILDER_UID, 0o700);
@@ -169,8 +162,6 @@ async fn another_projects_run_directory_is_refused() {
     ));
 }
 
-#[tokio::test]
-#[ignore = "needs root and a uid block"]
 async fn a_run_directory_in_the_wrong_group_is_refused() {
     let p = Project::new();
     p.runs_dir(BUILDER_UID, AGENT_GID, 0o700);
@@ -180,8 +171,6 @@ async fn a_run_directory_in_the_wrong_group_is_refused() {
     ));
 }
 
-#[tokio::test]
-#[ignore = "needs root and a uid block"]
 async fn a_run_directory_others_can_enter_is_refused() {
     for mode in [0o750, 0o701] {
         let p = Project::new();
@@ -193,8 +182,6 @@ async fn a_run_directory_others_can_enter_is_refused() {
     }
 }
 
-#[tokio::test]
-#[ignore = "needs root and a uid block"]
 async fn a_link_to_a_good_directory_is_refused_and_not_followed() {
     let p = Project::new();
     let elsewhere = p.root.join("elsewhere");
@@ -209,8 +196,6 @@ async fn a_link_to_a_good_directory_is_refused_and_not_followed() {
     assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
 }
 
-#[tokio::test]
-#[ignore = "needs root and a uid block"]
 async fn a_file_in_its_place_is_refused() {
     let p = Project::new();
     std::fs::write(&p.runs, "").unwrap();
@@ -218,8 +203,6 @@ async fn a_file_in_its_place_is_refused() {
     assert!(matches!(p.refusal().await, LayoutError::NotADir { .. }));
 }
 
-#[tokio::test]
-#[ignore = "needs root and a uid block"]
 async fn a_bad_data_directory_is_reported_before_the_run_directory() {
     let p = Project::new();
     p.runs_dir(BASE, BASE, 0o777);
@@ -228,4 +211,42 @@ async fn a_bad_data_directory_is_reported_before_the_run_directory() {
         p.refusal().await,
         LayoutError::WrongMode { path, .. } if path == p.data
     ));
+}
+
+macro_rules! cases {
+    ($($case:ident),* $(,)?) => {
+        const NAMES: &[&str] = &[$(stringify!($case)),*];
+
+        async fn run() {
+            $(
+                $case().await;
+                println!("test {} ... ok", stringify!($case));
+            )*
+        }
+    };
+}
+
+cases!(
+    the_host_made_directory_passes_and_the_turn_runs_as_the_builder,
+    a_run_directory_owned_by_the_engine_or_a_node_is_refused,
+    another_projects_run_directory_is_refused,
+    a_run_directory_in_the_wrong_group_is_refused,
+    a_run_directory_others_can_enter_is_refused,
+    a_link_to_a_good_directory_is_refused_and_not_followed,
+    a_file_in_its_place_is_refused,
+    a_bad_data_directory_is_reported_before_the_run_directory,
+);
+
+fn main() {
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if(|a| a == as_node::SUBCOMMAND).is_some() {
+        std::process::exit(as_node::serve(args));
+    }
+    if !args.any(|a| a == "--ignored" || a == "--include-ignored") {
+        for name in NAMES {
+            println!("test {name} ... ignored, needs root; QA's process-backend job runs it");
+        }
+        return;
+    }
+    tokio::runtime::Runtime::new().unwrap().block_on(run());
 }

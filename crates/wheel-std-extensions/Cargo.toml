@@ -93,3 +93,15 @@ base64 = "0.22"
 # entry with the same path as the normal one unifies features for the test build
 # without turning the feature on for a plain `cargo build`.
 wheel-kernel = { path = "../wheel-kernel", features = ["test-support"] }
+
+# Its own main, because the program re-runs the test binary to act as a node.
+[[test]]
+name = "uid_split_program"
+harness = false
+required-features = ["adapters-process"]
+
+# As above: the Builder re-runs the test binary to act as its uid.
+[[test]]
+name = "uid_split_builder"
+harness = false
+required-features = ["builder"]
