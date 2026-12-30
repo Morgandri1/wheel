@@ -470,7 +470,11 @@ enum Ended {
 /// Runs in a forked child; reports how it ended.
 fn in_child(f: impl FnOnce() -> i32) -> Ended {
     // SAFETY: the child makes raw syscalls only and leaves with `_exit`.
-    let pid = unsafe { libc::fork() };
+    in_child_with(|| unsafe { libc::fork() }, f)
+}
+
+fn in_child_with(fork: impl FnOnce() -> libc::pid_t, f: impl FnOnce() -> i32) -> Ended {
+    let pid = fork();
     if pid < 0 {
         return Ended::NotRun(errno());
     }
@@ -796,6 +800,23 @@ mod tests {
         assert_eq!(parse_line("FAIL mystery: x").unwrap().name, "child");
         assert!(parse_line("garbage").is_none());
         assert!(parse_line("MAYBE x: y").is_none());
+    }
+
+    #[test]
+    fn a_failed_fork_reports_not_run_and_reaps_no_other_child() {
+        let mut other = std::process::Command::new("sleep")
+            .arg("0")
+            .spawn()
+            .expect("spawn");
+        std::thread::sleep(Duration::from_millis(200));
+        let failed = || {
+            // SAFETY: sets this thread's errno as a failing fork would.
+            unsafe { *libc::__errno_location() = libc::EAGAIN };
+            -1
+        };
+        assert_eq!(in_child_with(failed, || 0), Ended::NotRun(libc::EAGAIN));
+        // waitpid(-1) would have reaped it, and this wait would then fail with ECHILD.
+        assert!(other.wait().expect("still ours to reap").success());
     }
 
     #[test]
