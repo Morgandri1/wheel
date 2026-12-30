@@ -398,14 +398,16 @@ auth, no `fallback_vault`, in v1. (5) Store the provider id beside `session_id` 
 (sdk-runtime, sdk-core). (6) Order: snapshot tests; registry and id type with the built-ins; capability enforcement;
 operator file; options to API and web.
 
-### 6.5 Where this and §4 differ (editor; to be settled by sdk)
+### 6.5 Disagreements for sdk to rule on (editor)
 
-| Point | §4 (sdk-core) | §6 (sdk-harness) | Plan assumes |
+| Point | §4 (sdk-core) | §6 (sdk-harness) or editor | Plan assumes |
 |---|---|---|---|
 | Id pattern | `^[a-z][a-z0-9-]{0,62}$` | `^[a-z0-9][a-z0-9-]{0,31}$` | §4 |
 | Claude subscription keys | refuses only `CLAUDE_OAUTH_SESSION` in a manifest | refuses both, and never exports or serves either to a non-built-in | §6 (stricter) |
 | Auth probe | `probe` field in the manifest | none for file providers | §6; the field is unused in v1 |
 | `per-node uid` (§6.3 item 5) | | listed with env_clear | per-node uids are not in place (§8.2): the boundary today is the project |
+| Agent adapters per provider (goal 1) | `ProviderManifest` has none, and no config-dir or runtime field | editor: add `agents`, `default_agent`, the config-dir name and `runtime` (§3.2) | the additions |
+| Where the enable record lives (§4.6 c) | a kernel table per project | editor: the API's store, delivered by the host in the spawn env, which is what enforces "only host-installed" (§7.2) | the editor's, until api and sdk-runtime answer |
 
 ## 7. Host fetch and enable (API and CLI)
 
