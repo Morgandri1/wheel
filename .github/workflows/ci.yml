@@ -318,18 +318,22 @@ jobs:
       - name: Uid-split root tests (SEC-uid-split-wire-write-refused, SEC-uid-split-sticky-parents, SEC-uid-split-builder-run-dir, SEC-uid-split-child-identity)
         run: |
           set -o pipefail
-          # package, test target, exact pass count, and whether the target is #[ignore]d.
-          # uid_drop is not ignored: unprivileged it takes its refusal arm, so it only proves the
-          # real drop when it runs here as root. uid_split_stop has its own main (no libtest), so
-          # it prints no "test result" line; the step instead needs its one "test <name> ... ok".
-          for target in "wheel-engine uid_split_forge 1 ignored" \
-                        "wheel-engine uid_split_scratch 1 ignored" \
-                        "wheel-engine uid_split_isolation 1 ignored" \
-                        "wheel-std-extensions uid_split_builder 8 ignored" \
-                        "wheel-std-extensions uid_split_program 1 ignored" \
-                        "wheel-kernel uid_drop 1 plain" \
-                        "wheel-engine uid_split_stop 1 main"; do
-            read -r package name expected kind <<< "$target"
+          # package, test target, kind, and the exact tests that must each print "test <name> ... ok".
+          # ignored: libtest, every test #[ignore]d, run with --ignored. plain: libtest, not ignored
+          # (uid_drop takes its refusal arm unprivileged, so only this root run proves the drop).
+          # main: harness = false with its own main, which runs its cases only with --ignored.
+          # Each named line must appear, and no other ok line may, so a rename, a dropped case or a
+          # new unlisted case fails here.
+          check_names() {
+            log=$1; shift
+            for n in "$@"; do
+              grep -qE "^test $n \.\.\. ok$" "$log" || { echo "::error::$log: test $n did not print ok"; exit 1; }
+            done
+            oks=$(grep -cE '^test [a-z0-9_:]+ \.\.\. ok$' "$log" || true)
+            [ "$oks" = "$#" ] || { echo "::error::$log: expected exactly $# ok lines, got $oks"; exit 1; }
+          }
+          while read -r package name kind names; do
+            [ -n "$package" ] || continue
             filter=()
             [ "$kind" != plain ] && filter=(--ignored)
             sudo env "PATH=$PATH" \
@@ -337,31 +341,41 @@ jobs:
               WHEEL_CI_HAS_ROOT=1 CARGO_TARGET_DIR=target-root \
               "$(command -v cargo)" test --locked -p "$package" --test "$name" -- "${filter[@]}" \
               | tee "$RUNNER_TEMP/$name-root.log"
-            if [ "$kind" = main ]; then
-              passed=$(grep -cE '^test [a-z0-9_]+ \.\.\. ok$' "$RUNNER_TEMP/$name-root.log" || true)
-              [ "$passed" = "$expected" ] \
-                || { echo "::error::$name: expected $expected root test(s) to print ok, got $passed"; exit 1; }
-            else
-              grep -Eq "test result: ok\. $expected passed; 0 failed" "$RUNNER_TEMP/$name-root.log" \
-                || { echo "::error::$name: expected $expected root test(s) to pass, 0 failed"; exit 1; }
+            IFS=, read -ra expected <<< "$names"
+            check_names "$RUNNER_TEMP/$name-root.log" "${expected[@]}"
+            if [ "$kind" != main ]; then
+              grep -Eq "test result: ok\. ${#expected[@]} passed; 0 failed" "$RUNNER_TEMP/$name-root.log" \
+                || { echo "::error::$name: expected ${#expected[@]} passed, 0 failed"; exit 1; }
             fi
-          done
+          done <<'TARGETS'
+          wheel-engine uid_split_forge ignored a_node_cannot_write_a_token_or_a_wire_into_the_database,a_wire_written_straight_into_the_database_gives_an_agent_nothing
+          wheel-engine uid_split_scratch ignored a_node_cannot_move_its_scratch_over_another_nodes
+          wheel-engine uid_split_isolation ignored two_nodes_cannot_reach_each_other_or_the_engine
+          wheel-engine uid_split_stop main a_setsid_child_dies_with_its_session_and_the_next_session_lives
+          wheel-std-extensions uid_split_builder main the_host_made_directory_passes_and_the_turn_runs_as_the_builder,a_run_directory_owned_by_the_engine_or_a_node_is_refused,another_projects_run_directory_is_refused,a_run_directory_in_the_wrong_group_is_refused,a_run_directory_others_can_enter_is_refused,a_link_to_a_good_directory_is_refused_and_not_followed,a_file_in_its_place_is_refused,a_bad_data_directory_is_reported_before_the_run_directory
+          wheel-std-extensions uid_split_program main a_program_childs_tmpdir_is_its_run_directory_whatever_the_input_says,nothing_a_run_left_behind_outlives_it_and_another_uids_process_does,another_nodes_uid_and_an_input_environment_are_refused_before_anything_runs
+          wheel-kernel uid_drop plain once_set_every_child_and_signal_drops_first
+          TARGETS
           # Root-only engine lib tests of the split itself (the probe's own are in BACK-uid-probe-root).
           # The G1 one asserts the residual still holds, so adopting the follow-up flips it here.
+          lib_tests=(
+            host::engine_drop::tests::g1_residual_the_engine_can_still_join_another_projects_group
+            host::layout::tests::as_root_the_entries_get_the_blocks_ids
+            host::layout::tests::as_root_a_node_cannot_list_the_mirrors_but_can_open_one_by_key
+            host::sandbox::process::tests::provision_refuses_a_split_project_whose_database_has_a_second_link
+            host::as_uid::tests::as_root_every_process_of_the_block_ends_before_it_returns
+            host::prepare::quarantine_tests::as_root_a_process_left_by_a_refused_migration_is_ended
+            host::sandbox::process::tests::as_root_destroy_ends_a_lingering_process_of_the_block_then_deletes
+            host::prepare::quarantine_tests::the_pre_migration_snapshot_is_stored_before_the_engines_step_and_reused_after_a_crash
+          )
           sudo env "PATH=$PATH" \
             "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=$RUNNER_TEMP/cargo-home-root" \
             WHEEL_CI_HAS_ROOT=1 CARGO_TARGET_DIR=target-root \
-            "$(command -v cargo)" test --locked -p wheel-engine --lib -- --exact \
-              host::engine_drop::tests::g1_residual_the_engine_can_still_join_another_projects_group \
-              host::layout::tests::as_root_the_entries_get_the_blocks_ids \
-              host::layout::tests::as_root_a_node_cannot_list_the_mirrors_but_can_open_one_by_key \
-              host::sandbox::process::tests::provision_refuses_a_split_project_whose_database_has_a_second_link \
-              host::as_uid::tests::as_root_every_process_of_the_block_ends_before_it_returns \
-              host::prepare::quarantine_tests::as_root_a_process_left_by_a_refused_migration_is_ended \
-              host::sandbox::process::tests::as_root_destroy_ends_a_lingering_process_of_the_block_then_deletes \
+            "$(command -v cargo)" test --locked -p wheel-engine --lib -- --exact "${lib_tests[@]}" \
             | tee "$RUNNER_TEMP/uid-split-lib-root.log"
-          grep -Eq "test result: ok\. 7 passed; 0 failed" "$RUNNER_TEMP/uid-split-lib-root.log" \
-            || { echo "::error::uid-split engine lib: expected 7 root tests to pass, 0 failed"; exit 1; }
+          check_names "$RUNNER_TEMP/uid-split-lib-root.log" "${lib_tests[@]}"
+          grep -Eq "test result: ok\. ${#lib_tests[@]} passed; 0 failed" "$RUNNER_TEMP/uid-split-lib-root.log" \
+            || { echo "::error::uid-split engine lib: expected ${#lib_tests[@]} root tests to pass, 0 failed"; exit 1; }
 
   integration:
     name: integration (docker + fake harness)
