@@ -1824,6 +1824,8 @@ mod tests {
             "repos/wheel.git",
             "run/builder",
             "creds/builder",
+            "builder/wheel-token",
+            "builder/token",
         ] {
             assert!(
                 std::fs::symlink_metadata(data.join(gone)).is_err(),
