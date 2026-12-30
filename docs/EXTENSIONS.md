@@ -114,6 +114,10 @@ One instance serves the whole engine, while source belongs to each Script node.
 - **`run` takes a second argument**, a context beside the input, holding a board handle limited to the Script node's wires and
   the engine handle for processes. Neither exists yet.
 
+**Your program gets no vault value from a `read` wire.** Its Script node's secrets arrive only over an `inject` wire, as the
+keys the user selected and consented to in a signed-in session. A node with a vault wire cannot be switched to your
+language. A language registered as a plain command line runs in its own process and follows the built-in script rules.
+
 Script runs are **trusted**. They need the operator's `WHEEL_SCRIPT_EXEC=trusted`, and only agents with
 `may_write_scripts` (operator-set, off by default) may edit source. That source is written by an agent, so treat it as
 hostile to your interpreter:
