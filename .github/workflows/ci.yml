@@ -322,6 +322,17 @@ jobs:
                 || { echo "::error::$name: expected $expected root test(s) to pass, 0 failed"; exit 1; }
             fi
           done
+          # Root-only engine lib tests of the split itself (the probe's own are in BACK-uid-probe-root).
+          # The G1 one asserts the residual still holds, so adopting the follow-up flips it here.
+          sudo env "PATH=$PATH" \
+            "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=$RUNNER_TEMP/cargo-home-root" \
+            WHEEL_CI_HAS_ROOT=1 CARGO_TARGET_DIR=target-root \
+            "$(command -v cargo)" test --locked -p wheel-engine --lib -- --exact \
+              host::engine_drop::tests::g1_residual_the_engine_can_still_join_another_projects_group \
+              host::layout::tests::as_root_the_entries_get_the_blocks_ids \
+            | tee "$RUNNER_TEMP/uid-split-lib-root.log"
+          grep -Eq "test result: ok\. 2 passed; 0 failed" "$RUNNER_TEMP/uid-split-lib-root.log" \
+            || { echo "::error::uid-split engine lib: expected 2 root tests to pass, 0 failed"; exit 1; }
 
   integration:
     name: integration (docker + fake harness)
