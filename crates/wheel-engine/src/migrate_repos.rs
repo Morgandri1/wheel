@@ -10,16 +10,19 @@
 //! alternates stay behind. `--check` walks a live board, so every component is opened without
 //! following a link and judged on the descriptor that is then read.
 
-use std::ffi::OsStr;
+use std::ffi::{CString, OsStr};
 use std::fs::File;
 use std::io::{ErrorKind, Read};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use uuid::Uuid;
 use wheel_std_extensions::supervisor::workspace::store_dir;
+
+use crate::host::migrate::rm_at;
 
 pub struct Agent {
     pub node: Uuid,
@@ -258,7 +261,7 @@ pub fn privatise(data_dir: &Path, agents: &[Agent]) -> Result<()> {
     let repos = data_dir.join("repos");
     let staging = data_dir.join("engine-tmp").join("repos-staging");
     // Whatever an interrupted run left is not trusted.
-    remove_tree_if_there(&staging)?;
+    remove_staging(&staging)?;
     for wt in &found {
         let into = staging.join(wt.private.strip_prefix(&repos)?);
         if let Err(e) = copy_store(wt, Some(&into)) {
@@ -266,7 +269,10 @@ pub fn privatise(data_dir: &Path, agents: &[Agent]) -> Result<()> {
         }
     }
     if !failed.is_empty() {
-        remove_tree_if_there(&staging)?;
+        // The refusal is what the operator needs; the next run removes what is left.
+        if let Err(e) = remove_staging(&staging) {
+            tracing::warn!(error = %e, "could not remove the refused copies");
+        }
         return refuse(&failed);
     }
     let mut nodes: Vec<_> = found.iter().filter_map(|wt| wt.private.parent()).collect();
@@ -284,13 +290,12 @@ pub fn privatise(data_dir: &Path, agents: &[Agent]) -> Result<()> {
         std::fs::rename(&next, &wt.pointer)
             .with_context(|| format!("repointing {}", wt.pointer.display()))?;
     }
-    remove_tree_if_there(&staging)
+    remove_staging(&staging)
 }
 
 /// A rename that fails rather than replace anything.
 #[cfg(target_os = "linux")]
 fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
     let c = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes());
     let (from, to) = (c(from)?, c(to)?);
     // SAFETY: both are NUL-terminated paths that outlive the call.
@@ -592,13 +597,18 @@ fn copy(
     Ok(())
 }
 
-fn remove_tree_if_there(path: &Path) -> Result<()> {
-    match std::fs::remove_dir_all(path) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(e).with_context(|| format!("removing {}", path.display()))
-        }
-        _ => Ok(()),
-    }
+/// Removed by `rm` in a child of the engine's own uid: the copies are shaped by what agents
+/// wrote, and no walk of this process's goes into them.
+fn remove_staging(staging: &Path) -> Result<()> {
+    let (Some(parent), Some(name)) = (staging.parent(), staging.file_name()) else {
+        bail!("{} has no parent directory", staging.display());
+    };
+    let parent = match open_one(parent) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        other => other.with_context(|| format!("opening {}", parent.display()))?,
+    };
+    let name = CString::new(name.as_bytes())?;
+    rm_at(parent.as_fd(), &name, None)
 }
 
 fn remove_if_there(path: &Path) -> Result<()> {

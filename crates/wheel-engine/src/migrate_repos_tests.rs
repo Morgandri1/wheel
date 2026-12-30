@@ -137,6 +137,22 @@ fn a_store_that_cannot_be_copied_whole_repoints_nothing() {
 }
 
 #[test]
+fn a_leftover_staging_dir_is_removed_without_following_its_links() {
+    let f = fixture();
+    let staging = f.data.join("engine-tmp/repos-staging");
+    let outside = f.data.join("outside");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("kept"), "x").unwrap();
+    std::os::unix::fs::symlink(&outside, staging.join("link")).unwrap();
+
+    privatise(&f.data, std::slice::from_ref(&f.agent)).unwrap();
+
+    assert!(!staging.exists());
+    assert!(outside.join("kept").exists());
+}
+
+#[test]
 fn a_check_passes_a_sound_store_and_writes_nothing() {
     let f = fixture();
     let pointer = std::fs::read_to_string(f.ws.join(".git")).unwrap();
