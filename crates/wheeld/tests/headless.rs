@@ -341,7 +341,7 @@ impl SignIn {
             "config": {"keys": []}
         }));
         let wire = serde_json::json!({"from": agent, "to": vault, "type": "read"});
-        post(&base, &format!("{engine}/wires"), &auth, &wire, 201);
+        post(&base, &format!("{engine}/wires"), &auth, &wire, 200);
 
         let complete = format!("{engine}/agents/{agent}/auth/complete");
         Self {
