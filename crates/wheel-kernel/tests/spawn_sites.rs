@@ -32,7 +32,9 @@ const ALLOWED: &[(&str, &str, Proof)] = &[
     (
         "wheel-engine/src/api/script_routes.rs",
         "execute",
-        Test("wheel-engine/src/api/script_routes.rs::a_scripts_tmpdir_is_its_own_runs"),
+        Test(
+            "wheel-engine/tests/uid_split_stop.rs::a_script_runs_tmpdir_is_its_own",
+        ),
     ),
     (
         "wheel-kernel/src/as_node.rs",
@@ -71,21 +73,21 @@ const ALLOWED: &[(&str, &str, Proof)] = &[
         "wheel-std-extensions/src/supervisor/mirror.rs",
         "git",
         Test(
-            "wheel-std-extensions/src/supervisor/mirror.rs::a_fetch_childs_tmpdir_is_a_private_one_in_its_run_directory",
+            "wheel-engine/tests/uid_split_stop.rs::a_mirror_fetch_childs_tmpdir_is_the_fetch_uids_own",
         ),
     ),
     (
         "wheel-std-extensions/src/supervisor/mod.rs",
         "start",
         Test(
-            "wheel-std-extensions/src/supervisor/mod.rs::the_child_actually_receives_the_off_volume_scratch_dirs",
+            "wheel-engine/tests/uid_split_stop.rs::the_agent_and_its_mcp_child_get_the_nodes_tmpdir",
         ),
     ),
     (
         "wheel-std-extensions/src/supervisor/workspace.rs",
         "git_command",
         Test(
-            "wheel-std-extensions/src/supervisor/workspace.rs::a_workspace_git_childs_tmpdir_is_the_nodes_run_directory",
+            "wheel-engine/tests/uid_split_stop.rs::a_workspace_git_childs_tmpdir_is_the_nodes_own",
         ),
     ),
 ];
