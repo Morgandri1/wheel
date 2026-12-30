@@ -80,8 +80,9 @@ project again with the NEW image: the retry finishes the job.
     run or whose uid block still has a live process, and prints what it cleared: host.db
     `migrate_snapshot`, `engine-tmp/repos-journal.json` and `.uid-split-snapshot`. It takes no lock against
     the serving host, so leave the project stopped until it has finished.
-  - Docker: stop the project and, as root, delete `<data>/.uid-split-snapshot` and
-    `<data>/engine-tmp/repos-journal.json` from its volume.
+  - Docker: stop the project and delete the two files inside a throwaway container that mounts only that
+    project's volume, so a link an agent planted cannot point anywhere else:
+    `docker run --rm -v <volume>:/d alpine rm -f /d/.uid-split-snapshot /d/engine-tmp/repos-journal.json`.
 
   Never delete a `repos/<node>` by hand: a workspace already repointed into it has its only up-to-date
   branches there.
