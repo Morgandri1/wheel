@@ -809,6 +809,10 @@ export interface AgentConfig {
    */
   idle_timeout_secs?: number | null;
   /**
+   * Whether this agent may create and edit `script` nodes. Warning: a script can read the project's secrets, and so can any agent allowed to write scripts
+   */
+  may_write_scripts?: boolean;
+  /**
    * Harness-specific model id. `None` = the CLI's own default.
    */
   model?: string | null;

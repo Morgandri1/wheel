@@ -7,6 +7,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { AGENT_STATUS_META, NODE_META } from "@/lib/node-meta";
 import { Button, Field, Glyph, Input, Select, Textarea, Toggle } from "@/components/ui";
+import { ScriptPermission } from "./script-permission";
 import { toast, toastError } from "@/components/ui/toast";
 import {
   IDLE_TIMEOUT_DEFAULT,
@@ -102,7 +103,7 @@ export function Inspector({
             another node can be selected and the canvas keeps working. */}
         <PanelBoundary nodeName={node.name}>
         {node.type === "agent" ? (
-          <AgentPanel node={node} nodes={nodes} api={api} onChanged={onChanged} />
+          <AgentPanel node={node} nodes={nodes} api={api} onChanged={onChanged} tier={project.tier} />
         ) : node.type === "ctx" ? (
           <CtxPanel node={node} api={api} onChanged={onChanged} />
         ) : node.type === "endpoint" ? (
@@ -371,11 +372,14 @@ function AgentPanel({
   nodes,
   api,
   onChanged,
+  tier,
 }: {
   node: AgentNode;
   nodes: WheelNode[];
   api: EngineApi;
   onChanged: () => void;
+  /** The caller's tier; decides what is offered, never what is allowed. */
+  tier?: string;
 }) {
   const agent = useMemo(() => api.agent(node.id), [api, node.id]);
   // §3: a vault read wire is what puts a token in the agent's environment at spawn, so the wires
@@ -541,6 +545,11 @@ function AgentPanel({
           label="Clear context after each turn"
           hint="Fresh session every message: system prompt and injected context are re-applied."
           testId="inspector-agent-ephemeral-context"
+        />
+        <ScriptPermission
+          allowed={node.config.may_write_scripts === true}
+          tier={tier}
+          onChange={(v) => patchConfig({ may_write_scripts: v || undefined })}
         />
       </div>
 

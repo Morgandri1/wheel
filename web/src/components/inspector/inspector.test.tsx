@@ -3,7 +3,7 @@
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Inspector } from "@/components/inspector";
 import { PanelBoundary } from "@/components/inspector/panel-boundary";
@@ -204,5 +204,30 @@ describe("PanelBoundary", () => {
     expect(screen.getByTestId("inspector-panel-error")).toBeDefined();
     expect(screen.getByText(/field went missing/)).toBeDefined();
     spy.mockRestore();
+  });
+});
+
+describe("the agent panel's script permission (may_write_scripts)", () => {
+  const admin = { ...project, tier: "admin" } as Project;
+
+  it("saves true when an Admin turns it on", () => {
+    vi.mocked(api.patchNode).mockClear().mockResolvedValue(undefined as never);
+    renderInspector(node("agent"), admin);
+    fireEvent.click(screen.getByTestId("inspector-agent-may-write-scripts"));
+    expect(api.patchNode).toHaveBeenCalledWith("n-agent", { config: expect.objectContaining({ may_write_scripts: true }) });
+  });
+
+  it("omits the field when an Admin turns it off, as the engine does for false", () => {
+    vi.mocked(api.patchNode).mockClear().mockResolvedValue(undefined as never);
+    const on = { ...node("agent"), config: { ...(CONFIGS.agent as object), may_write_scripts: true } } as WheelNode;
+    renderInspector(on, admin);
+    fireEvent.click(screen.getByTestId("inspector-agent-may-write-scripts"));
+    const sent = vi.mocked(api.patchNode).mock.calls[0]![1] as { config: Record<string, unknown> };
+    expect(sent.config.may_write_scripts).toBeUndefined();
+  });
+
+  it("is not offered as a toggle without a tier", () => {
+    renderInspector(node("agent"));
+    expect(screen.queryByTestId("inspector-agent-may-write-scripts")).toBeNull();
   });
 });
