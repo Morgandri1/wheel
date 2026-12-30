@@ -39,7 +39,7 @@ import {
   type RegisteredKinds,
 } from "@/lib/wire-matrix";
 import { clampPosition, suggestName } from "@/lib/validate";
-import { drawnWireInject, vaultWireBadge, vaultWireSource } from "@/lib/vault-wire";
+import { drawnWireInject, envPendingNarrows, vaultWireBadge, vaultWireSource } from "@/lib/vault-wire";
 import { dropOverride, settleOverrides, storedPosition } from "@/lib/drag-overrides";
 import { newNodeInput } from "@/lib/node-defaults";
 import { useBoardStore } from "@/store/board";
@@ -560,7 +560,7 @@ function CanvasInner({ nodes, api, onChanged, projectId, boardProjectId, nodeKin
               onStopAgent={() => {
                 stopCurrentTurn(api.agent(inspected.from.id)).then(
                   (outcome) => {
-                    toast(stopOutcomeMessage(outcome));
+                    toast(stopOutcomeMessage(outcome, envPendingNarrows(inspected.from)));
                     onChanged();
                   },
                   (e: unknown) => toastError(e, "Couldn't stop the current turn."),

@@ -82,8 +82,9 @@ describe("Stop now", () => {
   it("says plainly when nothing was running, so the old environment stays until it parks", async () => {
     const outcome = await stopCurrentTurn({ interrupt: vi.fn().mockResolvedValue({ status: "idle", interrupted: false }) });
     expect(outcome).toBe("nothing_to_stop");
-    expect(stopOutcomeMessage(outcome)).toBe(
-      "Nothing was running to stop; it keeps the old environment until it parks. Stop ends it now, dropping its session.",
+    expect(stopOutcomeMessage(outcome)).toBe("Nothing was running to stop; it keeps the old environment until it parks.");
+    expect(stopOutcomeMessage(outcome, "yes")).toBe(
+      "Nothing was running to stop; it keeps the old environment until it parks. To cut it off now, use Stop (ends the session).",
     );
   });
 
@@ -93,10 +94,19 @@ describe("Stop now", () => {
       const outcome = await stopCurrentTurn({ interrupt: vi.fn().mockResolvedValue({ status }) });
       expect(outcome).toBe("not_parked");
       expect(stopOutcomeMessage(outcome)).toBe(
-        "Not parked yet. If a turn was stopped, it restarted with the new environment; if nothing was running, it keeps the old one until it parks. Stop ends it now, dropping its session.",
+        "If a turn was running it was stopped and restarts with the new environment; otherwise the agent keeps the old environment until it parks.",
       );
     },
   );
+
+  it("names Stop as the cutoff when the change took something away, or the engine can't say", () => {
+    const cutOff = "To cut it off now, use Stop (ends the session).";
+    expect(stopOutcomeMessage("not_parked", "yes")).toContain(cutOff);
+    expect(stopOutcomeMessage("not_parked", "unknown")).toContain(cutOff);
+    expect(stopOutcomeMessage("not_parked", "no")).not.toContain(cutOff);
+    expect(stopOutcomeMessage("parked", "yes")).toBe("Stopped; it resumes with the new environment.");
+    expect(stopOutcomeMessage("restarted", "yes")).toBe("Stopped; restarted with the new environment for queued messages.");
+  });
 
   it("trusts a parked answer over anything else", async () => {
     const outcome = await stopCurrentTurn({ interrupt: vi.fn().mockResolvedValue({ status: "parked", interrupted: false }) });

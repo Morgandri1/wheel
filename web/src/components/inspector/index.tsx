@@ -31,6 +31,7 @@ import { ChestPanel } from "@/components/inspector/chest-panel";
 import { useBoardStore } from "@/store/board";
 import { CollapseButton, SidebarRail } from "@/components/board/sidebar-rail";
 import type { EngineApi } from "@/lib/api";
+import { envPendingNarrows } from "@/lib/vault-wire";
 import type { AgentNode, ExtensionNode, Project, WheelNode } from "@/lib/schema";
 
 export function Inspector({
@@ -469,7 +470,7 @@ function AgentPanel({
         onStop={() =>
           void stopCurrentTurn(agent).then(
             (outcome) => {
-              toast(stopOutcomeMessage(outcome));
+              toast(stopOutcomeMessage(outcome, envPendingNarrows(node)));
               onChanged();
             },
             (e: unknown) => toastError(e, "Couldn't stop the current turn."),

@@ -8,6 +8,7 @@ import { Button } from "@/components/ui";
 import {
   ALREADY_PARKED,
   APPLIES_AFTER_TURN,
+  CUT_OFF_WITH_STOP,
   MAYBE_OLD_ENV,
   NARROWS_UNKNOWN,
   NOTHING_TO_STOP,
@@ -44,17 +45,21 @@ export async function stopCurrentTurn(agent: {
   }
 }
 
-/** What to tell the operator once Stop now has run. */
-export function stopOutcomeMessage(outcome: StopOutcome): string {
+/**
+ * What to tell the operator once Stop now has run. When the old environment may still be live and
+ * the change took something away (or the engine can't say), name Stop as the way to cut it off.
+ */
+export function stopOutcomeMessage(outcome: StopOutcome, narrowing: "yes" | "no" | "unknown" = "no"): string {
+  const withCutOff = (message: string) => (narrowing === "no" ? message : `${message} ${CUT_OFF_WITH_STOP}`);
   switch (outcome) {
     case "parked":
       return STOPPED_PARKED;
     case "restarted":
       return RESTARTED_NEW_ENV;
     case "nothing_to_stop":
-      return NOTHING_TO_STOP;
+      return withCutOff(NOTHING_TO_STOP);
     case "not_parked":
-      return MAYBE_OLD_ENV;
+      return withCutOff(MAYBE_OLD_ENV);
     case "already_parked":
       return ALREADY_PARKED;
   }
