@@ -192,12 +192,13 @@ impl ProcessSandbox {
             .join(id.to_string())
     }
 
-    /// Private temp directory, inside the project's own 0700 tree.
+    /// The engine's private TMPDIR, inside the project's own tree and closed to its agents.
     ///
     /// A shared /tmp is a cross-tenant channel: predictable names, and on many systems readable
-    /// metadata. Each project gets its own TMPDIR so nothing it writes is visible to a neighbour.
+    /// metadata. `tmp/` holds the nodes' scratch, which the agent group may create in, so the
+    /// engine keeps its own.
     pub fn tmp_dir(&self, id: &Uuid) -> PathBuf {
-        self.project_dir(id).join("tmp")
+        self.project_dir(id).join(crate::host::layout::ENGINE_TMP)
     }
 
     /// Named for the project's base uid, which is short and is never given to another project.
@@ -306,25 +307,6 @@ pub(crate) fn prepare_scratch_parent(path: &std::path::Path, owner: u32) -> Resu
     );
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o711))
         .with_context(|| format!("restricting {}", path.display()))
-}
-
-/// Create a project's scratch directory. One already there must be exactly as this would have made
-/// it: it is refused, not repaired, because what it holds could be anyone's.
-#[cfg(unix)]
-fn prepare_scratch_dir(path: &std::path::Path, uid: u32, gid: u32) -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => make_owned_dir(path, uid, gid, 0o700),
-        Err(e) => Err(e).with_context(|| format!("inspecting {}", path.display())),
-        Ok(found) => {
-            anyhow::ensure!(
-                found.is_dir() && found.uid() == uid && found.mode() & 0o777 == 0o700,
-                "refusing to start: {} exists but is not a directory owned by uid {uid} at mode 700",
-                path.display()
-            );
-            Ok(())
-        }
-    }
 }
 
 /// Everything the child does between fork and exec.
@@ -484,21 +466,15 @@ impl Sandbox for ProcessSandbox {
         );
 
         let uid = self.uid_for(id).await?;
-        // One gid per project, numerically equal to its base uid: the shared workspaces in §3e are
-        // group-writable within a project, and nothing outside it shares the group.
-        let gid = uid;
+        let ids = crate::host::layout::Ids::for_block(uid);
 
-        make_owned_dir(&self.project_dir(id), uid, gid, 0o700)?;
-        make_owned_dir(&self.tmp_dir(id), uid, gid, 0o700)?;
-        // 0700 so only this project's uids can reach the socket inside. Combined with a 0600
-        // pathname socket, that is what makes unix-socket ownership sufficient isolation.
-        make_owned_dir(&self.run_dir(id), uid, gid, 0o700)?;
-        #[cfg(unix)]
-        {
-            // SAFETY: geteuid takes no arguments and cannot fail.
-            prepare_scratch_parent(self.cfg.scratch_dir.as_ref(), unsafe { libc::geteuid() })?;
-            prepare_scratch_dir(&self.scratch_dir(uid), uid, gid)?;
-        }
+        crate::host::create_passable(&PathBuf::from(&self.cfg.data_dir).join("projects"))?;
+        crate::host::layout::ensure(&self.project_dir(id), ids)?;
+        // 0700 and engine-only: the control socket inside is the engine's alone (070 criterion 8).
+        make_owned_dir(&self.run_dir(id), ids.engine_uid, ids.engine_gid, 0o700)?;
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        prepare_scratch_parent(self.cfg.scratch_dir.as_ref(), unsafe { libc::geteuid() })?;
+        crate::host::layout::ensure_scratch(&self.scratch_dir(uid), ids)?;
         Ok(())
     }
 
@@ -514,8 +490,9 @@ impl Sandbox for ProcessSandbox {
 
         let uid = self.uid_for(id).await?;
         let gid = uid;
-        self.provision(id, secrets).await?;
+        // Leftovers first: nothing of an earlier run may be alive while the layout is checked.
         self.reap_leftovers(id, uid).await?;
+        self.provision(id, secrets).await?;
 
         let socket = self.socket_path(id);
         // A stale socket from an unclean shutdown would make bind fail.
@@ -998,30 +975,9 @@ mod tests {
         assert!(prepare_scratch_parent(&link, me).is_err(), "a symlink");
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn a_project_scratch_dir_that_is_not_as_the_host_makes_it_is_refused_untouched() {
-        use std::os::unix::fs::PermissionsExt;
-        // SAFETY: neither call takes arguments or can fail.
-        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-        let dir = tempdir().join("project");
-        let mode_of = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-
-        prepare_scratch_dir(&dir, uid, gid).expect("created");
-        assert_eq!(mode_of(&dir), 0o700);
-        prepare_scratch_dir(&dir, uid, gid).expect("and found again");
-        assert!(
-            prepare_scratch_dir(&dir, uid + 1, gid).is_err(),
-            "wrong owner"
-        );
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(prepare_scratch_dir(&dir, uid, gid).is_err(), "wrong mode");
-        assert_eq!(mode_of(&dir), 0o755, "a refused directory was changed");
-    }
-
     /// The names are short because they are uids, so two projects cannot arrive at one. A
     /// directory already there under a project's name but owned by someone else is still refused:
-    /// see `a_project_scratch_dir_that_is_not_as_the_host_makes_it_is_refused_untouched`.
+    /// see `layout::tests::anything_that_differs_is_refused_and_left_as_it_was`.
     #[tokio::test]
     async fn no_two_projects_share_a_scratch_name_even_when_their_ids_start_alike() {
         let dir = tempdir();

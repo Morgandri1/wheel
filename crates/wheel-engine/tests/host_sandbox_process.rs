@@ -151,15 +151,14 @@ async fn provision_creates_private_dirs_and_is_idempotent() {
     let uid = store.get(&id).await.unwrap().unwrap().uid_base.unwrap();
     assert!(s.scratch_dir(uid).is_dir(), "no scratch directory was made");
 
-    for dir in [s.project_dir(&id), s.tmp_dir(&id), s.run_dir(&id)] {
-        assert!(dir.is_dir(), "{} was not created", dir.display());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o700, "{} is {mode:o}, must be 0700", dir.display());
-        }
+    let project = s.project_dir(&id);
+    assert_owned(&project, uid, uid, 0o711);
+    assert_owned(&s.tmp_dir(&id), uid, uid, 0o700);
+    assert_owned(&s.run_dir(&id), uid, uid, 0o700);
+    for parent in ["creds", "run", "oauth-staging", "tmp", "ws", "repos"] {
+        assert_owned(&project.join(parent), uid, uid + 1, 0o1730);
     }
+    assert_owned(&project.join("sock"), uid, uid + 1, 0o750);
 }
 
 /// The two scratch preparations on the way to a spawn: what they make, and what they refuse.
@@ -178,7 +177,7 @@ async fn provision_secures_the_scratch_dirs_or_refuses() {
     };
     let owner_and_mode = |p: &std::path::Path| {
         let meta = std::fs::metadata(p).unwrap();
-        (meta.uid(), meta.mode() & 0o777)
+        (meta.uid(), meta.mode() & 0o7777)
     };
     std::fs::create_dir_all(parent).unwrap();
     set_mode(parent, 0o777);
@@ -188,14 +187,14 @@ async fn provision_secures_the_scratch_dirs_or_refuses() {
     let uid = store.get(&id).await.unwrap().unwrap().uid_base.unwrap();
     let dir = s.scratch_dir(uid);
     assert_eq!(owner_and_mode(parent), (0, 0o711));
-    assert_eq!(owner_and_mode(&dir), (uid, 0o700));
+    assert_eq!(owner_and_mode(&dir), (uid, 0o1730));
 
-    set_mode(&dir, 0o755);
+    set_mode(&dir, 0o1770);
     assert!(
         s.provision(&id, &secrets()).await.is_err(),
-        "an open project directory"
+        "a listable scratch root"
     );
-    set_mode(&dir, 0o700);
+    set_mode(&dir, 0o1730);
 
     std::os::unix::fs::chown(parent, Some(uid), None).unwrap();
     assert!(
@@ -409,13 +408,13 @@ impl Leftovers {
 }
 
 #[cfg(unix)]
-fn assert_owned(path: &std::path::Path, uid: u32, mode: u32) {
+fn assert_owned(path: &std::path::Path, uid: u32, gid: u32, mode: u32) {
     use std::os::unix::fs::MetadataExt;
     let found = std::fs::symlink_metadata(path)
         .unwrap_or_else(|e| panic!("inspecting {}: {e}", path.display()));
     assert_eq!(
         (found.uid(), found.gid(), found.mode() & 0o7777),
-        (uid, uid, mode),
+        (uid, gid, mode),
         "owner, group and mode of {}",
         path.display()
     );
@@ -506,11 +505,12 @@ async fn booting_the_host_kills_only_strays_and_sweeps_only_unheld_scratch() {
 
     // What the restore handed to the project before it stopped.
     let project = data.join("projects").join(kept.to_string());
-    assert_owned(&project, kept_base, 0o700);
-    assert_owned(&project.join("tmp"), kept_base, 0o700);
-    assert_owned(&run.join(kept.to_string()), kept_base, 0o700);
+    assert_owned(&project, kept_base, kept_base, 0o711);
+    assert_owned(&project.join("engine-tmp"), kept_base, kept_base, 0o700);
+    assert_owned(&project.join("tmp"), kept_base, kept_base + 1, 0o1730);
+    assert_owned(&run.join(kept.to_string()), kept_base, kept_base, 0o700);
 
     std::fs::remove_dir_all(&kept_scratch).unwrap();
     state.sandbox.provision(&kept, &secrets()).await.unwrap();
-    assert_owned(&kept_scratch, kept_base, 0o700);
+    assert_owned(&kept_scratch, kept_base, kept_base + 1, 0o1730);
 }

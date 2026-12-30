@@ -1,0 +1,278 @@
+// Copyright Morgan Metz
+// Licensed under the PolyForm Noncommercial License 1.0.0.
+// See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
+
+//! The directories the host (root) creates for a project's engine and its nodes (finding 070 H4,
+//! plan `engine-uid-split.md`, layout table).
+//!
+//! The host creates only what needs root: the project dir and the dirs whose group is the agent
+//! group, which the engine is not in and so cannot hand out. The engine creates its own engine-only
+//! dirs (`chest/`, `scripts/`, `builder/` …) itself, and each node's own dirs are created by a child
+//! already running as that node.
+//!
+//! Every entry has one exact owner, group and mode. A missing entry is created that way. An
+//! existing one that differs in any respect, or is not a real directory, is refused and left
+//! untouched: adopting it could hand an agent's plant to the engine. Pre-split projects are brought
+//! to this layout by the migration step before this check runs.
+
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::Path;
+
+use anyhow::{Context, Result};
+
+/// The ids of one project's block.
+#[derive(Debug, Clone, Copy)]
+pub struct Ids {
+    pub engine_uid: u32,
+    pub engine_gid: u32,
+    pub agent_gid: u32,
+}
+
+impl Ids {
+    pub fn for_block(base: u32) -> Self {
+        Ids {
+            engine_uid: base,
+            engine_gid: base,
+            agent_gid: base + 1,
+        }
+    }
+}
+
+/// Node-created subdirectories live in these: sticky, the agent group may create, nobody lists.
+pub const NODE_PARENTS: [&str; 6] = ["creds", "run", "oauth-staging", "tmp", "ws", "repos"];
+const NODE_PARENT_MODE: u32 = 0o1730;
+
+/// The engine's own TMPDIR. Engine-only, because nothing the engine reads may sit under a parent
+/// the agent group can create in (plan rule B1).
+pub const ENGINE_TMP: &str = "engine-tmp";
+
+#[derive(Debug, PartialEq)]
+pub struct Entry {
+    pub rel: &'static str,
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+}
+
+/// Everything the host creates under a project's data dir, the data dir itself first.
+pub fn entries(ids: Ids) -> Vec<Entry> {
+    let engine = |rel, mode| Entry {
+        rel,
+        uid: ids.engine_uid,
+        gid: ids.engine_gid,
+        mode,
+    };
+    let shared = |rel, mode| Entry {
+        rel,
+        uid: ids.engine_uid,
+        gid: ids.agent_gid,
+        mode,
+    };
+    let mut all = vec![engine("", 0o711), engine(ENGINE_TMP, 0o700)];
+    all.extend(NODE_PARENTS.iter().map(|rel| shared(rel, NODE_PARENT_MODE)));
+    all.push(shared("sock", 0o750));
+    all
+}
+
+/// Creates or verifies every entry under `data_dir`.
+pub fn ensure(data_dir: &Path, ids: Ids) -> Result<()> {
+    for e in entries(ids) {
+        ensure_dir(&data_dir.join(e.rel), e.uid, e.gid, e.mode)?;
+    }
+    Ok(())
+}
+
+/// The scratch root `S` for a project: node build caches live under it, so it is a node parent.
+pub fn ensure_scratch(path: &Path, ids: Ids) -> Result<()> {
+    ensure_dir(path, ids.engine_uid, ids.agent_gid, NODE_PARENT_MODE)
+}
+
+/// `path` is a real directory, `uid:gid`, exactly `mode` (permission and sticky/setgid bits).
+/// Created that way if missing; refused untouched if anything differs.
+pub fn ensure_dir(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => create(path, uid, gid, mode),
+        Err(e) => Err(e).with_context(|| format!("inspecting {}", path.display())),
+        Ok(found) => verify(path, &found, uid, gid, mode),
+    }
+}
+
+fn verify(path: &Path, found: &std::fs::Metadata, uid: u32, gid: u32, mode: u32) -> Result<()> {
+    let actual = found.mode() & 0o7777;
+    anyhow::ensure!(
+        found.file_type().is_dir() && found.uid() == uid && found.gid() == gid && actual == mode,
+        "refusing to start: {} is {} {}:{} mode {actual:o}, want a directory {uid}:{gid} mode \
+         {mode:o} (a project from before the uid split needs its migration first)",
+        path.display(),
+        if found.file_type().is_symlink() {
+            "a symlink"
+        } else if found.file_type().is_dir() {
+            "a directory"
+        } else {
+            "not a directory"
+        },
+        found.uid(),
+        found.gid(),
+    );
+    Ok(())
+}
+
+fn create(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<()> {
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+        .context("path contained an interior nul")?;
+    // SAFETY: `c` is a valid nul-terminated path for the duration of the call. No link is followed.
+    let rc = unsafe {
+        libc::fchownat(
+            libc::AT_FDCWD,
+            c.as_ptr(),
+            uid,
+            gid,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| {
+            format!(
+                "chown {} to {uid}:{gid} (the process backend runs as root)",
+                path.display()
+            )
+        });
+    }
+    // After the chown, which would clear a setgid bit, and explicitly, since mkdir masks the
+    // sticky bit with the umask.
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .with_context(|| format!("setting mode on {}", path.display()))?;
+    let made = std::fs::symlink_metadata(path)
+        .with_context(|| format!("inspecting {}", path.display()))?;
+    verify(path, &made, uid, gid, mode)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tempdir() -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("wheel-layout-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn me() -> Ids {
+        // SAFETY: neither call takes arguments or can fail.
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        Ids {
+            engine_uid: uid,
+            engine_gid: gid,
+            agent_gid: gid,
+        }
+    }
+
+    fn mode_of(p: &Path) -> u32 {
+        std::fs::symlink_metadata(p).unwrap().mode() & 0o7777
+    }
+
+    #[test]
+    fn the_layout_matches_the_plans_table() {
+        let got: Vec<_> = entries(Ids::for_block(20_000))
+            .into_iter()
+            .map(|e| (e.rel, e.uid, e.gid, e.mode))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("", 20_000, 20_000, 0o711),
+                ("engine-tmp", 20_000, 20_000, 0o700),
+                ("creds", 20_000, 20_001, 0o1730),
+                ("run", 20_000, 20_001, 0o1730),
+                ("oauth-staging", 20_000, 20_001, 0o1730),
+                ("tmp", 20_000, 20_001, 0o1730),
+                ("ws", 20_000, 20_001, 0o1730),
+                ("repos", 20_000, 20_001, 0o1730),
+                ("sock", 20_000, 20_001, 0o750),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_fresh_project_gets_every_entry_with_its_exact_mode_and_a_second_pass_accepts_it() {
+        let root = tempdir();
+        let data = root.join("p");
+        ensure(&data, me()).unwrap();
+        for e in entries(me()) {
+            assert_eq!(mode_of(&data.join(e.rel)), e.mode, "{:?}", e.rel);
+        }
+        ensure(&data, me()).expect("idempotent");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn anything_that_differs_is_refused_and_left_as_it_was() {
+        let root = tempdir();
+        let ids = me();
+        let dir = root.join("creds");
+
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = ensure_dir(&dir, ids.engine_uid, ids.agent_gid, 0o1730).unwrap_err();
+        assert!(err.to_string().contains("mode 755"), "{err}");
+        assert_eq!(mode_of(&dir), 0o755, "a refused directory was changed");
+
+        assert!(
+            ensure_dir(&dir, ids.engine_uid + 1, ids.agent_gid, 0o755).is_err(),
+            "owner"
+        );
+        assert!(
+            ensure_dir(&dir, ids.engine_uid, ids.agent_gid + 1, 0o755).is_err(),
+            "group"
+        );
+
+        let target = root.join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o1730)).unwrap();
+        let link = root.join("ws");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = ensure_dir(&link, ids.engine_uid, ids.agent_gid, 0o1730).unwrap_err();
+        assert!(err.to_string().contains("a symlink"), "{err}");
+
+        let file = root.join("tmp");
+        std::fs::write(&file, b"").unwrap();
+        let err = ensure_dir(&file, ids.engine_uid, ids.agent_gid, 0o1730).unwrap_err();
+        assert!(err.to_string().contains("not a directory"), "{err}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_scratch_root_is_a_node_parent() {
+        let root = tempdir();
+        let s = root.join("20000");
+        ensure_scratch(&s, me()).unwrap();
+        assert_eq!(mode_of(&s), 0o1730);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Root only: the real owners, including the agent group the engine is not in.
+    #[test]
+    fn as_root_the_entries_get_the_blocks_ids() {
+        // SAFETY: no arguments, cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipped: needs root");
+            return;
+        }
+        let root = tempdir();
+        let data = root.join("p");
+        let ids = Ids::for_block(61_128);
+        ensure(&data, ids).unwrap();
+        for e in entries(ids) {
+            let m = std::fs::symlink_metadata(data.join(e.rel)).unwrap();
+            assert_eq!(
+                (m.uid(), m.gid(), m.mode() & 0o7777),
+                (e.uid, e.gid, e.mode)
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
