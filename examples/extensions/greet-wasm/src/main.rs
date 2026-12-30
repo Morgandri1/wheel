@@ -84,7 +84,10 @@ fn send(agent: &str, text: &str) -> Result<(), Failure> {
         200..=299 => Ok(()),
         403 => Err(failure(3, format!("no send wire to {agent}"))),
         -1 => Err(failure(1, "the call was refused before sending")),
-        -2 => Err(failure(1, "the reply was too large; the send may have happened")),
+        -2 => Err(failure(
+            1,
+            "the reply was too large; the send may have happened",
+        )),
         -3 => Err(failure(1, "the runner could not make the call")),
         status => Err(failure(1, format!("send to {agent}: status {status}"))),
     }
