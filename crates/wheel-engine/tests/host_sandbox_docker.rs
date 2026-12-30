@@ -127,12 +127,19 @@ async fn provision_is_idempotent_and_creates_the_container() {
         let hc = c.host_config.expect("host config");
 
         assert_eq!(hc.cap_drop.as_deref(), Some(&["ALL".to_string()][..]));
-        // Nothing is granted back. F007 (per-node uid isolation) is not yet implemented, so
-        // SETUID/SETGID would be unused capability surface on a container that treats its own
-        // tenant as hostile — add it back in the same commit that lands the setuid/setgid calls.
-        assert!(
-            hc.cap_add.unwrap_or_default().is_empty(),
-            "no capability may be granted back until F007 lands and actually uses it"
+        // Only what root needs at the engine's entry for the per-node uid split is granted back;
+        // the engine then drops its bounding set to SETUID/SETGID.
+        assert_eq!(
+            hc.cap_add.unwrap_or_default(),
+            [
+                "SETUID",
+                "SETGID",
+                "SETPCAP",
+                "CHOWN",
+                "DAC_OVERRIDE",
+                "FOWNER"
+            ],
+            "the per-node uid split grants back exactly these capabilities, nothing more"
         );
         assert!(hc
             .security_opt
