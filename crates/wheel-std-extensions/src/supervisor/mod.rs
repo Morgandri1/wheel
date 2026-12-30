@@ -3181,23 +3181,14 @@ fn session_matches(known: Option<&str>, event: Option<&str>) -> bool {
     }
 }
 
-/// Sets the pending flag (`None` leaves it) and whether what is pending narrows, in one
-/// transaction: no reader sees pending with narrows still undecided. True if anything is news.
+/// [`board::set_env_pending_with`], logging a failure. True if anything is news.
 fn mark_env_pending(
     conn: &rusqlite::Connection,
     agent: Uuid,
     pending: Option<bool>,
     narrows: bool,
 ) -> bool {
-    let marked = conn.unchecked_transaction().and_then(|tx| {
-        if let Some(pending) = pending {
-            board::set_env_pending(&tx, agent, pending);
-        }
-        let narrowed = narrows && board::set_env_pending_narrows(&tx, agent);
-        tx.commit()?;
-        Ok(pending.is_some() || narrowed)
-    });
-    marked.unwrap_or_else(|e| {
+    board::set_env_pending_with(conn, agent, pending, narrows).unwrap_or_else(|e| {
         tracing::error!(%agent, error = %e, "could not record a pending environment change");
         false
     })
