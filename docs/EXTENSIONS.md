@@ -139,7 +139,6 @@ A provider runs agents over [ACP](https://agentclientprotocol.com).
 - You cannot declare `CLAUDE_OAUTH_SESSION` or `CLAUDE_CODE_OAUTH_TOKEN`. The
   engine never gives a Claude subscription credential to an installed provider,
   under any variable name, including an OAuth token stored under another key.
-  (Under review; assume it holds.)
 - Login flows and fallback credentials are not available. Credentials come from
   vaults wired to the agent.
 
@@ -379,12 +378,22 @@ Your extension is trusted code. The limits below protect the project from its
 
 A **provider** starts the way any agent does: its node's own token and therefore
 its node's wires, vault values wired to that node, and none of the engine's
-secrets, and no Claude subscription credential (under review). It receives the
+secrets, and no Claude subscription credential. It receives the
 prompts and conversation of every agent that uses it.
 Treat those agents' text as untrusted input.
 
-The boundary today is the project, not the node: a process can read what any
-process in the project can read, including other agents' credential directories.
+Where secrets live, and what keeps other agents from them:
+
+| Process | Its secrets | Kept from other agents by |
+|---|---|---|
+| Your provider | its environment and its agent's private directory | **only the project boundary** for now |
+| Your interpreter or WASM module | the run's token file | **only the project boundary** for now |
+
+The boundary today is the project, not the node: every agent in a project runs
+as the same user, so one can read what another's process holds, including its
+credential directory and environment. Per-node separation is planned (task 26).
+Do not copy an agent's credentials anywhere else, and do not write them to
+files other than the agent's private directory.
 
 A **language** runs source that agents may have written. **Open:** whether such a
 run is limited to its Script node's wires, or has the same reach as your
