@@ -2588,6 +2588,40 @@ mod tests {
         }
     }
 
+    /// U3-3: a workspace field carrying a character that hides or reorders text is refused at
+    /// validation, before any preview could show the user something other than what is cloned.
+    /// The rule is wheel-board's (sdk-core ws-dup-paths); this pins that apply reaches it.
+    #[test]
+    fn a_workspace_with_a_bidi_or_invisible_character_is_refused_before_any_preview() {
+        let agent = |ws: serde_json::Value| {
+            board(serde_json::json!({
+                "nodes": [{"name": "researcher", "type": "agent", "config": {
+                    "harness": "claude", "system_prompt": "p", "workspaces": [ws],
+                }}]
+            }))
+        };
+        for ws in [
+            serde_json::json!({"path": "a", "git": {"url": "https://example.test/\u{202e}tig.a"}}),
+            serde_json::json!({"path": "a\u{200b}", "git": {"url": "https://example.test/a.git"}}),
+            serde_json::json!({"path": "a", "git": {"url": "https://example.test/a.git", "ref": "ma\u{2066}in"}}),
+            serde_json::json!({"path": "a", "git": {"url": "https://example.test/a.git", "vault_ref": "gh/\u{feff}token"}}),
+        ] {
+            let refusals = validate(
+                &agent(ws.clone()),
+                &ExistingBoard::default(),
+                ApplyPolicy::default(),
+            )
+            .unwrap_err();
+            assert!(
+                refusals.iter().any(|r| matches!(
+                    r,
+                    Refusal::InvalidConfig { name, .. } if name == "researcher"
+                )),
+                "{ws}: {refusals:?}"
+            );
+        }
+    }
+
     // --- capability truth ---------------------------------------------------
 
     /// The engine refuses a codex node at creation, so a board carrying one must be refused here —

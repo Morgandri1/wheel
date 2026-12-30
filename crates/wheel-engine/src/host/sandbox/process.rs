@@ -274,8 +274,26 @@ impl ProcessSandbox {
             let json = r.map(|r| serde_json::to_string(&r)).transpose()?;
             store.set_migrate_backoff(id, json.as_deref()).await
         };
+        // In host.db for the reason the back-off is: the engine could delete an in-dir one.
+        let snapshot = match store.migrate_snapshot(id).await? {
+            None => None,
+            Some(text) => Some(
+                serde_json::from_str(&text)
+                    .context("reading the pre-migration snapshot in host.db")?,
+            ),
+        };
+        let keep = |s: Option<crate::host::prepare::snapshot::Snapshot>| async move {
+            let json = s.map(|s| serde_json::to_string(&s)).transpose()?;
+            store.set_migrate_snapshot(id, json.as_deref()).await
+        };
+        let records = crate::host::prepare::Records {
+            prior,
+            persist,
+            snapshot,
+            keep,
+        };
         self.block(&data, &scratch, &label, uid)
-            .migrate_with_backoff(recorded, explicit, prior, persist, |check| {
+            .migrate_with_backoff(recorded, explicit, records, |check| {
                 self.run_migrate_uids(id, secrets, uid, check)
             })
             .await
@@ -401,6 +419,19 @@ impl ProcessSandbox {
     /// is not touched: after a lost `host.db` that is the tenant's work.
     async fn uid_for(&self, id: &Uuid) -> Result<u32> {
         let clear = |uid| {
+            // Normally nothing: a block is never handed out twice. After a lost host.db it can
+            // be, and what still runs in it is ended by uid before root deletes anything
+            // (sdk on 394a7d2f; plan D-1).
+            #[cfg(target_os = "linux")]
+            crate::host::blocking(|| {
+                crate::host::as_uid::end_block(
+                    &self.proc_root,
+                    uid,
+                    self.cfg.uid_stride,
+                    Duration::from_secs(self.cfg.reap_grace_secs),
+                )
+            })
+            .with_context(|| format!("ending what still runs in the new uid block {uid}"))?;
             for dir in [self.scratch_dir(uid), self.run_dir(id)] {
                 crate::host::migrate::remove_held(
                     &dir,
@@ -1902,6 +1933,39 @@ mod tests {
             "nothing even set aside: {left:?}"
         );
         std::fs::remove_dir_all(&proc).ok();
+    }
+
+    /// A node process that outlived its engine is ended by uid before root deletes the
+    /// project's dirs, which then go (plan D-1).
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn as_root_destroy_ends_a_lingering_process_of_the_block_then_deletes() {
+        if crate::host::skip_unless_root() {
+            return;
+        }
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        let base = 61_440;
+        let sb = reaper(PathBuf::from("/proc"), base);
+        let id = Uuid::new_v4();
+        sb.store.upsert(&id, "s", "k").await.unwrap();
+        assert_eq!(sb.uid_for(&id).await.unwrap(), base);
+        let (data, scratch) = (sb.project_dir(&id), sb.scratch_dir(base));
+        for d in [&data, &scratch] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("x"), "x").unwrap();
+        }
+        let mut lingering = std::process::Command::new("sh")
+            .args(["-c", "trap '' TERM; exec sleep 30"])
+            .uid(base)
+            .gid(base)
+            .spawn()
+            .expect("spawn as the block's uid");
+        std::thread::sleep(Duration::from_millis(300));
+
+        sb.destroy(&id).await.expect("destroy");
+
+        assert_eq!(lingering.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert!(!data.exists() && !scratch.exists(), "the dirs went");
     }
 
     /// Adversary U4-L3: whether a start was asked for travels with the call. An asked-for

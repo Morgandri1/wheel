@@ -34,8 +34,9 @@ wheeld (`WHEEL_ISOLATION=shared_uid`) does not migrate.
      nobody asked for migrates it again. That covers the boot reconcile and docker's restart policy;
      each is refused at once with the recorded reason, and nothing is copied. Only an explicit start
      (`POST /host/v1/projects/:id/start` or `/restart`, which is what the UI's start and the API's
-     start route call) retries, and not within 30 s of the last refusal, so a double submit or the
-     API's own retry of that call does not run the copies twice. `GET /host/v1/projects/:id` reads
+     start route call) retries, and not until 30 s after the last refusal, doubling with each refusal
+     up to 30 min, so a double submit or the API's own retry of that call does not run the copies
+     twice. `GET /host/v1/projects/:id` reads
      `status: error` with the reason in `last_error` (process backend). A migration that goes
      through removes the record. Docker backend (local dev only): the host cannot reach the volume,
      so an explicit start does not lift the hold there; delete the file in the volume to retry.
@@ -50,6 +51,13 @@ wheeld (`WHEEL_ISOLATION=shared_uid`) does not migrate.
      mode 0600;
    - retired slots are recycled;
    - then the engine starts.
+
+   Named residual of recycling: a retired uid's files are swept from the shared temp dirs
+   only down to a depth cap, and past a cap on how many other uids' entries one sweep visits.
+   Anything it left beyond those caps survives, and the slot is freed anyway, so the project's next
+   node given that uid inherits it. A slot is never kept retired for this, since then other tenants'
+   files could pin it. Blocks are never reissued to another project, so this stays inside one
+   project. A log line `stopped sweeping … after … entries of other uids` marks the second case.
 
 ## Release steps
 
