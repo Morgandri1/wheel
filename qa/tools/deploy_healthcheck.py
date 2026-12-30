@@ -104,7 +104,12 @@ def main():
     check_web_referrer_policy(web)
     if not base:
         print("WHEEL_DEPLOY_API not set — nothing was deployed for this run to check")
-        return R.report("deploy-healthcheck") if web else SKIP
+        if not web:
+            return SKIP
+        for check_id in ("DEPLOY-healthz-reachable", "DEPLOY-healthz-is-ours", "DEPLOY-healthz-host"):
+            R.skip(check_id, "WHEEL_DEPLOY_API not set — the deployed API was not asked; set the "
+                             "repository variable WHEEL_DEPLOY_API to the API's public base URL")
+        return R.report("deploy-healthcheck")
 
     # Every service should declare one. A service with no healthcheckPath is called healthy
     # by Railway the moment its container boots, which is the state incident #2 was actually
