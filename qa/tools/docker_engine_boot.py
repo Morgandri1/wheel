@@ -140,7 +140,14 @@ def container_settings(src: str) -> dict:
         block = (base, stride)
     if names_isolation(without_test_items(src)):
         raise SystemExit("FAIL BACK-docker-prod-image-boots: docker.rs passes WHEEL_ISOLATION; a hosted engine never runs shared_uid.")
-    passthrough = str_array_const(open(HOST_CONFIG_RS).read(), "ENGINE_DISK_ENV") or []
+    passthrough = str_array_const(open(HOST_CONFIG_RS).read(), "ENGINE_DISK_ENV")
+    if passthrough is None:
+        if "engine_disk_env" in src:
+            raise SystemExit(
+                "FAIL BACK-docker-prod-image-boots: docker.rs passes the host's engine_disk_env through, but "
+                "this check cannot read ENGINE_DISK_ENV (host/config.rs) as a list of string literals."
+            )
+        passthrough = []
     if any("ISOLATION" in key for key in passthrough):
         raise SystemExit("FAIL BACK-docker-prod-image-boots: the host passes WHEEL_ISOLATION through ENGINE_DISK_ENV.")
     return {"user": user, "cap_add": cap_add, "block": block}
