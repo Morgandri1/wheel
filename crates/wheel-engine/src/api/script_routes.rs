@@ -149,6 +149,14 @@ fn uids_prove_isolation(
     uid != own && sole.is_some_and(|held| held.node == node && !held.retired)
 }
 
+fn isolation_unproven() -> ApiError {
+    ApiError::config(
+        "script execution refused: this engine cannot prove the spawned child would run under a \
+         different uid than its own (per-node isolation, F007, is not yet in effect) -- see \
+         docs/proposals/script-execution-scope.md",
+    )
+}
+
 /// `enforce_isolation` exists ONLY so the tests below can exercise the spawn/capture/timeout
 /// mechanics on their own -- every real caller is [`run`], which always passes `true`, hardcoded
 /// at its one call site above. There is no HTTP-reachable, wire-reachable, or CLI-reachable path
@@ -165,6 +173,11 @@ async fn execute(
         let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
         crate::supervisor::node_uid(&conn, id).map_err(|e| ApiError::internal(e.to_string()))?
     };
+    // Without a uid of its own the script would run as the engine until the check on the spawned
+    // child killed it, so nothing is spawned at all. That check stays as the second gate.
+    if enforce_isolation && (wheel_kernel::spawn::uid_block().is_none() || run_as.uid().is_none()) {
+        return Err(isolation_unproven());
+    }
     let RunDirs { dir, home, tmp } = run_dirs(s, id, run_as).await?;
     let _tmp = RemovedAfter(tmp.clone(), run_as);
     let file = dir.join(cfg.language.main_file());
@@ -240,11 +253,7 @@ async fn execute(
             let _ = child.wait().await;
             guard.disarm();
             let _ = std::fs::remove_dir_all(&dir);
-            return Err(ApiError::config(
-                "script execution refused: this engine cannot prove the spawned child would run \
-                 under a different uid than its own (per-node isolation, F007, is not yet in \
-                 effect) -- see docs/proposals/script-execution-scope.md",
-            ));
+            return Err(isolation_unproven());
         }
     }
 

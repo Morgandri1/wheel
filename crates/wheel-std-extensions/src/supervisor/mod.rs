@@ -373,6 +373,14 @@ pub fn node_socket(cfg: &Config) -> Option<std::path::PathBuf> {
         .then(|| cfg.data_dir.join("sock").join("cli.sock"))
 }
 
+/// Where a node's own processes reach the engine: its CLI socket under a split.
+fn node_engine_url(cfg: &Config) -> String {
+    node_socket(cfg).map_or_else(
+        || cfg.listen.client_url(),
+        |path| wheel_board::ListenAddr::Unix(path).client_url(),
+    )
+}
+
 /// The engine's uid, which under a split is the block's base.
 fn engine_uid() -> Option<String> {
     wheel_kernel::spawn::uid_block().map(|block| block.base().to_string())
@@ -400,6 +408,7 @@ async fn write_mcp_config(
     run_as: NodeUid,
     run_dir: &std::path::Path,
     token_file: &std::path::Path,
+    engine_url: &str,
 ) -> Result<(std::path::PathBuf, String)> {
     let path = run_dir.join("mcp.json");
     let mut config = serde_json::json!({
@@ -410,6 +419,7 @@ async fn write_mcp_config(
                 "args": ["mcp-serve"],
                 "env": {
                     wheel_board::spawn::ENV_TOKEN_FILE: token_file.display().to_string(),
+                    wheel_board::spawn::ENV_ENGINE_URL: engine_url,
                 },
             }
         }
@@ -1254,7 +1264,9 @@ impl Supervisor {
         // The board as MCP tools (§3c#1). Written per start, next to the
         // prompt, so a harness that reads it once at launch gets the current
         // shape -- and so the token file it points at is this run's.
-        let (mcp_config, mcp_servers) = write_mcp_config(run_as, &run_dir, &token_file).await?;
+        let engine_url = node_engine_url(&self.cfg);
+        let (mcp_config, mcp_servers) =
+            write_mcp_config(run_as, &run_dir, &token_file, &engine_url).await?;
 
         let spec = SpawnSpec {
             node_id: agent,
@@ -1287,13 +1299,7 @@ impl Supervisor {
         // the CLI errors loudly if it finds one, so a future regression that
         // reintroduces an env token is noisy rather than silent.
         cmd.env(wheel_board::spawn::ENV_TOKEN_FILE, &token_file);
-        cmd.env(
-            wheel_board::spawn::ENV_ENGINE_URL,
-            node_socket(&self.cfg).map_or_else(
-                || self.cfg.listen.client_url(),
-                |path| wheel_board::ListenAddr::Unix(path).client_url(),
-            ),
-        );
+        cmd.env(wheel_board::spawn::ENV_ENGINE_URL, &engine_url);
         cmd.env(wheel_board::spawn::ENV_NODE, node.name.as_str());
         // What the CLI checks the other end of the socket against.
         if let Some(uid) = engine_uid() {
@@ -5929,6 +5935,13 @@ done
         assert!(
             env.contains("WHEEL_TOKEN_FILE="),
             "the child lost its capability token"
+        );
+        let mcp = std::fs::read_to_string(sup.cfg.node_run_dir(id).join("mcp.json")).unwrap();
+        let mcp: serde_json::Value = serde_json::from_str(&mcp).unwrap();
+        assert_eq!(
+            mcp["mcpServers"]["wheel"]["env"]["WHEEL_ENGINE_URL"],
+            sup.cfg.listen.client_url(),
+            "a harness need not hand its environment on, so the server entry names the engine"
         );
 
         sup.stop(id, StopReason::User).await.ok();
