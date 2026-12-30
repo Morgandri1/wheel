@@ -4,7 +4,8 @@
 
 //! `wheel-host probe-uid-split`: does this machine grant what the uid split needs (finding 070 S0)?
 //!
-//! Run once as root inside the deployed host container. Read-only: it touches no project, and
+//! The host runs it once at boot as root and reports it on healthz ([`super::self_probe`]); it can
+//! also be run by hand. Read-only: it touches no project, and
 //! uses a uid block at the very top of the 31-bit range that allocation never reaches. It re-runs
 //! itself through the real launch path ([`super::engine_drop`] then [`super::seccomp`]) and checks,
 //! from inside, what an engine would hold. One line per check; exit 0 only if every line passes.
@@ -15,7 +16,7 @@ use super::{engine_drop, seccomp};
 
 pub const SUBCOMMAND: &str = "probe-uid-split";
 const AS_ENGINE: &str = "--as-engine";
-const DEFAULT_BASE: u32 = (i32::MAX as u32) - 2 * seccomp::BLOCK;
+const DEFAULT_BASE: u32 = super::config::PROBE_BLOCK_BASE;
 
 /// A check's outcome, printed as `PASS|FAIL|INFO <name>: <detail>`.
 #[derive(Debug, PartialEq)]
@@ -177,6 +178,7 @@ fn from_host(base: u32) -> Vec<Line> {
         }
     };
     lines.push(block_namespace(base));
+    lines.push(private_mount());
     let mut cmd = Command::new(exe);
     cmd.args([SUBCOMMAND, AS_ENGINE, &base.to_string()])
         .env_clear();
@@ -242,6 +244,7 @@ const KNOWN: &[&str] = &[
     "setgid(slot)",
     "unshare(CLONE_NEWUSER)",
     "clone3",
+    "io_uring_setup",
     "i386 setuid32",
     "setresuid(slot)",
     "userns block map (G1 option 1)",
@@ -342,6 +345,11 @@ fn inside_engine(base: u32) -> Vec<Line> {
         ));
         let (ok, detail) = refused(libc::syscall(libc::SYS_clone3, 0, 0), libc::ENOSYS);
         lines.push(line(ok, "clone3", detail));
+        let (ok, detail) = refused(
+            libc::syscall(libc::SYS_io_uring_setup, 1, std::ptr::null_mut::<u8>()),
+            libc::ENOSYS,
+        );
+        lines.push(line(ok, "io_uring_setup", detail));
     }
     lines.push(
         match in_child(|| {
@@ -460,6 +468,79 @@ fn block_namespace(base: u32) -> Line {
     info(NAME, detail)
 }
 
+/// Plan S2: can root give a project a mount namespace of its own, so its scratch need not live in
+/// the shared `/tmp`? Mounts a small tmpfs in a forked child's private namespace and checks that
+/// nothing written there shows through outside. Informational, like the namespace line.
+fn private_mount() -> Line {
+    use std::os::unix::ffi::OsStrExt;
+    const NAME: &str = "private mount (S2 scratch)";
+    let dir = std::env::temp_dir().join(format!("wheel-probe-mount-{}", std::process::id()));
+    if let Err(e) = std::fs::create_dir(&dir) {
+        return info(NAME, format!("not tested: {e}"));
+    }
+    let marker = dir.join("inside");
+    let (Ok(at), Ok(inside)) = (
+        std::ffi::CString::new(dir.as_os_str().as_bytes()),
+        std::ffi::CString::new(marker.as_os_str().as_bytes()),
+    ) else {
+        let _ = std::fs::remove_dir(&dir);
+        return info(NAME, "not tested: temp path has a NUL");
+    };
+    // SAFETY: raw syscalls on strings built before the fork.
+    let ended = in_child(|| unsafe {
+        if libc::unshare(libc::CLONE_NEWNS) != 0 {
+            return 10;
+        }
+        let none = std::ptr::null();
+        if libc::mount(
+            none,
+            c"/".as_ptr(),
+            none,
+            libc::MS_REC | libc::MS_PRIVATE,
+            none.cast(),
+        ) != 0
+        {
+            return 11;
+        }
+        if libc::mount(
+            c"wheel-probe".as_ptr(),
+            at.as_ptr(),
+            c"tmpfs".as_ptr(),
+            libc::MS_NOSUID | libc::MS_NODEV,
+            c"size=64k,mode=0700".as_ptr().cast(),
+        ) != 0
+        {
+            return 12;
+        }
+        let fd = libc::open(
+            inside.as_ptr(),
+            libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_CLOEXEC,
+            0o600,
+        );
+        if fd < 0 {
+            return 13;
+        }
+        libc::close(fd);
+        0
+    });
+    let leaked = marker.exists();
+    let _ = std::fs::remove_file(&marker);
+    let _ = std::fs::remove_dir(&dir);
+    info(NAME, mount_verdict(ended, leaked))
+}
+
+fn mount_verdict(ended: Result<i32, i32>, leaked: bool) -> String {
+    match (ended, leaked) {
+        (Ok(0), false) => "available: a private tmpfs stays out of the host's view".into(),
+        (Ok(0), true) => "unexpected: the private mount's file is visible outside".into(),
+        (Ok(10), _) => "unavailable: unshare(CLONE_NEWNS) refused".into(),
+        (Ok(11), _) => "unavailable: cannot make / private".into(),
+        (Ok(12), _) => "unavailable: cannot mount tmpfs".into(),
+        (Ok(code), _) => format!("unexpected: child exit {code}"),
+        (Err(sig), _) => format!("unexpected: child killed by signal {sig}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,6 +575,38 @@ mod tests {
         assert_eq!(parse_line("FAIL mystery: x").unwrap().name, "child");
         assert!(parse_line("garbage").is_none());
         assert!(parse_line("MAYBE x: y").is_none());
+    }
+
+    #[test]
+    fn the_mount_line_names_each_outcome() {
+        assert!(mount_verdict(Ok(0), false).starts_with("available"));
+        assert!(mount_verdict(Ok(0), true).starts_with("unexpected"));
+        for code in [10, 11, 12] {
+            assert!(
+                mount_verdict(Ok(code), false).starts_with("unavailable"),
+                "{code}"
+            );
+        }
+        assert_eq!(mount_verdict(Ok(13), false), "unexpected: child exit 13");
+        assert_eq!(
+            mount_verdict(Err(9), false),
+            "unexpected: child killed by signal 9"
+        );
+    }
+
+    #[test]
+    fn unprivileged_the_private_mount_is_reported_not_failed() {
+        // SAFETY: no arguments, cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let l = private_mount();
+        assert_eq!(l.verdict, Verdict::Info);
+        assert!(
+            l.detail.starts_with("unavailable") || l.detail.starts_with("available"),
+            "{}",
+            l.detail
+        );
     }
 
     #[test]

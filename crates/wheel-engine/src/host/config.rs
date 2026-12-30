@@ -118,8 +118,13 @@ const DEFAULT_UID_RANGE_END: u32 = 1 << 30;
 /// Uids per project block (finding 070 layout).
 pub const UID_BLOCK: u32 = 64;
 
-/// Past this a uid reads as negative to anything that holds it signed.
-const MAX_UID_RANGE_END: u32 = i32::MAX as u32;
+/// The block the boot self-probe uses (finding 070 S0): just under the 31-bit limit, so a uid
+/// never reads as negative to anything that holds it signed. Never a project's, whatever the config
+/// says: the range must end below it, and the allocator skips it.
+pub const PROBE_BLOCK_BASE: u32 = i32::MAX as u32 - 2 * UID_BLOCK;
+
+/// Project blocks end at or below the probe block (adversary P1).
+const MAX_UID_RANGE_END: u32 = PROBE_BLOCK_BASE;
 
 impl Config {
     pub fn from_env() -> Result<Self> {
@@ -210,7 +215,10 @@ impl Config {
         }
 
         if backend == Backend::Process && uid_range_end > MAX_UID_RANGE_END {
-            bail!("UID_RANGE_END ({uid_range_end}) must be at most {MAX_UID_RANGE_END}");
+            bail!(
+                "UID_RANGE_END ({uid_range_end}) must be at most {MAX_UID_RANGE_END}: the block \
+                 above is the boot self-probe's and is never given to a project"
+            );
         }
 
         Ok(Config {

@@ -13,14 +13,20 @@ use std::path::{Path, PathBuf};
 
 /// `nobody` and the two "no such uid" values. Things that are not ours run and own files as these.
 pub(crate) fn is_reserved(uid: u32) -> bool {
-    matches!(uid, 65_534 | 65_535 | u32::MAX)
+    matches!(uid, 65_534 | 65_535 | u32::MAX) || probe_block().contains(&uid)
 }
 
-/// Whether the block at `base` would give a project `nobody` or its 16-bit "no such uid".
+fn probe_block() -> std::ops::Range<u32> {
+    let base = super::config::PROBE_BLOCK_BASE;
+    base..base + super::config::UID_BLOCK
+}
+
+/// Whether the block at `base` would give a project `nobody`, its 16-bit "no such uid", or any
+/// uid of the boot self-probe's block.
 pub(crate) fn holds_reserved(base: u32, stride: u32) -> bool {
-    [65_534, 65_535]
-        .iter()
-        .any(|&uid| uid >= base && uid - base < stride)
+    let block = base..base.saturating_add(stride);
+    [65_534, 65_535].iter().any(|uid| block.contains(uid))
+        || (block.start < probe_block().end && probe_block().start < block.end)
 }
 
 /// The first base above every uid in `uids` that owns a top-level entry of any of `dirs`, or `None`
@@ -126,6 +132,23 @@ pub(crate) fn remove(path: &Path) -> std::io::Result<()> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_probe_block_is_never_a_projects() {
+        let probe = crate::host::config::PROBE_BLOCK_BASE;
+        assert!(holds_reserved(probe, 64));
+        assert!(
+            holds_reserved(probe - 32, 64),
+            "a block overlapping it from below"
+        );
+        assert!(holds_reserved(probe + 63, 64));
+        assert!(
+            !holds_reserved(probe - 64, 64),
+            "the block just under it is free"
+        );
+        assert!(is_reserved(probe) && is_reserved(probe + 63));
+        assert!(!is_reserved(probe - 1) && !is_reserved(probe + 64));
+    }
 
     #[test]
     fn the_sweep_removes_only_what_no_record_holds_and_follows_no_link() {
