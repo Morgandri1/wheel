@@ -317,6 +317,7 @@ fn a_log_that_does_not_fit_the_database_is_set_aside_unopened() {
             "{notes:?}"
         );
         assert_eq!(std::fs::read(&wal).unwrap(), planted);
+        assert!(!written(&data).exists(), "--check wrote a manifest");
 
         migrate(&data).unwrap();
 
