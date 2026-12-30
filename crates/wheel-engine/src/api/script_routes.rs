@@ -178,8 +178,11 @@ async fn execute(
     if enforce_isolation && (wheel_kernel::spawn::uid_block().is_none() || run_as.uid().is_none()) {
         return Err(isolation_unproven());
     }
+    // Declared before the child's guard, so an early return kills the group
+    // before this sweeps.
+    let mut live = s.supervisor.begin_script_run(id, run_as).await;
     let RunDirs { dir, home, tmp } = run_dirs(s, id, run_as).await?;
-    let _tmp = RemovedAfter(tmp.clone(), run_as);
+    live.remove_at_end(tmp.clone());
     let file = dir.join(cfg.language.main_file());
     if let Err(e) = write_source(&file, &cfg.source, run_as) {
         let _ = std::fs::remove_dir_all(&dir);
@@ -259,25 +262,33 @@ async fn execute(
 
     let stdout = child.stdout.take().expect("stdout was piped");
     let stderr = child.stderr.take().expect("stderr was piped");
-    let out_task = tokio::spawn(read_capped(stdout, MAX_SCRIPT_OUTPUT));
-    let err_task = tokio::spawn(read_capped(stderr, MAX_SCRIPT_OUTPUT));
+    let (stop_reading, stopped) = tokio::sync::watch::channel(false);
+    let out_task = tokio::spawn(read_capped(stdout, MAX_SCRIPT_OUTPUT, stopped.clone()));
+    let err_task = tokio::spawn(read_capped(stderr, MAX_SCRIPT_OUTPUT, stopped));
 
     let timeout = std::time::Duration::from_secs(cfg.timeout_secs() as u64);
     let waited = tokio::time::timeout(timeout, child.wait()).await;
     let timed_out = waited.is_err();
+    // The whole group is what §3's "engine kills a script at `timeout_secs`"
+    // promise has to mean, and what a finished script left in it goes too.
+    kill_group(run_as, pgid).await;
     if timed_out {
-        // The whole group is what §3's "engine kills a script at `timeout_secs`"
-        // promise has to mean.
-        kill_group(run_as, pgid).await;
         let _ = child.wait().await;
     }
     guard.disarm();
+    // Before the output: what left the group may hold the pipes open.
+    live.end().await;
+    let stop = tokio::spawn(async move {
+        tokio::time::sleep(PIPE_GRACE).await;
+        let _ = stop_reading.send(true);
+    });
     let exit_code = match waited {
         Ok(Ok(status)) => status.code(),
         _ => None,
     };
     let (stdout_bytes, stdout_truncated) = out_task.await.unwrap_or_default();
     let (stderr_bytes, stderr_truncated) = err_task.await.unwrap_or_default();
+    stop.abort();
 
     let _ = std::fs::remove_dir_all(&dir);
 
@@ -291,19 +302,9 @@ async fn execute(
     })))
 }
 
-/// Removes a run's scratch, as the node, however the run ends.
-struct RemovedAfter(PathBuf, NodeUid);
-
-impl Drop for RemovedAfter {
-    fn drop(&mut self) {
-        let (path, run_as) = (std::mem::take(&mut self.0), self.1);
-        tokio::spawn(async move {
-            if let Err(e) = wheel_kernel::as_node::remove_tree(run_as, &path).await {
-                tracing::warn!(dir = %path.display(), error = %e, "could not remove a run's scratch");
-            }
-        });
-    }
-}
+/// How long a finished run's output is waited for while something else still
+/// holds its pipes.
+const PIPE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 struct RunDirs {
     /// The source and the cwd: the engine's, and only readable by the run.
@@ -369,14 +370,26 @@ async fn kill_group(run_as: NodeUid, pgid: Option<libc::pid_t>) {
 /// Drain a child's pipe to a capped buffer without deadlocking the child on a
 /// full pipe: bytes past the cap are read and discarded rather than left
 /// unread, which is what would stall a script whose output exceeds the cap
-/// forever instead of letting it exit.
-async fn read_capped(mut reader: impl tokio::io::AsyncRead + Unpin, cap: usize) -> (Vec<u8>, bool) {
+/// forever instead of letting it exit. `stopped` ends the drain early, and the
+/// output is then reported as truncated.
+async fn read_capped(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+    cap: usize,
+    mut stopped: tokio::sync::watch::Receiver<bool>,
+) -> (Vec<u8>, bool) {
     use tokio::io::AsyncReadExt;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     let mut truncated = false;
     loop {
-        match reader.read(&mut chunk).await {
+        let read = tokio::select! {
+            read = reader.read(&mut chunk) => read,
+            Ok(_) = stopped.wait_for(|stop| *stop) => {
+                truncated = true;
+                break;
+            }
+        };
+        match read {
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 if buf.len() < cap {
@@ -452,6 +465,21 @@ mod tests {
         );
         let retired = [held(0, script, true)];
         assert!(!proves(Some(20002), block, &retired));
+    }
+
+    #[tokio::test]
+    async fn a_run_returns_while_something_it_left_still_holds_its_output() {
+        let s = test_state();
+        let source = "import subprocess\n\
+                      print('done', flush=True)\n\
+                      subprocess.Popen(['sleep', '20'], start_new_session=True)\n";
+        let cfg = script_cfg(ScriptLanguage::Python, source, 30);
+        let id = script_node(&s, ScriptLanguage::Python, source, 30);
+        let started = std::time::Instant::now();
+        let Json(out) = execute(&s, id, &cfg, &[], false).await.unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(15));
+        assert_eq!(out["stdout"], "done\n");
+        assert_eq!(out["stdout_truncated"], true);
     }
 
     /// The end-to-end proof this review asked for: under today's reality (nothing in this

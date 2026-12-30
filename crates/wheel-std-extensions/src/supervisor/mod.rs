@@ -132,6 +132,7 @@ mod prompt;
 mod quota;
 mod refresh;
 mod room;
+mod script_runs;
 pub mod workspace;
 pub use prompt::compose_prompt;
 
@@ -532,6 +533,8 @@ pub struct Supervisor {
     /// Here because a sweep of a node's uid has to know about its sign-in.
     logins: Arc<wheel_kernel::oauth::LoginSessions>,
     sweeper: Mutex<Sweeper>,
+    /// Live runs of each script node.
+    script_runs: Mutex<HashMap<Uuid, Arc<AsyncMutex<usize>>>>,
     /// Bumped by every `stop`. `start` releases the slot across a renewal, so
     /// without this a stop that lands in that window takes the empty slot, sets
     /// `stopped`, and the renewal then spawns a child anyway: the operator's
@@ -614,6 +617,7 @@ impl Supervisor {
             shutdown_drain_ms: AtomicU64::new(SHUTDOWN_DRAIN.as_millis() as u64),
             broker: refresh::Broker::default(),
             logins: Arc::default(),
+            script_runs: Mutex::default(),
             sweeper: Mutex::new(Arc::new(|run_as| Box::pin(kill_left_behind(run_as)))),
             stops: Mutex::new(HashMap::new()),
             awaits: Arc::default(),
