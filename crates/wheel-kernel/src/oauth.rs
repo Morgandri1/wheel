@@ -36,8 +36,9 @@ use uuid::Uuid;
 const CLI_TMP: &str = ".tmp";
 
 /// How long a login may sit unfinished. The user has to visit a URL, sign in
-/// and copy a code; generous, but not unbounded — the child is a real process.
-pub const SESSION_TTL: Duration = Duration::from_secs(15 * 60);
+/// and copy a code. It is also a hard limit: while a login runs, what is under
+/// its node's uid is spared, so it cannot be held open.
+pub const SESSION_TTL: Duration = Duration::from_secs(10 * 60);
 
 /// How long to wait for the CLI to print its authorize URL.
 #[cfg(not(test))]
@@ -104,7 +105,7 @@ impl Drop for Pending {
 pub enum LoginError {
     #[error("no login is in progress for this agent; call auth/begin first")]
     NoSession,
-    #[error("this login expired; call auth/begin again")]
+    #[error("sign_in_expired: this login expired; call auth/begin again")]
     Expired,
     #[error("that code was not accepted: {0}")]
     Rejected(String),
@@ -143,6 +144,8 @@ pub struct LoginSessions {
 struct Busy {
     marks: Vec<(Uuid, NodeUid)>,
     cancels: HashMap<Uuid, u64>,
+    /// Nodes whose login ran out of time, so that its code is told so.
+    expired: std::collections::HashSet<Uuid>,
 }
 
 struct Mark {
@@ -282,7 +285,12 @@ impl LoginSessions {
     ) -> Result<(), LoginError> {
         let (mut pending, _mark) = {
             let mut guard = self.inner.lock().await;
-            let pending = guard.remove(&node).ok_or(LoginError::NoSession)?;
+            let Some(pending) = guard.remove(&node) else {
+                return Err(match self.busy.lock().unwrap().expired.contains(&node) {
+                    true => LoginError::Expired,
+                    false => LoginError::NoSession,
+                });
+            };
             let mark = self.mark(node, pending.run_as);
             (pending, mark)
         };
@@ -328,6 +336,7 @@ impl LoginSessions {
     /// `begin` again — so without this, nothing would ever reap that child.
     fn arm_expiry(&self, node: Uuid, session: Uuid) {
         let sessions = self.inner.clone();
+        let busy = self.busy.clone();
         let ttl = self.ttl;
         tokio::spawn(async move {
             tokio::time::sleep(ttl).await;
@@ -337,13 +346,18 @@ impl LoginSessions {
             if guard.get(&node).is_some_and(|p| p.session == session) {
                 // Dropping the Pending kills the child.
                 guard.remove(&node);
+                busy.lock().unwrap().expired.insert(node);
             }
         });
     }
 
     /// Kill any login in flight for a node. Safe to call when there is none.
     pub async fn cancel(&self, node: Uuid) {
-        *self.busy.lock().unwrap().cancels.entry(node).or_insert(0) += 1;
+        {
+            let mut busy = self.busy.lock().unwrap();
+            *busy.cancels.entry(node).or_insert(0) += 1;
+            busy.expired.remove(&node);
+        }
         if let Some(mut p) = self.inner.lock().await.remove(&node) {
             let _ = crate::as_node::kill(&mut p.child, p.run_as).await;
         }
@@ -405,6 +419,7 @@ impl LoginSessions {
             .collect();
         for id in stale {
             if let Some(mut p) = guard.remove(&id) {
+                self.busy.lock().unwrap().expired.insert(id);
                 let _ = crate::as_node::kill(&mut p.child, p.run_as).await;
             }
         }
@@ -1319,6 +1334,13 @@ mod tests {
             "an abandoned login must not hold a child process forever"
         );
         // And the handle is genuinely gone, not merely unreachable.
+        let why = s
+            .complete(node, Some(session), "good#abc123")
+            .await
+            .unwrap_err();
+        assert!(why.to_string().starts_with("sign_in_expired"), "{why}");
+        // Until something else happens to it.
+        s.cancel(node).await;
         assert!(matches!(
             s.complete(node, Some(session), "good#abc123")
                 .await
