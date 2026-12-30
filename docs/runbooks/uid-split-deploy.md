@@ -73,9 +73,18 @@ project again with the NEW image: the retry finishes the job.
   (`repos/.quarantine-…`). The affected agents re-clone, or the operator restores the store from the
   quarantine.
 - **Do not roll back between the interruption and the retry.** If you did, or agents ran in the meantime,
-  delete `engine-tmp/repos-journal.json` and the stored snapshot record before retrying: the retry then
-  quarantines every private store and the agents re-clone. Never delete a `repos/<node>` by hand: a
-  workspace already repointed into it has its only up-to-date branches there.
+  clear the stored snapshot and the journal before retrying: the retry then quarantines every private store
+  and the agents re-clone.
+  - Process backend: stop the project, then as root on the host, with the host's environment, run
+    `wheel-host migrate-reset <project id>`. It refuses (exit 1, with a reason) a project the host is set to
+    run or whose uid block still has a live process, and prints what it cleared: host.db
+    `migrate_snapshot`, `engine-tmp/repos-journal.json` and `.uid-split-snapshot`. It takes no lock against
+    the serving host, so leave the project stopped until it has finished.
+  - Docker: stop the project and, as root, delete `<data>/.uid-split-snapshot` and
+    `<data>/engine-tmp/repos-journal.json` from its volume.
+
+  Never delete a `repos/<node>` by hand: a workspace already repointed into it has its only up-to-date
+  branches there.
 - A `wheel.db-wal` that does not fit `wheel.db` is set aside, not opened: `--check` passes and its report
   says `WARNING: database_log_set_aside`, and the run renames `wheel.db-shm` and `wheel.db-wal` to
   `….set-aside-<uuid>` (0600, kept). Whatever only that log held is not in the migrated board.
