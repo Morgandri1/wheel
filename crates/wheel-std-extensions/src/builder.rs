@@ -445,7 +445,11 @@ fn from_agent(
         }
     }
     if let Some(vault_key) = vault_key {
-        let exports = wheel_kernel::vault::env_for_agent(conn, vault_key, node)
+        // The account the agent itself starts on: its fallback vault's credential is withheld.
+        let fallback = wheel_kernel::vault::fallback_vault(conn, node)
+            .map_err(|e| CredentialError::Internal(e.to_string()))?
+            .map(|(id, _)| id);
+        let exports = wheel_kernel::vault::env_for_spawn(conn, vault_key, node, fallback, false)
             .map_err(|e| CredentialError::Ambiguous(e.to_string()))?;
         if let Some(resolved) = of_pairs(exports, &format!("{:?}'s vaults", found.name.as_str()))? {
             return Ok(resolved);
@@ -1391,6 +1395,55 @@ mod tests {
             ),
             Err(CredentialError::Policy(_))
         ));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn borrowing_an_agents_credential_ignores_its_fallback_account() {
+        use base64::Engine as _;
+        let dir = scratch("fallback");
+        let cfg = cfg_in(&dir, HarnessAuthPolicy::default());
+        let conn = wheel_kernel::db::open_memory().unwrap();
+        let key = wheel_kernel::vault::VaultKey::from_base64(
+            &base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+        )
+        .unwrap();
+        let mut agent = node(
+            "worker",
+            NodeConfig::Agent(wheel_board::AgentConfig {
+                harness: HarnessKind::Claude,
+                system_prompt: "w".into(),
+                ..Default::default()
+            }),
+        );
+        board::create(&conn, &agent).unwrap();
+        let agent_id = agent.id;
+        let wired_vault = |name: &str, credential: &str, value: &str| {
+            let vault = node(
+                name,
+                NodeConfig::Vault(wheel_board::VaultConfig { keys: vec![] }),
+            );
+            board::create(&conn, &vault).unwrap();
+            wheel_kernel::vault::put(&conn, &key, vault.id, credential, value).unwrap();
+            board::add_wire(&conn, agent_id, vault.id, wheel_board::WireType::Read, None).unwrap();
+            vault.id
+        };
+        let spare = wired_vault("spare", "CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-spare");
+        let NodeConfig::Agent(config) = &mut agent.config else {
+            unreachable!()
+        };
+        config.fallback_vault = Some(spare);
+        board::update(&conn, &agent).unwrap();
+        wired_vault("primary", "ANTHROPIC_API_KEY", "sk-ant-api03-primary");
+
+        let resolved = resolve(
+            &conn,
+            &cfg,
+            Some(&key),
+            CredentialChoice::Agent { node: agent.id },
+        )
+        .unwrap();
+        assert_eq!(resolved.value, "sk-ant-api03-primary");
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -3248,7 +3248,9 @@ mod tests {
             Vec::new()
         }
         fn encode_turn(&self, envelope: &str) -> String {
-            format!("{envelope}\n")
+            // One line per turn, as the real driver writes it. The shims answer once per line, so
+            // a turn spread over several got several results, and a spare one ended the next turn.
+            Harness::encode_turn(&ClaudeDriver, envelope)
         }
         fn parse_line(&self, line: &str) -> HarnessEvent {
             // Same wire format as the real driver, so turn handling is
@@ -3882,8 +3884,16 @@ mod tests {
         })
         .await;
 
-        let lines = transcript(&sup, id);
-        let joined = lines.join("\n");
+        let joined: String = transcript(&sup, id)
+            .iter()
+            .map(|line| {
+                let turn: serde_json::Value = serde_json::from_str(line).unwrap();
+                turn["message"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
         assert!(
             joined.contains("from=\"researcher\""),
             "the child must be told WHICH agent sent it; got: {joined}"

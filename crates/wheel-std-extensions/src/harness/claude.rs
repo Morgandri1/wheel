@@ -1164,4 +1164,50 @@ mod driver_tests {
             }
         }
     }
+
+    /// Every claude session type, over a real pipe: what the child reads is
+    /// what was encoded, one line per delivery.
+    #[tokio::test]
+    async fn a_hostile_delivery_reaches_the_child_as_one_line() {
+        use crate::harness::driver::HarnessDriverAdapter;
+        use crate::harness::framing_fixture::{hostile_envelope, one_json_line};
+
+        let drivers: [Box<dyn HarnessDriver>; 3] = [
+            Box::new(ClaudeDriver),
+            Box::new(ProgramDriver("sh".into())),
+            Box::new(HarnessDriverAdapter::new(std::sync::Arc::new(ClaudeDriver))),
+        ];
+        let envelope = hostile_envelope();
+        for driver in drivers {
+            let dir = std::env::temp_dir().join(format!("wheel-framing-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let seen = dir.join("stdin");
+            let mut cmd = wheel_kernel::spawn::child_command("sh");
+            // The claude argv the driver appends lands in `$1..`, unused.
+            cmd.args(["-c", "exec /bin/cat > \"$0\""]).arg(&seen);
+            let spec = spec(&dir);
+            cmd.current_dir(&dir);
+            let mut session = driver.launch(cmd, &spec).await.unwrap();
+
+            let encoded = driver.encode_turn(&envelope);
+            session.send_turn(&encoded).await.unwrap();
+            let written = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let bytes = std::fs::read(&seen).unwrap_or_default();
+                    if bytes.len() >= encoded.len() {
+                        return bytes;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the child must receive the turn");
+
+            let turn = one_json_line(&written);
+            assert_eq!(written, encoded.as_bytes());
+            assert_eq!(turn["message"]["content"][0]["text"], envelope.as_str());
+            session.interrupt().await;
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
 }

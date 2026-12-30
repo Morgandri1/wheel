@@ -22,13 +22,17 @@ path, exploit or affected configuration. The release PR adds the detail when it 
   resolver and the exported `docs/schema/flags.json`. The registry is empty; nothing is gated yet.
 - `UID_RANGE_END` bounds the process backend's project uids (default 2^30). The host warns when 80 % of the range is used.
 - CI checks that every crate and tag carries the workspace version, and that a PR changing `crates/` or `web/` adds a line here (or is labelled `no-changelog`).
+- The vault inspector warns before you store a Wheel API token in a vault.
 
 ### Fixed
 - An agent's `TMPDIR` is now short enough for unix sockets (ssh-agent, gpg-agent, tmux, test runners) to bind under it.
 - A failed agent start, restart or context clear now says why (a missing program or working directory names it), without quoting stored configuration.
+- The Builder borrows an agent's credential exactly as that agent's own spawn would, with no fallback account.
+- The post-deploy check lists the API checks it skips by name when no API URL is configured.
 
 ### Security
 - Hardened how the host allocates and cleans per-project resources.
+- The board-apply plan digest now covers every field of a new node, in a canonical key order.
 
 ### Removed
 - The unused OpenAI-compatible agent adapter (`adapters-http`), unused wheel-core features (`http`, `process`, `net`) and unused types (`AgentMessage`, `AddressKind`, `JsonCodec`).
