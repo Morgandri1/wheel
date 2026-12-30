@@ -5892,6 +5892,24 @@ done
     }
 
     #[tokio::test]
+    async fn removing_a_key_from_a_vault_narrows() {
+        let (sup, id, dir) = shim_supervisor("narrow-removed", HELD_TURN_HARNESS);
+        let vault = agent_reading_a_vault(&sup, id);
+        std::fs::write(dir.join("hold"), "").unwrap();
+        enqueue(&sup, id, "first");
+        sup.start(id).await.unwrap();
+        until("the turn to be in flight", || dir.join("turns").exists()).await;
+
+        {
+            let conn = sup.db.lock().unwrap();
+            assert!(wheel_kernel::vault::delete(&conn, vault, "SERVICE_TOKEN").unwrap());
+        }
+        sup.vault_env_changed().await;
+        assert_eq!(state_of(&sup, id).env_pending_narrows, Some(true));
+        sup.stop(id, StopReason::User).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn only_a_pending_change_that_takes_something_away_says_it_narrows() {
         let (sup, id, dir) = shim_supervisor("narrow-says", HELD_TURN_HARNESS);
         let vault = agent_reading_a_vault(&sup, id);
@@ -5903,19 +5921,28 @@ done
         put_in(&sup, vault, "ADDED", "more");
         sup.vault_env_changed().await;
         let widened = state_of(&sup, id);
-        assert!(widened.env_pending && !widened.env_pending_narrows);
+        assert!(widened.env_pending);
+        assert_eq!(widened.env_pending_narrows, Some(false), "only an addition");
 
         put_in(&sup, vault, "SERVICE_TOKEN", "rotated");
         sup.vault_env_changed().await;
-        assert!(state_of(&sup, id).env_pending_narrows, "a value is gone");
+        assert_eq!(
+            state_of(&sup, id).env_pending_narrows,
+            Some(true),
+            "a value is gone"
+        );
 
         put_in(&sup, vault, "ADDED_LATER", "more");
         sup.vault_env_changed().await;
-        assert!(state_of(&sup, id).env_pending_narrows, "it stays");
+        assert_eq!(
+            state_of(&sup, id).env_pending_narrows,
+            Some(true),
+            "it stays"
+        );
 
         sup.stop(id, StopReason::User).await.unwrap();
         let stopped = state_of(&sup, id);
-        assert!(!stopped.env_pending && !stopped.env_pending_narrows);
+        assert!(!stopped.env_pending && stopped.env_pending_narrows.is_none());
     }
 
     fn narrow_to_nothing(sup: &Supervisor, id: Uuid, vault: Uuid) {
@@ -5943,7 +5970,7 @@ done
 
         let during = state_of(&sup, id);
         assert!(during.env_pending, "shown until the park");
-        assert!(during.env_pending_narrows, "a name is lost");
+        assert_eq!(during.env_pending_narrows, Some(true), "a name is lost");
         assert_eq!(during.status, AgentStatus::Running, "no mid-turn kill");
         assert_eq!(count(&dir.join("turns")), 1, "nothing more is written");
 

@@ -1118,7 +1118,7 @@ pub fn agent_state(conn: &Connection, node_id: Uuid) -> Result<AgentState> {
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_default(),
                 env_pending: r.get(12)?,
-                env_pending_narrows: r.get(13)?,
+                env_pending_narrows: r.get::<_, bool>(12)?.then(|| r.get(13)).transpose()?,
             })
         })
         .optional()?;
@@ -1468,6 +1468,7 @@ mod tests {
         assert!(!pending());
         assert_eq!(shown().get("env_pending"), None);
         set_env_pending(&conn, a.id, true);
+        assert_eq!(shown()["env_pending_narrows"], false, "said, not left out");
         assert!(set_env_pending_narrows(&conn, a.id));
         assert!(!set_env_pending_narrows(&conn, a.id), "not news twice");
         set_env_pending(&conn, a.id, true);
