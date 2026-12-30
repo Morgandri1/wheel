@@ -51,8 +51,10 @@ pub enum ConfigError {
     BadWorkspacePath,
     #[error("two workspaces have the path {0:?}")]
     DuplicateWorkspacePath(String),
-    #[error("workspace {field} contains the control or invisible character U+{code_point:04X}")]
-    HiddenWorkspaceCharacter {
+    #[error("workspace path {0:?} may not go through a .git directory")]
+    GitDirWorkspacePath(String),
+    #[error("workspace {field} may not contain the character U+{code_point:04X}")]
+    ForbiddenWorkspaceCharacter {
         field: &'static str,
         code_point: u32,
     },
@@ -402,17 +404,25 @@ fn validate_tool(cfg: &ToolConfig, allow_hosts: &[String]) -> Result<(), ConfigE
 /// A workspace is a directory the engine creates and a repository it clones, so
 /// both halves are attacker-reachable in the way §2 means: an agent that can
 /// place or update a node writes this config, and an agent is untrusted code.
-/// Control, bidi and zero-width characters make a value read as something other
-/// than what git and the filesystem are given.
-fn refuse_hidden_characters(field: &'static str, value: &str) -> Result<(), ConfigError> {
-    let hidden = |c: &char| {
-        c.is_control()
-            || matches!(c,
-                '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
-                | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
-    };
-    match value.chars().find(hidden) {
-        Some(c) => Err(ConfigError::HiddenWorkspaceCharacter {
+/// Control, format, separator and filler characters make a value read as
+/// something other than what git and the filesystem are given.
+fn is_hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}'
+            | '\u{17B4}' | '\u{17B5}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}'
+            | '\u{3164}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}')
+}
+
+fn refuse_characters(
+    field: &'static str,
+    value: &str,
+    forbidden: impl Fn(char) -> bool,
+) -> Result<(), ConfigError> {
+    match value.chars().find(|c| forbidden(*c)) {
+        Some(c) => Err(ConfigError::ForbiddenWorkspaceCharacter {
             field,
             code_point: c.into(),
         }),
@@ -422,19 +432,24 @@ fn refuse_hidden_characters(field: &'static str, value: &str) -> Result<(), Conf
 
 /// Returns the normalised path.
 pub fn validate_workspace(ws: &crate::node::Workspace) -> Result<String, ConfigError> {
-    refuse_hidden_characters("path", &ws.path)?;
+    refuse_characters("path", &ws.path, is_hidden)?;
     if let Some(git) = &ws.git {
-        refuse_hidden_characters("url", &git.url)?;
+        // Nothing but printable ASCII, so no lookalike host or vault name.
+        let not_printable_ascii = |c: char| !c.is_ascii_graphic();
+        refuse_characters("url", &git.url, not_printable_ascii)?;
         if let Some(git_ref) = &git.git_ref {
-            refuse_hidden_characters("ref", git_ref)?;
+            refuse_characters("ref", git_ref, is_hidden)?;
         }
         if let Some(vault_ref) = &git.vault_ref {
-            refuse_hidden_characters("vault_ref", vault_ref)?;
+            refuse_characters("vault_ref", vault_ref, not_printable_ascii)?;
         }
     }
 
     // Same rules as a chest key: relative, no traversal, no absolute paths.
     let path = normalize_chest_key(&ws.path).map_err(|_| ConfigError::BadWorkspacePath)?;
+    if path.split('/').any(|s| s.eq_ignore_ascii_case(".git")) {
+        return Err(ConfigError::GitDirWorkspacePath(path));
+    }
 
     let Some(git) = &ws.git else {
         return Ok(path);

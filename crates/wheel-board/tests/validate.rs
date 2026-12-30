@@ -653,7 +653,7 @@ fn hidden_characters_in_a_workspace_are_refused_by_field_and_code_point() {
         ] {
             assert_eq!(
                 validate_config(&cfg),
-                Err(ConfigError::HiddenWorkspaceCharacter {
+                Err(ConfigError::ForbiddenWorkspaceCharacter {
                     field,
                     code_point: c.into(),
                 }),
@@ -692,11 +692,110 @@ fn a_hidden_character_in_a_git_ref_is_refused() {
     for c in ['\u{0007}', '\u{0085}', '\u{202E}', '\u{200B}'] {
         assert_eq!(
             validate_config(&agent(&format!("main{c}"))),
-            Err(ConfigError::HiddenWorkspaceCharacter {
+            Err(ConfigError::ForbiddenWorkspaceCharacter {
                 field: "ref",
                 code_point: c.into(),
             }),
             "{c:?}"
         );
     }
+}
+
+fn agent_with_git(path: &str, url: &str, git_ref: &str, vault_ref: &str) -> NodeConfig {
+    serde_json::from_value(serde_json::json!({
+        "type": "agent",
+        "harness": "claude",
+        "system_prompt": "",
+        "run_on_startup": false,
+        "ephemeral_context": false,
+        "workspaces": [{
+            "path": path,
+            "git": {"url": url, "ref": git_ref, "vault_ref": vault_ref},
+        }],
+    }))
+    .unwrap()
+}
+
+const URL: &str = "https://example.com/org/repo.git";
+
+#[test]
+fn filler_and_format_characters_are_refused_in_a_path_and_a_ref() {
+    for c in [
+        '\u{00AD}',
+        '\u{034F}',
+        '\u{115F}',
+        '\u{1160}',
+        '\u{3164}',
+        '\u{FFA0}',
+        '\u{17B4}',
+        '\u{17B5}',
+        '\u{180E}',
+        '\u{2028}',
+        '\u{2029}',
+        '\u{2061}',
+        '\u{2064}',
+        '\u{206A}',
+        '\u{206F}',
+        '\u{FFF9}',
+        '\u{FFFB}',
+        '\u{E0000}',
+        '\u{E007F}',
+    ] {
+        let tainted = format!("a{c}");
+        for (field, cfg) in [
+            ("path", agent_with_git(&tainted, URL, "main", "git/TOKEN")),
+            ("ref", agent_with_git("repo", URL, &tainted, "git/TOKEN")),
+        ] {
+            assert_eq!(
+                validate_config(&cfg),
+                Err(ConfigError::ForbiddenWorkspaceCharacter {
+                    field,
+                    code_point: c.into(),
+                }),
+                "{field} {c:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_workspace_url_and_vault_ref_are_printable_ascii() {
+    assert_eq!(
+        validate_config(&agent_with_git("caf\u{e9}", URL, "caf\u{e9}", "git/TOKEN")),
+        Ok(())
+    );
+    for (value, code_point) in [("\u{e9}", 0xE9), (" ", 0x20), ("\u{0430}", 0x0430)] {
+        for (field, cfg) in [
+            (
+                "url",
+                agent_with_git("repo", &format!("{URL}{value}"), "main", "git/TOKEN"),
+            ),
+            (
+                "vault_ref",
+                agent_with_git("repo", URL, "main", &format!("git/TOKEN{value}")),
+            ),
+        ] {
+            assert_eq!(
+                validate_config(&cfg),
+                Err(ConfigError::ForbiddenWorkspaceCharacter { field, code_point }),
+                "{field} {value:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_workspace_may_not_go_through_a_git_directory() {
+    for path in [".git", "a/.git", "x/.GIT/hooks", "./.Git/"] {
+        let expected = normalize_chest_key(path).unwrap();
+        assert_eq!(
+            validate_config(&agent_with_workspaces(&[path])),
+            Err(ConfigError::GitDirWorkspacePath(expected)),
+            "{path:?}"
+        );
+    }
+    assert_eq!(
+        validate_config(&agent_with_workspaces(&[".github", "repo.git", "a/git"])),
+        Ok(())
+    );
 }
