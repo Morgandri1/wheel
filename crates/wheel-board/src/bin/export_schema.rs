@@ -100,6 +100,19 @@ fn export(dir: &Path) -> std::io::Result<()> {
     )?;
     println!("wrote {}", path.display());
 
+    // The names no vault may supply, so Web does not keep its own copy.
+    let mut reserved = serde_json::json!({
+        "$comment": "Generated from wheel_board::RESERVED_ENV_RULES. Data, not a schema. A name is reserved by the first rule whose names, prefixes or any-case suffixes it matches.",
+        "rules": wheel_board::RESERVED_ENV_RULES,
+    });
+    reserved.sort_all_objects();
+    let path = dir.join("reserved-env.json");
+    fs::write(
+        &path,
+        format!("{}\n", serde_json::to_string_pretty(&reserved).unwrap()),
+    )?;
+    println!("wrote {}", path.display());
+
     Ok(())
 }
 
@@ -203,6 +216,14 @@ mod tests {
         }
         assert!(checked > 20, "expected the full schema set, got {checked}");
         fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn the_committed_reserved_names_are_the_ones_enforced() {
+        let text = fs::read_to_string(committed_dir().join("reserved-env.json")).unwrap();
+        let committed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let enforced = serde_json::to_value(wheel_board::RESERVED_ENV_RULES).unwrap();
+        assert_eq!(committed["rules"], enforced);
     }
 
     /// The matrix dump is what Web gates its wire popover on and what QA

@@ -46,7 +46,7 @@ pub mod wire;
 pub use wheel_core::{sha256, sha256_hex, Timestamp};
 
 pub use engine::EngineInfo;
-pub use env_names::{reserved_env_name, valid_env_name};
+pub use env_names::{reserved_env_name, valid_env_name, ReservedRule, RESERVED_ENV_RULES};
 pub use event::{Event, LogLine, LogStream, WireDenial, LAGGED_HINT};
 pub use extension::{
     ExtensionConfig, ExtensionId, IdError, KindId, KindWire, NodeKindSpec, Settings,
