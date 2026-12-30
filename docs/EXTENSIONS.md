@@ -259,7 +259,12 @@ sends reaches the agent as `type="extension"` with your node type; you cannot se
 `msg`, `tool_call` and `action` are **async** (they return a `BoxFuture`) and are given the engine handle, so they can
 start a process and wait for it. The other methods, and the store they use, are **synchronous**. `turn_settled` and
 `may_deliver`, with `action`, are for nodes that drive an agent in a loop. The first two run inside the engine's database
-transaction: do no I/O and start no process there. Return what you want delivered; the engine sends it afterwards.
+transaction: do no I/O and start no process there. `may_deliver` can only read.
+
+You change stored data in a transaction, `store.with_txn(..)`. Sending a message and publishing state are part of it, so
+they happen only if it commits. Do not nest transactions (`StoreError::Nested`), and read state again after an `.await`. An
+`action` can be cancelled at any `.await`: make it safe to run again from what is stored. Blobs are not part of a
+transaction: write the blob first, then record its key.
 
 The same calls arrive from agents' MCP tools. Implement what makes sense; the rest answer `405 verb_not_supported`.
 
