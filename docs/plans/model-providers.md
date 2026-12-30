@@ -676,8 +676,11 @@ wheel extension rm <id>@<commit>            refused while any project enables it
 
 **E1, bounded age (adversary; M3).** The Session that hosted install, remove, enable and disable accept (they fetch or
 build) must have authenticated within the last hour: if `auth_time` is older than 1 h the user logs in again, so a Session
-pasted into a vault ages out. A token refresh does not move `auth_time`, and a Session without the claim is refused. Test: a
-Session older than 1 h gets 404 or 401 on each of those routes.
+pasted into a vault ages out. A token refresh does not move `auth_time`. A stale Session, one older than 1 h or without the
+claim, gets **`401 {code: "reauth_required"}`**. The role check comes first, so only a caller who would otherwise be
+allowed sees that code: a non-operator on install or remove, or a non-admin on enable or disable, still gets 404 (no
+enumeration). Test: an operator's stale Session gets 401 `reauth_required` on install and remove, and a project admin's on
+enable and disable; a Session without the claim gets the same; a stale Session of anyone else gets 404.
 
 **E1, no ApiToken (api, adversary).** On hosted, `POST` and `DELETE /v1/admin/extensions` accept only an interactive operator
 Session. An operator ApiToken gets 404, the same answer as a non-operator: operator tokens end up in board vaults
@@ -700,8 +703,9 @@ Board apply never creates an extension's vault or agent `write` wire, whatever t
 
 The API knows the credential and the engine knows the cell, so the API tells the engine the credential class on every
 proxied call, and drops any such claim a client sends (api to confirm the mechanism). Test: an ApiToken, and a Session
-older than 1 h, get 403 on each of the three, each with its own test: creating the inject wire, widening its keys, and the
-agent `write` wire; a fresh Session succeeds; a node token stays refused.
+older than 1 h or without the claim, are refused on each of the three, each with its own test: creating the inject wire,
+widening its keys, and the agent `write` wire. The ApiToken gets 403; the stale Session gets `401 {code:
+"reauth_required"}`; a fresh Session succeeds; a node token stays refused.
 
 **wheeld.** The Session-only rule for the consent wires has one exemption, and it keys on **the caller**, never on the
 deployment type: the token-only owner, as api's `is_token_only_principal` decides it (the `!token-only` account `wheeld`
@@ -1146,7 +1150,8 @@ templates refuse extension nodes until the engine has a validate-only route.
   types, using `read`, `write` or `send`; it can never change a built-in cell, join two built-ins or touch another
   extension's type.
 - **Runtime state:** adds `extension_disabled` and `config_invalid`.
-- **Errors:** adds `409 node_type_unavailable` and `405 verb_not_supported`.
+- **Errors:** adds `409 node_type_unavailable`, `405 verb_not_supported` and `401 reauth_required` (a stale interactive
+  Session, §7.4).
 - **Envelope (N7):** `type` gains `extension`, with the node's type in a separate attribute:
   `<AgentPrompt id="…" from="jobs" type="extension" node_type="acme.queue">`. The engine generates every attribute; an
   extension node's message is never `user`, `system` or `agent`. Escaping stays in the engine.
@@ -1166,14 +1171,15 @@ extension-to-agent `write` wire is refused whole with `wire_needs_user` naming t
 is unchanged, including the nodes and other wires the same apply asked for; a handler gets exactly the keys its
 `inject` wire selects, and an unselected key, or any attempt at a vault API, yields nothing; the extension API has no
 vault-read symbol; a `read` cell to a vault fails registration; a disabled
-type's wires grant nothing; an ApiToken gets 403 on each consent wire of §7.4 (E1) and a Session succeeds; disable, restart and re-enable returns the same node, wires, settings and data; a schema change
+type's wires grant nothing; an ApiToken gets 403 and a stale Session `401 reauth_required` on each consent wire of §7.4 (E1), and a fresh Session
+succeeds; disable, restart and re-enable returns the same node, wires, settings and data; a schema change
 gives `config_invalid`; rollback below the floor is refused while such a node exists.
 
 Consent object (§12.2), each refusal checked to have created or changed nothing: no `consent` on an `inject` create gives
 `409 consent_required`; another vault's name, one key too few and one key too many each give `409 consent_mismatch`; a
 matching object creates the wire; renaming the vault afterwards leaves the wire and its consent working; widening the keys
 without a new object gives `consent_required`, with a stale or partial one `consent_mismatch`, and with a matching one
-succeeds; a matching object sent with an ApiToken, or with a Session older than 1 h, is still refused.
+succeeds; a matching object sent with an ApiToken still gets 403, and with a stale Session `401 reauth_required`.
 
 Schema (§12.3): `$defs`, `definitions` and a string `$schema` register, a local `$ref` into each resolves, `$schema` causes
 no fetch, and a remote or relative-file `$ref` is refused. Build and store (§5): a changed registry checksum is refused and
