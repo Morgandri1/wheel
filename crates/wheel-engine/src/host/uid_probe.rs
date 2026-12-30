@@ -251,9 +251,10 @@ fn clear_block(block: &Range<u32>, places: &Places) -> Line {
         if Instant::now() >= deadline {
             return line(false, NAME, format!("processes survived SIGKILL: {pids:?}"));
         }
-        for pid in pids {
-            // SAFETY: a signal to a pid read from /proc; at worst it has already exited.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+        // Never a root kill(pid): a pid read from /proc may be reused by another tenant before
+        // the signal lands. A child that is the block uid can signal only that uid's processes.
+        for uid in uids_in(&places.proc_root, block) {
+            let _ = in_child(|| kill_all_as(uid));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -303,6 +304,44 @@ fn pids_in(proc_root: &Path, block: &Range<u32>) -> Vec<i32> {
                 .filter_map(|v| v.parse::<u32>().ok())
                 .any(|u| block.contains(&u));
             (held && !zombie).then_some(pid)
+        })
+        .collect()
+}
+
+/// In a forked child: becomes `uid` and SIGKILLs every process it may signal, i.e. exactly
+/// those whose real or saved uid is `uid`. Without CAP_SETUID nothing is signalled.
+fn kill_all_as(uid: u32) -> i32 {
+    // SAFETY: plain syscalls in a forked child; setresuid failing leaves us unchanged and we
+    // return before any kill.
+    unsafe {
+        if libc::setgroups(0, std::ptr::null()) != 0 || libc::setresuid(uid, uid, uid) != 0 {
+            return 1;
+        }
+        libc::kill(-1, libc::SIGKILL);
+    }
+    0
+}
+
+/// The block uids live processes run under (real, effective or saved), each once.
+fn uids_in(proc_root: &Path, block: &Range<u32>) -> std::collections::BTreeSet<u32> {
+    let Ok(dir) = std::fs::read_dir(proc_root) else {
+        return Default::default();
+    };
+    dir.flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.parse::<i32>().is_ok())
+        })
+        .filter_map(|e| std::fs::read_to_string(e.path().join("status")).ok())
+        .flat_map(|status| {
+            status_field(&status, "Uid")
+                .unwrap_or_default()
+                .split_whitespace()
+                .take(3)
+                .filter_map(|v| v.parse::<u32>().ok())
+                .filter(|u| block.contains(u))
+                .collect::<Vec<_>>()
         })
         .collect()
 }
@@ -823,6 +862,27 @@ mod tests {
         }
         std::fs::create_dir_all(places.proc_root.join("self")).unwrap();
         assert_eq!(pids_in(&places.proc_root, &(500..564)), vec![10]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_kill_targets_block_uids_never_pids() {
+        let (root, places) = temp_places();
+        for (pid, uids) in [
+            ("10", "0\t501\t0\t0"),
+            ("11", "502\t502\t503\t0"),
+            ("12", "0\t0\t0\t600"),
+        ] {
+            let dir = places.proc_root.join(pid);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("status"), format!("State:\tS\nUid:\t{uids}\n")).unwrap();
+        }
+        assert_eq!(
+            uids_in(&places.proc_root, &(500..564))
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [501, 502, 503]
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
