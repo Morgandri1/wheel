@@ -25,13 +25,17 @@ wheeld (`WHEEL_ISOLATION=shared_uid`) does not migrate.
    - re-owns the claimed per-node dirs (no-follow, one entry at a time);
    - deletes the old shared caches (`.cargo`, `.rustup` …) as the engine uid;
    - writes the root-owned `.uid-split` marker last.
-   - **Back-off (plan U4).** If step 2 or 4 refuses with `migration_workspace_failed`, root
-     records `<data>/.uid-split-refused` (its own single-link file) and no start re-runs the
-     copies until the back-off passes: 5 minutes, doubling per refusal, at most a day. Until then
-     every start (reconcile, user, the API's retry, docker's restart policy) is refused at once with
-     the recorded reason, and `GET /host/v1/projects/:id` reads `status: error` with the reason in
-     `last_error` (process backend). To retry sooner after fixing the data, the operator deletes
-     that file. A migration that goes through removes it.
+   - **Held, not retried (plan U4).** If step 2 or 4 refuses with `migration_workspace_failed`
+     (the engine names every failing workspace in one error), root records
+     `<data>/.uid-split-refused` (its own single-link file) and the project is held: no start
+     nobody asked for migrates it again. That covers the boot reconcile and docker's restart policy;
+     each is refused at once with the recorded reason, and nothing is copied. Only an explicit start
+     (`POST /host/v1/projects/:id/start` or `/restart`, which is what the UI's start and the API's
+     start route call) retries, and not within 30 s of the last refusal, so a double submit or the
+     API's own retry of that call does not run the copies twice. `GET /host/v1/projects/:id` reads
+     `status: error` with the reason in `last_error` (process backend). A migration that goes
+     through removes the record. Docker backend (local dev only): the host cannot reach the volume,
+     so an explicit start does not lift the hold there; delete the file in the volume to retry.
 5. **Every start after that:**
    - the layout is checked;
    - `wheel.db`, `-wal`, `-shm` and `-journal` must be the engine's, regular files with one link,
@@ -41,6 +45,19 @@ wheeld (`WHEEL_ISOLATION=shared_uid`) does not migrate.
 
 ## Release steps
 
+0. **Preflight: `wheel-host migrate-check`, and any FAIL blocks the release.** It runs
+   `wheel-engine --migrate-uids --check` as each project's engine uid, for every project whose data
+   dir is still before the split, using the host's own environment and `host.db` (no secret on a
+   command line). The engine opens its database read-only and writes nothing, so it is safe
+   against live projects. It prints `PASS <id>`, or `FAIL <id>` with the engine's report
+   indented, then `N project(s) checked, M would refuse`, and exits 1 if any project would refuse.
+   The subcommand ships in the new image, so run it from the new image as root against the
+   production data: on Railway, on a service started from the release image with a restored copy
+   of the pre-deploy volume snapshot (see Rollback), with the host's variables. Paste the
+   output into the release notes. For each FAIL, fix the board the report names (or exclude that
+   project), and run it again until every line is PASS. Without the preflight, the deploy still
+   refuses each such project at its start and leaves it untouched (see "Held"), but the release
+   gate is the preflight.
 1. Before deploying, run the host's self-probe on the target image (`/host/v1/healthz` →
    `uid_split_probe`). Every line must PASS. Read the `residuals` too: G1 and the per-uid
    `RLIMIT_NPROC`.

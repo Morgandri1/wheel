@@ -37,6 +37,8 @@ struct Calls {
     start_secrets: Vec<String>,
     /// Vault keys the host handed down, to prove the engine gets a key it can decode.
     start_vault_keys: Vec<String>,
+    /// Starts someone asked for, the only kind that retries a held migration (U4).
+    asked: Vec<Uuid>,
 }
 
 #[derive(Clone)]
@@ -125,6 +127,9 @@ impl Sandbox for FakeSandbox {
     }
     fn held_back(&self, _: &Uuid) -> Option<String> {
         self.held_back.clone()
+    }
+    fn asked_to_start(&self, id: &Uuid) {
+        self.calls.lock().unwrap().asked.push(*id);
     }
 }
 
@@ -837,6 +842,45 @@ async fn boot_rewrites_a_stored_vault_key_the_engine_could_not_decode() {
         standard,
         "and the correction must be persisted, so the next boot is already clean"
     );
+}
+
+/// U4: a reconcile is a start nobody asked for, so it never retries a held migration; the start
+/// and restart routes are, so they mark the start as asked for before it runs.
+#[tokio::test]
+async fn only_the_start_and_restart_routes_ask_for_a_start_never_a_reconcile() {
+    let path = std::env::temp_dir().join(format!("wheel-host-test-{}.db", Uuid::new_v4()));
+    let store = Arc::new(Store::open(path.to_str().unwrap()).expect("open store"));
+    let id = Uuid::new_v4();
+    store
+        .upsert(&id, "engine-secret", "dmF1bHQta2V5LXh5eg==")
+        .await
+        .unwrap();
+    store.set_desired_running(&id, true).await.unwrap();
+    let sandbox = FakeSandbox::new();
+    let calls = sandbox.calls.clone();
+    let state = HostState {
+        cfg: test_config(),
+        sandbox: Arc::new(sandbox),
+        store: store.clone(),
+        http: reqwest::Client::new(),
+        auth_limiter: Arc::new(wheel_engine::host::auth_limit::AuthLimiter::new(30)),
+        ready: wheel_engine::host::Readiness::serving_from_start(),
+    };
+    wheel_engine::host::reconcile_on_boot(&state).await;
+    {
+        let c = calls.lock().unwrap();
+        assert_eq!(c.started, [id], "reconciled");
+        assert!(c.asked.is_empty(), "but nobody asked: {:?}", c.asked);
+    }
+
+    let (app, calls, _) = harness(FakeSandbox::new());
+    let path = format!("/host/v1/projects/{id}");
+    call(&app, "PUT", &path, Some(SECRET), Some(secrets())).await;
+    for route in ["start", "restart"] {
+        let (status, _) = call(&app, "POST", &format!("{path}/{route}"), Some(SECRET), None).await;
+        assert_eq!(status, StatusCode::OK, "{route}");
+    }
+    assert_eq!(calls.lock().unwrap().asked, [id, id]);
 }
 
 /// The boot path, driven over a real socket.

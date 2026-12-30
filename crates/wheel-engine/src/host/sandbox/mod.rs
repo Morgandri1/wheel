@@ -59,6 +59,9 @@ pub trait Sandbox: Send + Sync {
     fn held_back(&self, _id: &Uuid) -> Option<String> {
         None
     }
+    /// The next start of this project is one someone asked for (the host's start or restart
+    /// route), not a reconcile: only such a start retries a held migration (plan U4).
+    fn asked_to_start(&self, _id: &Uuid) {}
 }
 
 #[cfg(test)]

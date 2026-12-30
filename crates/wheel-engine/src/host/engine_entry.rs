@@ -131,7 +131,7 @@ fn prepare(block: &Block<'_>, filter: &[libc::sock_filter]) -> Result<()> {
         .enable_all()
         .build()
         .context("runtime for the migration")?;
-    runtime.block_on(block.migrate_if_needed(false, |check| {
+    runtime.block_on(block.migrate_if_needed(false, false, |check| {
         let filter = filter.to_vec();
         async move { migrate_uids(block, filter, check) }
     }))?;

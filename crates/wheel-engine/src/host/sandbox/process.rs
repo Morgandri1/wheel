@@ -53,6 +53,9 @@ pub struct ProcessSandbox {
     /// `ENGINE_STOP_GRACE_SECS` in production; a test shrinks it so proving the SIGKILL fallback
     /// actually fires doesn't mean waiting out a 30s production budget.
     stop_grace_secs: u64,
+    /// Projects whose next start someone asked for (plan U4): only such a start retries a
+    /// migration the engine refused. Taken by that start.
+    explicit: std::sync::Mutex<std::collections::HashSet<Uuid>>,
 }
 
 impl ProcessSandbox {
@@ -63,6 +66,7 @@ impl ProcessSandbox {
             proc_root: PathBuf::from("/proc"),
             children: Mutex::new(HashMap::new()),
             stop_grace_secs: ENGINE_STOP_GRACE_SECS,
+            explicit: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -239,8 +243,13 @@ impl ProcessSandbox {
     async fn migrate_if_needed(&self, id: &Uuid, secrets: &Secrets, uid: u32) -> Result<()> {
         let (data, scratch, label) = (self.project_dir(id), self.scratch_dir(uid), id.to_string());
         let recorded = self.store.uid_split(id).await?;
+        let explicit = self
+            .explicit
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(id);
         self.block(&data, &scratch, &label, uid)
-            .migrate_if_needed(recorded, |check| {
+            .migrate_if_needed(recorded, explicit, |check| {
                 self.run_migrate_uids(id, secrets, uid, check)
             })
             .await
@@ -261,6 +270,35 @@ impl ProcessSandbox {
     #[cfg(not(target_os = "linux"))]
     async fn migrate_if_needed(&self, _: &Uuid, _: &Secrets, _: u32) -> Result<()> {
         Ok(())
+    }
+
+    /// The release preflight (plan U4): `--migrate-uids --check`, read-only, for every project
+    /// whose data dir is still before the split, while everything runs. Projects already split,
+    /// never started, or without a database have nothing to check and are not listed.
+    #[cfg(target_os = "linux")]
+    pub async fn migrate_check_all(&self) -> Result<Vec<(Uuid, Result<()>)>> {
+        let mut out = Vec::new();
+        for id in self.store.all_ids().await? {
+            let Some(rec) = self.store.get(&id).await? else {
+                continue;
+            };
+            let Some(uid) = rec.uid_base else {
+                continue;
+            };
+            let data = self.project_dir(&id);
+            if self.store.uid_split(&id).await?
+                || crate::host::migrate::is_marked(&data)
+                || std::fs::symlink_metadata(data.join("wheel.db")).is_err()
+            {
+                continue;
+            }
+            let secrets = Secrets {
+                engine_secret: rec.engine_secret,
+                vault_key: crate::host::vault_key::canonical_or_passthrough(&rec.vault_key),
+            };
+            out.push((id, self.run_migrate_uids(&id, &secrets, uid, true).await));
+        }
+        Ok(out)
     }
 
     /// The engine, once, with `--migrate-uids`: it checkpoints its database, writes the manifest
@@ -746,11 +784,14 @@ impl Sandbox for ProcessSandbox {
 
     #[cfg(target_os = "linux")]
     fn held_back(&self, id: &Uuid) -> Option<String> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_secs();
-        crate::host::prepare::backoff::active(&self.project_dir(id), now).map(|r| r.to_string())
+        crate::host::prepare::backoff::read(&self.project_dir(id)).map(|r| r.to_string())
+    }
+
+    fn asked_to_start(&self, id: &Uuid) {
+        self.explicit
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(*id);
     }
 
     fn engine_base(&self, id: &Uuid) -> String {

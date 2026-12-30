@@ -52,8 +52,14 @@ impl Block<'_> {
     /// left alone. `run_migrate_uids(true)` is the engine's read-only `--check`, run first, before
     /// anything is stopped or changed: a board the split cannot place refuses here, whole.
     /// `recorded` is root's own record that the dir was migrated (host.db); the in-dir marker
-    /// only counts when it is root's single-link file.
-    pub async fn migrate_if_needed<F, Fut>(&self, recorded: bool, run_migrate_uids: F) -> Result<()>
+    /// only counts when it is root's single-link file. `explicit` is a start someone asked for
+    /// (the host's start or restart route), the only kind that retries a refused migration (U4).
+    pub async fn migrate_if_needed<F, Fut>(
+        &self,
+        recorded: bool,
+        explicit: bool,
+        run_migrate_uids: F,
+    ) -> Result<()>
     where
         F: Fn(bool) -> Fut,
         Fut: Future<Output = Result<()>>,
@@ -69,8 +75,8 @@ impl Block<'_> {
         }
         let has_db = std::fs::symlink_metadata(data.join("wheel.db")).is_ok();
         let now = unix_now();
-        if let Some(gate) = backoff::active(data, now) {
-            bail!("refusing to start: {gate}");
+        if let Some(held) = backoff::holds(data, explicit, now) {
+            bail!("refusing to start: {held}");
         }
         let backed_off = |e: anyhow::Error| backoff::on_refusal(data, e, now);
         if has_db {
@@ -162,12 +168,14 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Backing off a board the split cannot place (plan U4). Every attempt copies each node's git
-/// store again, so a project whose engine refused with `migration_workspace_failed` is not
-/// migrated again until its back-off has passed: whatever starts it meanwhile (a reconcile, a
-/// user, the API's retry, docker's restart policy) is refused at once with the recorded reason.
-/// The record is root's single-link file in the data dir; no process of the block is alive while
-/// the project is refused, and a record anyone else made is ignored.
+/// Holding back a board the split cannot place (plan U4). Every attempt copies each node's git
+/// store again, so once the engine refuses with `migration_workspace_failed` the project is never
+/// migrated again on its own: a reconcile, docker's restart policy or any other start nobody asked
+/// for is refused at once with the recorded reason. Only an explicit start retries, and not within
+/// [`backoff::DEBOUNCE_SECS`] of the last refusal, so a double submit or the API's own retry of
+/// that start does not run the copies twice. The record is root's single-link file in the data
+/// dir; no process of the block is alive while the project is held, and a record anyone else made
+/// is ignored.
 pub(crate) mod backoff {
     use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
     use std::path::Path;
@@ -178,17 +186,17 @@ pub(crate) mod backoff {
     use crate::host::migrate;
 
     pub const RECORD: &str = ".uid-split-refused";
-    /// What an engine refusal says when the boards' workspaces cannot be split.
+    /// What an engine refusal says when the board's workspaces cannot be split.
     pub const WORKSPACE_FAILED: &str = "migration_workspace_failed";
-    const FIRST_SECS: u64 = 300;
-    const MAX_SECS: u64 = 24 * 3600;
+    pub const DEBOUNCE_SECS: u64 = 30;
     const REASON_MAX: usize = 2048;
     const RECORD_MAX: i64 = 8192;
 
     #[derive(Debug, Serialize, Deserialize, PartialEq)]
     pub struct Record {
         pub refusals: u32,
-        pub retry_at: u64,
+        /// When the last refusal was recorded, unix seconds.
+        pub at: u64,
         pub reason: String,
     }
 
@@ -196,17 +204,11 @@ pub(crate) mod backoff {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             write!(
                 f,
-                "{WORKSPACE_FAILED}: the uid split migration refused {} time(s); not retried before {} (unix): {}",
-                self.refusals, self.retry_at, self.reason
+                "{WORKSPACE_FAILED}: the uid split migration refused {} time(s), last at {} (unix); \
+                 it runs again only on an explicit start: {}",
+                self.refusals, self.at, self.reason
             )
         }
-    }
-
-    /// Doubling from five minutes, at most a day.
-    pub fn delay(refusals: u32) -> u64 {
-        FIRST_SECS
-            .saturating_mul(1u64 << refusals.saturating_sub(1).min(16))
-            .min(MAX_SECS)
     }
 
     /// The record, if root wrote it.
@@ -226,30 +228,27 @@ pub(crate) mod backoff {
         serde_json::from_reader(std::fs::File::from(fd)).ok()
     }
 
-    /// The refusal still in force at `now`, if any.
-    pub fn active(data: &Path, now: u64) -> Option<Record> {
-        read(data).filter(|r| now < r.retry_at)
+    /// The refusal that keeps this start from migrating, if any: every one that is not explicit,
+    /// and an explicit one within the debounce of the last refusal.
+    pub fn holds(data: &Path, explicit: bool, now: u64) -> Option<Record> {
+        read(data).filter(|r| !explicit || now < r.at.saturating_add(DEBOUNCE_SECS))
     }
 
-    /// A refusal from the engine's migration: a workspace failure is recorded and backed off;
-    /// anything else passes through as it was.
+    /// A refusal from the engine's migration: a workspace failure is recorded and held; anything
+    /// else passes through as it was.
     pub fn on_refusal(data: &Path, e: anyhow::Error, now: u64) -> anyhow::Error {
         let text = format!("{e:#}");
         if !text.contains(WORKSPACE_FAILED) {
             return e;
         }
-        let refusals = read(data).map_or(0, |r| r.refusals).saturating_add(1);
         let record = Record {
-            refusals,
-            retry_at: now.saturating_add(delay(refusals)),
+            refusals: read(data).map_or(0, |r| r.refusals).saturating_add(1),
+            at: now,
             reason: text.chars().take(REASON_MAX).collect(),
         };
         match write(data, &record) {
-            Ok(()) => e.context(format!(
-                "backing off: no migration of this project before {} (unix)",
-                record.retry_at
-            )),
-            Err(w) => e.context(format!("could not record the back-off: {w:#}")),
+            Ok(()) => e.context("held: no migration of this project until an explicit start"),
+            Err(w) => e.context(format!("could not record the refusal: {w:#}")),
         }
     }
 
@@ -276,7 +275,7 @@ pub(crate) mod backoff {
             )
         };
         if fd < 0 {
-            return Err(migrate::last_os("writing the migration back-off"));
+            return Err(migrate::last_os("writing the migration refusal"));
         }
         // SAFETY: just opened.
         let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
@@ -293,7 +292,7 @@ pub(crate) mod backoff {
             )
         } != 0
         {
-            let e = migrate::last_os("placing the migration back-off");
+            let e = migrate::last_os("placing the migration refusal");
             // SAFETY: valid fd and name.
             unsafe { libc::unlinkat(dir.as_raw_fd(), staged.as_ptr(), 0) };
             return Err(e);
@@ -391,11 +390,11 @@ mod quarantine_tests {
             .unwrap();
         let calls = std::cell::RefCell::new(Vec::new());
         assert!(rt
-            .block_on(block.migrate_if_needed(true, |_| async {
+            .block_on(block.migrate_if_needed(true, false, |_| async {
                 anyhow::bail!("a recorded split never migrates again")
             }))
             .is_ok());
-        let refused = rt.block_on(block.migrate_if_needed(false, |check| {
+        let refused = rt.block_on(block.migrate_if_needed(false, false, |check| {
             calls.borrow_mut().push(check);
             async { anyhow::bail!("node x does not fit") }
         }));
@@ -407,7 +406,7 @@ mod quarantine_tests {
         );
 
         calls.borrow_mut().clear();
-        let busy = rt.block_on(block.migrate_if_needed(false, |check| {
+        let busy = rt.block_on(block.migrate_if_needed(false, false, |check| {
             calls.borrow_mut().push(check);
             async { Ok(()) }
         }));
@@ -451,7 +450,7 @@ mod quarantine_tests {
     }
 
     #[test]
-    fn a_board_whose_workspaces_cannot_split_is_backed_off_not_copied_again() {
+    fn a_board_whose_workspaces_cannot_split_runs_again_only_on_an_explicit_start() {
         let root = std::env::temp_dir().join(format!("wheel-prep-{}", uuid::Uuid::new_v4()));
         let (data, scratch, proc_root) = (root.join("p"), root.join("s"), root.join("proc"));
         std::fs::create_dir_all(&data).unwrap();
@@ -469,43 +468,57 @@ mod quarantine_tests {
             .build()
             .unwrap();
         let calls = std::cell::Cell::new(0);
-        let attempt = || {
-            rt.block_on(block.migrate_if_needed(false, |_| {
+        let attempt = |explicit| {
+            rt.block_on(block.migrate_if_needed(false, explicit, |_| {
                 calls.set(calls.get() + 1);
                 async { anyhow::bail!("migration_workspace_failed: node a: .git is a directory") }
             }))
             .unwrap_err()
             .to_string()
         };
-        let first = attempt();
+        let first = attempt(false);
         assert_eq!(calls.get(), 1);
-        assert!(first.contains("backing off"), "{first}");
-        let again = attempt();
-        assert_eq!(calls.get(), 1, "backed off: nothing ran again");
+        assert!(first.contains("held"), "{first}");
+        let again = attempt(false);
+        assert_eq!(
+            calls.get(),
+            1,
+            "a start nobody asked for never migrates again"
+        );
         assert!(
             again.contains("migration_workspace_failed") && again.contains("node a"),
             "the reason is surfaced: {again}"
         );
+        attempt(true);
+        assert_eq!(
+            calls.get(),
+            1,
+            "nor does an explicit one within the debounce"
+        );
+
         let rec = backoff::read(&data).unwrap();
         assert_eq!(rec.refusals, 1);
-
-        let now = unix_now();
-        assert!(backoff::active(&data, rec.retry_at).is_none(), "it expires");
-        let e = backoff::on_refusal(
-            &data,
-            anyhow::anyhow!("migration_workspace_failed: still"),
-            rec.retry_at,
-        );
-        assert!(format!("{e:#}").contains("backing off"));
-        let rec = backoff::read(&data).unwrap();
-        assert_eq!(rec.refusals, 2);
-        assert!(rec.retry_at >= now + 2 * backoff::delay(1), "it doubles");
-
-        let other = backoff::on_refusal(&data, anyhow::anyhow!("pid 9 still runs"), now);
+        let later = rec.at + backoff::DEBOUNCE_SECS;
         assert!(
-            !format!("{other:#}").contains("backing off"),
+            backoff::holds(&data, false, later + 3600).is_some(),
+            "time alone never frees it"
+        );
+        assert!(
+            backoff::holds(&data, true, later).is_none(),
+            "an explicit start retries"
+        );
+
+        let other = backoff::on_refusal(&data, anyhow::anyhow!("pid 9 still runs"), later);
+        assert!(
+            !format!("{other:#}").contains("held"),
             "only a workspace refusal"
         );
+        let e = backoff::on_refusal(
+            &data,
+            anyhow::anyhow!("migration_workspace_failed: x"),
+            later,
+        );
+        assert!(format!("{e:#}").contains("held"));
         assert_eq!(backoff::read(&data).unwrap().refusals, 2);
 
         backoff::clear(&data);
@@ -514,17 +527,10 @@ mod quarantine_tests {
     }
 
     #[test]
-    fn the_back_off_doubles_to_a_day_and_a_planted_record_counts_for_nothing() {
-        assert_eq!(backoff::delay(1), 300);
-        assert_eq!(backoff::delay(2), 600);
-        assert_eq!(backoff::delay(40), 24 * 3600);
+    fn a_planted_refusal_record_counts_for_nothing() {
         let root = std::env::temp_dir().join(format!("wheel-prep-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(
-            root.join("real"),
-            r#"{"refusals":1,"retry_at":99,"reason":"x"}"#,
-        )
-        .unwrap();
+        std::fs::write(root.join("real"), r#"{"refusals":1,"at":99,"reason":"x"}"#).unwrap();
         std::os::unix::fs::symlink(root.join("real"), root.join(backoff::RECORD)).unwrap();
         assert!(
             backoff::read(&root).is_none(),

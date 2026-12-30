@@ -388,6 +388,17 @@ impl Store {
         Ok(())
     }
 
+    /// Every project the host has a record of.
+    pub async fn all_ids(&self) -> Result<Vec<Uuid>> {
+        let c = self.conn.lock().await;
+        let mut stmt = c.prepare("SELECT id FROM projects")?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .filter_map(|r| r.ok().and_then(|s| Uuid::parse_str(&s).ok()))
+            .collect();
+        Ok(ids)
+    }
+
     /// Projects that were running when we last knew — the set to restore on boot.
     pub async fn all_desired_running(&self) -> Result<Vec<ProjectRecord>> {
         let c = self.conn.lock().await;
