@@ -127,6 +127,7 @@ impl StartupTail {
 pub mod awaits;
 pub mod disk;
 pub mod git_creds;
+pub mod mirror;
 mod prompt;
 mod quota;
 mod refresh;
