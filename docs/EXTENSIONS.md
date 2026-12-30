@@ -149,22 +149,33 @@ guests call the board, the plan's Appendix A suggests a call shape, so guests ca
 cannot yet use a node's vault values or the board's instructions. Do not work around this with your own keys in
 process-wide state: every agent in the project would share them.
 
-**Planned (M1b, not built; the exact types are not settled).** `wheel-core` will have one session contract: `AgentSession`
-plus signals for a rate limit, a startup failure and a rejected resume, opened with a context for that agent:
+**Planned (M1b, not built; names may still change).** You will register a `Provider`: a `spec()` and an
+`open(SessionContext)` that returns an `AgentSession`. `Agent::open(resume)` stays as it is. The context carries, for that
+agent:
 
-- node and run ids, resume id, model, system prompt, MCP servers, cwd, config directory and `TMPDIR`;
+- node id and name, run id, resume id, model, system prompt (also as a file), MCP servers;
+- cwd, config directory and `TMPDIR`;
 - your credential environment, already filtered. Do not filter it again;
-- the **engine handle**. Start, signal and kill child processes, and read or write the config directory, through it. You
-  must: a process you start yourself runs as the engine, and your agent's config directory is closed to the engine.
+- the **engine handle**, `NodeHost`. Start and stop child processes, and read or write the config directory, through it.
+  You must: a process you start yourself runs as the engine, and your agent's config directory is closed to the engine.
+  Dropping a process it gave you kills the whole group. One session has one live process. What you read from the config
+  directory is written by the agent's side, so do not trust it.
+
+Events gain `RateLimited`, `ForeignSession` (output for another session id), `Log` (your tool's stderr, redacted by the
+engine) and a `failure` on `Complete` and `Closed`: not logged in, resume rejected, or misconfigured. `AgentEvent` will be
+`#[non_exhaustive]`, so match it with a `_` arm.
 
 When you write one:
 
 - report cost and turns as totals **for this child process only**. If your tool restores its total on resume, subtract it;
+- if the resume id is refused, report `ResumeRejected`. Never start a fresh session in its place: the engine decides that;
+- `next` must be safe to cancel. `interrupt` may end the session (the engine reopens it with the resume id). `close` asks
+  the process group to stop, waits, then kills it;
 - `ToolCall` and `Delta` events are only shown to people. The engine runs no tool because you reported it;
 - `wheel-core` will export a **conformance kit** (one-line framing, session id match, turn completion). Run it in your
   tests.
 
-A provider's credentials come from a **vault** wired to the node. In v1 there is no login flow, no `fallback_vault` and no
+A provider's credentials come from a **vault** wired to the node. In v1 there is no login trait, so no login flow, no `fallback_vault` and no
 background credential refresh.
 
 If your provider runs an agent program, your crate does not ship it: the operator installs it at a pinned version, and a
@@ -233,9 +244,10 @@ sends reaches the agent as `type="extension"` with your node type; you cannot se
 | `wheel msg` | `send` | `msg` |
 | `wheel tool ls`, `wheel tool call` | `read` | `tool_list`, `tool_call` |
 
-Your methods are **synchronous**. The trait also has `action`, `turn_settled` and `may_deliver`, for nodes that drive an
-agent in a loop. They run inside the engine's database transaction: do no I/O and start no process there, and return what
-you want delivered; the engine sends it afterwards. To start a process from another method, use the engine handle.
+`msg`, `tool_call` and `action` are **async** (they return a `BoxFuture`) and are given the engine handle, so they can
+start a process and wait for it. The other methods, and the store they use, are **synchronous**. `turn_settled` and
+`may_deliver`, with `action`, are for nodes that drive an agent in a loop. The first two run inside the engine's database
+transaction: do no I/O and start no process there. Return what you want delivered; the engine sends it afterwards.
 
 The same calls arrive from agents' MCP tools. Implement what makes sense; the rest answer `405 verb_not_supported`.
 
