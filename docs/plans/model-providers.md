@@ -124,17 +124,34 @@ rejected**:
 | Seam | What is missing | Milestone |
 |---|---|---|
 | program (Script languages, first per Q13) | The script runner must ask the registry. `ProgramInput` carries **no source**, and a registered `Program` is one instance per engine, while source is per node. There is no handle for calling the board under the node's wires | M1a |
-| agent | The supervisor takes `HarnessDriver`s (`wheel-std-extensions`), not `Agent`s. `Agent::open(resume)` gets **no per-agent context**, and `AgentSession` has no rate-limit, startup-failure or resume-rejected signal. As written an agent crate cannot run as a supervised agent | M1b |
+| agent | The supervisor takes `HarnessDriver`s (`wheel-std-extensions`), not `Agent`s. `Agent::open(resume)` gets **no per-agent context**, and `AgentSession` has no rate-limit, startup-failure or resume-rejected signal. So an agent crate cannot yet run as a supervised agent: §3.4's session contract adds both | M1b |
 | provider | The registry kind itself, and drivers built from it | M1b |
 | codec | Call sites at the edges | M4 |
 | dialer, listener | Call sites; for listeners, the `extension` node as the only place input can enter | M5 |
 
-**The engine handle (ruled on sdk-core's and sdk-harness's reviews).** `wheel-core` defines a trait for processes and
-files, bound to the node's uid, and `wheel-kernel` implements it:
+**The engine handle: `NodeHost` (ruled; shape confirmed by sdk-core, a proposal with no code yet).** `wheel-core` defines
+the traits and stays std-only: no `Command`, `NodeUid` or `wheel-board` type appears in a signature. The engine implements
+them over `wheel-kernel`, bound to the node's uid.
 
-- **spawn**: cleared environment, the node's uid, a working directory;
-- **kill and signal**, the group included, and on `Drop`: `Child::kill` and `kill_on_drop` fail under the uid split;
-- **read and write in the node's config directory**, which is the node's own and closed to the engine.
+```rust
+trait NodeHost {
+    fn spawn(&self, spawn: Spawn) -> io::Result<Box<dyn NodeProcess>>;   // Spawn { program, args, env }
+    // read, tail, find, list, write, mkdir, remove_tree: each returns a BoxFuture
+}
+trait NodeProcess: Send {
+    fn take_stdin(&mut self) -> Option<OwnedFd>;                          // and take_stdout, take_stderr
+    fn wait(&mut self) -> BoxFuture<'_, io::Result<Option<i32>>>;         // cancel-safe
+    fn terminate(&mut self, grace: Duration) -> BoxFuture<'_, ()>;
+}                                                                         // Drop kills the group
+```
+
+- **spawn**: cleared environment, the node's uid and working directory. The engine applies the context's credential
+  environment and `WHEEL_*` itself, the request's `env` cannot override a reserved name, and a second live process in one
+  session is refused. A driver never sees a uid or a pid.
+- **pipes** are `OwnedFd`, so a driver (or the ACP SDK) wraps them in its own async types.
+- **signals and `Drop`** reach the whole group: `Child::kill` and `kill_on_drop` fail under the uid split.
+- **files** are those of the node's config directory, which is closed to the engine. What they return is written by the
+  node, so it is **untrusted** (AN2); the trait docs say so.
 
 Agent sessions and `Program` runs both get it, and **an extension must use it** to start processes. Spawning its own way
 would run the child as the engine uid with the engine's environment (`wheel.db`, the vault key), which undoes 070 and K6.
@@ -157,27 +174,58 @@ is refused while the node holds a vault wire, so an existing wire is never turne
 Morgan to rule. Test: a script→vault `read` wire made by `grant` or `place` (or by hand) gives an in-process program no vault env; with an `inject` wire it
 sees exactly the selected keys; the language change is refused.
 
-**Agents and providers: the session contract (ruled by sdk on sdk-harness's review; sdk-core to confirm the `wheel-core`
-shape).** `wheel-core` owns one contract: `AgentSession`, plus signals for a rate limit, a startup failure with its kind
-(not logged in, resume failed, configuration error) and a rejected resume, opened with a per-agent context. The engine
-adapts it to `HarnessDriver`. Built-ins stay native `HarnessDriver`s, with no behaviour change. A crate depends on
-`wheel-core` only, never on `wheel-kernel` or `wheel-std-extensions`. This changes `Agent::open`, so it bumps
-`wheel-core`'s minor version (§3.1).
+**Agents and providers: the session contract (ruled by sdk on sdk-harness's review; `wheel-core` shape confirmed by
+sdk-core, no code yet).** `wheel-core` owns one contract, and it is opened on the plan's `Provider` (§4.2).
+`Agent::open(resume)` is unchanged.
 
-The context carries:
+```rust
+trait Provider {
+    fn spec(&self) -> &ProviderSpec;
+    fn open(&self, ctx: SessionContext) -> BoxFuture<'_, Result<Box<dyn AgentSession>, AgentError>>;
+}
+```
 
-- node id and run id; resume id; model;
-- the system prompt (preamble and ctx); MCP servers;
-- cwd, config directory and `TMPDIR`;
-- the credential environment, **already filtered by the kernel** (`read` and `inject` modes, C4). The crate never filters;
-- the **engine handle** above, for its processes and its config directory.
+The engine adapts the session to `HarnessDriver`. Built-ins stay native `HarnessDriver`s, with no behaviour change. A crate
+depends on `wheel-core` only, never on `wheel-kernel` or `wheel-std-extensions`. `AgentEvent` becomes `#[non_exhaustive]`,
+which bumps `wheel-core`'s minor version (§3.1).
 
-Never through process-wide state. Rules on what a session reports:
+`SessionContext` is `#[non_exhaustive]`:
 
-- **Usage** (cost, turns) is cumulative **for this child process only**. A provider whose own total survives a resume
-  (Claude does after a clean exit) subtracts the restored total, or the supervisor counts it twice.
-- `ToolCall` and `Delta` events are for display. The engine never executes a tool from them.
-- An `AgentTurn`'s content is the envelope the engine built, with role user.
+- `node_id`, `node_name`, `run_id`; `resume: Option<String>`; `model: Option<String>`;
+- `system_prompt` (preamble and ctx) and `system_prompt_file`;
+- `mcp_servers: Vec<McpServer { name, command, args, env }>`, typed data: claude's `mcp.json` is written by the claude driver;
+- `cwd`, `config_dir`, `tmp_dir`;
+- `env: SecretEnv`, the credential environment;
+- `host: Arc<dyn NodeHost>`.
+
+The engine applies C4 (`read` and `inject` modes) and reserved-name filtering **before** it builds the context; the crate
+never filters. `SecretEnv` and `McpServer` redact in `Debug`, and nothing here is `Serialize`. Nothing passes through
+process-wide state.
+
+**Events.** `Started`, `Delta`, `ToolCall` and `Unknown` stay. Added or changed:
+
+- `RateLimited { status, window, utilization, resets_at }`;
+- `ForeignSession { session_id, raw }`, which F008 needs apart from `Unknown`;
+- `Log { line }` (stderr; the engine redacts it);
+- `Complete { .., failure: Option<Failure> }` and `Closed { exit_code, failure: Option<Failure>, reason }`.
+
+`Failure` is `#[non_exhaustive]`: `NotLoggedIn`, `ResumeRejected`, `Misconfigured(String)`. It is one enum on both events,
+because authentication can fail at start or during a turn. **`ResumeRejected` is the resume signal**: a driver must never
+silently start a fresh session; the engine decides whether to reopen with `resume = None`. Classification stays inside the
+driver, so `classify_startup_failure` leaves the engine-facing contract.
+
+**Semantics**, written down in `wheel-core` in place of `DriverSession`:
+
+- the driver encodes inside `send()`, and the supervisor's panic belt wraps that future;
+- `interrupt()` may end the session; the engine then reopens with `resume`;
+- `close()` is TERM, grace, KILL on the whole group, which removes `pgid()`;
+- `next()` is cancel-safe;
+- **usage** (cost, turns) is cumulative **for this child process only**. A provider whose own total survives a resume
+  (Claude does after a clean exit) subtracts the restored total, or the supervisor counts it twice;
+- `ToolCall` and `Delta` are for display: the engine never executes a tool from them;
+- an `AgentTurn`'s content is the envelope the engine built, with role user.
+
+Both F008 conformance assertions move to `wheel-core`'s `testing` feature, so a crate provider can run them.
 
 ## 4. Provider identity, registry, schema, credential names (sdk-core)
 
@@ -204,8 +252,10 @@ Never through process-wide state. Rules on what a session reports:
 ### 4.2 Registry (no fork of task 30)
 - New kind "provider" in wheel_core::Extensions: `register_provider(id, Arc<dyn Provider>)`, `provider(id)`,
   `provider_names()`; same claim/Duplicate/freeze rules. No default provider.
-- wheel-core holds the trait, its data and the session contract of §3.4. A built-in's driver and auth behaviour live in
-  the harness crates; a crate implements the session contract and the engine adapts it. Built-ins register claude and
+- `Provider` is `spec()` and `open(SessionContext)` (§3.4). wheel-core holds the trait, its data and the session
+  contract. A built-in's driver and auth behaviour live in the harness crates; a crate implements the session contract and
+  the engine adapts it.
+  Built-ins register claude and
   codex first.
 - The registry is frozen at boot, so enable and disable take effect with the next engine start.
 - Depends on task 30 M0 (not on main yet).
@@ -427,7 +477,7 @@ commit the engine tries the resume, and a resumed session that never initialises
 An extension provider is **compiled code** that implements the session contract of §3.4; `ProviderSpec` is the data its
 registration supplies. In v1 a crate provider has:
 
-- **vault-only auth**: its credential keys come from a wired vault. No login flow, stored token, CLI login or auth probe
+- **vault-only auth**: its credential keys come from a wired vault. There is **no login trait** in v1: no login flow, stored token, CLI login or auth probe
   hook, so it reports "authenticated" only as "an accepted key is wired";
 - **no `fallback_vault`**;
 - none of §6.1's hooks. Those are for built-ins; hooks for login flows may come later.
@@ -926,22 +976,26 @@ sees only requests that passed, and gets the caller's identity and wire type fro
 - §3c size limits apply to inputs and replies. Calls have a timeout, a panic is caught and returns an error, and no handler
   runs under the database lock across an await.
 
-**Handler methods are synchronous** (ruled), over a `wheel-core` store trait that the engine implements on its transaction,
-with no `rusqlite` types.
+**The store trait is synchronous; methods that may start a child are not** (ruled). `wheel-core` defines the store trait,
+which the engine implements on its transaction, with no `rusqlite` types. `msg`, `tool_call` and `action` return a
+`BoxFuture` and take the same `NodeHost` as a session (§3.4), so they can await a child. The other handler methods are
+synchronous. No async method holds the database lock across an await.
 
 **Agent loop hooks.** The trait also carries `action`, `turn_settled` and `may_deliver`; what a handler asks to have
 delivered comes back as `Effects { deliver }`, which the engine performs after commit, checking each send as above.
-`wheel.std/loop` needs them. They run **inside the engine's transaction**, so they do no I/O and start no process, and a
-panic rolls the transaction back. A timeout cannot stop a synchronous method, only abandon its result. Exact signatures are
-sdk-core's.
+`wheel.std/loop` needs them. `turn_settled` and `may_deliver` are synchronous and run **inside the engine's
+transaction**, so they do no I/O and start no process, and a panic rolls the transaction back. `action` is async, so it
+cannot be one transaction across its awaits: each group of store calls between awaits is atomic on its own. How it is
+given those transactions, and the exact signatures, are sdk-core's. A timeout cannot stop a synchronous method, only
+abandon its result.
 
 **Events (N8).** State and events go through the engine's event path with the same redaction. `board.changed` is the
 engine's. A handler publishes `node.state` for its own node only, bounded in size; it cannot emit `node.state` or message
 events for a node of another type. Every verb call and wire change on an extension node is logged with the caller, the type and the
 outcome.
 
-Handler code is trusted and runs in the engine. A verb method that needs a child starts it through the engine handle of
-§3.4, the same one as in the session contract (how a synchronous method drives it is sdk-core's to define). N2, N6 and N8
+Handler code is trusted and runs in the engine. A method that needs a child starts it through the `NodeHost` of §3.4;
+only `msg`, `tool_call` and `action` are given one. N2, N6 and N8
 are rules of the engine's API, not boundaries against in-process code (K4).
 
 ### 12.4 Disabled, missing or changed
