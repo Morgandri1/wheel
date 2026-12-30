@@ -47,19 +47,16 @@ pub struct Reply {
 
 impl Engine {
     pub fn from_env() -> Result<Self> {
-        let url = std::env::var(wheel_board::spawn::ENV_ENGINE_URL)
-            .unwrap_or_else(|_| format!("http://127.0.0.1:{}", wheel_board::ENGINE_PORT));
-
-        let target = if let Some(path) = url.strip_prefix("unix://") {
-            Target::Unix(PathBuf::from(path))
-        } else {
-            Target::Http(url.trim_end_matches('/').to_string())
-        };
+        let server_uid = parse_server_uid(std::env::var_os(ENV_UID_BASE))?;
+        let target = target(
+            std::env::var(wheel_board::spawn::ENV_ENGINE_URL).ok(),
+            server_uid,
+        )?;
 
         Ok(Self {
             target,
             token: read_token()?,
-            server_uid: parse_server_uid(std::env::var_os(ENV_UID_BASE))?,
+            server_uid,
         })
     }
 
@@ -202,6 +199,23 @@ impl Engine {
     }
 }
 
+/// Under a split only a unix socket will do: its server can be identified, and whoever holds a
+/// TCP port, the default loopback one included, cannot.
+fn target(url: Option<String>, server_uid: Option<u32>) -> Result<Target> {
+    let url = url.unwrap_or_else(|| format!("http://127.0.0.1:{}", wheel_board::ENGINE_PORT));
+    if let Some(path) = url.strip_prefix("unix://") {
+        return Ok(Target::Unix(PathBuf::from(path)));
+    }
+    if server_uid.is_some() {
+        bail!(
+            "engine_url_refused: {ENV_UID_BASE} is set, so {} must be a unix:// socket; \
+             nothing was sent",
+            wheel_board::spawn::ENV_ENGINE_URL
+        );
+    }
+    Ok(Target::Http(url.trim_end_matches('/').to_string()))
+}
+
 /// A value that is set and unreadable is refused: skipping the check would
 /// hand the token to whoever holds the socket.
 fn parse_server_uid(raw: Option<std::ffi::OsString>) -> Result<Option<u32>> {
@@ -318,6 +332,38 @@ mod tests {
         engine.server_uid = Some(own_uid());
         assert_eq!(engine.get("/v1/cli/whoami").unwrap().status, 200);
         std::fs::remove_dir_all(sock.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn under_a_split_only_a_unix_socket_is_accepted() {
+        let at = |url: Option<&str>, uid| target(url.map(str::to_string), uid);
+        for url in [
+            None,
+            Some(""),
+            Some("http://127.0.0.1:7000"),
+            Some("https://engine"),
+        ] {
+            let err = at(url, Some(20_000)).err().expect("accepted").to_string();
+            assert!(err.starts_with("engine_url_refused"), "{url:?}: {err}");
+        }
+        assert!(matches!(
+            at(Some("unix:///run/cli.sock"), Some(20_000)),
+            Ok(Target::Unix(_))
+        ));
+    }
+
+    #[test]
+    fn without_a_split_the_target_is_as_it_was() {
+        let default = format!("http://127.0.0.1:{}", wheel_board::ENGINE_PORT);
+        assert!(matches!(target(None, None), Ok(Target::Http(u)) if u == default));
+        assert!(matches!(
+            target(Some("http://engine:1/".into()), None),
+            Ok(Target::Http(u)) if u == "http://engine:1"
+        ));
+        assert!(matches!(
+            target(Some("unix:///run/cli.sock".into()), None),
+            Ok(Target::Unix(_))
+        ));
     }
 
     #[test]

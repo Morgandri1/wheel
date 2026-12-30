@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
 
+use wheel_board::spawn::ENV_ENGINE_URL;
 use wheel_core::program::{Program, ProgramError, ProgramInput, ProgramOutcome, ProgramSource};
 use wheel_core::BoxFuture;
 use wheel_kernel::{
@@ -89,6 +90,8 @@ pub struct CommandProgram {
     work_root: PathBuf,
     /// The uid of the node this program runs for.
     run_as: NodeUid,
+    /// The socket a node calls the engine on under a uid split.
+    cli_socket: Option<PathBuf>,
 }
 
 impl CommandProgram {
@@ -110,7 +113,15 @@ impl CommandProgram {
             output_cap: 1_000_000,
             work_root,
             run_as,
+            cli_socket: None,
         }
+    }
+
+    /// Under a uid split a child reaches the board on this socket and nowhere else; without it,
+    /// `wheel` in the program refuses to send. Ignored when there is no split.
+    pub fn with_cli_socket(mut self, socket: Option<PathBuf>) -> Self {
+        self.cli_socket = socket;
+        self
     }
 
     /// The program for one of the bundled languages, if the language is known.
@@ -148,10 +159,29 @@ impl CommandProgram {
     }
 }
 
-/// What the CLI checks the other end of the engine's socket against (finding 070).
-fn name_uid_base(cmd: &mut tokio::process::Command, block: Option<UidBlock>) {
-    if let Some(block) = block {
-        cmd.env(ENV_UID_BASE, block.base().to_string());
+/// Where the engine is, and the uid the CLI checks is serving there (finding 070).
+fn name_engine(cmd: &mut tokio::process::Command, block: Option<UidBlock>, socket: Option<&Path>) {
+    let Some(block) = block else {
+        return;
+    };
+    cmd.env(ENV_UID_BASE, block.base().to_string());
+    if let Some(socket) = socket {
+        let mut url = OsString::from("unix://");
+        url.push(socket);
+        cmd.env(ENV_ENGINE_URL, url);
+    }
+}
+
+/// `TMPDIR` is the run's own directory: a split child inherits none, and `/tmp` is shared. The
+/// input may name another only without a split.
+fn keep_tmp_in(
+    cmd: &mut tokio::process::Command,
+    run_dir: &Path,
+    block: Option<UidBlock>,
+    input_env: &serde_json::Map<String, serde_json::Value>,
+) {
+    if block.is_some() || !input_env.contains_key("TMPDIR") {
+        cmd.env("TMPDIR", run_dir);
     }
 }
 
@@ -218,7 +248,8 @@ impl Program for CommandProgram {
                 }
             }
             // After the input's environment, which must not replace it.
-            name_uid_base(&mut cmd, uid_block());
+            name_engine(&mut cmd, uid_block(), self.cli_socket.as_deref());
+            keep_tmp_in(&mut cmd, &dir, uid_block(), &input.env);
             cmd.args(&self.spec.args);
             if let Some(name) = &self.spec.file_name {
                 cmd.arg(dir.join(name));
@@ -566,20 +597,58 @@ mod tests {
     }
 
     #[test]
-    fn under_a_split_the_child_is_told_the_uid_base_over_whatever_the_input_said() {
-        let named = |block| {
+    fn under_a_split_the_child_is_told_where_the_engine_is_over_whatever_the_input_said() {
+        let named = |block, socket: Option<&str>| {
             let mut cmd = tokio::process::Command::new("true");
             cmd.env(ENV_UID_BASE, "1");
-            name_uid_base(&mut cmd, block);
+            cmd.env(ENV_ENGINE_URL, "http://input");
+            name_engine(&mut cmd, block, socket.map(Path::new));
+            let value = |key: &str| {
+                cmd.as_std()
+                    .get_envs()
+                    .find(|(k, _)| *k == key)
+                    .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+                    .unwrap()
+            };
+            (value(ENV_UID_BASE), value(ENV_ENGINE_URL))
+        };
+        let pair = |base: &str, url: &str| (base.to_string(), url.to_string());
+        let block = UidBlock::new(20_000, 64);
+        let socket = Some("/data/sock/cli.sock");
+
+        assert_eq!(
+            named(block, socket),
+            pair("20000", "unix:///data/sock/cli.sock")
+        );
+        assert_eq!(named(block, None), pair("20000", "http://input"));
+        assert_eq!(named(None, socket), pair("1", "http://input"));
+    }
+
+    #[test]
+    fn the_input_cannot_move_tmpdir_out_of_the_run_directory_under_a_split() {
+        let tmpdir = |block, input: serde_json::Value| {
+            let mut cmd = tokio::process::Command::new("true");
+            let input = input.as_object().unwrap().clone();
+            if let Some(named) = input.get("TMPDIR").and_then(|v| v.as_str()) {
+                cmd.env("TMPDIR", named);
+            }
+            keep_tmp_in(&mut cmd, Path::new("/run/dir"), block, &input);
             let value = cmd
                 .as_std()
                 .get_envs()
-                .find(|(k, _)| *k == ENV_UID_BASE)
+                .find(|(k, _)| *k == "TMPDIR")
                 .and_then(|(_, v)| v.map(|v| v.to_os_string()));
             value
         };
+        let elsewhere = serde_json::json!({ "TMPDIR": "/tmp" });
+        let block = UidBlock::new(20_000, 64);
 
-        assert_eq!(named(UidBlock::new(20_000, 64)), Some("20000".into()));
-        assert_eq!(named(None), Some("1".into()));
+        assert_eq!(tmpdir(block, elsewhere.clone()), Some("/run/dir".into()));
+        assert_eq!(
+            tmpdir(block, serde_json::json!({})),
+            Some("/run/dir".into())
+        );
+        assert_eq!(tmpdir(None, serde_json::json!({})), Some("/run/dir".into()));
+        assert_eq!(tmpdir(None, elsewhere), Some("/tmp".into()));
     }
 }
