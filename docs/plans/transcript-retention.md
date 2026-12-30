@@ -59,13 +59,17 @@ forgotten. Needed:
   initialised, including an auth error, a crash or a full disk. Age and disk low never take these early,
   and never take a node's newest one. The cap can, last of all (§5).
 - **`replaced`**: the current transcript may point into the old id's files (file history, tool results).
-  Nothing of a replaced id is removed while any id later in its `replaced_by` chain is current, until S0
-  (§10) settles whether Claude's new transcript is self-contained; its exit criterion decides what
-  replaces this rule.
+  So **the one immediate predecessor** of the current session (its `replaced_by` is the current id) is
+  exempt until S0 (§10) settles whether Claude's new transcript is self-contained. Older members of the
+  chain are not exempt: an agent controls how often a replacement happens and how big each file is, so an
+  unbounded chain would be unbounded growth on the shared `/data`. They age out as usual, and over the cap
+  they go after the other superseded sessions and before `resume_failed` ones. An old tool result missing
+  on a far-back resume is a degraded read, and we accept it.
 - **All removal, caches included,** runs under the node's supervisor slot lock. `list` and `usage` run
   outside it (the walk spawns a helper per directory and would stall delivery); then take the lock,
   re-read the current id, and remove. **The lock is held until the removal has finished**, so no message
-  can start a process in the middle of a `remove_tree`. **What the unlocked pass returned is only a list of candidates:**
+  can start a process in the middle of a `remove_tree`. Delivery to that node waits for the whole removal,
+  bounded by the walker's caps. That is the price of closing the race: do not shorten the lock. **What the unlocked pass returned is only a list of candidates:**
   under the lock every path is walked again by `as_node`'s descriptor-relative `O_NOFOLLOW` walk (§4),
   and nothing is removed without passing it. Park already holds the lock around `tidy_parked`; a disk-low
   sweep takes it, and removes caches only from a node with no live process.
@@ -144,10 +148,10 @@ Checking first and sweeping afterwards would let a run start in between and lose
    `replaced`), counted from `superseded_at`, subject to the exceptions in §3. `ephemeral` sessions have their own
    keep, `WHEEL_TRANSCRIPT_KEEP_EPHEMERAL_DAYS` (default 2).
 3. **Over the per-node cap** (`WHEEL_CREDS_NODE_CAP`, default 512 MiB): **the cap wins over keep periods**,
-   because the disk bound is hard. Superseded sessions go oldest first, `resume_failed` ones last (oldest
-   first among them). Every session dropped inside its keep period is named in a
+   because the disk bound is hard. Superseded sessions go oldest first, then older `replaced` chain
+   members, then `resume_failed` ones (oldest first within each). Every session dropped inside its keep period, and every chain member, is named in a
    `session_evicted_early` event. The 256-row limit uses the same order and event. The current session and
-   the replaced ids it depends on are never eligible. If nothing is eligible,
+   its immediate predecessor are never eligible. If nothing is eligible,
    warn `creds_over_cap` with used and cap (rate-limited per node). Never refuse a spawn and never touch the current session.
 4. **Disk low** (`statvfs` on `/data` by the engine, warn below 15 % or 512 MiB free): warn
    `data_disk_low` with free bytes (one per engine, rate-limited), then apply rule 2 early to the oldest
@@ -187,8 +191,10 @@ the agent's own account. The numbers are `u64` and are never summed into a proje
 - An installed plugin survives every rule and loads after a resume.
 - A superseded id that becomes current again is not removed; neither is `agent_state.session_id` when
   the table says it is superseded.
-- A replaced id's files survive every rule while its successor is current. S0: with them removed, the
-  session resumes **and reads an earlier tool result**.
+- The current session's immediate predecessor survives every rule.
+- Many replacements over the cap leave only the current session and one predecessor exempt; the node ends
+  at or under its cap when those two fit, and the current session still resumes.
+- S0: with a predecessor's files removed, the session resumes **and reads an earlier tool result**.
 - The newest `resume_failed` session survives age and disk low. Over the cap it goes last, with a
   `session_evicted_early` event naming it.
 - Changing a node's harness never passes the old id to the new one (sdk-runtime).
@@ -224,10 +230,9 @@ the agent's own account. The numbers are `u64` and are never summed into a proje
 
    **S0 exit criterion, required before t33 ships:** a recorded answer to whether a new Claude transcript
    needs its predecessor's side files, from the resume-and-read-an-earlier-tool-result test on the
-   pinned CLI.
-   - Self-contained: the replaced-chain exemption is removed, and replaced ids are cap-eligible.
-   - Not self-contained: the exemption stays with a hard bound of **8 predecessors** per current session.
-     Older ones are cap-eligible, each with a `session_evicted_early` event.
+   pinned CLI, and to whether an agent can cause a replacement at will.
+   - Self-contained: the predecessor exemption is removed, and replaced ids are cap-eligible.
+   - Not self-contained: the exemption stays, for the one immediate predecessor only.
 1. Disk measurement by category, and `cleanupPeriodDays` = 365 (sdk-harness for the driver, api for the image).
 2. `agent_sessions` (sdk-core schema, sdk-runtime writes).
 3. Sweep for caches and superseded sessions (sdk-runtime), with the layout table (sdk-harness).
