@@ -26,14 +26,18 @@ const BUSY_TIMEOUT_MS: i64 = 5_000;
 /// filesystem is a deployment fact, so it is configuration: `WHEEL_SQLITE_JOURNAL`,
 /// WAL where nothing says otherwise.
 pub fn target_mode() -> String {
-    std::env::var("WHEEL_SQLITE_JOURNAL")
-        .ok()
+    mode_from(std::env::var("WHEEL_SQLITE_JOURNAL").ok().as_deref())
+}
+
+fn mode_from(setting: Option<&str>) -> String {
+    setting
         // Trimmed, not merely tested for blankness: the untrimmed value used to be the one
         // returned, so `WHEEL_SQLITE_JOURNAL=" WAL "` passed every check and then failed the
         // pragma, and the escalator quietly settled the deployment on TRUNCATE instead.
-        .map(|v| v.trim().to_string())
+        .map(str::trim)
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "WAL".into())
+        .unwrap_or("WAL")
+        .to_string()
 }
 
 /// The journal mode the database is in right now, as sqlite reports it.
@@ -179,13 +183,16 @@ fn mode_holds(conn: &Connection, wanted: &str) -> bool {
 ///
 /// Every step is judged by READING THE MODE BACK, never by the pragma's result.
 pub fn open_configured(path: &str, allow_exclusive: bool) -> Result<Connection> {
-    let wanted = target_mode();
+    open_wanting(path, allow_exclusive, &target_mode())
+}
+
+fn open_wanting(path: &str, allow_exclusive: bool, wanted: &str) -> Result<Connection> {
     // Before the file is opened at all, so a mistyped mode cannot leave a database behind or a
     // journal beside it on the way to failing.
-    validate_mode_name(&wanted)?;
+    validate_mode_name(wanted)?;
 
     let conn = Connection::open(path).with_context(|| format!("opening {path}"))?;
-    if let Ok(mode) = configure_journal_to(&conn, &wanted) {
+    if let Ok(mode) = configure_journal_to(&conn, wanted) {
         return Ok(annotated(conn, &mode, path));
     }
 
@@ -203,7 +210,7 @@ pub fn open_configured(path: &str, allow_exclusive: bool) -> Result<Connection> 
     let conn = Connection::open(path).with_context(|| format!("reopening {path}"))?;
     conn.pragma_update(None, "locking_mode", "EXCLUSIVE")
         .with_context(|| format!("taking {path} exclusively"))?;
-    for candidate in [wanted.as_str(), "TRUNCATE"] {
+    for candidate in [wanted, "TRUNCATE"] {
         if let Ok(mode) = configure_journal_to(&conn, candidate) {
             tracing::warn!(
                 path,
@@ -507,23 +514,18 @@ mod target_mode_tests {
     /// probe cannot predict a resize that happens later.
     #[test]
     fn the_journal_mode_is_configuration_with_wal_as_the_default() {
-        let restore = std::env::var("WHEEL_SQLITE_JOURNAL").ok();
-        unsafe { std::env::remove_var("WHEEL_SQLITE_JOURNAL") };
-        assert_eq!(target_mode(), "WAL");
-        unsafe { std::env::set_var("WHEEL_SQLITE_JOURNAL", "TRUNCATE") };
-        assert_eq!(target_mode(), "TRUNCATE");
-        unsafe { std::env::set_var("WHEEL_SQLITE_JOURNAL", "  ") };
-        assert_eq!(target_mode(), "WAL", "a blank setting is not a mode");
-        unsafe { std::env::set_var("WHEEL_SQLITE_JOURNAL", " TRUNCATE ") };
+        assert_eq!(mode_from(None), "WAL");
+        assert_eq!(mode_from(Some("TRUNCATE")), "TRUNCATE");
         assert_eq!(
-            target_mode(),
+            mode_from(Some("  ")),
+            "WAL",
+            "a blank setting is not a mode"
+        );
+        assert_eq!(
+            mode_from(Some(" TRUNCATE ")),
             "TRUNCATE",
             "a padded value is the mode it names, not one the pragma will refuse"
         );
-        match restore {
-            Some(v) => unsafe { std::env::set_var("WHEEL_SQLITE_JOURNAL", v) },
-            None => unsafe { std::env::remove_var("WHEEL_SQLITE_JOURNAL") },
-        }
     }
 }
 
@@ -707,13 +709,7 @@ mod mode_name_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("x.db");
 
-        let restore = std::env::var("WHEEL_SQLITE_JOURNAL").ok();
-        unsafe { std::env::set_var("WHEEL_SQLITE_JOURNAL", "nonsense-mode") };
-        let refused = open_configured(path.to_str().unwrap(), true);
-        match restore {
-            Some(v) => unsafe { std::env::set_var("WHEEL_SQLITE_JOURNAL", v) },
-            None => unsafe { std::env::remove_var("WHEEL_SQLITE_JOURNAL") },
-        }
+        let refused = open_wanting(path.to_str().unwrap(), true, "nonsense-mode");
 
         let err = refused
             .expect_err("a mistyped mode must not open a database")
