@@ -155,6 +155,19 @@ fn name_uid_base(cmd: &mut tokio::process::Command, block: Option<UidBlock>) {
     }
 }
 
+/// `TMPDIR` is the run's own directory: a split child inherits none, and `/tmp` is shared. The
+/// input may name another only without a split.
+fn keep_tmp_in(
+    cmd: &mut tokio::process::Command,
+    run_dir: &Path,
+    block: Option<UidBlock>,
+    input_env: &serde_json::Map<String, serde_json::Value>,
+) {
+    if block.is_some() || !input_env.contains_key("TMPDIR") {
+        cmd.env("TMPDIR", run_dir);
+    }
+}
+
 impl Program for CommandProgram {
     fn language(&self) -> &str {
         &self.language
@@ -219,6 +232,7 @@ impl Program for CommandProgram {
             }
             // After the input's environment, which must not replace it.
             name_uid_base(&mut cmd, uid_block());
+            keep_tmp_in(&mut cmd, &dir, uid_block(), &input.env);
             cmd.args(&self.spec.args);
             if let Some(name) = &self.spec.file_name {
                 cmd.arg(dir.join(name));
@@ -581,5 +595,33 @@ mod tests {
 
         assert_eq!(named(UidBlock::new(20_000, 64)), Some("20000".into()));
         assert_eq!(named(None), Some("1".into()));
+    }
+
+    #[test]
+    fn the_input_cannot_move_tmpdir_out_of_the_run_directory_under_a_split() {
+        let tmpdir = |block, input: serde_json::Value| {
+            let mut cmd = tokio::process::Command::new("true");
+            let input = input.as_object().unwrap().clone();
+            if let Some(named) = input.get("TMPDIR").and_then(|v| v.as_str()) {
+                cmd.env("TMPDIR", named);
+            }
+            keep_tmp_in(&mut cmd, Path::new("/run/dir"), block, &input);
+            let value = cmd
+                .as_std()
+                .get_envs()
+                .find(|(k, _)| *k == "TMPDIR")
+                .and_then(|(_, v)| v.map(|v| v.to_os_string()));
+            value
+        };
+        let elsewhere = serde_json::json!({ "TMPDIR": "/tmp" });
+        let block = UidBlock::new(20_000, 64);
+
+        assert_eq!(tmpdir(block, elsewhere.clone()), Some("/run/dir".into()));
+        assert_eq!(
+            tmpdir(block, serde_json::json!({})),
+            Some("/run/dir".into())
+        );
+        assert_eq!(tmpdir(None, serde_json::json!({})), Some("/run/dir".into()));
+        assert_eq!(tmpdir(None, elsewhere), Some("/tmp".into()));
     }
 }
