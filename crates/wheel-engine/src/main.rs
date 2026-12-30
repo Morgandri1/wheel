@@ -37,6 +37,14 @@ fn main() -> ExitCode {
         }
     };
 
+    // Run by the host before the first split start: say who owns what, and exit.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == "--migrate-uids")
+    {
+        return migrate(&cfg);
+    }
+
     let json_logs = cfg.json_logs;
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(r) => r,
@@ -53,6 +61,23 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("wheel-engine: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn migrate(cfg: &Config) -> ExitCode {
+    let Some(block) = wheel_kernel::spawn::uid_block() else {
+        eprintln!("wheel-engine: --migrate-uids needs a uid block");
+        return ExitCode::from(2);
+    };
+    match wheel_engine::migrate_uids(&cfg.data_dir, block) {
+        Ok(entries) => {
+            println!("wheel-engine: {} directories to re-own", entries.len());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("wheel-engine: migration refused: {e:#}");
             ExitCode::FAILURE
         }
     }

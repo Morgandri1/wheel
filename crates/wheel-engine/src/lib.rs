@@ -26,7 +26,10 @@ mod harden;
 /// else may — and its own binary (`src/host_main.rs`) is a thin wrapper around
 /// [`host::serve`], the same way `src/main.rs` wraps [`serve`].
 pub mod host;
+mod migrate;
 mod split;
+
+pub use migrate::migrate_uids;
 
 // The kernel's modules are re-exported so an existing caller that named
 // `wheel_engine::db` or `wheel_engine::config` keeps working, and so the
