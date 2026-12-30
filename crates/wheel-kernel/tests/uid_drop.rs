@@ -188,6 +188,12 @@ async fn once_set_every_child_and_signal_drops_first() {
     // SAFETY: cannot fail.
     if unsafe { libc::geteuid() } == 0 {
         a_node_opens_a_mirror_by_name_but_lists_none(block, node).await;
+    } else {
+        assert!(
+            std::env::var_os("WHEEL_CI_HAS_ROOT").is_none(),
+            "WHEEL_CI_HAS_ROOT is set but this test is not running as root"
+        );
+        eprintln!("skipped the mirror check: needs root");
     }
     // The sleeper runs as this user, not the node: out of the node's reach
     // unless the engine is the one signalling.
