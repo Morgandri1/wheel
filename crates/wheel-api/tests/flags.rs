@@ -1971,9 +1971,11 @@ async fn a_clear_and_a_set_in_either_order_end_on_the_later_write() {
         Some((5, json!({}))),
         "set, then clear"
     );
+    let decided = w.host.decided("host");
     assert_eq!(
-        w.host.decided("host"),
-        [(1, 200), (3, 200), (2, 409), (5, 200), (4, 409)]
+        decided,
+        [(1, 200), (3, 200), (2, 409), (5, 200), (4, 409)],
+        "every decision the host made, in order: {decided:?}"
     );
 
     let p = w.project.clone();
@@ -2931,6 +2933,136 @@ async fn a_late_answer_for_an_older_push_never_moves_the_acknowledged_mark_back(
     let (_, list) = call(&w.app, "GET", "/v1/admin/flags", Some(&w.operator), None).await;
     assert_eq!(list["pending_push"], false, "{list}");
     w.host.0.fail_flags.store(false, Ordering::SeqCst);
+}
+
+/// QA (F4 36def7f): a resend is settled only by an answer at or past the acknowledged mark. The
+/// host acknowledges N+1 and then loses the layer, so the layer is marked for a resend. A late
+/// answer for the older N must not settle it: it says nothing about whether the host holds the
+/// layer now. The host fails every flag call from the loss on, so nothing else can settle it.
+#[tokio::test]
+async fn a_late_answer_for_an_older_push_does_not_settle_a_resend() {
+    let w = world().await;
+    settle(&w.host).await;
+    let before = w.host.decided("host").len();
+    w.host.0.delay_answer_next_ms.store(800, Ordering::SeqCst);
+    w.host
+        .0
+        .fail_after_late_answer
+        .store(true, Ordering::SeqCst);
+    let (app, token) = (w.app.clone(), w.operator.clone());
+    let older = tokio::spawn(async move {
+        call(
+            &app,
+            "PUT",
+            "/v1/admin/flags/kill_switch",
+            Some(&token),
+            Some(json!({"enabled": false})),
+        )
+        .await
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while w.host.decided("host").len() == before {
+        assert!(
+            Instant::now() < deadline,
+            "the first push never reached the host"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (status, newer) = call(
+        &w.app,
+        "PUT",
+        "/v1/admin/flags/kill_switch",
+        Some(&w.operator),
+        Some(json!({"enabled": null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{newer}");
+    assert_eq!(newer["pushed"], true, "{newer}");
+    let acknowledged = pushed_generation(&w.state, "host").await;
+
+    // The host loses the layer and stops answering flag calls, so no re-send can land and settle
+    // it; a view said so before the older answer, already decided, comes back.
+    w.host.0.held.lock().unwrap().remove("host");
+    w.host.0.fail_flags.store(true, Ordering::SeqCst);
+    wheel_api::db_execute!(
+        &w.state.db,
+        "UPDATE flag_layers SET resend = $2 WHERE target = $1",
+        "host",
+        true
+    )
+    .unwrap();
+
+    let (status, _) = older.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        w.host.0.fail_flags.load(Ordering::SeqCst),
+        "the late answer was never sent"
+    );
+    assert!(
+        resend(&w.state, "host").await,
+        "the late answer settled the resend"
+    );
+    assert_eq!(pushed_generation(&w.state, "host").await, acknowledged);
+    let (_, list) = call(&w.app, "GET", "/v1/admin/flags", Some(&w.operator), None).await;
+    assert_eq!(list["pending_push"], true, "{list}");
+
+    // Once the host answers again, the next reconcile sends the layer and settles it.
+    w.host.0.fail_flags.store(false, Ordering::SeqCst);
+    wheel_api::flags::sync_all(&w.state).await;
+    assert!(!resend(&w.state, "host").await);
+    assert_eq!(
+        w.host.holds("host").map(|(g, _)| g),
+        Some(acknowledged),
+        "the host holds the acknowledged layer again"
+    );
+    let (_, list) = call(&w.app, "GET", "/v1/admin/flags", Some(&w.operator), None).await;
+    assert_eq!(list["pending_push"], false, "{list}");
+}
+
+/// The other half: a view never settles a resend, so a host that does hold the layer must get a push
+/// whose answer settles it, rather than the layer reading as pending forever.
+#[tokio::test]
+async fn a_resend_against_a_host_that_holds_the_layer_settles_by_a_push() {
+    let w = world().await;
+    let (status, got) = call(
+        &w.app,
+        "PUT",
+        "/v1/admin/flags/trial",
+        Some(&w.operator),
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(
+        (status, got["pushed"].clone()),
+        (StatusCode::OK, json!(true))
+    );
+    settle(&w.host).await;
+    wheel_api::db_execute!(
+        &w.state.db,
+        "UPDATE flag_layers SET resend = $2 WHERE target = $1",
+        "host",
+        true
+    )
+    .unwrap();
+    let pushes = w.host.decided("host").len();
+
+    wheel_api::flags::sync_all(&w.state).await;
+    assert!(!resend(&w.state, "host").await, "the resend never settled");
+    assert_eq!(
+        w.host.decided("host").len(),
+        pushes + 1,
+        "settled by a push, not by the view"
+    );
+}
+
+async fn resend(state: &AppState, target: &str) -> bool {
+    let (r,): (bool,) = wheel_api::db_fetch_one!(
+        &state.db,
+        "SELECT resend FROM flag_layers WHERE target = $1",
+        target
+    )
+    .unwrap();
+    r
 }
 
 /// Keeping the host's copy writes what it adopts: a host-wide flag the host no longer holds is
