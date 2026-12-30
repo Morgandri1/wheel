@@ -9,7 +9,7 @@ import {
   readOutcome,
   resultingNodeCount,
   workspaceGitLine,
-  HIDDEN,
+  planHasUnshowable,
   type ApplyPlan,
 } from "./board-apply";
 
@@ -142,14 +142,15 @@ describe("workspace sources in the plan (finding 070)", () => {
   });
 
   it("says a git ref change old → new, a newly pinned ref, and an unpinned one", () => {
-    expect(workspaceGitLine({ ...change, field: "ref", old: "main", new: "evil-branch" })).toBe("worker repo: ref main → evil-branch");
-    expect(workspaceGitLine({ ...change, field: "ref", old: null, new: "v1.2" })).toBe("worker repo: checks out v1.2");
-    expect(workspaceGitLine({ ...change, field: "ref", old: "v1.2", new: null })).toBe(
-      "worker repo: no longer pins v1.2 (default branch)",
+    expect(workspaceGitLine({ ...change, field: "ref", old: "main", new: "evil-branch" })).toBe(
+      "worker repo: branch/ref main → evil-branch",
     );
-    expect(workspaceGitLine({ ...change, field: "ref", old: HIDDEN, new: "main" })).toBe("worker repo: ref hidden → main");
+    expect(workspaceGitLine({ ...change, field: "ref", old: null, new: "v1.2" })).toBe("worker repo: checks out branch/ref v1.2");
+    expect(workspaceGitLine({ ...change, field: "ref", old: "v1.2", new: null })).toBe(
+      "worker repo: no longer pins branch/ref v1.2 (default branch)",
+    );
     const o = readOutcome(200, { plan: { workspace_git: [{ ...change, field: "ref", old: "main", new: "dev" }] } });
-    expect(o.kind === "plan" && [o.plan.workspace_git.length, o.plan.workspace_git_unreadable]).toEqual([1, 0]);
+    expect(o.kind === "plan" && [o.plan.workspace_git.length, planHasUnshowable(o.plan)]).toEqual([1, false]);
   });
 
   it("names a new git workspace and its token vault, and what a removal takes away", () => {
@@ -171,19 +172,7 @@ describe("workspace sources in the plan (finding 070)", () => {
     expect(older.kind === "plan" && older.plan.workspace_git_unreadable).toBe(0);
   });
 
-  it("shows a redacted value as hidden, never as empty or as no change", () => {
-    const o = readOutcome(200, {
-      plan: { workspace_git: [{ ...change, field: "vault_ref", old: { hidden: true }, new: "v2/T" }, { ...change, field: "url", old: "https://g/a", new: "<redacted>" }] },
-    });
-    expect(o.kind === "plan" && o.plan.workspace_git.map(workspaceGitLine)).toEqual([
-      "worker repo: token vault changed: hidden → v2/T",
-      "worker repo: repository https://g/a → <redacted>",
-    ]);
-    expect(workspaceGitLine({ ...change, field: "url", old: null, new: HIDDEN })).toBe("worker repo: clones hidden");
-    expect(workspaceGitLine({ ...change, field: "url", old: HIDDEN, new: null })).toBe("worker repo: no longer clones hidden");
-  });
-
-  it("counts an entry it can't show rather than dropping it, and skips one that changes nothing", () => {
+  it("counts an entry it can't show rather than dropping it (it blocks Apply), and skips one that changes nothing", () => {
     const good = { ...change, field: "url", old: "https://g/a", new: "https://g/b" };
     const o = readOutcome(200, {
       plan: {
@@ -193,6 +182,7 @@ describe("workspace sources in the plan (finding 070)", () => {
           { ...good, new: undefined },
           { ...good, path: null },
           { ...good, node: 1 },
+          { ...good, old: { hidden: true } },
           null,
           { ...good, new: "https://g/a" },
           { ...good, old: null, new: null },
@@ -200,7 +190,8 @@ describe("workspace sources in the plan (finding 070)", () => {
       },
     });
     expect(o.kind === "plan" && o.plan.workspace_git).toEqual([good]);
-    expect(o.kind === "plan" && o.plan.workspace_git_unreadable).toBe(5);
+    expect(o.kind === "plan" && o.plan.workspace_git_unreadable).toBe(6);
+    expect(o.kind === "plan" && planHasUnshowable(o.plan)).toBe(true);
   });
 
   it("reads a workspace_git that isn't a list as no rows", () => {

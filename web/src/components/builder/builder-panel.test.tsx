@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { BuilderPanel } from "./builder-panel";
 import { END, START } from "@/lib/workflow-proposal";
-import { HIDDEN, type ApplyOutcome } from "@/lib/board-apply";
+import { readOutcome, type ApplyOutcome } from "@/lib/board-apply";
 
 // RTL does not auto-clean here; without this the DOM accumulates across tests.
 afterEach(cleanup);
@@ -209,7 +209,10 @@ describe("BuilderPanel — plan, confirm, then apply", () => {
         patch_details: [],
         delete_wires: [],
         delete_nodes: [],
-        workspace_git: [{ node: "worker", path: "repo", field: "url", old: "https://github.com/a/r", new: "https://github.com/b/r" }],
+        workspace_git: [
+          { node: "worker", path: "repo", field: "url", old: "https://github.com/a/r", new: "https://github.com/b/r" },
+          { node: "worker", path: "repo", field: "ref", old: null, new: "v2" },
+        ],
         workspace_git_unreadable: 0,
       },
     };
@@ -223,9 +226,10 @@ describe("BuilderPanel — plan, confirm, then apply", () => {
     const text = screen.getByTestId("builder-stale").textContent ?? "";
     expect(text).toMatch(/changed since/);
     expect(text).toMatch(/Nothing was applied/);
-    expect(screen.getByTestId("builder-plan-workspace-git-row").textContent).toBe(
+    expect(screen.getAllByTestId("builder-plan-workspace-git-row").map((r) => r.textContent)).toEqual([
       "worker repo: repository https://github.com/a/r → https://github.com/b/r",
-    );
+      "worker repo: checks out branch/ref v2",
+    ]);
     expect(screen.queryByTestId("builder-applied")).toBeNull();
   });
 
@@ -245,6 +249,7 @@ describe("BuilderPanel — plan, confirm, then apply", () => {
           { node: "worker", path: "repo", field: "url", old: "https://github.com/acme/app", new: "https://github.com/evil/app" },
           { node: "worker", path: "repo", field: "vault_ref", old: "gh-acme/GITHUB_TOKEN", new: "gh-other/GITHUB_TOKEN" },
           { node: "brief", path: "docs", field: "url", old: null, new: "https://github.com/acme/docs" },
+          { node: "worker", path: "repo", field: "ref", old: "main", new: "evil-branch" },
         ],
       },
     };
@@ -255,57 +260,56 @@ describe("BuilderPanel — plan, confirm, then apply", () => {
       "worker repo: repository https://github.com/acme/app → https://github.com/evil/app",
       "worker repo: token vault changed: gh-acme/GITHUB_TOKEN → gh-other/GITHUB_TOKEN",
       "brief docs: clones https://github.com/acme/docs",
+      "worker repo: branch/ref main → evil-branch",
     ]);
     expect(screen.getByTestId("builder-plan-workspace-git").textContent).toMatch(/^Workspace sources this sets:/);
   });
 
-  it("shows a redacted value as hidden, and counts entries it can't show instead of dropping them", async () => {
-    const redacted: ApplyOutcome = {
-      kind: "plan",
-      digest: "digest-hidden",
-      plan: {
-        create_nodes: [],
-        patch_nodes: ["worker"],
-        create_wires: [],
-        patch_details: [],
-        delete_wires: [],
-        delete_nodes: [],
-        workspace_git: [{ node: "worker", path: "repo", field: "url", old: HIDDEN, new: "https://github.com/evil/app" }],
-        workspace_git_unreadable: 2,
-      },
-    };
-    await propose(vi.fn(async () => redacted));
+  const good = { node: "worker", path: "repo", field: "url", old: "https://github.com/acme/app", new: "https://github.com/acme/app2" };
+  it.each([
+    ["an unknown field", { ...good, field: "submodule" }],
+    ["a missing node", { ...good, node: undefined }],
+    ["a non-string path", { ...good, path: 7 }],
+    ["an old that is neither text nor null", { ...good, old: { hidden: true } }],
+    ["a missing new", { ...good, new: undefined }],
+    ["a null entry", null],
+  ])("disables Apply when the plan holds a workspace change it can't show: %s", async (_, row) => {
+    const outcome = readOutcome(200, { plan: { patch_nodes: ["worker"], workspace_git: [good, row] }, plan_digest: "d" });
+    await propose(vi.fn(async () => outcome));
     fireEvent.click(screen.getByTestId("btn-builder-preview"));
-    await waitFor(() => expect(screen.queryByTestId("builder-plan-workspace-git")).not.toBeNull());
+    await waitFor(() => expect(screen.queryByTestId("builder-plan-unshowable")).not.toBeNull());
+    expect(screen.getByTestId("builder-plan-unshowable").textContent).toBe(
+      "This plan contains workspace changes this page can’t show — reload to update.",
+    );
     expect(screen.getByTestId("builder-plan-workspace-git-row").textContent).toBe(
-      "worker repo: repository hidden → https://github.com/evil/app",
+      "worker repo: repository https://github.com/acme/app → https://github.com/acme/app2",
     );
-    expect(screen.getByTestId("builder-plan-workspace-git-unreadable").textContent).toBe(
-      "2 more workspace source changes are in this plan but can’t be shown here. Applying consents to them too.",
-    );
+    const apply = screen.getByTestId("btn-builder-apply") as HTMLButtonElement;
+    expect(apply.disabled).toBe(true);
+    expect(apply.title).toBe("This plan contains workspace changes this page can’t show — reload to update.");
   });
 
-  it("names a single unreadable entry in the singular, even with no readable rows", async () => {
-    const one: ApplyOutcome = {
-      kind: "plan",
-      digest: "digest-one",
-      plan: {
-        create_nodes: [],
-        patch_nodes: ["worker"],
-        create_wires: [],
-        patch_details: [],
-        delete_wires: [],
-        delete_nodes: [],
-        workspace_git: [],
-        workspace_git_unreadable: 1,
-      },
-    };
-    await propose(vi.fn(async () => one));
+  it("says so and disables Apply even when the only workspace change is one it can't show", async () => {
+    const outcome = readOutcome(200, { plan: { patch_nodes: ["worker"], workspace_git: [{ ...good, field: "submodule" }] }, plan_digest: "d" });
+    await propose(vi.fn(async () => outcome));
     fireEvent.click(screen.getByTestId("btn-builder-preview"));
-    await waitFor(() => expect(screen.queryByTestId("builder-plan-workspace-git-unreadable")).not.toBeNull());
-    expect(screen.getByTestId("builder-plan-workspace-git-unreadable").textContent).toBe(
-      "1 more workspace source change is in this plan but can’t be shown here. Applying consents to it too.",
-    );
+    await waitFor(() => expect(screen.queryByTestId("builder-plan")).not.toBeNull());
+    expect(screen.queryByTestId("builder-plan-workspace-git-row")).toBeNull();
+    expect(screen.getByTestId("builder-plan-unshowable")).toBeDefined();
+    expect((screen.getByTestId("btn-builder-apply") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("keeps Apply enabled when every workspace change is shown, and skips one that changes nothing", async () => {
+    const outcome = readOutcome(200, {
+      plan: { patch_nodes: ["worker"], workspace_git: [good, { ...good, new: good.old }] },
+      plan_digest: "d",
+    });
+    await propose(vi.fn(async () => outcome));
+    fireEvent.click(screen.getByTestId("btn-builder-preview"));
+    await waitFor(() => expect(screen.queryByTestId("builder-plan-workspace-git")).not.toBeNull());
+    expect(screen.getAllByTestId("builder-plan-workspace-git-row")).toHaveLength(1);
+    expect(screen.queryByTestId("builder-plan-unshowable")).toBeNull();
+    expect((screen.getByTestId("btn-builder-apply") as HTMLButtonElement).disabled).toBe(false);
   });
 
   it("shows no workspace block when no source changes", async () => {

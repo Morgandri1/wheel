@@ -25,9 +25,7 @@ export interface DeleteNode {
   wires: PlanWire[];
 }
 
-/** A value the API redacted for this reader. Shown as "hidden", never as empty. */
-export const HIDDEN = { hidden: true } as const;
-export type WorkspaceGitValue = string | null | typeof HIDDEN;
+export type WorkspaceGitValue = string | null;
 
 /**
  * One workspace source an apply would set or change: a repository URL, the git ref it checks out, or
@@ -51,7 +49,10 @@ export interface ApplyPlan {
   delete_nodes: DeleteNode[];
   /** Absent from an older API; read as "nothing to show", never as "nothing changes". */
   workspace_git: WorkspaceGitChange[];
-  /** Entries the plan lists that can't be shown faithfully. Consent covers them, so they are counted, not hidden. */
+  /**
+   * Entries the plan lists that this page can't show faithfully. Consent binds to every entry, so any
+   * of these blocks Apply rather than letting the user approve something they never saw.
+   */
   workspace_git_unreadable: number;
 }
 
@@ -213,11 +214,8 @@ function normaliseWorkspaceGit(raw: unknown): Pick<ApplyPlan, "workspace_git" | 
   return { workspace_git, workspace_git_unreadable: rows.length - workspace_git.length - unchanged };
 }
 
-/** A string or null is itself; any other present value is a redaction marker. Missing is unreadable. */
 function readValue(v: unknown): WorkspaceGitValue | undefined {
-  if (v === undefined) return undefined;
-  if (v === null || typeof v === "string") return v;
-  return HIDDEN;
+  return v === null || typeof v === "string" ? v : undefined;
 }
 
 function readWorkspaceGitChange(r: unknown): WorkspaceGitChange | null {
@@ -236,8 +234,6 @@ function isUnchangedSource(r: unknown): boolean {
   return (typeof w.old === "string" || w.old === null) && w.old === w.new;
 }
 
-const shown = (v: WorkspaceGitValue) => (v === null ? "none" : typeof v === "string" ? v : "hidden");
-
 /**
  * One workspace source change, old → new, so a swapped repository or token vault is read before
  * anyone consents to it. Never a generic "workspaces replaced".
@@ -245,18 +241,23 @@ const shown = (v: WorkspaceGitValue) => (v === null ? "none" : typeof v === "str
 export function workspaceGitLine(c: WorkspaceGitChange): string {
   const where = `${c.node} ${c.path}`;
   if (c.field === "url") {
-    if (c.old === null) return `${where}: clones ${shown(c.new)}`;
-    if (c.new === null) return `${where}: no longer clones ${shown(c.old)}`;
-    return `${where}: repository ${shown(c.old)} → ${shown(c.new)}`;
+    if (c.old === null) return `${where}: clones ${c.new}`;
+    if (c.new === null) return `${where}: no longer clones ${c.old}`;
+    return `${where}: repository ${c.old} → ${c.new}`;
   }
   if (c.field === "ref") {
-    if (c.old === null) return `${where}: checks out ${shown(c.new)}`;
-    if (c.new === null) return `${where}: no longer pins ${shown(c.old)} (default branch)`;
-    return `${where}: ref ${shown(c.old)} → ${shown(c.new)}`;
+    if (c.old === null) return `${where}: checks out branch/ref ${c.new}`;
+    if (c.new === null) return `${where}: no longer pins branch/ref ${c.old} (default branch)`;
+    return `${where}: branch/ref ${c.old} → ${c.new}`;
   }
-  if (c.old === null) return `${where}: clone token from vault ${shown(c.new)}`;
-  if (c.new === null) return `${where}: no clone token (was vault ${shown(c.old)})`;
-  return `${where}: token vault changed: ${shown(c.old)} → ${shown(c.new)}`;
+  if (c.old === null) return `${where}: clone token from vault ${c.new}`;
+  if (c.new === null) return `${where}: no clone token (was vault ${c.old})`;
+  return `${where}: token vault changed: ${c.old} → ${c.new}`;
+}
+
+/** Apply stays disabled while the plan holds workspace changes this page can't show. */
+export function planHasUnshowable(plan: ApplyPlan): boolean {
+  return plan.workspace_git_unreadable > 0;
 }
 
 /** What the plan will change, in one sentence, for the confirm button's own label. */
