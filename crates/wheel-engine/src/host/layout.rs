@@ -343,6 +343,8 @@ mod tests {
             return;
         }
         let root = tempdir();
+        // Traversable whatever the runner's umask, so a red run can only mean mirror/.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o711)).unwrap();
         let data = root.join("p");
         let ids = Ids::for_block(61_192);
         ensure(&data, ids).unwrap();
