@@ -157,6 +157,8 @@ struct Running {
     /// The agent leads its own process group (see `start`), so this is also the id of everything
     /// it spawned. Kept apart from `child.id()`, which is gone once the leader is reaped.
     pgid: Option<libc::pid_t>,
+    /// Who the group belongs to, and so who has to signal it.
+    run_as: NodeUid,
     /// The message currently occupying the child, if any. Exactly one at a
     /// time: the next is written only after this turn's `result`.
     in_flight: Option<Uuid>,
@@ -281,9 +283,12 @@ impl Running {
     }
 
     fn signal_group(&self, signal: libc::c_int) {
-        if let Some(pgid) = self.pgid {
-            // SAFETY: killpg only delivers a signal. The id is our child's own group.
-            unsafe { libc::killpg(pgid, signal) };
+        let Some(pgid) = self.pgid else { return };
+        match wheel_kernel::as_node::signal_group_blocking(self.run_as, pgid, signal) {
+            Err(e) if e.raw_os_error() != Some(libc::ESRCH) => {
+                tracing::error!(pgid, error = %e, "could not signal an agent's processes");
+            }
+            _ => {}
         }
     }
 }
@@ -1332,6 +1337,7 @@ impl Supervisor {
             driver: driver.clone(),
             exited,
             pgid,
+            run_as,
             in_flight: None,
             consecutive_user: 0,
             counted_turns: 0,
