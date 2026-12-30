@@ -14,7 +14,9 @@ starts. Every CI job was green while the shipped image could not boot under the 
 
 The container settings are READ FROM docker.rs, not restated here, so this check cannot drift
 from what the host actually creates: cap_drop ALL and no-new-privileges must still be present
-(else this fails and says so), and the container `user`, if docker.rs sets one, is passed through.
+(else this fails and says so), and the container `user`, the `cap_add` list and, once docker.rs
+gives the engine one, its uid block (`WHEEL_UID_BASE`/`WHEEL_UID_STRIDE`) are passed through.
+docker.rs passing `WHEEL_ISOLATION` outside its tests is a failure: a hosted engine never shares a uid.
 
     python3 qa/tools/docker_engine_boot.py [image]      # default wheel-engine:dev
 
@@ -33,11 +35,22 @@ import uuid
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 DOCKER_RS = os.path.join(ROOT, "crates/wheel-engine/src/host/sandbox/docker.rs")
+HOST_CONFIG_RS = os.path.join(ROOT, "crates/wheel-engine/src/host/config.rs")
 DEADLINE_SECS = 10
 ENGINE_PORT = 7000
 
 USER_LITERAL = re.compile(r'\buser:\s*Some\(\s*"([^"]+)"')
 USER_CONST = re.compile(r'\buser:\s*Some\(\s*([A-Z][A-Z0-9_]*)')
+
+
+def u32_const(src: str, name: str) -> int | None:
+    m = re.search(r"\bconst\s+" + re.escape(name) + r"\s*:\s*u32\s*=\s*([0-9_]+)\s*;", src)
+    return int(m.group(1).replace("_", "")) if m else None
+
+
+def str_array_const(src: str, name: str) -> list[str] | None:
+    m = re.search(r"\bconst\s+" + re.escape(name) + r"\s*:\s*\[&(?:'static\s+)?str;\s*\d+\]\s*=\s*\[(.*?)\];", src, re.S)
+    return re.findall(r'"([^"]+)"', m.group(1)) if m else None
 
 
 def const_value(src: str, name: str) -> str | None:
@@ -71,14 +84,38 @@ def container_settings(src: str) -> dict:
                     f"FAIL BACK-docker-prod-image-boots: docker.rs sets user from {m.group(1)}, "
                     "which this check cannot resolve to a string literal."
                 )
-    return {"user": user}
+    cap_add: list[str] = []
+    m = re.search(r"\bcap_add:\s*Some\(\s*([A-Z][A-Z0-9_]*)\b", src)
+    if m:
+        caps = str_array_const(src, m.group(1))
+        if caps is None:
+            raise SystemExit(
+                f"FAIL BACK-docker-prod-image-boots: docker.rs adds capabilities from {m.group(1)}, "
+                "which this check cannot resolve to a list of string literals."
+            )
+        cap_add = caps
+    elif re.search(r"\bcap_add:\s*Some\(", src):
+        raise SystemExit("FAIL BACK-docker-prod-image-boots: docker.rs sets cap_add in a form this check cannot read.")
+    block = None
+    if "ENV_UID_BASE" in src:
+        base = u32_const(src, "DOCKER_BLOCK_BASE")
+        stride = u32_const(open(HOST_CONFIG_RS).read(), "UID_BLOCK")
+        if base is None or stride is None:
+            raise SystemExit(
+                "FAIL BACK-docker-prod-image-boots: docker.rs gives the engine a uid block, but this check "
+                "cannot read DOCKER_BLOCK_BASE (docker.rs) or UID_BLOCK (host/config.rs) as a u32 literal."
+            )
+        block = (base, stride)
+    if "WHEEL_ISOLATION=" in src.split("#[cfg(test)]")[0]:
+        raise SystemExit("FAIL BACK-docker-prod-image-boots: docker.rs passes WHEEL_ISOLATION; a hosted engine never runs shared_uid.")
+    return {"user": user, "cap_add": cap_add, "block": block}
 
 
 def docker(*args: str, check: bool = True) -> subprocess.CompletedProcess:
     return subprocess.run(["docker", *args], capture_output=True, text=True, check=check)
 
 
-def run_args(image: str, name: str, volume: str, user: str | None) -> list[str]:
+def run_args(image: str, name: str, volume: str, settings: dict) -> list[str]:
     project = uuid.uuid4()
     env = {
         "WHEEL_PROJECT_ID": str(project),
@@ -90,6 +127,10 @@ def run_args(image: str, name: str, volume: str, user: str | None) -> list[str]:
         "WHEEL_LOG": "json",
         "WHEEL_ROLE": "engine",
     }
+    if settings.get("block"):
+        base, stride = settings["block"]
+        env["WHEEL_UID_BASE"] = str(base)
+        env["WHEEL_UID_STRIDE"] = str(stride)
     args = [
         "run", "-d", "--name", name,
         "--cap-drop", "ALL",
@@ -98,8 +139,10 @@ def run_args(image: str, name: str, volume: str, user: str | None) -> list[str]:
         "-v", f"{volume}:/data",
         "-p", f"127.0.0.1::{ENGINE_PORT}",
     ]
-    if user:
-        args += ["--user", user]
+    for cap in settings.get("cap_add", []):
+        args += ["--cap-add", cap]
+    if settings.get("user"):
+        args += ["--user", settings["user"]]
     for k, v in env.items():
         args += ["-e", f"{k}={v}"]
     return args + [image]
@@ -132,11 +175,16 @@ def main() -> int:
     settings = container_settings(open(DOCKER_RS).read())
     tag = uuid.uuid4().hex[:12]
     name, volume = f"wheel-boot-check-{tag}", f"wheel-boot-check-{tag}-data"
-    print(f"▸ {image}: cap_drop ALL, no-new-privileges, user={settings['user'] or '(image default)'}")
+    block = settings["block"]
+    print(
+        f"▸ {image}: cap_drop ALL, cap_add {settings['cap_add'] or 'none'}, no-new-privileges, "
+        f"user={settings['user'] or '(image default)'}, "
+        f"uid block={f'{block[0]}/{block[1]}' if block else 'none (pre-split)'}"
+    )
     docker("volume", "create", volume)
     try:
         started = time.monotonic()
-        created = docker(*run_args(image, name, volume, settings["user"]), check=False)
+        created = docker(*run_args(image, name, volume, settings), check=False)
         if created.returncode != 0:
             print(f"FAIL BACK-docker-prod-image-boots: docker run failed: {created.stderr.strip()}")
             return 1
