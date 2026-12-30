@@ -143,9 +143,15 @@ could pre-create another project's `S/<P>`, or the root itself, and plant build 
   is made with `mkdir`; on `EEXIST` it quarantines again or refuses, never adopts or chowns by path.
 - Gate test: a root or an `S/<P>` pre-created by another uid is refused, and nothing is built in it.
 - `S/<P>` stays engine : agent group 1730, like `creds/` and `tmp/`; the host never creates `S/<node>`
-  (PM). Gate tests: an `S/<node>` pre-created by a sibling node's uid (or a symlink there) refuses
-  that node's spawn with `scratch_root_untrusted` and is never adopted; as node A, `rename` and
-  `unlink` of node B's entry in `S/<P>` (and in `creds/`, `run/`, `tmp/`) fail with EPERM.
+  (PM). A squatted `S/<node>` (owned by another uid, or a symlink) is never adopted. Because `S` is
+  recreated on every deploy, a sibling could otherwise squat it before the node's first spawn and block
+  it forever, so the engine (owner of `S/<P>`) renames the squatted entry aside to an unpredictable
+  `S/<P>/.quarantine-<uuid>`, logs an event naming the squatting uid, and the node's own child then
+  creates a fresh `S/<node>`. Only if that rename fails is the spawn refused with
+  `scratch_root_untrusted` (adversary, availability). Gate tests: a sibling-made or symlinked
+  `S/<node>` is quarantined with the event and replaced, never adopted, and the symlink target is
+  untouched; as node A, `rename` and `unlink` of node B's entry in `S/<P>` (and in `creds/`, `run/`,
+  `tmp/`) fail with EPERM, and so does A renaming its OWN entry onto B's name.
 - If the platform allows a per-project private mount or a per-project directory outside `/tmp`, S2
   uses that instead; S0 reports which.
 
