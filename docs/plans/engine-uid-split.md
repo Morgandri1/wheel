@@ -271,8 +271,8 @@ script run dir.
         a root-created user namespace.
      2. Otherwise, a root dropper per project: a minimal root-owned helper that the host starts, which
         performs every setuid/setgid/setgroups for that project's children and validates the request
-        against the block. The engine then holds NO `CAP_SETUID`/`CAP_SETGID`. This needs Morgan's
-        sign-off (a long-lived root process per project).
+        against the block. The engine then holds NO `CAP_SETUID`/`CAP_SETGID`. NOT planned (PM): it is
+        put to Morgan only if S0's user-namespace line fails (a long-lived root process per project).
      3. Otherwise, a named Medium residual accepted by PM (adversary accepts it for this task, since
         it needs an engine compromise first): "a compromised engine can join any group, including
         other projects' agent and shared-workspace groups and system groups, and reach their
@@ -591,7 +591,7 @@ Estimate: plus about one day on top of the shared-uid work, in the same range.
 
 | Step | Who | Paths |
 |---|---|---|
-| S0 spike: Railway grants seccomp + ambient caps under the host's root (`capsh --print`, a test seccomp load) | api, using only access api already has | none |
+| S0: a host BOOT SELF-PROBE (PM), reported on healthz and shipped in this range's deploy, never a command run by hand: seccomp load and the refusals above, ambient caps, a root-made per-project user namespace (uid_map/gid_map = a block), and a per-project private mount. Report-only; it uses a uid block no project uses and touches no project | api | none |
 | S1 drop in `child_command(program, run_as)`; uid block in kernel config; `isolation` on `/v1/engine` | sdk-core (spawn.rs, config.rs), reviewed by sdk-runtime | crates/wheel-kernel |
 | S2 host: engine as `base` with ambient SETUID/SETGID + seccomp (block-range filter); `creds/`/`ws/` creation; migration and slot-recycle root step (manifest validation, O_NOFOLLOW, lchown); docker cap_add + profile | api (named editor of `crates/wheel-engine/src/host/**` for this task), reviewed by sdk-runtime | crates/wheel-engine/src/host |
 | S3 engine: boot refusal, file modes, `node_slots` allocation/retire, `--migrate-uids` manifest, per-node dir creation via child, script run layout (`-I`, HOME), gate tests, floor feature `uid-split`, `uids_prove_isolation` rewrite | sdk-runtime | crates/wheel-engine (not host/), crates/wheeld, std-extensions supervisor |
