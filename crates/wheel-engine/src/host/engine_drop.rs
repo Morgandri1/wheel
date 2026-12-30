@@ -159,20 +159,37 @@ mod tests {
     use super::*;
     use std::os::unix::process::CommandExt;
 
-    /// The pre-5.11 fallback marks an fd opened without close-on-exec, and skips gaps.
+    /// The pre-5.11 fallback marks an fd opened without close-on-exec, and skips gaps. In a
+    /// child, at fixed fds, so it neither depends on the order other test threads open and close
+    /// fds nor marks theirs.
     #[test]
     fn the_close_range_fallback_marks_every_open_fd_close_on_exec() {
-        // SAFETY: plain opens and fcntls on fds this test owns.
+        // SAFETY: the child runs only raw, async-signal-safe syscalls and _exits; the parent
+        // waits on that child's own pid.
         unsafe {
-            let path = c"/dev/null";
-            let a = libc::open(path.as_ptr(), libc::O_RDONLY);
-            let b = libc::open(path.as_ptr(), libc::O_RDONLY);
-            assert!(a >= 0 && b > a);
-            libc::close(a);
-            assert_eq!(libc::fcntl(b, libc::F_GETFD) & libc::FD_CLOEXEC, 0);
-            mark_cloexec_from(a).unwrap();
-            assert_ne!(libc::fcntl(b, libc::F_GETFD) & libc::FD_CLOEXEC, 0);
-            libc::close(b);
+            let pid = libc::fork();
+            assert!(pid >= 0);
+            if pid == 0 {
+                let (a, gap, b) = (900, 901, 902);
+                let mut lim: libc::rlimit = std::mem::zeroed();
+                libc::getrlimit(libc::RLIMIT_NOFILE as _, &mut lim);
+                lim.rlim_cur = lim.rlim_max;
+                libc::setrlimit(libc::RLIMIT_NOFILE as _, &lim);
+                let plain = |fd| libc::dup2(1, fd) == fd && libc::fcntl(fd, libc::F_SETFD, 0) == 0;
+                let marked = |fd| libc::fcntl(fd, libc::F_GETFD) & libc::FD_CLOEXEC != 0;
+                let ok = plain(a)
+                    && plain(b)
+                    && libc::fcntl(gap, libc::F_GETFD) == -1
+                    && !marked(a)
+                    && !marked(b)
+                    && mark_cloexec_from(a).is_ok()
+                    && marked(a)
+                    && marked(b);
+                libc::_exit(if ok { 0 } else { 1 });
+            }
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
         }
     }
 
