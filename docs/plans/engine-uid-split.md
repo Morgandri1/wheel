@@ -175,7 +175,14 @@ script run dir.
      `setsid`, and is used on delete, slot retire and before recycle (AN3);
    - `list(dir) -> [{name, kind, mtime}]`, non-recursive, capped at 10k entries;
    - `usage(path) -> bytes`, a non-following total (no device crossing), capped at 10M entries;
-   - `read(path) -> bytes`, `O_NOFOLLOW` on every component;
+   - `find(dir, name, max_depth <= 2) -> [{path, mtime, size}]`: regular files named exactly `name`,
+     not following symlinks or crossing devices, capped at 10k entries. sdk-harness uses it to locate
+     `creds/<X>/projects/*/<session>.jsonl`;
+   - `read(path, max_bytes) -> bytes`, `O_NOFOLLOW` on every component. A file over `max_bytes` is an
+     error, not a truncation; the ceiling is 64 MiB;
+   - `tail(path, max_bytes) -> bytes`: the last `max_bytes` (at most 1 MiB), starting after the first
+     newline in that window, so the caller only sees whole lines. Cost and usage parsing reads the last
+     line of the transcript this way; the result is untrusted (AN2, finding 071);
    - `write(path, mode, bytes)`, with the content on stdin and `O_NOFOLLOW|O_EXCL` to a temp file, then a
      rename;
    - `mkdir(path, mode)`;
