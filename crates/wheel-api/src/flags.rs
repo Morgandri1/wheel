@@ -20,6 +20,7 @@ use crate::orchestrator::{HostFlags, HostLayer, Pushed};
 use crate::state::AppState;
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::OnceCell;
@@ -176,6 +177,8 @@ pub struct Flags {
     /// The host-wide layer as this process first read it: what `Restart` flags it gates run with
     /// until it restarts.
     startup: OnceCell<Arc<BTreeMap<String, bool>>>,
+    /// Background retries ([`retry_others`]) spawned and not yet finished.
+    retries: Arc<AtomicUsize>,
 }
 
 impl Flags {
@@ -191,6 +194,7 @@ impl Flags {
             ttl,
             cache: Mutex::new(None),
             startup: OnceCell::new(),
+            retries: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -1269,8 +1273,28 @@ pub async fn write_project(
 /// "Retry on the next write": anything an earlier write left pending, in the background so it
 /// does not hold this response.
 fn retry_others(state: &AppState) {
+    struct Running(Arc<AtomicUsize>);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let running = Arc::clone(&state.flags().retries);
+    running.fetch_add(1, Ordering::SeqCst);
+    let running = Running(running);
     let state = state.clone();
-    tokio::spawn(async move { sync_all(&state).await });
+    tokio::spawn(async move {
+        let _running = running;
+        sync_all(&state).await
+    });
+}
+
+/// Returns once no background retry this process spawned is still running, so what the host
+/// has seen is final for every write made before the call.
+pub async fn retries_settled(state: &AppState) {
+    while state.flags().retries.load(Ordering::SeqCst) > 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 /// The validation every host-wide write gets, beyond the operator check: the name is real, it is

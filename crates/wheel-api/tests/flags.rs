@@ -1893,6 +1893,7 @@ async fn overtaken(
     assert_eq!(status, StatusCode::OK, "{second_got}");
     let (status, first_got) = held_back.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{first_got}");
+    wheel_api::flags::retries_settled(&w.state).await;
     settle(&w.host).await;
     (first_got, second_got)
 }
@@ -2210,6 +2211,7 @@ async fn a_restored_store_diverges_and_nothing_is_pushed_until_someone_chooses()
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    wheel_api::flags::retries_settled(&w.state).await;
     settle(&w.host).await;
     w.host
         .seed("host", 9, json!({"trial": false, "dark": true}));
