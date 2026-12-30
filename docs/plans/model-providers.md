@@ -414,7 +414,7 @@ One path, extending `wheel_engine::EngineBuilder`:
 
 1. `EngineBuilder::default()` installs the standard extensions, which now include providers `claude` and `codex`.
 2. A compiled binary adds its own `.extension(name, register)`, unchanged from task 30.
-3. New: `run()` reads `WHEEL_EXTENSIONS` (the enabled list, `id@manifest_sha256@digest_list_sha256`, C1) and `WHEEL_EXTENSIONS_DIR`, verifies
+3. New: `run()` reads `WHEEL_EXTENSIONS` (the enabled list, `id@manifest_sha256@digest_list_sha256`, C1) and `WHEEL_EXTENSIONS_DIR` (on wheeld the store path comes from the root-owned config file instead, §8.1), verifies
    each extension (§8.1), validates its manifest and id clashes first (§4.2), then installs it through the same
    `Extensions::install`, in id order.
 4. `freeze()`. Then components are built, and the supervisor takes its drivers **from the same frozen registry** as
@@ -702,13 +702,21 @@ wheel extension revoke <id>@<sha256>           emergency: disable everywhere and
   installed, root-owned extension versions a project enables, or disable them, through the daemon's own state; it cannot
   introduce code.** Full protection buys that and no more. It is not isolation between agents and wheeld: an agent can reach
   whatever the daemon's user can.
-- **What "cannot introduce code" depends on.** The store path and the opt-in variable must come from root-owned
-  configuration (the system service unit and `/etc/wheel`), as the recommended setup installs them. If the daemon's
-  environment is user-writable, an agent can set the opt-in and point at its own store for the next restart; the
-  detect-only warning is then the only sign.
+- **On wheeld the store path and the opt-in are a CHECKED precondition (sdk ruling).** The extension store path and
+  `WHEEL_EXTENSIONS_UNSEPARATED` are read **only** from a root-owned config file (for example
+  `/etc/wheel/wheeld.toml`): the file and every ancestor root-owned and not writable by the daemon uid. Never from the
+  daemon's environment, a command-line argument or user config.
+  - If either is present in the environment, or the file is not root-owned as above, the loader ignores them, logs a
+    named reason and runs with **no installed extensions**. It never falls back to detect-only.
+  - With no such file there is no store path, so there are no installed extensions.
+  - The root install command (A1) takes the store path from the same file.
+
+  So in full mode "an agent cannot introduce code" holds without depending on how the daemon was started. In
+  detect-only mode the L4 wording already concedes it. Tests: an opt-in supplied through the environment is ignored; a
+  user-owned config file is ignored; a root-owned config file with the opt-in gives detect-only.
 - **Detect-only, the explicit fallback for a user-owned store.** The host operator sets
-  `WHEEL_EXTENSIONS_UNSEPARATED=detect` in the daemon's environment. It is not settable by UI, API, project or flag (no
-  flag weakens a security control). The engine verifies the entrypoint and **every file on every spawn**. The startup
+  `WHEEL_EXTENSIONS_UNSEPARATED` to `detect` in the root-owned config file above. It is not settable by environment, UI,
+  API, project or flag (no flag weakens a security control). The engine verifies the entrypoint and **every file on every spawn**. The startup
   log, `/v1/engine`, `extension ls` and the consent text all say: **"tampering is not prevented and may not be
   detected"** (adversary L4): an agent on this host has the daemon's uid, so it can rewrite the files and also whatever
   the daemon uses to remember the expected hashes. The check catches accidental or naive tampering, not a deliberate
@@ -796,6 +804,7 @@ Either of these would turn "no objection" into an objection:
 | C6 | Rollback floor enforced, shared with task 31 D1 | M0 release | §9 |
 | C7 | Revoke by hash: refuse, disable everywhere, stop children | M3 | §7.2, §7.3 |
 | C8 | Store location does not loosen the host data dir | M3 | §7.2 |
+| W1 | wheeld reads store path and detect opt-in only from a root-owned config file; otherwise no installed extensions | M2 | §8.1 |
 | A1 | Root `wheeld extension install`: no user-writable config, env allowlist, writes only the store, unpacks unprivileged | M2 | §8.1 |
 | C9 | Auth and limits on the raw request before any codec; codec never sees `Authorization` | M4 | §3.3 |
 | C10 | Extension dialer gets resolved fills: stated, admin-chosen per tool node, built-in by default | M5 | §3.3 |
