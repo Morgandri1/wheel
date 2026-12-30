@@ -208,6 +208,7 @@ async function engine(
 
   if (path === "/v1/wires" && (method === "POST" || method === "DELETE" || method === "PATCH")) {
     const body = await readJson<{ from: string; to: string; type: WireType; inject?: InjectKey[] | null }>(req);
+    wireRequests.push({ method, project: record.project.id, ...body });
     const from = findNode(record, body.from);
     const to = findNode(record, body.to);
     if (!from || !to) throw new EngineRefusal(404, "node not found");
@@ -610,12 +611,24 @@ function credentialVaultFor(record: ProjectRecord, agent: WheelNode): WheelNode 
  */
 const authSessions = new Map<string, { nodeId: string; expiresAt: number }>();
 
+/**
+ * Every /v1/wires request as received, so a browser test can assert a drawn vault wire is one
+ * POST carrying its inject, not a read create followed by a PATCH. Wire bodies hold node ids and
+ * key names only; vault routes, which carry values, are never logged.
+ */
+const wireRequests: Array<{ method: string; project: string; from: string; to: string; type: WireType; inject?: InjectKey[] | null }> = [];
+
 async function route(req: IncomingMessage, res: ServerResponse) {
   const url = new URL(req.url ?? "/", `http://localhost:${PORT}`);
   const path = url.pathname;
   const method = req.method ?? "GET";
 
   if (path === "/healthz") return json(res, 200, { ok: true, mock: true });
+  if (path === "/__mock/wire-requests" && method === "GET") return json(res, 200, wireRequests);
+  if (path === "/__mock/wire-requests" && method === "DELETE") {
+    wireRequests.length = 0;
+    return noContent(res);
+  }
 
   // Local email/password auth (AUTH_MODE=local). Unauthenticated by definition, except /me.
   if (path === "/v1/auth/signup" && method === "POST") {
