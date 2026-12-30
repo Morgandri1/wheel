@@ -1066,10 +1066,10 @@ mod tests {
     /// The layout the supervisor puts under the directory this names, `tmp/<12 hex>`, and a
     /// tool's socket name still have to fit in a socket path.
     #[test]
-    fn a_socket_in_an_agents_tmpdir_fits_under_the_default_root() {
+    fn a_socket_in_an_agents_tmpdir_fits_under_the_pinned_root() {
         let dir = tempdir();
         let mut sb = sandbox_in(&dir);
-        sb.cfg.scratch_dir = crate::supervisor::DEFAULT_HOST_SCRATCH_ROOT.into();
+        sb.cfg.scratch_dir = crate::host::config::SCRATCH_ROOT.into();
 
         let socket = sb
             .scratch_dir(u32::MAX)

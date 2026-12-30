@@ -134,9 +134,11 @@ fn parse_oauth_allowlist() -> Result<Vec<uuid::Uuid>> {
 /// Shortest secret accepted for a host that has a public domain.
 const PUBLIC_SECRET_MIN_LEN: usize = 32;
 
-/// A socket path holds 107 bytes: `<root>/<uid, 10>/tmp/<agent, 12>/` takes 29 past the root, and
-/// a tool's own socket name is allowed 40.
-const MAX_SCRATCH_ROOT_LEN: usize = 107 - 29 - 40;
+/// The one scratch root (plan Q2), pinned rather than configurable: the boot reset, each start's
+/// `S/<base>` and the docker entry all name it, and a second spelling would split them. It also
+/// leaves room for a unix socket under an agent's TMPDIR (107 bytes: 29 past the root, 40 for the
+/// socket's own name).
+pub const SCRATCH_ROOT: &str = "/tmp/wheel-scratch";
 
 /// Uids are never reissued, so the range has to outlast every project the host will ever have.
 const DEFAULT_UID_RANGE_END: u32 = 1 << 30;
@@ -214,15 +216,11 @@ impl Config {
             ),
         };
 
-        let scratch_dir = var_or(
-            "WHEEL_SCRATCH_ROOT",
-            crate::supervisor::DEFAULT_HOST_SCRATCH_ROOT,
-        );
-        if backend == Backend::Process && scratch_dir.len() > MAX_SCRATCH_ROOT_LEN {
+        let scratch_dir = var_or("WHEEL_SCRATCH_ROOT", SCRATCH_ROOT);
+        if backend == Backend::Process && scratch_dir != SCRATCH_ROOT {
             bail!(
-                "WHEEL_SCRATCH_ROOT is {} bytes, over the {MAX_SCRATCH_ROOT_LEN} that leave room \
-                 for a unix socket under an agent's TMPDIR",
-                scratch_dir.len()
+                "WHEEL_SCRATCH_ROOT is {scratch_dir:?}; it must be {SCRATCH_ROOT:?}, the root-owned \
+                 0711 dir every boot resets and every project's engine is told (plan Q2)"
             );
         }
 

@@ -18,13 +18,13 @@ use std::process::ExitCode;
 
 use anyhow::{bail, Context, Result};
 
+use crate::host::config::SCRATCH_ROOT;
 use crate::host::prepare::Block;
 
 pub const SUBCOMMAND: &str = "engine-entry";
 
 const TINI: &str = "/usr/bin/tini";
 const ENGINE: &str = "/usr/local/bin/wheel-engine";
-const SCRATCH_ROOT: &str = "/tmp/wheel-scratch";
 /// What the engine, and so every agent under it, creates files with; as in the process backend.
 const TENANT_UMASK: libc::mode_t = 0o022;
 
