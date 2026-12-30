@@ -799,6 +799,12 @@ in parallel, but it means little until this lands.
 - A sign-in in progress runs as the node uid: stop, delete, recycle and shutdown end it; self-exit, park,
   env-park, interrupt, clear and restart skip `signal_all` while a sign-in is active for that node (the
   harness's own group is still killed).
+  Conditions (adversary S1): (a) an env-park after a NARROWING (a removed or changed value) never skips
+  `signal_all`: it first ends any active sign-in for that node with a named reason (`sign_in_ended_by_narrowing`),
+  then sweeps. (b) Only a user/operator route (`auth/begin`) starts a sign-in, never anything a node token
+  reaches, and a sign-in has a hard lifetime of 10 minutes, after which it ends (`sign_in_expired`), so it
+  cannot be held open to shield leftovers. (c) Test: start a sign-in, leave a `setsid`'d child of the node,
+  narrow a key; after the env-park the child is gone and the sign-in has ended with that reason.
 - **Mirror tokens (S3 C).** The mirror fetch uses only the workspace's `git.vault_ref`. A git workspace with no
   `vault_ref` is fetched anonymously (a public repo still works; a private one stops fetching after the split).
   `--migrate-uids --check` lists every git workspace without a `vault_ref` as a warning (it cannot tell a private
