@@ -44,15 +44,6 @@ pub struct NodeEntry {
     pub uid: u32,
     /// `<parent>/<name>`, relative to the data directory.
     pub paths: Vec<String>,
-    /// `repos/<key>` as staged, present only when this run made that directory.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub repos_inode: Option<Inode>,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-pub struct Inode {
-    pub dev: u64,
-    pub ino: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -204,7 +195,6 @@ fn migrate_uids_seeing(
     // So a board that does not fit is refused at the same node every time.
     nodes.sort_by_key(|node| node.id);
     distinct_scratch_keys(&nodes)?;
-    migrate_repos::quarantine_taken(data_dir)?;
     // Before the listing below, so each node's new store is in the manifest.
     let stored = migrate_repos::privatise(data_dir, &agents(&nodes))?;
     for node in nodes {
@@ -217,8 +207,8 @@ fn migrate_uids_seeing(
         let id = node.id.to_string();
         let per_node = PER_NODE
             .iter()
-            // Only a store this run made is claimed.
-            .filter(|parent| **parent != "repos" || stored.contains_key(&node.id))
+            // A store this run did not make could have been planted: the host quarantines it.
+            .filter(|parent| **parent != "repos" || stored.contains(&node.id))
             .map(|parent| format!("{parent}/{id}"));
         let workspace = (node.node_type() == NodeType::Agent).then(|| format!("ws/{}", node.name));
         let paths = per_node
@@ -231,7 +221,6 @@ fn migrate_uids_seeing(
             scratch_key: scratch_key(node.id),
             uid,
             paths,
-            repos_inode: stored.get(&node.id).map(|&(dev, ino)| Inode { dev, ino }),
         });
     }
     // Before the split any agent could read another's token.

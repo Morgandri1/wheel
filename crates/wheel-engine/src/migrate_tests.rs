@@ -102,11 +102,6 @@ fn a_store_planted_under_a_nodes_id_is_left_out_of_the_manifest() {
 
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0].paths, Vec::<String>::new());
-    assert_eq!(nodes[0].repos_inode, None);
-    assert!(
-        !planted.exists(),
-        "moved aside, not left in the node's place"
-    );
 }
 
 #[test]

@@ -10,13 +10,13 @@
 //! alternates stay behind. `--check` walks a live board, so every component is opened without
 //! following a link and judged on the descriptor that is then read.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::ffi::{CString, OsStr};
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -243,44 +243,10 @@ fn taken(data_dir: &Path, found: &[Worktree]) -> Vec<String> {
     lines
 }
 
-/// Moves every `repos/<node id>` already there, whole, into a new quarantine of the engine's own.
-/// Before the split no node has a store of its own, so one found there may be planted.
-pub fn quarantine_taken(data_dir: &Path) -> Result<()> {
-    let taken: Vec<_> = match std::fs::symlink_metadata(data_dir.join("repos")) {
-        Ok(repos) if repos.is_dir() => std::fs::read_dir(data_dir.join("repos"))?
-            .map(|entry| entry.map(|entry| entry.file_name()))
-            .collect::<std::io::Result<Vec<_>>>()?,
-        _ => return Ok(()),
-    };
-    let taken: Vec<_> = taken
-        .into_iter()
-        .filter(|name| name.to_str().is_some_and(|n| Uuid::parse_str(n).is_ok()))
-        .collect();
-    if taken.is_empty() {
-        return Ok(());
-    }
-    let quarantine = data_dir.join(format!(".quarantine-engine-{}", Uuid::new_v4().simple()));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&quarantine)
-        .with_context(|| format!("creating {}", quarantine.display()))?;
-    for name in taken {
-        let from = data_dir.join("repos").join(&name);
-        rename_new(&from, &quarantine.join(&name))
-            .with_context(|| format!("quarantining {}", from.display()))?;
-        tracing::warn!(
-            event = "repos_store_quarantined",
-            path = %from.display(),
-            into = %quarantine.display(),
-            "a node's store was there before the migration made one"
-        );
-    }
-    Ok(())
-}
-
-/// Every rule [`privatise`] applies to the shared stores, writing nothing.
+/// Every rule [`privatise`] applies, writing nothing.
 pub fn check(data_dir: &Path, agents: &[Agent]) -> Result<()> {
     let (found, mut failed) = worktrees(data_dir, agents)?;
+    failed.extend(taken(data_dir, &found));
     for wt in &found {
         if let Err(e) = copy_store(wt, None) {
             failed.push(failure(wt, &e));
@@ -291,9 +257,8 @@ pub fn check(data_dir: &Path, agents: &[Agent]) -> Result<()> {
 
 /// Either every agent's worktrees are copied and then repointed, or nothing is written: copies are
 /// staged in `engine-tmp/` and renamed into place only once all of them have passed. Returns the
-/// nodes whose `repos/` directory this call made, each with that directory's device and inode as
-/// staged.
-pub fn privatise(data_dir: &Path, agents: &[Agent]) -> Result<HashMap<Uuid, (u64, u64)>> {
+/// nodes whose `repos/` directory this call made.
+pub fn privatise(data_dir: &Path, agents: &[Agent]) -> Result<HashSet<Uuid>> {
     let (found, mut failed) = worktrees(data_dir, agents)?;
     failed.extend(taken(data_dir, &found));
     let repos = data_dir.join("repos");
@@ -311,17 +276,14 @@ pub fn privatise(data_dir: &Path, agents: &[Agent]) -> Result<HashMap<Uuid, (u64
         if let Err(e) = remove_staging(&staging) {
             tracing::warn!(error = %e, "could not remove the refused copies");
         }
-        return refuse(&failed).map(|()| HashMap::new());
+        return refuse(&failed).map(|()| HashSet::new());
     }
     let mut nodes: Vec<_> = found.iter().filter_map(|wt| wt.private.parent()).collect();
     nodes.sort();
     nodes.dedup();
-    let mut staged = HashMap::new();
     for node in nodes {
-        let from = staging.join(node.strip_prefix(&repos)?);
-        let made = std::fs::symlink_metadata(&from)?;
-        staged.insert(node, (made.dev(), made.ino()));
-        rename_new(&from, node).with_context(|| format!("moving into {}", node.display()))?;
+        rename_new(&staging.join(node.strip_prefix(&repos)?), node)
+            .with_context(|| format!("moving into {}", node.display()))?;
     }
     for wt in &found {
         let gitdir = wt.private.join("worktrees").join(&wt.entry);
@@ -329,10 +291,7 @@ pub fn privatise(data_dir: &Path, agents: &[Agent]) -> Result<HashMap<Uuid, (u64
             .with_context(|| format!("repointing {}", wt.pointer.display()))?;
     }
     remove_staging(&staging)?;
-    Ok(found
-        .iter()
-        .filter_map(|wt| Some((wt.node, *staged.get(wt.private.parent()?)?)))
-        .collect())
+    Ok(found.iter().map(|wt| wt.node).collect())
 }
 
 /// Replaces the pointer through its directory's descriptor, reached without following a link.
