@@ -289,11 +289,11 @@ How a run maps, the same for both shapes:
 `wheel.call` exposes only the `/v1/cli/*` surface, so wire checks are the node's.
 
 **`wheel.call`, v1 ABI (sdk ruling; sdk-runtime implements it in M2).**
-`(import "wheel" "call" (req_ptr, req_len, resp_len_ptr) -> i32)`, and the module **exports**
+`(import "wheel" "call" (req_ptr, req_len, resp_ptr_out, resp_len_out) -> i32)`, and the module **exports**
 `wheel_alloc(len) -> ptr`.
 - **Response (W2).** The runner holds the whole response (cap 1 MiB, the CLI's read ceiling), calls `wheel_alloc`,
-  writes it there and returns the HTTP status, with the length in `*resp_len_ptr`. The module learns the address from
-  its own `wheel_alloc`. There is no truncation. A negative result is `-1` refused before sending, `-3` runner error,
+  writes it there and returns the HTTP status. It writes that address to `*resp_ptr_out` and the length to
+  `*resp_len_out`; both are zero when there is no response. There is no truncation. A negative result is `-1` refused before sending, `-3` runner error,
   or `-4` response over the cap. **After `-4` the call is not re-sent**; it may have taken effect.
 - **Re-entry (W2a).** `wheel_alloc` is guest code running during a host call: a `wheel.call` made from inside it is
   refused with `-1`, and the run's epoch deadline still applies there.
@@ -881,7 +881,7 @@ M0 to M2 follow sdk-harness's delivery order (§6.4).
 | M0 | Needs task 30 M0 merged. Snapshot tests taken first; then the provider registry and `ProviderId` (unknown ids load and refuse to run) with Claude and Codex as built-ins; `DriverRegistry` keyed by it, the ACP override explicit. Auth still matched by built-in id (§4.6 e). No argv, env or stored-value change. **Release boundary: the rollback floor, enforced as in task 31 D1 (C6).** | sdk-core, sdk-harness, sdk-runtime |
 | M1a | **Programs first:** task 30 M1 to M3 as task 30 defines them (language hook, engine-owned spawn, string config, web list, validate route), plus the script callback token with L1 and L2 (§3.4). Running a script needs `WHEEL_SCRIPT_EXEC=trusted`, not a task 26 sandbox (§3.4). | sdk-core, sdk-runtime, sdk-extensions, web, api |
 | M1b | Providers: capability enforcement (§6.2); session ownership by provider id; registry-derived name sets; schema string; `providers` in engine info; web reads the list. | sdk-core, sdk-harness, sdk-runtime, web, api |
-| M2 | The operator's declaration (file, then manifest), verifying loader, generic ACP provider, `WHEEL_EXTENSIONS`, behind the flag. **`languages` first** (both shapes, `wheel-wasm-run`, the two examples, `docs/EXTENSIONS.md`), then providers. Includes the digest list, the load precondition, the root config and `wheeld extension install`, `remove`, `enable` and `disable` (C1, W1, A1), per-provider reserved names (§4.5), C4's kernel withholding (sdk-core). Tested with `qa/harness/fake-acp`. Options to API and web. `EXT-SWAP-1`. | sdk-core, sdk-extensions, sdk-harness, sdk-runtime |
+| M2 | The operator's declaration (file, then manifest), verifying loader, generic ACP provider, `WHEEL_EXTENSIONS`, behind the flag. **`languages` first** (both shapes, `wheel-wasm-run`, the two examples, `docs/EXTENSIONS.md`), then providers. Includes the digest list, the load precondition, the root config and `wheeld extension install`, `remove`, `enable` and `disable` (C1, W1, A1), per-provider reserved names (§4.5), C4's kernel withholding (sdk-core). Tested with `qa/harness/fake-acp`. Options to API and web. `EXT-SWAP-1`. CI checklist: build `greet-wasm` and check that the module exports `wheel_alloc` (its `build.rs` asks the linker for it; not yet proven). | sdk-core, sdk-extensions, sdk-harness, sdk-runtime |
 | M3 | Host store and fetch, API routes, CLI, web; store location (C8); restart on enable and disable (hosted), `EXT-SWAP-2`; on wheeld the named error that points to sudo. **api:** `install.sh`, run as root, places the root-owned `wheeld` copy (X2) and refreshes it on each run; it is never in the self-updater's `bin_dir`. | sdk-runtime, api, sdk-extensions, web |
 | M4 | Engine call sites resolve codecs by name; WASM codec host with the §3.3 limits. | sdk-core, sdk-runtime, sdk-extensions |
 | M5 | WASM-socket spike; call sites for dialers and listeners; component supervisor and frame protocol; per-node dialer choice. | sdk-runtime, sdk-extensions, sdk-core |
