@@ -85,6 +85,54 @@ impl From<ReadError> for crate::error::ApiError {
     }
 }
 
+/// The MCP engine reads one replica buffers at once: a pool shared by every tenant, of which each
+/// project may hold only its share. The share is what keeps one project whose engine trickles its
+/// answers from holding every read and starving the others; the bounded wait keeps a full pool from
+/// queueing calls without end.
+pub struct McpReads {
+    pool: std::sync::Arc<tokio::sync::Semaphore>,
+    per_project: crate::http::bridges::BridgeCounter,
+    share: usize,
+    wait: std::time::Duration,
+}
+
+/// Held for the length of one MCP engine call, the read of its answer included.
+pub struct McpRead {
+    _pool: tokio::sync::OwnedSemaphorePermit,
+    _project: crate::http::bridges::BridgeSlot,
+}
+
+impl McpReads {
+    pub fn new(limits: &crate::config::EngineReads) -> Self {
+        Self {
+            pool: std::sync::Arc::new(tokio::sync::Semaphore::new(limits.mcp_max_in_flight)),
+            per_project: crate::http::bridges::BridgeCounter::new(),
+            share: limits.mcp_max_in_flight_per_project,
+            wait: std::time::Duration::from_millis(limits.mcp_wait_ms),
+        }
+    }
+
+    /// A read for `project`, or a 503 asking to retry: at once when the project already holds its
+    /// share, after the bounded wait when the pool is full.
+    pub async fn acquire(&self, project: uuid::Uuid) -> Result<McpRead, crate::error::ApiError> {
+        let busy = crate::error::ApiError::EngineReadsBusy;
+        let Some(slot) = self.per_project.acquire(project, self.share) else {
+            tracing::warn!(%project, share = self.share, "project at its share of mcp engine reads");
+            return Err(busy);
+        };
+        match tokio::time::timeout(self.wait, self.pool.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => Ok(McpRead {
+                _pool: permit,
+                _project: slot,
+            }),
+            _ => {
+                tracing::warn!(%project, "mcp engine read pool full past its wait");
+                Err(busy)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

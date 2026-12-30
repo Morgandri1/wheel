@@ -498,6 +498,7 @@ learn whether an id exists.
 | Ingress over the rate limit | `429` | `rate_limited` |
 | Host unreachable | `502` | `bad_gateway` |
 | A buffered engine response over its ceiling (see [Engine response ceilings](#engine-response-ceilings)) | `502` | `engine_response_too_large` |
+| MCP engine reads busy: the project holds its share, or the replica's pool stayed full past the wait | `503` | `engine_reads_busy` |
 | Host too slow (30 s default) | `504` | `gateway_timeout` |
 
 The 401 body is identical for every cause. The specific reason is logged for operators but never
@@ -512,12 +513,16 @@ ceiling and is logged with it (`engine response over its size cap`); it is never
 
 | Where | Ceiling | On a breach |
 |-------|---------|-------------|
-| `POST /v1/mcp` tool calls | `ENGINE_BODY_MAX_BYTES` (16 MiB) | A tool error naming the ceiling. At most `ENGINE_MCP_MAX_IN_FLIGHT` (8) of these reads run at once per replica; the rest wait, so parallel calls cannot multiply the ceiling. |
+| `POST /v1/mcp` tool calls | `ENGINE_BODY_MAX_BYTES` (16 MiB) | A tool error naming the ceiling. At most `ENGINE_MCP_MAX_IN_FLIGHT` (8) of these reads run at once per replica, so parallel calls cannot multiply the ceiling, and one project holds at most `ENGINE_MCP_MAX_IN_FLIGHT_PER_PROJECT` (2) of them, so a project whose engine stalls cannot starve the others. A project at its share is refused at once; a call that finds the pool full waits up to `ENGINE_MCP_WAIT_MS` (10 s). Either refusal is `503 engine_reads_busy`; retry. |
 | `board/apply`: the board read | `ENGINE_BODY_MAX_BYTES` | `502 engine_response_too_large`. |
 | `board/apply`: created ids, wire warnings, error bodies, engine capabilities | 64 KiB | An error body is reported as too large in the step's failure, never relayed; the other replies fail the step or the request the same way. |
 | The events WebSocket bridge, both directions | `ENGINE_WS_MESSAGE_MAX_BYTES` (8 MiB) per message and per frame | An engine message over it closes the client's socket with `1009` and the reason `engine message over the size cap`. A client message over it ends the bridge. |
 | Ingress (`/p/<id>/…`) | none needed: streamed | Only the first non-empty chunk of an engine `404` is read, to tell "no ingress route" from the endpoint's own 404; the rest streams through. |
 | The generic engine proxy and `builder` | none needed: streamed | Bodies are relayed as streams, never buffered. |
+
+The WebSocket ceiling is per bridge: one bridge buffers at most one message each way (8 MiB × 2). The
+remaining multiplier is the number of live bridges, bounded per project by `WS_MAX_BRIDGES_PER_PROJECT`
+on each replica, not by a replica-wide total.
 
 Reads from the host itself (project status, lifecycle errors) are capped at 64 KiB as well. None of
 them relays an engine body; the cap is so that this never has to be re-proven.
@@ -1318,6 +1323,8 @@ route, not to smooth traffic. A sliding window in Redis is the upgrade path.
 | `WS_MAX_LIFETIME_SECS` | no | `3600` | Absolute lifetime of a bridge; the client then takes a new ws-ticket. |
 | `ENGINE_BODY_MAX_BYTES` | no | `16777216` | Ceiling on a buffered engine body (MCP answers, the board read). See [Engine response ceilings](#engine-response-ceilings). `0` or junk refuses to boot. |
 | `ENGINE_MCP_MAX_IN_FLIGHT` | no | `8` | MCP engine reads one replica buffers at once. `0` or junk refuses to boot. |
+| `ENGINE_MCP_MAX_IN_FLIGHT_PER_PROJECT` | no | `2` | How many of those one project may hold; never more than `ENGINE_MCP_MAX_IN_FLIGHT`. `0` or junk refuses to boot. |
+| `ENGINE_MCP_WAIT_MS` | no | `10000` | How long an MCP call waits for a free engine read before `503 engine_reads_busy`. `0` or junk refuses to boot. |
 | `ENGINE_WS_MESSAGE_MAX_BYTES` | no | `8388608` | Largest message and frame on the events bridge, either direction. `0` or junk refuses to boot. |
 | `WHEEL_FLAGS` | no | empty | Comma-separated `+name` / `-name`; locks those flags (see [Feature flags](#feature-flags)). A name this binary does not know, a malformed entry or a repeat **refuses to boot**; a retired name is a startup warning. The resolved set is logged in one line at startup. |
 | `WHEEL_OPERATOR_USER_ID` | no | unset | The user id of the deployment operator, compared as an exact string. Unset or empty: nobody, so `/v1/admin/flags` is 404 for everyone. |

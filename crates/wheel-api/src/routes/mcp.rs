@@ -334,12 +334,8 @@ async fn engine(
         req = req.json(&body);
     }
     // Held across the call and the read: buffered engine bodies on this replica are bounded by
-    // in-flight × the body ceiling, not by the ceiling alone.
-    let _permit = state
-        .mcp_reads
-        .acquire()
-        .await
-        .map_err(|_| ApiError::ServiceUnavailable("mcp engine reads closed"))?;
+    // in-flight × the body ceiling, and one project holds at most its share of them.
+    let _read = state.mcp_reads.acquire(scope.project.id).await?;
     let resp = req.send().await.map_err(|e| {
         if e.is_timeout() {
             ApiError::GatewayTimeout

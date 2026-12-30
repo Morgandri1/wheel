@@ -106,7 +106,7 @@ pub async fn build_state(cfg: Config, db: Db, http: reqwest::Client) -> AppState
     let membership = crate::membership::MembershipEvents::new();
     crate::membership::spawn_listener(&db, membership.clone());
 
-    let mcp_reads = tokio::sync::Semaphore::new(cfg.engine_reads.mcp_max_in_flight);
+    let mcp_reads = crate::http::bounded::McpReads::new(&cfg.engine_reads);
     for warning in &cfg.flags_env.warnings {
         tracing::warn!(warning = %warning, "WHEEL_FLAGS");
     }
