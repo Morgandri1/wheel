@@ -51,7 +51,7 @@ impl NodeListener {
         // SAFETY: takes no arguments and cannot fail.
         let engine = unsafe { libc::geteuid() };
         anyhow::ensure!(
-            made.file_type().is_socket() && made.uid() == engine,
+            made.file_type().is_socket() && made.uid() == engine && made.mode() & 0o777 == 0o666,
             "{} is not the socket this engine just bound",
             path.display()
         );

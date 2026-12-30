@@ -2113,6 +2113,35 @@ mod update_tests {
             .any(|t| t["name"] == "update")
     }
 
+    /// Finding 070: a workspace's `git.url` and `vault_ref` choose where a vault's token is
+    /// sent, so no node may change them, however it is wired.
+    #[tokio::test]
+    async fn no_node_token_can_change_an_agents_workspaces() {
+        let state = crate::api::test_state();
+        let (me, h) = agent(&state);
+        let (other, _) =
+            node_with_token(&state, "other", NodeConfig::Agent(AgentConfig::default()));
+        {
+            let conn = state.db.lock().unwrap();
+            board::add_wire(&conn, me, other, wheel_board::WireType::Write, None).unwrap();
+        }
+        let value = r#"{"workspaces":[{"path":"w","git":{"url":"https://a.example/r","vault_ref":"v/k"}}]}"#;
+        for addr in ["other", "asker"] {
+            let body = WriteBody {
+                addr: addr.into(),
+                value: value.into(),
+            };
+            assert!(write(State(state.clone()), h.clone(), Json(body))
+                .await
+                .is_err());
+        }
+        let conn = state.db.lock().unwrap();
+        for id in [me, other] {
+            let node = board::get(&conn, id).unwrap().unwrap();
+            assert_eq!(node.config, NodeConfig::Agent(AgentConfig::default()));
+        }
+    }
+
     #[tokio::test]
     async fn with_the_policy_off_every_update_surface_refuses() {
         let state = crate::api::test_state();
