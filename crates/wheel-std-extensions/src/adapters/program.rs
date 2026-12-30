@@ -13,7 +13,7 @@
 //! program kind gets them.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -21,6 +21,7 @@ use tokio::io::AsyncReadExt;
 
 use wheel_core::program::{Program, ProgramError, ProgramInput, ProgramOutcome, ProgramSource};
 use wheel_core::BoxFuture;
+use wheel_kernel::{as_node, spawn::NodeUid};
 
 /// How a language is turned into a command.
 #[derive(Debug, Clone)]
@@ -80,7 +81,10 @@ pub struct CommandProgram {
     output_cap: usize,
     /// A directory to write the source into. A fresh subdirectory is made per
     /// run and removed after, so two runs of the same program cannot collide.
+    /// `run_as` must be able to write here.
     work_root: PathBuf,
+    /// The uid of the node this program runs for.
+    run_as: NodeUid,
 }
 
 impl CommandProgram {
@@ -91,6 +95,7 @@ impl CommandProgram {
         spec: CommandSpec,
         source: ProgramSource,
         work_root: PathBuf,
+        run_as: NodeUid,
     ) -> Self {
         let language = language.into();
         Self {
@@ -100,12 +105,19 @@ impl CommandProgram {
             timeout: Duration::from_secs(60),
             output_cap: 1_000_000,
             work_root,
+            run_as,
         }
     }
 
     /// The program for one of the bundled languages, if the language is known.
-    pub fn for_language(language: &str, source: ProgramSource, work_root: PathBuf) -> Option<Self> {
-        CommandSpec::for_language(language).map(|spec| Self::new(language, spec, source, work_root))
+    pub fn for_language(
+        language: &str,
+        source: ProgramSource,
+        work_root: PathBuf,
+        run_as: NodeUid,
+    ) -> Option<Self> {
+        CommandSpec::for_language(language)
+            .map(|spec| Self::new(language, spec, source, work_root, run_as))
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -118,18 +130,17 @@ impl CommandProgram {
         self
     }
 
-    /// The directory this run writes into, created 0700. Private because the
-    /// source and its captured output sit here briefly and a sibling must not
-    /// read them.
-    fn make_run_dir(&self) -> std::io::Result<PathBuf> {
+    /// The directory this run writes into, created 0700 by the node itself:
+    /// the source and what the program writes sit here briefly and a sibling
+    /// must not read them.
+    async fn make_run_dir(&self) -> std::io::Result<PathBuf> {
         let dir = self.work_root.join(uuid::Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-        }
+        as_node::mkdir(self.run_as, &dir, 0o700).await?;
         Ok(dir)
+    }
+
+    async fn remove_run_dir(&self, dir: &Path) {
+        let _ = as_node::remove_tree(self.run_as, dir).await;
     }
 }
 
@@ -157,15 +168,15 @@ impl Program for CommandProgram {
                 })?
                 .to_string();
 
-            let dir = self.make_run_dir().map_err(|e| {
+            let dir = self.make_run_dir().await.map_err(|e| {
                 ProgramError::runtime(&language, format!("creating the run directory: {e}"))
             })?;
 
             // Write the source, if this interpreter reads a file.
             if let Some(name) = &self.spec.file_name {
                 let file = dir.join(name);
-                if let Err(e) = std::fs::write(&file, &source) {
-                    let _ = std::fs::remove_dir_all(&dir);
+                if let Err(e) = as_node::write(self.run_as, &file, 0o600, source.as_bytes()).await {
+                    self.remove_run_dir(&dir).await;
                     return Err(ProgramError::runtime(
                         &language,
                         format!("writing the source: {e}"),
@@ -185,7 +196,7 @@ impl Program for CommandProgram {
             // those for no security gain — the allowlist is machine facts, and
             // a process can read its own `/proc/self/environ` whatever uid it
             // runs as.
-            let mut cmd = wheel_kernel::spawn::child_command(&self.spec.program);
+            let mut cmd = wheel_kernel::spawn::child_command(&self.spec.program, self.run_as, &dir);
             // The input's own environment wins over the allowlist: a program
             // that asks for a variable gets the value it was given.
             for (k, v) in &input.env {
@@ -200,18 +211,16 @@ impl Program for CommandProgram {
                 cmd.arg(dir.join(name));
             }
             cmd.args(&input.args)
-                .current_dir(&dir)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
+                .stderr(Stdio::piped());
             #[cfg(unix)]
             cmd.process_group(0);
 
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
-                    let _ = std::fs::remove_dir_all(&dir);
+                    self.remove_run_dir(&dir).await;
                     return Err(ProgramError::runtime(
                         &language,
                         format!("could not start {}: {e}", self.spec.program),
@@ -219,16 +228,18 @@ impl Program for CommandProgram {
                 }
             };
 
-            let pid = child.id();
-            #[cfg(unix)]
-            let pgid = pid.and_then(|p| libc::pid_t::try_from(p).ok());
+            // Not `kill_on_drop`: the engine cannot signal another uid's
+            // process itself. Covers a run that is cancelled part way.
+            let mut guard = as_node::KillGuard::group(&child, self.run_as);
+            let pgid = child.id().and_then(|p| libc::pid_t::try_from(p).ok());
 
             if let Some(stdin) = input.stdin {
                 if let Some(mut handle) = child.stdin.take() {
                     use tokio::io::AsyncWriteExt;
                     if let Err(e) = handle.write_all(stdin.as_bytes()).await {
                         let _ = child.wait().await;
-                        let _ = std::fs::remove_dir_all(&dir);
+                        guard.disarm();
+                        self.remove_run_dir(&dir).await;
                         return Err(ProgramError::runtime(
                             &language,
                             format!("writing stdin: {e}"),
@@ -247,13 +258,12 @@ impl Program for CommandProgram {
             let waited = tokio::time::timeout(self.timeout, child.wait()).await;
             let timed_out = waited.is_err();
             if timed_out {
-                #[cfg(unix)]
                 if let Some(pgid) = pgid {
-                    // SAFETY: killpg only delivers a signal, to our own child's group.
-                    unsafe { libc::killpg(pgid, libc::SIGKILL) };
+                    let _ = as_node::signal_group(self.run_as, pgid, libc::SIGKILL).await;
                 }
                 let _ = child.wait().await;
             }
+            guard.disarm();
             let exit_code = match waited {
                 Ok(Ok(status)) => status.code().unwrap_or(-1),
                 _ => -1,
@@ -261,7 +271,7 @@ impl Program for CommandProgram {
             let (stdout_bytes, stdout_truncated) = out_task.await.unwrap_or_default();
             let (stderr_bytes, stderr_truncated) = err_task.await.unwrap_or_default();
 
-            let _ = std::fs::remove_dir_all(&dir);
+            self.remove_run_dir(&dir).await;
 
             let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
             let value = serde_json::from_str(&stdout).ok();
@@ -308,6 +318,11 @@ async fn read_capped(mut reader: impl tokio::io::AsyncRead + Unpin, cap: usize) 
 mod tests {
     use super::*;
 
+    /// Without a uid block every slot is the test's own uid.
+    fn uid() -> NodeUid {
+        NodeUid::for_slot(0).unwrap()
+    }
+
     fn work_root() -> PathBuf {
         let d = std::env::temp_dir().join(format!("wheel-prog-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&d).unwrap();
@@ -335,7 +350,13 @@ mod tests {
     async fn a_shell_program_runs_and_reports_its_output_and_exit_code() {
         let root = work_root();
         let src = ProgramSource::inline("sh", "echo out; echo err >&2; exit 3");
-        let prog = CommandProgram::new("sh", CommandSpec::new("bash").file("main.sh"), src, root);
+        let prog = CommandProgram::new(
+            "sh",
+            CommandSpec::new("bash").file("main.sh"),
+            src,
+            root,
+            uid(),
+        );
         let outcome = prog.run(ProgramInput::empty()).await.unwrap();
         assert_eq!(outcome.stdout.trim(), "out");
         assert_eq!(outcome.stderr.trim(), "err");
@@ -347,7 +368,13 @@ mod tests {
     async fn stdin_reaches_the_program() {
         let root = work_root();
         let src = ProgramSource::inline("sh", "cat");
-        let prog = CommandProgram::new("sh", CommandSpec::new("bash").file("main.sh"), src, root);
+        let prog = CommandProgram::new(
+            "sh",
+            CommandSpec::new("bash").file("main.sh"),
+            src,
+            root,
+            uid(),
+        );
         let outcome = prog
             .run(ProgramInput::empty().with_stdin("hello from stdin"))
             .await
@@ -359,7 +386,13 @@ mod tests {
     async fn args_reach_the_program() {
         let root = work_root();
         let src = ProgramSource::inline("sh", "echo \"$1-$2\"");
-        let prog = CommandProgram::new("sh", CommandSpec::new("bash").file("main.sh"), src, root);
+        let prog = CommandProgram::new(
+            "sh",
+            CommandSpec::new("bash").file("main.sh"),
+            src,
+            root,
+            uid(),
+        );
         // `bash main.sh a b` makes `a` $1 and `b` $2.
         let outcome = prog.run(ProgramInput::with_args(["a", "b"])).await.unwrap();
         assert_eq!(outcome.stdout.trim(), "a-b");
@@ -369,8 +402,14 @@ mod tests {
     async fn a_program_past_its_timeout_is_killed_and_reported() {
         let root = work_root();
         let src = ProgramSource::inline("sh", "sleep 30");
-        let prog = CommandProgram::new("sh", CommandSpec::new("bash").file("main.sh"), src, root)
-            .with_timeout(Duration::from_millis(200));
+        let prog = CommandProgram::new(
+            "sh",
+            CommandSpec::new("bash").file("main.sh"),
+            src,
+            root,
+            uid(),
+        )
+        .with_timeout(Duration::from_millis(200));
         let outcome = prog.run(ProgramInput::empty()).await.unwrap();
         assert!(outcome.timed_out);
         assert!(!outcome.is_success());
@@ -380,7 +419,13 @@ mod tests {
     async fn run_ok_turns_a_nonzero_exit_into_an_error() {
         let root = work_root();
         let src = ProgramSource::inline("sh", "exit 7");
-        let prog = CommandProgram::new("sh", CommandSpec::new("bash").file("main.sh"), src, root);
+        let prog = CommandProgram::new(
+            "sh",
+            CommandSpec::new("bash").file("main.sh"),
+            src,
+            root,
+            uid(),
+        );
         let err = prog.run_ok(ProgramInput::empty()).await.unwrap_err();
         assert!(matches!(err, ProgramError::Failed { exit_code: 7, .. }));
     }
@@ -389,7 +434,13 @@ mod tests {
     async fn a_json_answer_is_parsed_into_a_value() {
         let root = work_root();
         let src = ProgramSource::inline("sh", "echo '{\"ok\":true}'");
-        let prog = CommandProgram::new("sh", CommandSpec::new("bash").file("main.sh"), src, root);
+        let prog = CommandProgram::new(
+            "sh",
+            CommandSpec::new("bash").file("main.sh"),
+            src,
+            root,
+            uid(),
+        );
         let outcome = prog.run(ProgramInput::empty()).await.unwrap();
         assert_eq!(outcome.value.unwrap()["ok"], serde_json::json!(true));
     }
@@ -398,7 +449,13 @@ mod tests {
     async fn a_program_with_no_source_is_refused() {
         let root = work_root();
         let src = ProgramSource::inline("sh", "echo hi");
-        let prog = CommandProgram::new("sh", CommandSpec::new("bash").file("main.sh"), src, root);
+        let prog = CommandProgram::new(
+            "sh",
+            CommandSpec::new("bash").file("main.sh"),
+            src,
+            root,
+            uid(),
+        );
         // A source that carries neither text nor path cannot run.
         let mut empty = prog;
         empty.source = Some(ProgramSource {
@@ -422,6 +479,7 @@ mod tests {
             CommandSpec::new("bash").file("main.sh"),
             src,
             root.clone(),
+            uid(),
         );
         let outcome = prog.run(ProgramInput::empty()).await.unwrap();
         assert_eq!(outcome.exit_code, 0);
@@ -441,6 +499,7 @@ mod tests {
             CommandSpec::new("this-binary-does-not-exist-anywhere"),
             src,
             root,
+            uid(),
         );
         let err = prog.run(ProgramInput::empty()).await.unwrap_err();
         assert!(matches!(err, ProgramError::Runtime { .. }), "{err:?}");
@@ -457,6 +516,7 @@ mod tests {
             CommandSpec::new("bash").arg("-c").arg("echo inline"),
             src,
             root,
+            uid(),
         );
         let outcome = prog.run(ProgramInput::empty()).await.unwrap();
         assert_eq!(outcome.stdout.trim(), "inline");
@@ -468,7 +528,13 @@ mod tests {
     async fn only_the_inputs_env_reaches_the_program() {
         let root = work_root();
         let src = ProgramSource::inline("sh", "echo \"[$FOO]\"");
-        let prog = CommandProgram::new("sh", CommandSpec::new("bash").file("main.sh"), src, root);
+        let prog = CommandProgram::new(
+            "sh",
+            CommandSpec::new("bash").file("main.sh"),
+            src,
+            root,
+            uid(),
+        );
         // FOO was not passed, so it is empty.
         let outcome = prog.run(ProgramInput::empty()).await.unwrap();
         assert_eq!(outcome.stdout.trim(), "[]");
@@ -482,7 +548,7 @@ mod tests {
     #[test]
     fn for_language_builds_a_program_only_for_languages_it_knows() {
         let src = ProgramSource::inline("python", "");
-        assert!(CommandProgram::for_language("python", src.clone(), work_root()).is_some());
-        assert!(CommandProgram::for_language("brainfuck", src, work_root()).is_none());
+        assert!(CommandProgram::for_language("python", src.clone(), work_root(), uid()).is_some());
+        assert!(CommandProgram::for_language("brainfuck", src, work_root(), uid()).is_none());
     }
 }
