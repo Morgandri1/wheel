@@ -332,7 +332,8 @@ script run dir.
    - `read(path, max_bytes) -> bytes`, `O_NOFOLLOW` on every component. A file over `max_bytes` is an
      error, not a truncation; the ceiling is 64 MiB;
    - `tail(path, max_bytes) -> bytes`: the last `max_bytes` (at most 1 MiB), starting after the first
-     newline in that window, so the caller only sees whole lines. Cost and usage parsing reads the last
+     newline in that window, so the caller only sees whole lines; a file that fits in `max_bytes` is
+     returned whole, first line included. Cost and usage parsing reads the last
      line of the transcript this way; the result is untrusted (AN2, finding 071);
    - `write(path, mode, bytes)`, with the content on stdin and `O_NOFOLLOW|O_EXCL` to a temp file, then a
      rename;
