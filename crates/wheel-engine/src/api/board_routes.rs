@@ -446,10 +446,8 @@ pub async fn delete_node(State(s): State<AppState>, Path(id): Path<Uuid>) -> Api
         (existed, retired)
     };
     if existed {
-        if let Some(run_as) = run_as {
-            // Dead first: nothing may be writing what is about to go.
-            s.supervisor.kill_all_of(run_as).await;
-        }
+        // Dead first: nothing may be writing what is about to go.
+        s.supervisor.kill_all_of(id, run_as).await;
         if let (Some(run_as), Some((retired, workspaces))) = (store_uid, retired) {
             s.supervisor
                 .reconnect_checkouts(run_as, id, &retired, &workspaces)

@@ -230,18 +230,6 @@ pub const INTERRUPTED_BY_EPHEMERAL_CLEAR: &str =
 pub const INTERRUPTED_BY_CRASH: &str = "interrupted: the engine exited during this turn";
 
 impl Running {
-    /// SIGKILL the agent's whole process group, then reap the leader.
-    ///
-    /// The group, not the leader: an agent's tool shells and MCP servers are its descendants, and
-    /// killing only the process we spawned orphaned every one of them.
-    async fn kill(&mut self) -> std::io::Result<()> {
-        self.signal_group(libc::SIGKILL);
-        kill_left_behind(self.run_as).await;
-        self.interrupt();
-        self.wait_exit().await;
-        Ok(())
-    }
-
     async fn wait_exit(&mut self) {
         while !*self.exited.borrow_and_update() {
             if self.exited.changed().await.is_err() {
@@ -311,6 +299,23 @@ async fn kill_left_behind(run_as: NodeUid) {
         _ => {}
     }
 }
+
+/// How much of a node's uid goes when its agent's process is killed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sweep {
+    /// The node is being stopped or removed, or the engine is: a sign-in ends too.
+    Everything,
+    /// The agent is coming back, so a sign-in the user is in the middle of is
+    /// left alone, and with it whatever else runs under the uid.
+    SpareSignIn,
+}
+
+/// What kills everything under a uid; [`kill_left_behind`] outside tests.
+type Sweeper = Arc<
+    dyn Fn(NodeUid) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// One agent's slot. `None` means "not running"; the mutex is held ACROSS the
 /// spawn, which is what collapses concurrent starts into one process (§3c#13)
@@ -524,6 +529,9 @@ pub struct Supervisor {
     paused_for_update: AtomicBool,
     shutdown_drain_ms: AtomicU64,
     pub(crate) broker: refresh::Broker,
+    /// Here because a sweep of a node's uid has to know about its sign-in.
+    logins: Arc<wheel_kernel::oauth::LoginSessions>,
+    sweeper: Mutex<Sweeper>,
     /// Bumped by every `stop`. `start` releases the slot across a renewal, so
     /// without this a stop that lands in that window takes the empty slot, sets
     /// `stopped`, and the renewal then spawns a child anyway: the operator's
@@ -605,6 +613,8 @@ impl Supervisor {
             paused_for_update: AtomicBool::new(false),
             shutdown_drain_ms: AtomicU64::new(SHUTDOWN_DRAIN.as_millis() as u64),
             broker: refresh::Broker::default(),
+            logins: Arc::default(),
+            sweeper: Mutex::new(Arc::new(|run_as| Box::pin(kill_left_behind(run_as)))),
             stops: Mutex::new(HashMap::new()),
             awaits: Arc::default(),
             disk: disk::Limits::from_env(),
@@ -950,10 +960,55 @@ impl Supervisor {
         self.held_uid(node)
     }
 
-    /// Kill every process a deleted node left, backgrounded ones included: a
-    /// survivor would be the next node given its uid.
-    pub async fn kill_all_of(&self, run_as: NodeUid) {
-        kill_left_behind(run_as).await;
+    /// End a deleted node's sign-in and kill every process it left,
+    /// backgrounded ones included: a survivor would be the next node given its
+    /// uid.
+    pub async fn kill_all_of(&self, node: Uuid, run_as: Option<NodeUid>) {
+        self.logins.cancel(node).await;
+        if let Some(run_as) = run_as {
+            self.sweep(node, run_as, Sweep::Everything).await;
+        }
+    }
+
+    pub fn logins(&self) -> Arc<wheel_kernel::oauth::LoginSessions> {
+        self.logins.clone()
+    }
+
+    async fn sweep(&self, node: Uuid, run_as: NodeUid, how: Sweep) {
+        let sweeper = self.sweeper.lock().unwrap().clone();
+        let sweep = sweeper(run_as);
+        match how {
+            Sweep::Everything => sweep.await,
+            Sweep::SpareSignIn => {
+                self.logins
+                    .sweep_unless_signing_in(node, run_as, sweep)
+                    .await
+            }
+        }
+    }
+
+    /// SIGKILL the agent's whole process group, sweep its uid, then reap the
+    /// leader.
+    ///
+    /// The group, not the leader: an agent's tool shells and MCP servers are its descendants, and
+    /// killing only the process we spawned orphaned every one of them.
+    async fn end(&self, node: Uuid, running: &mut Running, how: Sweep) -> std::io::Result<()> {
+        running.signal_group(libc::SIGKILL);
+        self.sweep(node, running.run_as, how).await;
+        running.interrupt();
+        running.wait_exit().await;
+        Ok(())
+    }
+
+    /// What `stop` does for a node with no process: end its sign-in and kill
+    /// what an earlier, sparing sweep left.
+    async fn end_idle(&self, node: Uuid) {
+        self.logins.cancel(node).await;
+        match self.store_uid(node) {
+            Ok(Some(run_as)) => self.sweep(node, run_as, Sweep::Everything).await,
+            Ok(None) => {}
+            Err(e) => tracing::error!(%node, error = %e, "could not look up a node's uid"),
+        }
     }
 
     /// Remove a deleted node's credentials, runtime files and scratch, as the
@@ -1685,7 +1740,7 @@ impl Supervisor {
             // scope, so the process does die; what was missing was anyone ever
             // hearing that the direct kill did not work. (ADVERSARY, on the
             // risk I flagged as #2 in the review request.)
-            if let Err(e) = r.kill().await {
+            if let Err(e) = self.end(agent, &mut r, Sweep::SpareSignIn).await {
                 tracing::warn!(
                     %agent,
                     error = %e,
@@ -1846,7 +1901,7 @@ impl Supervisor {
         // still reaps `r` when it drops, so the process does die either way;
         // what matters is that a failure here is heard.
         self.abandon_turn(&r, INTERRUPTED_BY_POLICY);
-        if let Err(e) = r.kill().await {
+        if let Err(e) = self.end(agent, &mut r, Sweep::SpareSignIn).await {
             tracing::warn!(
                 %agent,
                 error = %e,
@@ -1913,7 +1968,14 @@ impl Supervisor {
         self.note_stop(agent);
         let slot = self.slot(agent).await;
         let mut guard = slot.lock().await;
+        let how = match reason {
+            StopReason::Restart => Sweep::SpareSignIn,
+            StopReason::User | StopReason::Budget => Sweep::Everything,
+        };
         if let Some(mut r) = guard.take() {
+            if how == Sweep::Everything {
+                self.logins.cancel(agent).await;
+            }
             self.abandon_turn(
                 &r,
                 match reason {
@@ -1923,9 +1985,11 @@ impl Supervisor {
             );
             // Same reasoning as `park`: kill_on_drop reaps it either way, but a
             // failure that nobody hears is a process the board thinks is gone.
-            if let Err(e) = r.kill().await {
+            if let Err(e) = self.end(agent, &mut r, how).await {
                 tracing::warn!(%agent, error = %e, "killing a stopped agent's process failed");
             }
+        } else if how == Sweep::Everything {
+            self.end_idle(agent).await;
         }
         {
             // Revoke on stop: a token left live after the process is gone is a
@@ -1960,7 +2024,7 @@ impl Supervisor {
             }
             let mut running = guard.take().expect("checked Some above");
             let in_flight = running.in_flight;
-            if let Err(e) = running.kill().await {
+            if let Err(e) = self.end(agent, &mut running, Sweep::SpareSignIn).await {
                 tracing::warn!(%agent, error = %e, "killing an interrupted agent's process failed");
             }
             in_flight
@@ -2005,6 +2069,7 @@ impl Supervisor {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
 
+        self.logins.cancel_all().await;
         let mut stopping = Vec::new();
         for (agent, slot) in self.all_slots().await {
             // Each slot stays held until its node's last process is gone.
@@ -2012,6 +2077,8 @@ impl Supervisor {
             if let Some(running) = guard.take() {
                 running.signal_group(libc::SIGTERM);
                 stopping.push((agent, running, guard));
+            } else {
+                self.end_idle(agent).await;
             }
         }
         {
@@ -2028,7 +2095,7 @@ impl Supervisor {
         let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
         for (agent, mut running, _held) in stopping {
             let _ = tokio::time::timeout_at(deadline, running.wait_exit()).await;
-            if let Err(e) = running.kill().await {
+            if let Err(e) = self.end(agent, &mut running, Sweep::Everything).await {
                 tracing::warn!(%agent, error = %e, "killing an agent at shutdown failed");
             }
             {
@@ -2554,8 +2621,8 @@ impl Supervisor {
         // slot is held, so that none of a replacement's are.
         if running.run_as.uid().is_some() {
             running.signal_group(libc::SIGKILL);
-            kill_left_behind(running.run_as).await;
         }
+        self.sweep(agent, running.run_as, Sweep::SpareSignIn).await;
         let in_flight = running.in_flight;
         drop(guard);
 
@@ -2712,7 +2779,7 @@ impl Supervisor {
                         ClearReason::Ephemeral => INTERRUPTED_BY_EPHEMERAL_CLEAR,
                     },
                 );
-                if let Err(e) = r.kill().await {
+                if let Err(e) = self.end(agent, &mut r, Sweep::SpareSignIn).await {
                     tracing::warn!(%agent, error = %e, "killing a cleared agent's process failed");
                 }
             }
@@ -3018,7 +3085,7 @@ impl Supervisor {
         // Held across the kill: a child started meanwhile has the same uid.
         let mut guard = slot.lock().await;
         if let Some(mut r) = guard.take() {
-            if let Err(e) = r.kill().await {
+            if let Err(e) = self.end(agent, &mut r, Sweep::SpareSignIn).await {
                 tracing::warn!(%agent, error = %e, "killing a rate-limited agent's process failed; kill_on_drop is the backstop");
             }
         }
@@ -6890,6 +6957,102 @@ while IFS= read -r line; do
   echo '{"type":"result","subtype":"success","session_id":"s1","is_error":false,"result":"ok"}'
 done
 "#;
+
+    /// Every sweep asked of a supervisor: how many harnesses had started by
+    /// then, and whether the agent's slot was held.
+    type Sweeps = Arc<Mutex<Vec<(usize, bool)>>>;
+
+    async fn record_sweeps(sup: &Arc<Supervisor>, id: Uuid, dir: &std::path::Path) -> Sweeps {
+        let sweeps = Sweeps::default();
+        let slot = sup.slot(id).await;
+        let (seen, dir) = (sweeps.clone(), dir.to_path_buf());
+        *sup.sweeper.lock().unwrap() = Arc::new(move |_| {
+            let (seen, dir, slot) = (seen.clone(), dir.clone(), slot.clone());
+            Box::pin(async move {
+                let held = slot.try_lock().is_err();
+                seen.lock().unwrap().push((runs(&dir), held));
+            })
+        });
+        sweeps
+    }
+
+    /// Start a sign-in whose CLI prints its URL and then waits for a code;
+    /// returns that CLI's pid.
+    async fn sign_in(sup: &Supervisor, id: Uuid, dir: &std::path::Path) -> libc::pid_t {
+        use std::os::unix::fs::PermissionsExt;
+        let program = dir.join("login.sh");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\necho $$ > \"$HOME/login-pid\"\n\
+             echo 'visit: https://claude.com/cai/oauth/authorize?state=abc'\nread code\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, PermissionsExt::from_mode(0o755)).unwrap();
+        let home = dir.join("login-home");
+        let run_as = sup.store_uid(id).unwrap().unwrap();
+        sup.logins()
+            .begin(id, program.to_str().unwrap(), &home, run_as)
+            .await
+            .unwrap();
+        let pid = std::fs::read_to_string(home.join("login-pid")).unwrap();
+        pid.trim().parse().unwrap()
+    }
+
+    fn alive(pid: libc::pid_t) -> bool {
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[tokio::test]
+    async fn an_active_sign_in_survives_a_park_and_is_ended_by_a_stop() {
+        let (sup, id, dir) = shim_supervisor_cfg("sweep-sign-in", SLOW_TURN_HARNESS, |cfg| {
+            cfg.idle_timeout_secs = Some(0);
+        });
+        let sweeps = record_sweeps(&sup, id, &dir).await;
+        std::fs::write(dir.join("turn_secs"), "0").unwrap();
+        sup.start(id).await.unwrap();
+        until("the agent to come up", || {
+            runs(&dir) == 1 && matches!(status_of(&sup, id), AgentStatus::Idle)
+        })
+        .await;
+        let login = sign_in(&sup, id, &dir).await;
+
+        sup.park(id).await;
+        assert_eq!(status_of(&sup, id), AgentStatus::Parked);
+        assert!(sweeps.lock().unwrap().is_empty(), "the park swept");
+        assert!(alive(login), "the park ended the sign-in");
+
+        sup.stop(id, StopReason::User).await.unwrap();
+        assert_eq!(sweeps.lock().unwrap().len(), 1);
+        until("the sign-in to end", || !alive(login)).await;
+    }
+
+    #[tokio::test]
+    async fn a_uid_is_swept_under_the_slot_lock_before_the_respawn_and_not_after() {
+        let (sup, id, dir) = shim_supervisor("sweep-order", SLOW_TURN_HARNESS);
+        let sweeps = record_sweeps(&sup, id, &dir).await;
+        std::fs::write(dir.join("turn_secs"), "3600").unwrap();
+
+        deliver_one(&sup, id, "first").await;
+        until("the first harness", || runs(&dir) == 1).await;
+        sup.clear_context(id, ClearReason::User).await.unwrap();
+        deliver_one(&sup, id, "second").await;
+        until("the harness after the clear", || runs(&dir) == 2).await;
+        assert_eq!(*sweeps.lock().unwrap(), [(1, true)], "clear");
+
+        sup.stop(id, StopReason::Restart).await.unwrap();
+        deliver_one(&sup, id, "third").await;
+        until("the harness after the restart", || runs(&dir) == 3).await;
+        assert_eq!(*sweeps.lock().unwrap(), [(1, true), (2, true)], "restart");
+
+        send_user(&sup, id, "queued behind the interrupted turn");
+        sup.interrupt(id).await.unwrap();
+        until("the harness after the interrupt", || runs(&dir) == 4).await;
+        assert_eq!(
+            *sweeps.lock().unwrap(),
+            [(1, true), (2, true), (3, true)],
+            "interrupt"
+        );
+    }
 
     fn send_user(sup: &Supervisor, to: Uuid, body: &str) -> Uuid {
         let conn = sup.db.lock().unwrap();

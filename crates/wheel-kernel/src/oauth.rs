@@ -124,6 +124,12 @@ type Sessions = std::sync::Arc<Mutex<HashMap<Uuid, Pending>>>;
 
 pub struct LoginSessions {
     inner: Sessions,
+    /// Sign-ins that have a child but no entry in `inner`: one still waiting
+    /// for its URL, or one taken out to be fed its code.
+    busy: std::sync::Arc<std::sync::Mutex<Busy>>,
+    /// Held for writing across a sweep of a node's uid, so that no sign-in can
+    /// start between the check for one and the kill.
+    sweeping: tokio::sync::RwLock<()>,
     /// A field for the same reason `ttl` is: these tests spawn real shells on
     /// a host running six agents, where a process can take twenty seconds to
     /// start. A production constant is not a budget a test should inherit.
@@ -133,10 +139,32 @@ pub struct LoginSessions {
     ttl: Duration,
 }
 
+#[derive(Default)]
+struct Busy {
+    marks: Vec<(Uuid, NodeUid)>,
+    cancels: HashMap<Uuid, u64>,
+}
+
+struct Mark {
+    busy: std::sync::Arc<std::sync::Mutex<Busy>>,
+    entry: (Uuid, NodeUid),
+}
+
+impl Drop for Mark {
+    fn drop(&mut self) {
+        let mut busy = self.busy.lock().unwrap();
+        if let Some(at) = busy.marks.iter().position(|m| *m == self.entry) {
+            busy.marks.swap_remove(at);
+        }
+    }
+}
+
 impl Default for LoginSessions {
     fn default() -> Self {
         Self {
             inner: Sessions::default(),
+            busy: Default::default(),
+            sweeping: Default::default(),
             ttl: SESSION_TTL,
             // Under test, a budget the machine cannot blow through. These
             // tests spawn real shells on a host running six agents, and a
@@ -163,6 +191,10 @@ impl LoginSessions {
         run_as: NodeUid,
     ) -> Result<(Uuid, String), LoginError> {
         self.cancel(node).await;
+        let (_mark, cancels) = {
+            let _no_sweep = self.sweeping.read().await;
+            (self.mark(node, run_as), self.cancels(node))
+        };
 
         let unmade = |e| LoginError::Spawn(format!("could not make the login directory: {e}"));
         crate::as_node::mkdir(run_as, config_dir, 0o700)
@@ -219,18 +251,24 @@ impl LoginSessions {
 
         guard.disarm();
         let session = Uuid::new_v4();
-        self.inner.lock().await.insert(
-            node,
-            Pending {
-                session,
-                started: Instant::now(),
-                child,
-                run_as,
-                stdin,
-                output,
-                pumps,
-            },
-        );
+        let mut pending = Pending {
+            session,
+            started: Instant::now(),
+            child,
+            run_as,
+            stdin,
+            output,
+            pumps,
+        };
+        {
+            let mut sessions = self.inner.lock().await;
+            if self.cancels(node) != cancels {
+                drop(sessions);
+                let _ = crate::as_node::kill(&mut pending.child, run_as).await;
+                return Err(LoginError::Expired);
+            }
+            sessions.insert(node, pending);
+        }
         self.arm_expiry(node, session);
         Ok((session, url))
     }
@@ -242,9 +280,11 @@ impl LoginSessions {
         session: Option<Uuid>,
         code: &str,
     ) -> Result<(), LoginError> {
-        let mut pending = {
+        let (mut pending, _mark) = {
             let mut guard = self.inner.lock().await;
-            guard.remove(&node).ok_or(LoginError::NoSession)?
+            let pending = guard.remove(&node).ok_or(LoginError::NoSession)?;
+            let mark = self.mark(node, pending.run_as);
+            (pending, mark)
         };
 
         if pending.started.elapsed() > self.ttl {
@@ -303,9 +343,52 @@ impl LoginSessions {
 
     /// Kill any login in flight for a node. Safe to call when there is none.
     pub async fn cancel(&self, node: Uuid) {
+        *self.busy.lock().unwrap().cancels.entry(node).or_insert(0) += 1;
         if let Some(mut p) = self.inner.lock().await.remove(&node) {
             let _ = crate::as_node::kill(&mut p.child, p.run_as).await;
         }
+    }
+
+    /// [`Self::cancel`] for every node.
+    pub async fn cancel_all(&self) {
+        let mut nodes: Vec<Uuid> = self.inner.lock().await.keys().copied().collect();
+        nodes.extend(self.busy.lock().unwrap().marks.iter().map(|m| m.0));
+        for node in nodes {
+            self.cancel(node).await;
+        }
+    }
+
+    /// Run `sweep`, which kills everything under `run_as`, unless a sign-in of
+    /// `node`'s is running under that uid.
+    pub async fn sweep_unless_signing_in(
+        &self,
+        node: Uuid,
+        run_as: NodeUid,
+        sweep: impl std::future::Future<Output = ()>,
+    ) {
+        let _no_new_sign_in = self.sweeping.write().await;
+        let signing_in = {
+            let sessions = self.inner.lock().await;
+            sessions.get(&node).is_some_and(|p| p.run_as == run_as)
+                || self.busy.lock().unwrap().marks.contains(&(node, run_as))
+        };
+        if !signing_in {
+            sweep.await;
+        }
+    }
+
+    fn mark(&self, node: Uuid, run_as: NodeUid) -> Mark {
+        let entry = (node, run_as);
+        self.busy.lock().unwrap().marks.push(entry);
+        Mark {
+            busy: self.busy.clone(),
+            entry,
+        }
+    }
+
+    fn cancels(&self, node: Uuid) -> u64 {
+        let busy = self.busy.lock().unwrap();
+        busy.cancels.get(&node).copied().unwrap_or(0)
     }
 
     /// Drop logins that have outlived their TTL, killing their children.
@@ -329,6 +412,8 @@ impl LoginSessions {
     #[cfg(test)]
     fn with_ttl(ttl: Duration) -> Self {
         Self {
+            busy: Default::default(),
+            sweeping: Default::default(),
             inner: Sessions::default(),
             ttl,
             url_timeout: GENEROUS_TEST_URL_TIMEOUT,

@@ -588,11 +588,11 @@ pub(crate) fn test_state_on_disk() -> AppState {
     ));
     let components = test_components(&cfg, &db, supervisor.vault_key().cloned());
     AppState {
+        logins: supervisor.logins(),
         supervisor,
         cfg,
         db,
         events,
-        logins: Arc::new(crate::oauth::LoginSessions::default()),
         ingress_rate: Arc::new(crate::api::ingress::RateLimiter::default()),
         builder: Arc::new(crate::builder::Builder::default()),
         update: None,
@@ -638,11 +638,11 @@ pub(crate) fn test_state_with(
     let supervisor = Arc::new(supervisor);
     let components = test_components(&cfg, &db, supervisor.vault_key().cloned());
     AppState {
+        logins: supervisor.logins(),
         supervisor,
         cfg,
         db,
         events,
-        logins: Arc::new(crate::oauth::LoginSessions::default()),
         ingress_rate: Arc::new(crate::api::ingress::RateLimiter::default()),
         builder: Arc::new(crate::builder::Builder::default()),
         update: None,

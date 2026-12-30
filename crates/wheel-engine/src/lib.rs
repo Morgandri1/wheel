@@ -190,11 +190,11 @@ pub async fn serve_until_with(
         )),
     ));
     let state = api::AppState {
+        logins: supervisor.logins(),
         supervisor,
         cfg,
         db,
         events,
-        logins: Arc::new(oauth::LoginSessions::default()),
         ingress_rate: Arc::new(api::ingress::RateLimiter::default()),
         builder: Arc::new(builder::Builder::default()),
         update: update.clone(),

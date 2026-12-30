@@ -1358,11 +1358,11 @@ pub(crate) mod await_tests {
         (
             AppState {
                 cfg,
+                logins: supervisor.logins(),
                 supervisor,
                 db,
                 events,
                 ingress_rate: Arc::default(),
-                logins: Arc::default(),
                 builder: Arc::new(crate::builder::Builder::default()),
                 update: None,
                 components,

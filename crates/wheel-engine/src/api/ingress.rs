@@ -924,11 +924,11 @@ mod tests {
             let components =
                 crate::api::test_components(&cfg, &db, supervisor.vault_key().cloned());
             let state = AppState {
+                logins: supervisor.logins(),
                 supervisor,
                 cfg,
                 db,
                 events,
-                logins: std::sync::Arc::new(crate::oauth::LoginSessions::default()),
                 ingress_rate: std::sync::Arc::new(RateLimiter::default()),
                 builder: std::sync::Arc::new(crate::builder::Builder::default()),
                 update: None,
@@ -1023,11 +1023,11 @@ mod tests {
                 let components =
                     crate::api::test_components(&cfg, &db, supervisor.vault_key().cloned());
                 let state = AppState {
+                    logins: supervisor.logins(),
                     supervisor,
                     cfg,
                     db,
                     events,
-                    logins: std::sync::Arc::new(crate::oauth::LoginSessions::default()),
                     ingress_rate: std::sync::Arc::new(RateLimiter::default()),
                     builder: std::sync::Arc::new(crate::builder::Builder::default()),
                     update: None,

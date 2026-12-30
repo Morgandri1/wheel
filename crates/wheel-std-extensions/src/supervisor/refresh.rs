@@ -679,7 +679,7 @@ impl Supervisor {
             let mut guard = slot.lock().await;
             match guard.take() {
                 Some(mut r) => {
-                    if let Err(e) = r.kill().await {
+                    if let Err(e) = self.end(agent, &mut r, super::Sweep::SpareSignIn).await {
                         tracing::warn!(%agent, error = %e, "killing a child to move it onto a renewed login failed");
                     }
                     r.in_flight
@@ -755,7 +755,7 @@ impl Supervisor {
             let slot = self.slot(agent).await;
             let mut guard = slot.lock().await;
             if let Some(mut r) = guard.take() {
-                if let Err(e) = r.kill().await {
+                if let Err(e) = self.end(agent, &mut r, super::Sweep::SpareSignIn).await {
                     tracing::warn!(%agent, error = %e, "killing an unauthenticated agent's process failed");
                 }
             }
