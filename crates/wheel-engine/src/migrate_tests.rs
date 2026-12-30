@@ -2,6 +2,7 @@
 // Licensed under the PolyForm Noncommercial License 1.0.0.
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::{symlink, MetadataExt};
 use std::path::PathBuf;
 
@@ -308,8 +309,14 @@ fn a_log_that_does_not_fit_the_database_is_set_aside_unopened() {
     // A sound magic over another page size.
     let mut other = vec![0x37, 0x7f, 0x06, 0x82, 0, 0, 0, 0, 0, 0, 0x02, 0];
     other.resize(64, 0);
-    for planted in [other, b"short".to_vec()] {
+    // The database's own page size under no magic at all.
+    let mut unmarked = vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10, 0];
+    unmarked.resize(64, 0);
+    let shm = data.0.join("wheel.db-shm");
+    for planted in [other, unmarked, b"short".to_vec()] {
         std::fs::write(&wal, &planted).unwrap();
+        std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o666)).unwrap();
+        std::fs::write(&shm, "a stale index").unwrap();
         check_uids(&data.0, block()).unwrap();
         let notes = migration_notes(&data.0).unwrap();
         assert!(
@@ -328,6 +335,9 @@ fn a_log_that_does_not_fit_the_database_is_set_aside_unopened() {
                 p.to_string_lossy().contains("wheel.db-wal.set-aside-")
                     && std::fs::read(p).unwrap() == planted
             });
-        assert!(aside.is_some());
+        let mode = std::fs::metadata(aside.unwrap()).unwrap().mode();
+        assert_eq!(mode & 0o7777, 0o600);
+        let index = std::fs::read(&shm).unwrap_or_default();
+        assert_ne!(index, b"a stale index");
     }
 }

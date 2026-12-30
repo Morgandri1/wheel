@@ -128,7 +128,7 @@ fn read_only(data_dir: &Path) -> Result<Connection> {
     database_names(data_dir)?;
     let path = data_dir.join("wheel.db");
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    if wal_fits(data_dir)? {
+    if unfit_wal(data_dir)?.is_none() {
         return Ok(Connection::open_with_flags(path, flags)?);
     }
     let path = path.to_str().context("a utf-8 data dir")?;
@@ -155,7 +155,7 @@ pub fn migration_notes(data_dir: &Path) -> Result<Vec<String>> {
     let nodes = board_of(data_dir)?;
     let mut notes = migrate_repos::unfinished(data_dir, &agents(&nodes))?;
     notes.extend(anonymous_workspaces(&nodes));
-    if !wal_fits(data_dir)? {
+    if unfit_wal(data_dir)?.is_some() {
         notes.push(
             "WARNING: database_log_set_aside: wheel.db-wal does not fit wheel.db; it is not \
              opened, the migration renames it aside, and what only it held is lost"
@@ -303,9 +303,15 @@ fn quiet(proc_root: &Path, block: UidBlock) -> Result<()> {
     Ok(())
 }
 
-/// Whether SQLite may be shown the log beside the database: a log of another page size makes it
+/// The page sizes a log and its database state, where their headers are long enough to say.
+struct UnfitWal {
+    log_page: Option<u32>,
+    db_page: Option<u32>,
+}
+
+/// Why SQLite may not be shown the log beside the database: a log of another page size makes it
 /// read memory it never filled (RUSTSEC-2026-0459). No log, or an empty one, fits.
-fn wal_fits(data_dir: &Path) -> Result<bool> {
+fn unfit_wal(data_dir: &Path) -> Result<Option<UnfitWal>> {
     let header = |name: &str, len: usize| -> Result<Option<Vec<u8>>> {
         let mut read = Vec::new();
         match std::fs::OpenOptions::new()
@@ -320,42 +326,53 @@ fn wal_fits(data_dir: &Path) -> Result<bool> {
         Ok(Some(read))
     };
     let Some(wal) = header("wheel.db-wal", 32)?.filter(|wal| !wal.is_empty()) else {
-        return Ok(true);
+        return Ok(None);
     };
-    let Some(db) = header("wheel.db", 100)?.filter(|db| db.len() == 100) else {
-        return Ok(false);
-    };
-    let db_page = match u16::from_be_bytes([db[16], db[17]]) {
-        1 => 65536,
-        size => u32::from(size),
-    };
+    let db_page = header("wheel.db", 100)?
+        .filter(|db| db.len() == 100)
+        .map(|db| match u16::from_be_bytes([db[16], db[17]]) {
+            1 => 65536,
+            size => u32::from(size),
+        });
     let word = |at: usize| {
         wal.get(at..at + 4)
             .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     };
-    Ok(wal.len() == 32
+    let log_page = word(8);
+    let fits = wal.len() == 32
         && matches!(word(0), Some(0x377f_0682 | 0x377f_0683))
-        && word(8) == Some(db_page))
+        && db_page.is_some()
+        && log_page == db_page;
+    Ok((!fits).then_some(UnfitWal { log_page, db_page }))
 }
 
 /// Renamed, so that nothing opens it, with the index built over it.
 fn set_aside_unfit_wal(data_dir: &Path) -> Result<()> {
-    if wal_fits(data_dir)? {
+    let Some(unfit) = unfit_wal(data_dir)? else {
         return Ok(());
-    }
+    };
     let suffix = Uuid::new_v4().simple().to_string();
     for name in ["wheel.db-wal", "wheel.db-shm"] {
-        let aside = format!("{name}.set-aside-{suffix}");
-        match std::fs::rename(data_dir.join(name), data_dir.join(&aside)) {
-            Ok(()) => tracing::warn!(
-                event = "database_log_set_aside",
-                file = name,
-                now = aside,
-                "wheel.db-wal does not fit wheel.db; it was not opened, and what only it held is lost"
-            ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        let aside = data_dir.join(format!("{name}.set-aside-{suffix}"));
+        match std::fs::rename(data_dir.join(name), &aside) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e).with_context(|| format!("setting {name} aside")),
         }
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&aside)
+            .and_then(|file| file.set_permissions(std::fs::Permissions::from_mode(0o600)))
+            .with_context(|| format!("closing {} to others", aside.display()))?;
+        tracing::warn!(
+            event = "database_log_set_aside",
+            file = name,
+            now = %aside.display(),
+            log_page_size = ?unfit.log_page,
+            database_page_size = ?unfit.db_page,
+            "wheel.db-wal does not fit wheel.db; it was not opened, and what only it held is lost"
+        );
     }
     Ok(())
 }
