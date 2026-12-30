@@ -30,7 +30,9 @@ migration (U1e), and a test enumerates a real data dir against it.
 | `oauth-refresh/` | vault-credential uid `base + 62` : its own gid | 0700, created by the host's root step at each project start |
 | `fetch-run/` (per mirror fetch: the askpass token file) | fetch uid `base + 61` : its own gid | 0700, created by the host's root step at each project start |
 | `oauth-refresh/<uuid>` (one vault OAuth renewal: the CLI's config dir) | vault-credential uid `base + 62` : its own gid `base + 62` | 0700 |
-| `chest/`, `scripts/` (and run dirs) | engine : engine | 0700, except `scripts/`: run dirs 0755, files 0644, set explicitly |
+| `chest/` | engine : engine | 0700 |
+| `scripts/` | engine : engine | 0711 (traverse only, so a script node's uid reaches its run dir but cannot list or write) |
+| `scripts/` run dirs and files | engine : engine | run dirs 0755, files 0644, set explicitly; never writable by any node uid |
 | `creds/`, `run/`, `oauth-staging/`, `tmp/` (per-node scratch) | engine : agent group | 1730 (sticky, group may create, nobody lists) |
 | `creds/<node>`, `run/<node>`, `oauth-staging/<node>`, `tmp/<node>` | node uid : agent group | 0700 |
 | `ws/`, `repos/` | engine : agent group | 1730 (sticky) |
