@@ -42,30 +42,33 @@ migration (U1e), and a test enumerates a real data dir against it.
 
 Toolchains: `RUSTUP_HOME` and the cargo/rustc proxies stay in the image's root-owned, read-only
 locations (`/opt/rust`), never under a node-writable `CARGO_HOME/bin`. Git: each node's clone keeps its
-own object store, config and hooks. To save disk it may borrow objects read-only from an engine-owned
-`mirror/` through `objects/info/alternates`. Only the engine fetches into the mirror (as `base`; a fetch
+own config, hooks and refs, and the objects it creates itself. It borrows every other object read-only from
+the engine-owned `mirror/` through `objects/info/alternates`, which is mandatory: objects are never
+copied per node. Only the engine fetches into the mirror (as `base`; a fetch
 runs no repository hooks), and no group-writable git config or hooks exist anywhere. Crates: the engine may run
 `cargo fetch --locked` as `base` into `S/vendor/` from a committed lockfile, and each node's own
 `S/<node>/cargo/config.toml` may point `[source]` at it, so a project downloads its registry once.
 Today's per-PROJECT shared `S/cargo-target` goes away: a target dir that one node writes and another
 executes (build scripts, test binaries) is a cross-node poisoning channel. Each node gets its own
 `S/<node>/target/`. The old shared
-`.cargo/` and the old contents of `repos/` go to quarantine; they are NOT copied, because
-they may already be poisoned. Per-node caches start empty and refill on the next fetch or build (a one-time
+`.cargo/` and the old contents of `repos/` go to quarantine; they are NOT copied or reused, because
+they may already be poisoned. The quarantine for these two is `S/.quarantine-<ts>` (off `/data`), so
+moving them frees `/data`. The engine fills `mirror/` with a fresh fetch from the configured origin. Per-node caches start empty and refill on the next fetch or build (a one-time
 cost). Old shared entries in `S` (such as `cargo-target`, and loose files) are removed at migration, and
 `S` is recreated with the modes above. Workspace paths (`ws/<workspace>`) do not change, so resume keeps working. A shared `CARGO_HOME` or object store would let one node plant a `config.toml` runner or a
 rewritten object that another node then executes as itself.
 
 ### Disk cost and cleanup (PM: `/data` has hit ENOSPC repeatedly)
 
-Measured on wheel-dev on 2026-12-30: `/data` is 4.6 GiB with 1.5 GiB free; the scratch disk has
-about 2 TiB free; `.cargo/registry` is 624 MiB; `repos/` is 23 MiB; `ws/` is 1.7 GiB across all agents;
-`creds/` (harness transcripts) is 2.2 GiB.
+Measured on wheel-dev on 2026-12-30: `/data` is 4.6 GiB with 1.5 GiB free; the scratch disk (the
+container's own disk, where `S` already holds today's build targets) has about 2 TiB free.
+`.cargo/registry` on `/data` is 624 MiB; `repos/` (the shared object store) is 50 MiB; a node's worktree
+checkout is 12–14 MiB; `creds/` (harness transcripts) is 2.2 GiB. No workspace is shared between agents.
 
 | Per node | Where | Cost | Policy |
 |---|---|---|---|
-| git clone (`repos/<node>` plus a worktree in `ws/`) | `/data` | about 25 MiB plus the worktree; a few MiB with `mirror/` alternates | kept |
-| `CARGO_HOME` registry | `S/<node>/cargo` | about 0.6 GiB, or about 0 with `S/vendor/` | kept; with `S/vendor/` the registry is paid once per project |
+| git: own gitdir (index, refs, config, hooks, own new objects) plus checkout; objects through `mirror/` alternates | `/data` | 2–5 MiB more than today's worktree (12–14 MiB checkout, unchanged) | kept |
+| `CARGO_HOME` registry | `S/<node>/cargo` | 0 on `/data`; about 0.6 GiB on `S`, or about 0 with `S/vendor/` | kept |
 | `CARGO_TARGET_DIR` | `S/<node>/target` | 2–6 GiB for a wheel workspace build | capped |
 | `TMPDIR` | `S/<node>/tmp` | small | emptied at each park |
 
@@ -75,6 +78,16 @@ path)` op: a non-following byte total, capped at 10M entries). Over the node cap
 `S/<node>/target` (reproducible) and logs `scratch_trimmed`. Over the project cap, it trims the
 largest parked nodes' targets first, then refuses the spawn with `scratch_full`, naming both
 numbers. It never deletes `cargo/` caches of a running node.
+
+Expected `/data` change for wheel-dev (10 agents): plus 2–5 MiB per agent for its own gitdir; the
+mirror replaces `repos/` (about 50 MiB, the same); minus 624 MiB because `.cargo/` leaves `/data`. Net:
+about 570–600 MiB freed.
+
+**Pre-migration free-space check.** Before quiescing, the host computes what the migration needs on
+`/data`: the mirror (the current `repos/` size), plus 8 MiB per node, plus a 256 MiB margin. If free space
+on `/data` is below that, it refuses with `migration_disk_low`, naming the bytes needed and free, and
+changes nothing. Gate test: on a data dir with less free space than needed, migration refuses with that
+reason and leaves the tree untouched.
 
 `/data` guard. Before a spawn, a clone or a workspace materialisation, the engine checks the free space
 on `/data`. Below 256 MiB (env) it refuses with `data_disk_low`, naming the free bytes, instead of
