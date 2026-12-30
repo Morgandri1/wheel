@@ -129,9 +129,21 @@ rejected**:
 | codec | Call sites at the edges | M4 |
 | dialer, listener | Call sites; for listeners, the `extension` node as the only place input can enter | M5 |
 
-**Programs (proposed; sdk-core to decide):** `ProgramInput` gains `source: Option<String>` and an engine-provided board
-handle that enforces the script node's wires. Task 30's data-only `LanguageCommand` registration stays the simple path for
-"run this CLI".
+**The engine handle (ruled on sdk-core's and sdk-harness's reviews).** `wheel-core` defines a trait for processes and
+files, bound to the node's uid, and `wheel-kernel` implements it:
+
+- **spawn**: cleared environment, the node's uid, a working directory;
+- **kill and signal**, the group included, and on `Drop`: `Child::kill` and `kill_on_drop` fail under the uid split;
+- **read and write in the node's config directory**, which is the node's own and closed to the engine.
+
+Agent sessions and `Program` runs both get it, and **an extension must use it** to start processes. Spawning its own way
+would run the child as the engine uid with the engine's environment (`wheel.db`, the vault key), which undoes 070 and K6.
+Trusted code can bypass the handle; nothing but this requirement stops it.
+
+**Programs (ruled).** `ProgramInput` gains `source: Option<String>` only. The board handle, which enforces the script node's
+wires, and the engine handle are a **separate context argument** to `Program::run`: `ProgramInput` derives `Serialize`,
+`Deserialize` and `PartialEq`, so it cannot carry them. Task 30's data-only `LanguageCommand` registration stays the simple
+path for "run this CLI".
 
 **Agents and providers: the session contract (ruled by sdk on sdk-harness's review; sdk-core to confirm the `wheel-core`
 shape).** `wheel-core` owns one contract: `AgentSession`, plus signals for a rate limit, a startup failure with its kind
@@ -146,9 +158,7 @@ The context carries:
 - the system prompt (preamble and ctx); MCP servers;
 - cwd, config directory and `TMPDIR`;
 - the credential environment, **already filtered by the kernel** (`read` and `inject` modes, C4). The crate never filters;
-- an engine **spawn handle**. It wraps `child_command(run_as)` and owns the group kill, including on `Drop`. After 070 a
-  crate can neither read or write the config directory itself nor signal the child, so the handle also offers `as_node`
-  file access to that directory.
+- the **engine handle** above, for its processes and its config directory.
 
 Never through process-wide state. Rules on what a session reports:
 
@@ -162,8 +172,15 @@ Never through process-wide state. Rules on what a session reports:
 **Status: sdk-core's draft, edited for the crate format; owner review pending.**
 
 ### 4.1 ProviderId replaces Harness
-- `ProviderId` in wheel-board: a string newtype, `^[a-z][a-z0-9-]{0,62}$`. Field stays `AgentConfig.harness`, default
-  "claude"; "claude"/"codex" serialize as today, so no data migration.
+- `ProviderId`, a string newtype, `^[a-z][a-z0-9-]{0,62}$`, **defined in wheel-core and re-exported from wheel-board**
+  (wheel-board depends on wheel-core, so the registry could not name a board type). Field stays `AgentConfig.harness`;
+  "claude"/"codex" serialize as today, so no data migration.
+- `harness` is required today (no serde default). A default of "claude" would be a change, so it is not made: the field
+  stays required on the wire for older clients until a migration note says otherwise.
+- **No match on the provider may have a catch-all that means claude or an API key.** Today `token_env` has `(Claude, _)`
+  and `classify_token` has `_ => ApiKey`. A third provider holding an `sk-ant-oat` token must not classify as an API key,
+  and the `api-key-only` gate refuses an unresolved provider.
+- `ProviderId` is not `Copy`, unlike `Harness`: expect wide mechanical churn, mostly in kernel `auth.rs`.
 - Deserialize: refuse a malformed id; CARRY a well-formed unknown one. Recommended because a stored config that fails to
   parse drops the node from the board (row_to_node), so disabling or losing an extension would hide its agents.
 - Carried is not runnable: create, update, apply/import and start refuse an unresolved provider by name. Never fall back
@@ -192,8 +209,9 @@ A provider is registered in code: `register_provider(id, Arc<dyn Provider>)`. It
 - `credential_keys: [{ env, kind }]`, `config_dir_env`, `engine_env`, `models`.
 
 `config_dir_env` is the one variable the engine sets to the node's private config directory. It passes `valid_env_name`,
-differs from every credential name and is not reserved (except `CLAUDE_CONFIG_DIR`, `CODEX_HOME`). `engine_env` names are
-reserved for that provider's agents only. There is no manifest: these are checked when the registry is frozen, and a
+differs from every credential name and is not reserved (except `CLAUDE_CONFIG_DIR`, `CODEX_HOME`). Every `engine_env` name
+passes `valid_env_name` and is not reserved (`PATH`, `HOME`, `IS_SANDBOX`, `NODE_OPTIONS`, `LD_*`, `WHEEL_*`); those names
+are then reserved for that provider's agents only. There is no manifest: these are checked when the registry is frozen, and a
 violation fails the build's self-check (§5.2).
 
 ### 4.4 Schema and back-compat
@@ -205,11 +223,12 @@ violation fails the build's self-check (§5.2).
 ### 4.5 Credential names and task 31 checks
 - One-name-one-source is keyed on the effective env name, so it needs no provider knowledge. Two providers may declare
   the same credential name.
-- At registry freeze (and so in the build's self-check), refuse: a credential name that fails valid_env_name or is reserved; an engine_env name equal to any
+- At registry freeze (and so in the build's self-check), refuse: a credential name or an engine_env name that fails
+  valid_env_name or is reserved; an engine_env name equal to any
   provider's credential name (otherwise one crate could reserve ANTHROPIC_API_KEY and break claude). The Claude
   session conversion stays built-in and claude-only.
-- **C4, task 15 policy (kept; approved by Morgan).** Also refused as a credential name: CLAUDE_OAUTH_SESSION and
-  CLAUDE_CODE_OAUTH_TOKEN.
+- **C4, task 15 policy (kept; approved by Morgan).** CLAUDE_OAUTH_SESSION and CLAUDE_CODE_OAUTH_TOKEN are also refused as
+  credential names **from crate-origin registrants only**; the built-in claude provider declares both.
 - A provider's engine_env and config_dir_env names are reserved **for that provider's agents only**, never
   project-wide. This is correctness, not containment: one crate must not stop another agent's vault key from
   working. The set passed to the kernel is per agent (the built-ins' plus its own provider's), and a stored key that
@@ -588,8 +607,8 @@ The two properties kept are about agents:
 - **Precondition (K6):** the 070 split and per-node uids. Until both hold, the engine gives **no agent credential** to an
   extension's provider and refuses to start its agents with a named reason.
 - Children an extension spawns go through `child_command(run_as)`: cleared environment, the agent's uid, only that node's
-  wires and vault values. The engine spawns them through the session context's handle (§3.4); a crate takes no
-  `wheel-kernel` dependency.
+  wires and vault values. An extension starts them through the engine handle (§3.4); it takes no `wheel-kernel`
+  dependency.
 - A crate that spawns a child holding secrets that are not the agent's own follows S1: a separate uid, or non-dumpable from
   `execve` (root-owned, exec-only) with the secret sent over an inherited descriptor (X1).
 - A crate that runs agent-written source **inside** the engine process puts that source next to the vault key: an interpreter
