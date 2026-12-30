@@ -89,7 +89,7 @@ pub async fn serve_until(
 /// `/v1/cli/*` and to record a request — and how the updater reaches this
 /// engine to pause delivery while it waits for quiet.
 pub async fn serve_until_with(
-    cfg: Config,
+    mut cfg: Config,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     update: Option<Arc<dyn update::UpdateHook>>,
 ) -> anyhow::Result<()> {
@@ -143,6 +143,9 @@ pub async fn serve_until_with(
     // Before anything is opened or spawned: the database is only as private as
     // the directory it is in.
     if let Some(block) = wheel_kernel::spawn::uid_block() {
+        // A node's own process refuses a path with a link in it.
+        cfg.data_dir = std::fs::canonicalize(&cfg.data_dir)
+            .with_context(|| format!("resolving {}", cfg.data_dir.display()))?;
         let scratch = std::env::var_os(supervisor::ENV_HOST_SCRATCH)
             .context("the host names a scratch directory for every split project")?;
         split::prepare(block, &cfg.data_dir, Path::new(&scratch))?;
