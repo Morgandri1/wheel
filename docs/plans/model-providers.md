@@ -544,6 +544,14 @@ build) must have authenticated within the last hour: if `auth_time` is older tha
 pasted into a vault ages out. A token refresh does not move `auth_time`, and a Session without the claim is refused. Test: a
 Session older than 1 h gets 404 or 401 on each of those routes.
 
+**E1, no ApiToken (api, adversary).** On hosted, `POST` and `DELETE /v1/admin/extensions` accept only an interactive operator
+Session. An operator ApiToken gets 404, the same answer as a non-operator: operator tokens end up in board vaults
+(wheel-on-wheel, bootstrap scripts), and these routes install code that runs in every tenant's engine. Per-project enable
+and disable are Session-only too: each starts a host build and a restart and adds native code to the project's engine. A
+scoped token kind for automation (`extensions:admin`) may come later; it is never the default, never minted implicitly,
+and shown once. Test: an operator ApiToken gets 404 on `POST` and `DELETE /v1/admin/extensions` and the same operator's
+Session reaches them; a project ApiToken gets 404 on enable and disable.
+
 **E1 also covers the consent wires (adversary).** Wherever §12 says a user consents, "a user, through the UI or API" means an
 **interactive Session**, never an ApiToken (`wht_`) or a node token, with the same one hour `auth_time` bound:
 
@@ -610,7 +618,10 @@ The two properties kept are about agents:
   wires and vault values. An extension starts them through the engine handle (§3.4); it takes no `wheel-kernel`
   dependency.
 - A crate that spawns a child holding secrets that are not the agent's own follows S1: a separate uid, or non-dumpable from
-  `execve` (root-owned, exec-only) with the secret sent over an inherited descriptor (X1).
+  `execve` (root-owned, exec-only) with the secret sent over an inherited descriptor (X1). Before sending, it checks all
+  of: the executable is root-owned and not readable by its uid; `/proc/<pid>/environ` has `st_uid == 0`; `TracerPid` in
+  `/proc/<pid>/status` is 0. This is the crate's check: wheeld's `sudo` commands and self-check send no secret to another
+  process.
 - A crate that runs agent-written source **inside** the engine process puts that source next to the vault key: an interpreter
   bug or an unbounded loop is then the engine's. Recommended to authors: run source in a child or a memory-limited embedded
   runtime with fuel.
