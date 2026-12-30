@@ -83,7 +83,7 @@ executes (build scripts, test binaries) is a cross-node poisoning channel. Each 
 `S/<node>/target/`. The old shared
 `.cargo/` and the old contents of `repos/` go to quarantine; they are NOT copied or reused, because
 they may already be poisoned. The quarantine for these two is `S/.quarantine-<ts>` (off `/data`), so
-moving them frees `/data`. The engine fills `mirror/` with a fresh fetch from the configured origin. Per-node caches start empty and refill on the next fetch or build (a one-time
+moving them frees `/data`. The fetch uid fills `mirror/` with a fresh fetch from the configured origin. Per-node caches start empty and refill on the next fetch or build (a one-time
 cost). Old shared entries in `S` (such as `cargo-target`, and loose files) are removed at migration, and
 `S` is recreated with the modes above. Workspace paths (`ws/<workspace>`) do not change, so resume keeps working. A shared `CARGO_HOME` or object store would let one node plant a `config.toml` runner or a
 rewritten object that another node then executes as itself.
@@ -441,7 +441,7 @@ choice that merges the sharers' trust domains.
 |---|---|
 | `base` (uid and gid) | the engine |
 | gid `base + 1` | the project's agent group; no process runs with uid `base + 1` |
-| uid `base + 61` (system: crate fetch) | `__fetch-crates`: writes `S/crates/` only; network, no secrets; never assigned to a node |
+| uid `base + 61` (system: crate fetch) | `__fetch-crates` and mirror fetches: writes `S/crates/` and `mirror/` only; network, no secrets; never assigned to a node |
 | uid `base + 62` (system: refresh) | the vault OAuth refresh CLI; never assigned to a node |
 | uid `base + 63` (system: Builder) | Builder turns; never assigned to a node |
 | uid `base + 2 + slot`, gid `base + 1`, slot 0..58 | each node that spawns children: agents, and script nodes for their runs. MCP and tool children run as their agent's uid |
