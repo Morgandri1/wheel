@@ -73,13 +73,17 @@ The types are sdk-core's (§4.3): a manifest, pinned by its own SHA-256, that pi
     "url": "https://example.com/acme-1.2.0-linux-x86_64.tar.gz",
     "sha256": "<hex>",
     "size": 1048576,
+    "runtime": "binary",
     "entrypoint": "bin/acme-acp"
   }],
   "providers": [{
     "id": "acme",
     "label": "Acme",
+    "default_agent": "default",
+    "agents": [{ "id": "default", "protocol": "acp", "args": [] }],
+    "config_dir_env": "ACME_HOME",
     "credential_keys": [{ "env": "ACME_API_KEY", "kind": "api_key" }],
-    "engine_env": ["ACME_HOME"],
+    "engine_env": ["ACME_TRACE"],
     "probe": { "args": ["--auth-status"], "timeout_secs": 10 },
     "models": [{ "id": "acme-large", "label": "Acme Large" }]
   }]
@@ -90,12 +94,6 @@ An artifact is a self-contained archive: dependencies are bundled and **nothing 
 (no npm install, no lifecycle scripts). `entrypoint` is a relative path inside it; no `..`, no absolute path, not a
 link. The protocol is ACP in v1: `ClaudeDriver`'s stream-json parser is Claude-specific, and one protocol means one
 parser to harden.
-
-**The loader and drivers need more than §4.3 carries today** (to agree with sdk-core):
-- per provider, its agent adapters (goal 1): `agents: [{ id, protocol, args }]` and `default_agent`;
-- which `engine_env` name receives the node's config directory;
-- how an interpreted adapter is run (`runtime: node` or `binary`), if not by the entrypoint's shebang;
-- the `languages`, `codecs`, `dialers` and `listeners` keys of §3.3, since unknown fields are refused.
 
 ### 3.3 Codecs, dialers, listeners, programs
 
@@ -204,12 +202,39 @@ already requires. Output is untrusted and goes through the normal envelope escap
 - ExtensionManifest { manifest_version: u32, id: ExtensionId (same grammar), version: semver string,
   artifacts: [Artifact { platform, url, sha256, size, entrypoint }], providers: [ProviderManifest] }
 - ProviderManifest { id: ProviderId, label, credential_keys: [{ env, kind: CredentialKind }], engine_env: [String],
-  probe: { args: [String], timeout_secs }, models: [{ id, label }] }
-- sha256 pins: the enable record stores { id, version, manifest_sha256, enabled }; each artifact is checked against its
+  probe: { args: [String], timeout_secs }, models: [{ id, label }] }, plus the fields below
+- sha256 pins: the host's installed set stores { id, version, manifest_sha256 }; each artifact is checked against its
   sha at fetch and again before exec. probe is argv for the pinned entrypoint, never a shell string. A manifest never
   holds a value.
 - Artifacts receive an agent's credentials, so they run as the node uid, never as the engine. Enable shows the declared
   credential names.
+
+**Agents, per provider**
+- ProviderManifest gains `agents: [{ id, protocol: "acp" | "stream-json", args: [String] }]` and `default_agent`.
+- `id` uses the ProviderId grammar and is unique within its provider only, so two providers may both have "chat".
+  `agents` is non-empty and `default_agent` names one of them.
+- The registry of agents lives in the provider's descriptor, not in the Extensions `agent` map, whose names are global
+  and which has a default fallback.
+- `protocol` is a closed enum. v1 refuses "stream-json" from an installed extension (built-in claude uses it; §3.2 says
+  ACP only).
+- `args` is argv appended to the entrypoint; no shell, no placeholders.
+- v1 runs `default_agent`. Selecting another needs a new AgentConfig field; add it (omitted when unset, unknown ids
+  carried and refused like a provider) when a provider really ships two. Recommended, open for Morgan's goal (1).
+
+**Config dir and entrypoint**
+- ProviderManifest gains `config_dir_env: String`, required: the one variable the engine sets to the node's private
+  config directory. It must pass valid_env_name, differ from every credential name, and not be reserved, except
+  CLAUDE_CONFIG_DIR and CODEX_HOME, which mean the same thing. It joins the reserved set.
+- `engine_env` is the OTHER names the provider's code sets or relies on: reserved, and given no value by the engine.
+- Artifact gains `runtime: "node" | "binary"`, required. node: the engine runs its own node with `entrypoint` as the
+  script. binary: the engine execs `entrypoint` directly and refuses a file starting `#!`. A shebang never chooses the
+  interpreter. probe runs the same way, with probe.args.
+
+**Forward keys (§3.3)**
+- ExtensionManifest gains `languages`, `codecs`, `dialers`, `listeners`: arrays, default empty. v1 refuses a non-empty
+  one, naming the key and saying it needs a newer engine. Their element types are defined when each milestone lands.
+- Read `manifest_version` before the strict parse, so a v2 manifest on a v1 engine reports the version, not a stray
+  unknown field.
 
 ### 4.4 Schema and back-compat
 - node.json: `harness` goes from enum to patterned string (web types become `string`; the UI lists providers from engine
@@ -233,9 +258,10 @@ already requires. Output is untrusted and goes through the normal envelope escap
 ### 4.6 sdk-core's open questions, with recommendations
 a. Unknown id: carry and refuse to run (above).
 b. Hot enable without restart: no in v1.
-c. Where the enable record lives (**ruled by sdk**, replacing sdk-core's proposed per-project kernel table): the host is
-   authoritative. The installed set is in the host store, per-project enablement is in the API, and both are handed to
-   the engine at start. Any engine copy is only a cache. Artifacts are cached on the host by sha256.
+c. Where the enable record lives (sdk ruling): the host is authoritative. The installed set
+   { id, version, manifest_sha256 } is in the host's store (operator); per-project enablement is held by api (Admin) and
+   handed to the engine at start through the spawn contract. The engine verifies the manifest against that sha256 and may
+   cache what it was handed, but never decides it. There is no kernel enable table.
 d. Provider base URLs: not from a vault (routing names are reserved) and not in v1; if needed later, a typed
    node/manifest field.
 e. Moving claude/codex token classification (kernel auth.rs matches on Harness) behind the trait: keep the built-in
@@ -407,8 +433,8 @@ operator file; options to API and web.
 | Claude subscription keys | refuses only `CLAUDE_OAUTH_SESSION` in a manifest | **Ruled:** rule 7 (§6.3): neither ever goes to a non-built-in, engine-enforced | the ruling |
 | Auth probe | `probe` field in the manifest | none for file providers | §6; the field is unused in v1 |
 | `per-node uid` (§6.3 item 5) | | listed with env_clear | per-node uids are not in place (§8.2): the boundary today is the project |
-| Agent adapters per provider (goal 1) | `ProviderManifest` has none, and no config-dir or runtime field | editor: add `agents`, `default_agent`, the config-dir name and `runtime` (§3.2) | the additions |
-| Where the enable record lives (§4.6 c) | (was: a kernel table per project) | **Ruled:** host authoritative, enablement in the API, engine copy only a cache | the ruling |
+| Agent adapters per provider (goal 1) | **Resolved:** sdk-core added `agents`, `default_agent`, `config_dir_env`, `runtime` (§4.3) | | §4.3 |
+| Where the enable record lives (§4.6 c) | **Ruled:** host authoritative, enablement in the API, no kernel table | | the ruling |
 
 ## 7. Host fetch and enable (API and CLI)
 
@@ -559,7 +585,7 @@ Every milestone: adversary and QA review, coverage at least 90 % per touched cra
 | Q4 | Providers that need a custom base URL? | Built into the extension's own files or args, visible in `show`. No routing variables from vaults or manifests (§4.6 d). |
 | Q5 | Auth probe? | None for installed providers in v1 (§6.1): authenticated means an accepted key is wired; an ACP auth error maps to `needs_auth`. |
 | Q6 | A listed extension fails verification: stop the engine or skip it? | Skip and report. |
-| Q7 | Per-node choice of a provider's agent? | Not in v1. |
+| Q7 | Per-node choice of a provider's agent? (goal 1) | Not in v1: `default_agent` runs. Add the AgentConfig field when a provider ships two (§4.3). (Morgan) |
 | Q8 | Signatures? | Not in v1; hash pinning by the operator. |
 | Q9 | Resume after the provider's version changes? | Try, and surface a failure. |
 | Q10 | Wait for task 26 profiles before shipping installed providers on a shared host? | Do not block: only the deployment operator can install, and the flag is off. State the limit. Morgan may prefer to wait. |
