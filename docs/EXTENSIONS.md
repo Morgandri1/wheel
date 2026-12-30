@@ -169,7 +169,8 @@ engine) and a `failure` on `Complete` and `Closed`: not logged in, resume reject
 
 When you write one:
 
-- report cost and turns as totals **for this child process only**, from zero. If your tool restores its total on resume, subtract it;
+- report cost and turns as totals **for this child process only**, from zero. If your tool restores its total on resume, subtract it.
+  Never take the amount to subtract from a file the agent can write. A total that goes down is ignored;
 - `open` returns once your process is started, and fails only if it could not be. Report a failed handshake as `Closed`;
 - report `Misconfigured` only for a configuration error you positively recognise: the engine keeps the stored session for it,
   so as a catch-all it would retry a dead session for ever. Report anything you do not recognise, a crash included, as
