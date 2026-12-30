@@ -293,11 +293,18 @@ preopen, fuel or epoch and memory caps) until Morgan answers Q16.
 
 **`wheel.call`, v1 ABI (sdk ruling; sdk-runtime implements it in M2).**
 `(import "wheel" "call" (req_ptr, req_len, resp_ptr, resp_cap, resp_len_ptr) -> i32)`.
-- The request is JSON `{method, path, body}`. `path` must start with `/v1/cli/` (the surface of the `wheel` CLI, gated
-  by the run token's wires); anything else is refused.
-- The result is the HTTP status, or: `-1` refused before sending (bad path or depth), `-2` the response is larger than
-  `resp_cap` (`resp_len_ptr` gets the size needed and the caller retries), `-3` runner error.
-- `*resp_len_ptr` is always written.
+- The request is JSON `{method, path, body}`, gated by the run token's wires, on the surface of the `wheel` CLI.
+- **Path rule (sdk ruling): normalise first, then check.** Refuse any `.` or `..` segment, a percent-encoded dot or
+  slash, a backslash, a double slash and a fragment, then require the exact `/v1/cli/` prefix. These apply to the path
+  before `?`. A query string is read separately and never takes part in routing (the CLI's reads pass percent-encoded
+  values there, for example `/v1/cli/read?addr=notes%2Frow`).
+- The result is the HTTP status, or a negative code: `-1` refused before sending (bad path or depth), `-3` runner
+  error. There is no `-2`.
+- The full response length is always written to `*resp_len_ptr`. A body longer than `resp_cap` is cut to `resp_cap`,
+  which the caller sees as `*resp_len_ptr > resp_cap`. **A call is never re-sent by the runner; a truncated response
+  does not mean the call failed.**
+- Tests: `/v1/cli/../x` and its `%2e%2e` forms are refused; a truncated response carries the real status and the call
+  happened once.
 
  Never load a precompiled (`.cwasm`)
 module from anywhere a project can write: wasmtime treats it as trusted native code. **There is no compile cache in v1**: it compiles from the `.wasm`
@@ -629,8 +636,12 @@ operator file; options to API and web.
 - **Upgrade (sdk ruling):** enabling a new hash of an already enabled id replaces it atomically, in one restart. No
   disable first.
 - **M2 enable path (sdk ruling).** Hosted: the host passes `WHEEL_EXTENSIONS`
-  (`id@manifest_sha256@digest_list_sha256`) to the engine. wheeld: the root-owned `/etc/wheel` config lists the enabled
-  `id@sha256` per project; removal is `sudo wheeld extension remove <id>@<sha256>`.
+  (`id@manifest_sha256@digest_list_sha256`) to the engine.
+- **wheeld, at every milestone (sdk ruling).** The root-owned `/etc/wheel` config is authoritative for what a project
+  has enabled. It changes only through `sudo wheeld extension enable <id>@<sha256> --project <id>` and `disable <id>
+  --project <id>`; `wheel extension enable` and `disable`, and the API routes, answer a wheeld with a named error that
+  points to sudo. Removal is `sudo wheeld extension remove <id>@<sha256>`. A change applies when the project's engine
+  next starts.
 - Disabling a provider that agents use is allowed, and the response lists those agents. They stop being startable
   after the restart.
 - There is no revoke in v1. To take an extension out, disable it, or turn the flag off.
@@ -684,17 +695,17 @@ extension:
   above, the loader ignores it, logs a named reason and runs with no installed extensions. No file means no installed
   extensions.
 - **wheeld installs with sudo** into the root-owned store, like a system package: `sudo wheeld extension install
-  <manifest url> --sha256 <hex>` and `sudo wheeld extension remove <id>@<sha256>`. The API and CLI fetch routes answer
+  <manifest url> --sha256 <hex>` and `sudo wheeld extension remove <id>@<sha256>`, and enables and disables with `sudo
+  wheeld extension enable|disable`. The API and CLI fetch, enable and disable routes answer
   with a named error that says so. Run it only from a root-owned `wheeld` binary.
-- **Those two commands run as root on a host where an agent has the operator's uid (A1)**, so an agent must not be able
-  to steer what they install:
+- **Those commands run as root on a host where an agent has the operator's uid (A1)**, so an agent must not be able
+  to steer what they install or enable:
   - read no config file or plugin from a user-writable location (nothing under `~/.config/wheeld`, `$HOME`, which sudo
     may keep, or a path relative to the working directory); the only config is the root-owned one above;
   - take no behaviour from the inherited environment beyond a fixed allowlist; proxy variables are ignored;
-  - write only under the root-owned store.
-- **Residual on a single-uid wheeld.** The daemon's own state stays user-writable. Where it records which installed
-  versions a project enables (M3's enable and disable; in M2 that list is in the root-owned config), an agent can change
-  which installed, root-owned versions a project enables, or disable them. It cannot introduce code.
+  - `install` and `remove` write only under the root-owned store; `enable` and `disable` write only the root config.
+- **Residual on a single-uid wheeld:** the daemon's other data and settings stay user-writable. An agent cannot add to
+  the installed code or switch which version a project has enabled.
 - **Default limits (sdk ruling), operator-configurable in the root config:** archive 64 MiB, unpacked 256 MiB,
   10,000 files; WASM memory 256 MiB, with an epoch deadline equal to the script's `timeout_secs` (default 60, max 300);
   8 concurrent script runs per project. Refusal codes: `script_depth_exceeded`, `script_concurrency_exceeded`.
@@ -778,7 +789,7 @@ too, including renamed by `inject` and an OAuth token stored under another key.
 ### 8.6 What the review turns on
 
 Either of these breaks (a) or (b): any path where board data, an agent or a node token can name a URL, fetch, enable or
-write to the store; any load from a store that fails the precondition.
+write to the store or the root config; any load from a store that fails the precondition.
 
 ### 8.7 Conditions
 
@@ -792,7 +803,7 @@ write to the store; any load from a store that fails the precondition.
 | C6 | Rollback floor enforced, shared with task 31 D1 (data compatibility) | M0 release | §9 |
 | C8 | Store location does not loosen the host data dir | M3 | §8.2 |
 | W1 | wheeld reads the store path only from a root-owned config file; otherwise no installed extensions | M2 | §8.1 |
-| A1 | Root install and remove: no user-writable config, env allowlist, writes only the store | M2 | §8.1 |
+| A1 | Root install, remove, enable and disable: no user-writable config, env allowlist, writes only the store or the root config | M2 | §8.1 |
 | L1 | Script callback token: per run, revoked at end, file only | M1a | §3.4 |
 | L2 | Script call depth and concurrent-run caps | M1a | §3.4 |
 | L3 | Compile cache only root-owned, keyed by module sha256 | M2 | §3.4 |
@@ -823,8 +834,8 @@ M0 to M2 follow sdk-harness's delivery order (§6.4).
 | M0 | Needs task 30 M0 merged. Snapshot tests taken first; then the provider registry and `ProviderId` (unknown ids load and refuse to run) with Claude and Codex as built-ins; `DriverRegistry` keyed by it, the ACP override explicit. Auth still matched by built-in id (§4.6 e). No argv, env or stored-value change. **Release boundary: the rollback floor, enforced as in task 31 D1 (C6).** | sdk-core, sdk-harness, sdk-runtime |
 | M1a | **Programs first:** task 30 M1 to M3 as task 30 defines them (language hook, engine-owned spawn, string config, web list, validate route), plus the script callback token with L1 and L2 (§3.4). Whether running a script still needs task 26's gate is Q16. | sdk-core, sdk-runtime, sdk-extensions, web, api |
 | M1b | Providers: capability enforcement (§6.2); session ownership by provider id; registry-derived name sets; schema string; `providers` in engine info; web reads the list. | sdk-core, sdk-harness, sdk-runtime, web, api |
-| M2 | The operator's declaration (file, then manifest), verifying loader, generic ACP provider, `WHEEL_EXTENSIONS`, behind the flag. **`languages` first** (both shapes, `wheel-wasm-run`, the two examples, `docs/EXTENSIONS.md`), then providers. Includes the digest list, the load precondition, the root config and `wheeld extension install` and `remove` (C1, W1, A1), per-provider reserved names (§4.5), C4's kernel withholding (sdk-core) and Q14's runner conditions (in force until Q16 is answered). Tested with `qa/harness/fake-acp`. Options to API and web. `EXT-SWAP-1`. | sdk-core, sdk-extensions, sdk-harness, sdk-runtime |
-| M3 | Host store and fetch, API routes, CLI, web; store location (C8); restart on enable and disable, `EXT-SWAP-2`. | sdk-runtime, api, sdk-extensions, web |
+| M2 | The operator's declaration (file, then manifest), verifying loader, generic ACP provider, `WHEEL_EXTENSIONS`, behind the flag. **`languages` first** (both shapes, `wheel-wasm-run`, the two examples, `docs/EXTENSIONS.md`), then providers. Includes the digest list, the load precondition, the root config and `wheeld extension install`, `remove`, `enable` and `disable` (C1, W1, A1), per-provider reserved names (§4.5), C4's kernel withholding (sdk-core) and Q14's runner conditions (in force until Q16 is answered). Tested with `qa/harness/fake-acp`. Options to API and web. `EXT-SWAP-1`. | sdk-core, sdk-extensions, sdk-harness, sdk-runtime |
+| M3 | Host store and fetch, API routes, CLI, web; store location (C8); restart on enable and disable (hosted), `EXT-SWAP-2`; on wheeld the named error that points to sudo. | sdk-runtime, api, sdk-extensions, web |
 | M4 | Engine call sites resolve codecs by name; WASM codec host with the §3.3 limits. | sdk-core, sdk-runtime, sdk-extensions |
 | M5 | WASM-socket spike; call sites for dialers and listeners; component supervisor and frame protocol; per-node dialer choice. | sdk-runtime, sdk-extensions, sdk-core |
 
