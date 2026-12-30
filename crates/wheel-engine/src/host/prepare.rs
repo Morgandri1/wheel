@@ -105,10 +105,19 @@ impl Block<'_> {
         }
         applied.context("refusing to start: the uid split migration failed")?;
         backoff::clear(data);
-        // The old scratch was one uid's; it is quarantined whole, and the layout step makes the
-        // split one.
-        if let Some(aside) = quarantine_old_scratch(self.scratch)? {
-            tracing::warn!(project = %self.label, quarantine = %aside.display(), "quarantined the old scratch");
+        // The old scratch was the engine uid's and may hold gigabytes of build output: it is
+        // deleted as that uid. Owned by anyone else, it is quarantined whole. The layout step
+        // makes the split one.
+        let ids = self.ids();
+        match retire_old_scratch(self.scratch, (ids.engine_uid, ids.engine_gid))? {
+            OldScratch::Absent => {}
+            OldScratch::Removed => {
+                tracing::info!(project = %self.label, "removed the old scratch as the engine uid")
+            }
+            OldScratch::Quarantined(aside) => tracing::warn!(
+                project = %self.label, quarantine = %aside.display(),
+                "quarantined an old scratch the engine uid does not own"
+            ),
         }
         tracing::warn!(
             project = %self.label,
@@ -329,34 +338,113 @@ pub(crate) fn migrate_outcome(
     )
 }
 
-/// `S` as one uid left it before the split, moved aside under the scratch root (plan Q2), never
-/// walked. Absent is fine.
-fn quarantine_old_scratch(scratch: &Path) -> Result<Option<std::path::PathBuf>> {
+enum OldScratch {
+    Absent,
+    Removed,
+    Quarantined(PathBuf),
+}
+
+/// The pre-split `S`. A real directory owned by `engine` is renamed into a fresh `engine`-owned
+/// 0700 dir beside it (so the engine uid can unlink it there, under root's 0711 scratch root)
+/// and deleted there by `rm --one-file-system` as `engine`; root never walks it. In the start,
+/// not a background thread: the docker entry execs the engine right after. The holding dir is
+/// named like a boot reset, so a delete cut short by a crash is finished at the next host boot. Anything else at that name is quarantined whole, never walked.
+fn retire_old_scratch(scratch: &Path, engine: (u32, u32)) -> Result<OldScratch> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
     let (Some(parent), Some(name)) = (scratch.parent(), scratch.file_name()) else {
         anyhow::bail!("{} has no parent", scratch.display());
     };
-    if std::fs::symlink_metadata(scratch).is_err() {
-        return Ok(None);
-    }
+    let Ok(meta) = std::fs::symlink_metadata(scratch) else {
+        return Ok(OldScratch::Absent);
+    };
     let parent_fd = migrate::open_dir(parent)?;
     let name = migrate::cstr(name.to_str().context("the scratch dir is not utf-8")?)?;
-    // SAFETY: no arguments, cannot fail. Root in production; the caller in a test.
-    let me = unsafe { libc::geteuid() };
-    let aside = migrate::move_aside(parent_fd.as_fd(), &name, &mut migrate::Kernel, me)?;
-    Ok(Some(parent.join(aside)))
+    if !meta.file_type().is_dir() || meta.uid() != engine.0 {
+        // SAFETY: no arguments, cannot fail. Root in production; the caller in a test.
+        let me = unsafe { libc::geteuid() };
+        let aside = migrate::move_aside(parent_fd.as_fd(), &name, &mut migrate::Kernel, me)?;
+        return Ok(OldScratch::Quarantined(parent.join(aside)));
+    }
+    let hold = format!("{}{}", migrate::RESET_PREFIX, uuid::Uuid::new_v4().simple());
+    let hold_c = migrate::cstr(&hold)?;
+    // SAFETY: valid fd and name.
+    if unsafe { libc::mkdirat(parent_fd.as_raw_fd(), hold_c.as_ptr(), 0o700) } != 0 {
+        return Err(migrate::last_os("making the old scratch's holding dir"));
+    }
+    let hold_fd = migrate::open_dir_at(parent_fd.as_fd(), &hold_c)?;
+    migrate::Chown::chown(
+        &mut migrate::Kernel,
+        hold_fd.as_fd(),
+        None,
+        engine.0,
+        engine.1,
+    )?;
+    migrate::fchmod(hold_fd.as_fd(), 0o700)?;
+    // SAFETY: valid fds and names; the rename moves a link as itself, and never replaces.
+    let rc = unsafe {
+        libc::renameat2(
+            parent_fd.as_raw_fd(),
+            name.as_ptr(),
+            hold_fd.as_raw_fd(),
+            name.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc != 0 {
+        return Err(migrate::last_os("moving the old scratch aside"));
+    }
+    // A failed delete never fails the start: the migration has already run, and the holding
+    // dir is out of every project's way until the next boot finishes it.
+    if let Err(e) = migrate::rm_at(hold_fd.as_fd(), &name, Some(engine)) {
+        tracing::error!(error = ?e, held = %hold, "could not remove the old scratch; the next boot finishes it");
+        return Ok(OldScratch::Removed);
+    }
+    // SAFETY: valid fd and name; rmdir removes only an empty dir.
+    unsafe { libc::unlinkat(parent_fd.as_raw_fd(), hold_c.as_ptr(), libc::AT_REMOVEDIR) };
+    Ok(OldScratch::Removed)
 }
 
 #[cfg(test)]
 mod quarantine_tests {
     use super::*;
 
+    fn me() -> (u32, u32) {
+        // SAFETY: no arguments, cannot fail.
+        unsafe { (libc::geteuid(), libc::getegid()) }
+    }
+
     #[test]
-    fn the_old_scratch_is_moved_aside_whole_and_never_walked() {
+    fn the_engines_old_scratch_is_deleted_as_its_owner_and_leaves_nothing() {
+        let root = std::env::temp_dir().join(format!("wheel-prep-{}", uuid::Uuid::new_v4()));
+        let s = root.join("20000");
+        std::fs::create_dir_all(s.join("target/debug")).unwrap();
+        std::fs::write(s.join("target/debug/big"), "x").unwrap();
+        std::os::unix::fs::symlink("/etc", s.join("planted")).unwrap();
+        assert!(matches!(
+            retire_old_scratch(&s, me()).unwrap(),
+            OldScratch::Removed
+        ));
+        assert!(!s.exists());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "nothing left");
+        assert!(std::path::Path::new("/etc").exists());
+        assert!(matches!(
+            retire_old_scratch(&s, me()).unwrap(),
+            OldScratch::Absent
+        ));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_old_scratch_the_engine_uid_does_not_own_is_moved_aside_whole_and_never_walked() {
         let root = std::env::temp_dir().join(format!("wheel-prep-{}", uuid::Uuid::new_v4()));
         let s = root.join("20000");
         std::fs::create_dir_all(s.join("deep")).unwrap();
         std::os::unix::fs::symlink("/etc", s.join("deep/planted")).unwrap();
-        let aside = quarantine_old_scratch(&s).unwrap().unwrap();
+        let other = (me().0 + 1, me().1);
+        let OldScratch::Quarantined(aside) = retire_old_scratch(&s, other).unwrap() else {
+            panic!("someone else's scratch is quarantined");
+        };
         assert!(!s.exists());
         assert!(std::fs::symlink_metadata(aside.join("deep/planted"))
             .unwrap()
@@ -364,9 +452,9 @@ mod quarantine_tests {
             .is_symlink());
         use std::os::unix::fs::MetadataExt;
         assert_eq!(std::fs::metadata(&aside).unwrap().mode() & 0o7777, 0o700);
-        assert_eq!(quarantine_old_scratch(&s).unwrap(), None, "absent is fine");
         std::fs::remove_dir_all(&root).unwrap();
     }
+
     #[test]
     fn the_read_only_check_runs_first_and_a_refusal_stops_everything() {
         let root = std::env::temp_dir().join(format!("wheel-prep-{}", uuid::Uuid::new_v4()));
