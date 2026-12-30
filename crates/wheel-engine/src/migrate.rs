@@ -97,15 +97,24 @@ fn distinct_scratch_keys(nodes: &[Node]) -> Result<()> {
 /// a release can run it against a live project before stopping it.
 pub fn check_uids(data_dir: &Path, block: UidBlock) -> Result<()> {
     let data_dir = &std::fs::canonicalize(data_dir)?;
-    let nodes = board_of(data_dir)?;
+    check_judged(data_dir, block, &database_names(data_dir)?)
+}
+
+fn check_judged(data_dir: &Path, block: UidBlock, database: &Database) -> Result<()> {
+    let nodes = board_of(data_dir, database)?;
     distinct_scratch_keys(&nodes)?;
-    enough_slots(data_dir, &nodes, block)?;
+    enough_slots(data_dir, database, &nodes, block)?;
     migrate_repos::check(data_dir, &agents(&nodes))
 }
 
 /// Every node that runs children needs a uid, and deleted nodes' retired ones are not free yet.
-fn enough_slots(data_dir: &Path, nodes: &[Node], block: UidBlock) -> Result<()> {
-    let conn = read_only(data_dir)?;
+fn enough_slots(
+    data_dir: &Path,
+    database: &Database,
+    nodes: &[Node],
+    block: UidBlock,
+) -> Result<()> {
+    let conn = read_only(data_dir, database)?;
     // A board from before the split has no table of them.
     let taken = slots::all(&conn).unwrap_or_default();
     let without = nodes
@@ -124,11 +133,10 @@ fn enough_slots(data_dir: &Path, nodes: &[Node], block: UidBlock) -> Result<()> 
 
 /// The database, read without writing to it. A log that does not fit it is not opened: the file
 /// is read alone, which is what the migration will see once it has set the log aside.
-fn read_only(data_dir: &Path) -> Result<Connection> {
-    database_names(data_dir)?;
+fn read_only(data_dir: &Path, database: &Database) -> Result<Connection> {
     let path = data_dir.join("wheel.db");
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    if unfit_wal(data_dir)?.is_none() {
+    if database.unfit.is_none() {
         return Ok(Connection::open_with_flags(path, flags)?);
     }
     let path = path.to_str().context("a utf-8 data dir")?;
@@ -144,18 +152,19 @@ fn read_only(data_dir: &Path) -> Result<Connection> {
 }
 
 /// The board, read without writing to it.
-fn board_of(data_dir: &Path) -> Result<Vec<Node>> {
-    board::list(&read_only(data_dir)?)
+fn board_of(data_dir: &Path, database: &Database) -> Result<Vec<Node>> {
+    board::list(&read_only(data_dir, database)?)
 }
 
 /// What the migration will not refuse and an operator should still know, for `--check` and the
 /// run itself. Read before the run, which leaves repointed worktrees unrecognisable.
 pub fn migration_notes(data_dir: &Path) -> Result<Vec<String>> {
     let data_dir = &std::fs::canonicalize(data_dir)?;
-    let nodes = board_of(data_dir)?;
+    let database = database_names(data_dir)?;
+    let nodes = board_of(data_dir, &database)?;
     let mut notes = migrate_repos::unfinished(data_dir, &agents(&nodes))?;
     notes.extend(anonymous_workspaces(&nodes));
-    if unfit_wal(data_dir)?.is_some() {
+    if database.unfit.is_some() {
         notes.push(
             "WARNING: database_log_set_aside: wheel.db-wal does not fit wheel.db; it is not \
              opened, the migration renames it aside, and what only it held is lost"
@@ -197,12 +206,12 @@ fn migrate_uids_seeing(
     quiet(proc_root, block)?;
     // Git records real paths, and the workspaces' pointers are matched against them.
     let data_dir = &std::fs::canonicalize(data_dir)?;
-    database_names(data_dir)?;
-    set_aside_unfit_wal(data_dir)?;
+    let mut database = database_names(data_dir)?;
+    set_aside_unfit_wal(data_dir, &mut database)?;
     // Everything that can refuse is asked first, so a refused board is left as it was.
-    check_uids(data_dir, block)?;
+    check_judged(data_dir, block, &database)?;
     // Before anything writes to it.
-    unlink_database_copies(data_dir)?;
+    unlink_database_copies(data_dir, database.names)?;
     let conn = db::open(&data_dir.join("wheel.db"))?;
     let mut entries = Vec::new();
     let mut nodes = board::list(&conn)?;
@@ -347,8 +356,8 @@ fn unfit_wal(data_dir: &Path) -> Result<Option<UnfitWal>> {
 }
 
 /// Renamed, so that nothing opens it, with the index built over it.
-fn set_aside_unfit_wal(data_dir: &Path) -> Result<()> {
-    let Some(unfit) = unfit_wal(data_dir)? else {
+fn set_aside_unfit_wal(data_dir: &Path, database: &mut Database) -> Result<()> {
+    let Some(unfit) = database.unfit.take() else {
         return Ok(());
     };
     let suffix = Uuid::new_v4().simple().to_string();
@@ -382,8 +391,15 @@ fn effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// The most names any database file has, refusing one that is not the engine's plain file.
-fn database_names(data_dir: &Path) -> Result<u64> {
+/// What the database files were found to be, once, before SQLite is shown any of them.
+struct Database {
+    /// The most names any of them has.
+    names: u64,
+    unfit: Option<UnfitWal>,
+}
+
+/// Refuses a database file that is not the engine's plain file, and judges the log.
+fn database_names(data_dir: &Path) -> Result<Database> {
     let mut names = 1;
     for name in DATABASE_FILES {
         let found = match std::fs::symlink_metadata(data_dir.join(name)) {
@@ -396,16 +412,18 @@ fn database_names(data_dir: &Path) -> Result<u64> {
         );
         names = names.max(found.nlink());
     }
-    Ok(names)
+    Ok(Database {
+        names,
+        unfit: unfit_wal(data_dir)?,
+    })
 }
 
 /// An agent could give `wheel.db` a second name before the split, and keep reading and writing
 /// the board through it. SQLite writes a fresh file, which takes the database's name; the old
 /// one is left to whoever holds the other name.
-fn unlink_database_copies(data_dir: &Path) -> Result<()> {
+fn unlink_database_copies(data_dir: &Path, names: u64) -> Result<()> {
     let db = data_dir.join("wheel.db");
     let engine = effective_uid();
-    let names = database_names(data_dir)?;
     if names == 1 {
         return Ok(());
     }
