@@ -547,7 +547,7 @@ impl<'a> Migration<'a> {
     }
 
     /// One claimed directory and everything under it, without following a link or crossing a
-    /// device. A regular file with more than one link may be a hardlink to engine state: it is
+    /// device. A non-directory with more than one link may be a hardlink to engine state: it is
     /// quarantined, not chowned (U1c).
     fn tree(&mut self, c: &Claim) -> Result<()> {
         let parent = match open_dir_at(self.data.as_fd(), &cstr(&c.parent)?) {
@@ -591,7 +591,8 @@ impl<'a> Migration<'a> {
                         }
                         stack.push(sub);
                     }
-                    libc::S_IFREG if st.st_nlink > 1 => {
+                    // Any non-directory: a link, fifo or socket can be hard-linked too.
+                    _ if st.st_nlink > 1 => {
                         self.quarantine(dir.as_fd(), &entry, "a file with more than one link")?
                     }
                     _ => self.owner.chown(dir.as_fd(), Some(&entry), c.uid, c.gid)?,
@@ -1294,6 +1295,29 @@ mod tests {
         assert_eq!(mode(""), 0o711);
         assert_eq!(mode(MARKER), 0o600);
         assert!(is_marked(&data));
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn a_hard_linked_symlink_in_a_claimed_dir_is_quarantined_not_chowned() {
+        let data = pre_split();
+        std::fs::hard_link(data.join("creds/a/etc"), data.join("creds/a/sub/etc-again")).unwrap();
+        let (out, chowns, notes) = migrated(&data);
+        out.unwrap();
+        for name in ["creds/a/etc", "creds/a/sub/etc-again"] {
+            assert!(
+                chowns.iter().all(|(p, ..)| !p.ends_with(name)),
+                "{name} was chowned: {chowns:?}"
+            );
+        }
+        assert!(
+            notes
+                .iter()
+                .filter(|n| n.contains("more than one link"))
+                .count()
+                >= 1,
+            "{notes:?}"
+        );
         std::fs::remove_dir_all(&data).unwrap();
     }
 
