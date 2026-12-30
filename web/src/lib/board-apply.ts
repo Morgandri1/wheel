@@ -30,14 +30,14 @@ export const HIDDEN = { hidden: true } as const;
 export type WorkspaceGitValue = string | null | typeof HIDDEN;
 
 /**
- * One workspace source an apply would set or change: a repository URL, or the vault that holds its
- * clone token. `old: null` is a source that does not exist yet (a new agent or workspace), `new: null`
+ * One workspace source an apply would set or change: a repository URL, the git ref it checks out, or
+ * the vault that holds its clone token. `old: null` is a source that does not exist yet (a new agent or workspace), `new: null`
  * one that goes away. The plan digest covers these, so consenting binds to these exact values.
  */
 export interface WorkspaceGitChange {
   node: string;
   path: string;
-  field: "url" | "vault_ref";
+  field: "url" | "ref" | "vault_ref";
   old: WorkspaceGitValue;
   new: WorkspaceGitValue;
 }
@@ -225,7 +225,7 @@ function readWorkspaceGitChange(r: unknown): WorkspaceGitChange | null {
   const before = readValue(w.old);
   const after = readValue(w.new);
   if (typeof w.node !== "string" || typeof w.path !== "string") return null;
-  if (w.field !== "url" && w.field !== "vault_ref") return null;
+  if (w.field !== "url" && w.field !== "ref" && w.field !== "vault_ref") return null;
   if (before === undefined || after === undefined || isUnchangedSource(r)) return null;
   return { node: w.node, path: w.path, field: w.field, old: before, new: after };
 }
@@ -248,6 +248,11 @@ export function workspaceGitLine(c: WorkspaceGitChange): string {
     if (c.old === null) return `${where}: clones ${shown(c.new)}`;
     if (c.new === null) return `${where}: no longer clones ${shown(c.old)}`;
     return `${where}: repository ${shown(c.old)} → ${shown(c.new)}`;
+  }
+  if (c.field === "ref") {
+    if (c.old === null) return `${where}: checks out ${shown(c.new)}`;
+    if (c.new === null) return `${where}: no longer pins ${shown(c.old)} (default branch)`;
+    return `${where}: ref ${shown(c.old)} → ${shown(c.new)}`;
   }
   if (c.old === null) return `${where}: clone token from vault ${shown(c.new)}`;
   if (c.new === null) return `${where}: no clone token (was vault ${shown(c.old)})`;
