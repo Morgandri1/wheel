@@ -46,8 +46,6 @@ struct Manifest {
     base: u32,
     nodes: Vec<NodeEntry>,
     shared_workspaces: [(); 0],
-    /// Uids of deleted nodes, not yet free to give out.
-    retired: Vec<u32>,
 }
 
 /// A real directory, not a link to one.
@@ -104,11 +102,6 @@ pub fn migrate_uids(data_dir: &Path, block: UidBlock) -> Result<Vec<NodeEntry>> 
             paths,
         });
     }
-    let retired = slots::all(&conn)?
-        .iter()
-        .filter(|slot| slot.retired)
-        .map(|slot| block.base() + 2 + slot.slot)
-        .collect();
     // Before the split any agent could read another's token.
     conn.execute("DELETE FROM node_tokens", [])?;
     // The host checks the database file itself; leave nothing beside it.
@@ -118,7 +111,6 @@ pub fn migrate_uids(data_dir: &Path, block: UidBlock) -> Result<Vec<NodeEntry>> 
         base: block.base(),
         nodes: entries,
         shared_workspaces: [],
-        retired,
     };
     write_private(
         &data_dir.join(layout::ENGINE_TMP.name).join(MANIFEST),
@@ -129,7 +121,7 @@ pub fn migrate_uids(data_dir: &Path, block: UidBlock) -> Result<Vec<NodeEntry>> 
 
 /// A new file of the engine's own, renamed into place: whatever was at `path`
 /// is replaced, never written through.
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
     let mut file = std::fs::OpenOptions::new()
         .write(true)

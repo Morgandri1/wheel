@@ -399,6 +399,13 @@ pub async fn delete_node(State(s): State<AppState>, Path(id): Path<Uuid>) -> Api
             s.supervisor.kill_all_of(run_as).await;
             s.supervisor.remove_node_state(id, run_as).await;
         }
+        if let Some(block) = wheel_kernel::spawn::uid_block() {
+            // The node is gone either way; boot writes the list again.
+            let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
+            if let Err(e) = crate::uid_recycle::list_retired(&conn, &s.cfg.data_dir, block) {
+                tracing::warn!(error = %e, "could not list the retired uids for the host");
+            }
+        }
         s.events.publish(Event::BoardChanged {
             at: Timestamp::now(),
         });

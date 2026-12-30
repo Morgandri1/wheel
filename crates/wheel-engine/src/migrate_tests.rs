@@ -72,10 +72,7 @@ fn each_node_is_given_its_own_uid_over_its_own_directories() {
     let json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(written(&data)).unwrap()).unwrap();
     let fields: Vec<_> = json.as_object().unwrap().keys().collect();
-    assert_eq!(
-        fields,
-        ["base", "nodes", "retired", "shared_workspaces", "version"]
-    );
+    assert_eq!(fields, ["base", "nodes", "shared_workspaces", "version"]);
     assert_eq!(migrate_uids(&data.0, block()).unwrap(), nodes);
 }
 

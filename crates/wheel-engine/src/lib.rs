@@ -30,6 +30,7 @@ pub mod host;
 mod migrate;
 mod migrate_repos;
 mod split;
+mod uid_recycle;
 
 pub use migrate::migrate_uids;
 
@@ -155,6 +156,10 @@ pub async fn serve_until_with(
     let conn = db::open(&cfg.db_path())?;
     tracing::info!(db = %cfg.db_path().display(), "database ready");
     db::board::ensure_tables(&conn)?;
+    // Before anything can be given a slot.
+    if let Some(block) = wheel_kernel::spawn::uid_block() {
+        uid_recycle::free_recycled(&conn, &cfg.data_dir, block)?;
+    }
 
     let listen = cfg.listen.clone();
     let cfg = Arc::new(cfg);
