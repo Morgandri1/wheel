@@ -57,7 +57,8 @@ async fn start(s: &AppState, raw: serde_json::Value) -> Result<Response, Refused
         ))
     })?;
 
-    let (board, credential) = {
+    // The database is let go before anything is read as a node: that waits on a child.
+    let (board, source) = {
         let conn =
             s.db.lock()
                 .map_err(|_| refuse(ApiError::internal("db poisoned")))?;
@@ -82,10 +83,25 @@ async fn start(s: &AppState, raw: serde_json::Value) -> Result<Response, Refused
             Mode::New => None,
         };
 
-        let credential =
-            builder::resolve(&conn, &s.cfg, s.supervisor.vault_key(), request.credential)
-                .map_err(|e| Box::new(credential_refusal(&conn, &s.cfg, e)))?;
-        (board, credential)
+        let source = builder::source(&conn, s.supervisor.vault_key(), request.credential);
+        (board, source)
+    };
+    let credential = match source {
+        Ok(source) => {
+            let uid = match source.agent() {
+                Some(node) => s
+                    .supervisor
+                    .store_uid(node)
+                    .map_err(|e| refuse(ApiError::internal(e.to_string())))?,
+                None => None,
+            };
+            builder::resolve(&s.cfg, source, uid).await
+        }
+        Err(e) => Err(e),
+    };
+    let credential = match credential {
+        Ok(credential) => credential,
+        Err(e) => return Err(Box::new(credential_refusal(s, e).await)),
     };
 
     let input = builder::compose_input(request.mode, &request.turns, board.as_ref());
@@ -121,11 +137,7 @@ fn board_nodes(conn: &rusqlite::Connection) -> Result<Vec<wheel_board::Node>, Ap
 
 /// A credential refusal, and — when the answer is "nothing is stored" — what the user could point
 /// the builder at instead. A 409 that only says no sends them looking; this one says where to go.
-fn credential_refusal(
-    conn: &rusqlite::Connection,
-    cfg: &crate::config::Config,
-    error: CredentialError,
-) -> Response {
+async fn credential_refusal(s: &AppState, error: CredentialError) -> Response {
     let (status, code, message) = match error {
         CredentialError::NeedsAuth(m) => (StatusCode::CONFLICT, "needs_auth", m),
         CredentialError::Invalid(m) => (StatusCode::BAD_REQUEST, "invalid", m),
@@ -136,9 +148,26 @@ fn credential_refusal(
     };
     let mut body = serde_json::json!(ErrorBody::new(code, message));
     if code == "needs_auth" {
-        body["sources"] = builder::candidate_sources(conn, cfg);
+        match candidate_sources(s).await {
+            Ok(sources) => body["sources"] = sources,
+            Err(e) => tracing::warn!(error = %e, "could not list the builder's credential sources"),
+        }
     }
     (status, Json(body)).into_response()
+}
+
+async fn candidate_sources(s: &AppState) -> anyhow::Result<serde_json::Value> {
+    let candidates = {
+        let conn = s.db.lock().map_err(|_| anyhow::anyhow!("db poisoned"))?;
+        builder::candidates(&conn)
+    };
+    let mut uids = std::collections::HashMap::new();
+    for agent in candidates.agents() {
+        if let Some(uid) = s.supervisor.store_uid(agent)? {
+            uids.insert(agent, uid);
+        }
+    }
+    Ok(builder::candidate_sources(&s.cfg, candidates, &uids).await)
 }
 
 // --- the builder's own credential ------------------------------------------
@@ -153,10 +182,12 @@ pub struct StoreCredential {
     pub setup_token: Option<String>,
 }
 
-pub async fn credential_status(State(s): State<AppState>) -> Json<serde_json::Value> {
-    let kind =
-        crate::auth::stored_token_kind(&builder::builder_dir(&s.cfg), wheel_board::Harness::Claude);
-    Json(serde_json::json!({ "configured": kind.is_some(), "kind": kind }))
+pub async fn credential_status(State(s): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
+    // A store that cannot be read is not the same as an empty one.
+    let kind = builder::credential_kind(&s.cfg).map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(Json(
+        serde_json::json!({ "configured": kind.is_some(), "kind": kind }),
+    ))
 }
 
 pub async fn credential_put(
@@ -194,20 +225,14 @@ pub async fn credential_put(
         ));
     }
 
-    crate::auth::store_token(
-        &builder::builder_dir(&s.cfg),
-        &value,
-        wheel_board::Harness::Claude,
-    )
-    .map_err(|e| ApiError::invalid(e.to_string()))?;
+    builder::store_credential(&s.cfg, &value).map_err(|e| ApiError::invalid(e.to_string()))?;
     Ok(Json(
         serde_json::json!({ "configured": true, "kind": kind }),
     ))
 }
 
 pub async fn credential_delete(State(s): State<AppState>) -> ApiResult<StatusCode> {
-    crate::auth::clear_token(&builder::builder_dir(&s.cfg))
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+    builder::clear_credential(&s.cfg).map_err(|e| ApiError::internal(e.to_string()))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -319,12 +344,7 @@ mod tests {
 
         /// A credential for the builder itself, the way `PUT /v1/builder/credential` stores one.
         fn sign_in(&self, key: &str) {
-            crate::auth::store_token(
-                &crate::builder::builder_dir(&self.state.cfg),
-                key,
-                wheel_board::Harness::Claude,
-            )
-            .unwrap();
+            crate::builder::store_credential(&self.state.cfg, key).unwrap();
         }
 
         async fn turn(&self, body: serde_json::Value) -> (StatusCode, String) {

@@ -32,4 +32,9 @@ pub struct EngineInfo {
     /// Extension node kinds this engine can run. An `extension` node of any other kind is inert.
     #[serde(default)]
     pub node_kinds: Vec<NodeKindSpec>,
+    /// `engine_split` when nothing a node runs can write the engine's state,
+    /// `shared_uid` when children run as the engine's own user. Empty from an
+    /// engine that does not say.
+    #[serde(default)]
+    pub isolation: String,
 }

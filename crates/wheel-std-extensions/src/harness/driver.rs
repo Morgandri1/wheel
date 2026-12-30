@@ -17,6 +17,8 @@
 use std::future::Future;
 use std::pin::Pin;
 use tokio::io::AsyncBufReadExt;
+use wheel_kernel::as_node::{self, KillGuard};
+use wheel_kernel::spawn::NodeUid;
 
 use super::{SpawnSpec, StartupFailure};
 
@@ -80,9 +82,9 @@ impl HarnessDriver for HarnessDriverAdapter {
             cmd.stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true)
                 .process_group(0);
             let mut child = cmd.spawn()?;
+            let guard = KillGuard::group(&child, spec.run_as);
             let stdin = child.stdin.take().expect("stdin was piped");
             let stdout = child.stdout.take().expect("stdout was piped");
             let stderr = child.stderr.take().expect("stderr was piped");
@@ -94,6 +96,8 @@ impl HarnessDriver for HarnessDriverAdapter {
                 stdout_lines: tokio::io::BufReader::new(stdout).lines(),
                 stderr_lines: tokio::io::BufReader::new(stderr).lines(),
                 pgid,
+                run_as: spec.run_as,
+                guard,
                 session_id: None,
                 initialised: false,
                 stdout_tail: LineTail::default(),
@@ -102,6 +106,35 @@ impl HarnessDriver for HarnessDriverAdapter {
                 stderr_done: false,
             }) as Box<dyn DriverSession>)
         })
+    }
+}
+
+/// Kill a session's whole process group and reap its leader.
+///
+/// The child runs as the node's uid, so the signals go through `as_node`. A
+/// signal that fails is logged and nothing is waited for: a live child would
+/// hang the caller.
+pub(super) async fn kill_session(
+    child: &mut tokio::process::Child,
+    pgid: Option<libc::pid_t>,
+    run_as: NodeUid,
+    guard: &mut KillGuard,
+) {
+    if let Some(pgid) = pgid {
+        if let Err(e) = as_node::signal_group(run_as, pgid, libc::SIGKILL).await {
+            if e.raw_os_error() != Some(libc::ESRCH) {
+                tracing::error!(pgid, error = %e, "could not kill a harness process group");
+            }
+        }
+    }
+    // Reaped already: there is nothing left to signal or wait for.
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        guard.disarm();
+        return;
+    }
+    match as_node::kill(child, run_as).await {
+        Ok(()) => guard.disarm(),
+        Err(e) => tracing::error!(error = %e, "could not kill a harness child"),
     }
 }
 
@@ -148,6 +181,8 @@ struct LineSession {
     stdout_lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
     stderr_lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStderr>>,
     pgid: Option<libc::pid_t>,
+    run_as: NodeUid,
+    guard: KillGuard,
     session_id: Option<String>,
     initialised: bool,
     stdout_tail: LineTail,
@@ -170,16 +205,12 @@ impl DriverSession for LineSession {
     }
 
     fn interrupt(&mut self) -> BoxFuture<'_, ()> {
-        Box::pin(async move {
-            if let Some(pgid) = self.pgid {
-                // SAFETY: killpg only delivers a signal, to the group this
-                // session's own child leads.
-                unsafe { libc::killpg(pgid, libc::SIGKILL) };
-            }
-            if !matches!(self.child.try_wait(), Ok(Some(_))) {
-                let _ = self.child.kill().await;
-            }
-        })
+        Box::pin(kill_session(
+            &mut self.child,
+            self.pgid,
+            self.run_as,
+            &mut self.guard,
+        ))
     }
 
     fn next_event(&mut self) -> BoxFuture<'_, DriverEvent> {

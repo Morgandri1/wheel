@@ -227,9 +227,11 @@ impl Harness for ProgramDriver {
 // yet -- see harness/driver.rs's module comment.
 // ---------------------------------------------------------------------------
 
-use super::driver::{BoxFuture, DriverEvent, DriverSession, HarnessDriver};
+use super::driver::{kill_session, BoxFuture, DriverEvent, DriverSession, HarnessDriver};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
+use wheel_kernel::as_node::KillGuard;
+use wheel_kernel::spawn::NodeUid;
 
 /// Bounded tail of a session's stdout, kept for exit classification -- the
 /// real `claude` CLI announces "Not logged in" on STDOUT and exits without a
@@ -277,6 +279,8 @@ struct ClaudeSession {
     stdout_lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     stderr_lines: tokio::io::Lines<BufReader<tokio::process::ChildStderr>>,
     pgid: Option<libc::pid_t>,
+    run_as: NodeUid,
+    guard: KillGuard,
     session_id: Option<String>,
     initialised: bool,
     stdout_tail: StartupTail,
@@ -298,16 +302,12 @@ impl DriverSession for ClaudeSession {
     }
 
     fn interrupt(&mut self) -> BoxFuture<'_, ()> {
-        Box::pin(async move {
-            // SAFETY: killpg only delivers a signal, to the group this
-            // session's own child leads (`process_group(0)` at spawn).
-            if let Some(pgid) = self.pgid {
-                unsafe { libc::killpg(pgid, libc::SIGKILL) };
-            }
-            if !matches!(self.child.try_wait(), Ok(Some(_))) {
-                let _ = self.child.kill().await;
-            }
-        })
+        Box::pin(kill_session(
+            &mut self.child,
+            self.pgid,
+            self.run_as,
+            &mut self.guard,
+        ))
     }
 
     fn next_event(&mut self) -> BoxFuture<'_, DriverEvent> {
@@ -459,9 +459,9 @@ async fn launch_with(
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
         .process_group(0);
     let mut child = cmd.spawn()?;
+    let guard = KillGuard::group(&child, spec.run_as);
     let stdin = child.stdin.take().expect("stdin was piped");
     let stdout = child.stdout.take().expect("stdout was piped");
     let stderr = child.stderr.take().expect("stderr was piped");
@@ -472,6 +472,8 @@ async fn launch_with(
         stdout_lines: BufReader::new(stdout).lines(),
         stderr_lines: BufReader::new(stderr).lines(),
         pgid,
+        run_as: spec.run_as,
+        guard,
         session_id: None,
         initialised: false,
         stdout_tail: StartupTail::default(),
@@ -561,6 +563,9 @@ mod tests {
             resume: None,
             config_dir: PathBuf::from("/data/creds/n"),
             cwd: PathBuf::from("/data"),
+            run_as: wheel_kernel::spawn::NodeUid::for_slot(0).unwrap(),
+            prompt: None,
+            mcp_servers: None,
         }
     }
 
@@ -929,7 +934,94 @@ mod driver_tests {
             resume: None,
             config_dir: dir.to_path_buf(),
             cwd: dir.to_path_buf(),
+            run_as: wheel_kernel::spawn::NodeUid::for_slot(0).unwrap(),
+            prompt: None,
+            mcp_servers: None,
         }
+    }
+
+    /// A shell that leaves a double-forked grandchild ignoring SIGTERM behind,
+    /// writes its pid to `grandchild`, and then stays up.
+    fn leaves_a_grandchild(dir: &std::path::Path) -> String {
+        let program = dir.join("leaves-a-grandchild.sh");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\n(trap '' TERM; sleep 60 & echo $! > {0}.tmp)\n\
+                 mv {0}.tmp {0}\nexec sleep 60\n",
+                dir.join("grandchild").display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program.display().to_string()
+    }
+
+    /// Both ways a session is stopped, for one kind of session.
+    async fn assert_stopping_leaves_the_group_empty(
+        driver: impl Fn(String) -> Box<dyn HarnessDriver>,
+    ) {
+        for interrupt in [true, false] {
+            let dir = scratch("stop-group");
+            let spec = spec(&dir);
+            let program = leaves_a_grandchild(&dir);
+            let command = crate::supervisor::child_command(&program, spec.run_as, &spec.cwd);
+            let mut session = driver(program).launch(command, &spec).await.unwrap();
+            let pid_file = dir.join("grandchild");
+            let pid = until(|| std::fs::read_to_string(&pid_file).ok()).await;
+            let stat = format!("/proc/{}/stat", pid.trim());
+
+            if interrupt {
+                session.interrupt().await;
+            } else {
+                drop(session);
+            }
+
+            // Gone, or a zombie waiting for whoever adopted it.
+            until(|| match std::fs::read_to_string(&stat) {
+                Ok(line) => line.contains(") Z ").then_some(()),
+                Err(_) => Some(()),
+            })
+            .await;
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_a_claude_session_empties_its_group() {
+        assert_stopping_leaves_the_group_empty(|p| Box::new(ProgramDriver(p))).await;
+    }
+
+    #[tokio::test]
+    async fn stopping_a_line_session_empties_its_group() {
+        assert_stopping_leaves_the_group_empty(|p| {
+            let harness = std::sync::Arc::new(ProgramDriver(p));
+            Box::new(crate::harness::driver::HarnessDriverAdapter::new(harness))
+        })
+        .await;
+    }
+
+    #[cfg(feature = "harness-acp")]
+    #[tokio::test]
+    async fn stopping_an_acp_session_empties_its_group() {
+        use crate::harness::acp::{AcpAdapter, AcpDriver};
+        assert_stopping_leaves_the_group_empty(|p| {
+            Box::new(AcpDriver::with_program(AcpAdapter::Claude, p, Vec::new()))
+        })
+        .await;
+    }
+
+    async fn until<T>(mut ready: impl FnMut() -> Option<T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(value) = ready() {
+                    break value;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the condition must be met")
     }
 
     #[tokio::test]
@@ -940,7 +1032,14 @@ mod driver_tests {
         let driver = ProgramDriver(program.clone());
 
         let mut session = driver
-            .launch(crate::supervisor::child_command(&program), &spec(&dir))
+            .launch(
+                crate::supervisor::child_command(
+                    &program,
+                    wheel_kernel::spawn::NodeUid::for_slot(0).unwrap(),
+                    &dir,
+                ),
+                &spec(&dir),
+            )
             .await
             .unwrap();
 
@@ -1008,7 +1107,11 @@ mod driver_tests {
 
         assert_a_mismatched_session_id_is_never_acted_on(
             &driver,
-            crate::supervisor::child_command(&program),
+            crate::supervisor::child_command(
+                &program,
+                wheel_kernel::spawn::NodeUid::for_slot(0).unwrap(),
+                &dir,
+            ),
             &spawn_spec,
             "the-real-session",
             "forged-session-not-ours",
@@ -1061,7 +1164,11 @@ mod driver_tests {
 
         assert_nested_forgery_never_surfaces_as_a_top_level_event(
             &driver,
-            crate::supervisor::child_command(&program),
+            crate::supervisor::child_command(
+                &program,
+                wheel_kernel::spawn::NodeUid::for_slot(0).unwrap(),
+                &dir,
+            ),
             &spawn_spec,
             "the-real-session",
             "forged-nested-session",
@@ -1076,7 +1183,11 @@ mod driver_tests {
         let program = program_pointing_at(&dir, &dir.join("fake.json"));
 
         let driver = ProgramDriver(program.clone());
-        let mut cmd = crate::supervisor::child_command(&program);
+        let mut cmd = crate::supervisor::child_command(
+            &program,
+            wheel_kernel::spawn::NodeUid::for_slot(0).unwrap(),
+            &dir,
+        );
         cmd.env("WHEEL_FAKE_AUTH", "needs_auth");
         let mut session = driver.launch(cmd, &spec(&dir)).await.unwrap();
 
@@ -1121,7 +1232,14 @@ mod driver_tests {
         let program = program.display().to_string();
         let driver = ProgramDriver(program.clone());
         let mut session = driver
-            .launch(crate::supervisor::child_command(&program), &spec(&dir))
+            .launch(
+                crate::supervisor::child_command(
+                    &program,
+                    wheel_kernel::spawn::NodeUid::for_slot(0).unwrap(),
+                    &dir,
+                ),
+                &spec(&dir),
+            )
             .await
             .unwrap();
 

@@ -135,8 +135,12 @@ pub async fn create_node(
         wires: Vec::new(),
         config: body.config,
     };
-    let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
-    board::create_with(&conn, &node, &s.cfg.tool_allow_hosts)?;
+    {
+        let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
+        board::create_with(&conn, &node, &s.cfg.tool_allow_hosts)?;
+    }
+    // Before anything announces the id.
+    s.supervisor.provision_node(&node).await;
     s.events.publish(Event::BoardChanged {
         at: Timestamp::now(),
     });
@@ -381,9 +385,27 @@ fn rename_is_refused(node_type: NodeType, status: wheel_board::AgentStatus) -> b
 /// `DELETE /v1/nodes/:id` — cascades wires in both directions, plus the node's
 /// rows, blobs and queued messages.
 pub async fn delete_node(State(s): State<AppState>, Path(id): Path<Uuid>) -> ApiResult<StatusCode> {
-    let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
-    let existed = board::delete(&conn, id).map_err(|e| ApiError::internal(e.to_string()))?;
+    let run_as = s
+        .supervisor
+        .held_uid(id)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let existed = {
+        let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
+        board::delete(&conn, id).map_err(|e| ApiError::internal(e.to_string()))?
+    };
     if existed {
+        if let Some(run_as) = run_as {
+            // Dead first: nothing may be writing what is about to go.
+            s.supervisor.kill_all_of(run_as).await;
+            s.supervisor.remove_node_state(id, run_as).await;
+        }
+        if let Some(block) = wheel_kernel::spawn::uid_block() {
+            // The node is gone either way; boot writes the list again.
+            let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
+            if let Err(e) = crate::uid_recycle::list_retired(&conn, &s.cfg.data_dir, block) {
+                tracing::warn!(error = %e, "could not list the retired uids for the host");
+            }
+        }
         s.events.publish(Event::BoardChanged {
             at: Timestamp::now(),
         });

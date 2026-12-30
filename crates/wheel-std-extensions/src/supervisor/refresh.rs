@@ -25,6 +25,7 @@ use std::{
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 use wheel_board::{AgentStatus, Timestamp};
+use wheel_kernel::spawn::{NodeUid, SystemUid};
 
 use super::Supervisor;
 use wheel_kernel::{auth::OauthSession, db::board, oauth::RefreshFailure};
@@ -331,20 +332,22 @@ impl Supervisor {
             .refresh_token()
             .ok_or_else(|| failed("no refresh token".into(), true))?;
 
-        let root = self.cfg.data_dir.join("oauth-refresh");
-        let dir = root.join(Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&dir).map_err(|e| {
-            failed(
-                format!("could not make a directory to renew in: {e}"),
-                false,
-            )
-        })?;
-        let scratch = wheel_kernel::auth::ScratchDir(dir);
-        for d in [&root, &scratch.0] {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))
-                .map_err(|e| failed(format!("could not lock down {}: {e}", d.display()), false))?;
-        }
+        // A uid of its own: what renews a vault's login is no node's.
+        let run_as = NodeUid::system(SystemUid::VaultCredential);
+        let dir = self
+            .cfg
+            .data_dir
+            .join("oauth-refresh")
+            .join(Uuid::new_v4().to_string());
+        wheel_kernel::as_node::mkdir(run_as, &dir, 0o700)
+            .await
+            .map_err(|e| {
+                failed(
+                    format!("could not make a directory to renew in: {e}"),
+                    false,
+                )
+            })?;
+        let scratch = wheel_kernel::auth::ScratchDir(dir, run_as);
 
         let program = self
             .broker
@@ -358,6 +361,7 @@ impl Supervisor {
             refresh,
             &prev.scopes(),
             self.broker.timeout,
+            run_as,
         )
         .await?;
 
@@ -378,7 +382,8 @@ impl Supervisor {
         // truncated or unwritable local write (§2's own
         // writer-clears-before-it-writes hazard) is not something this
         // failure shape can tell us either way.
-        let mut next = wheel_kernel::auth::read_session(&scratch.0)
+        let mut next = wheel_kernel::auth::read_session(run_as, &scratch.0)
+            .await
             .map_err(|e| failed(format!("the renewed login could not be read: {e}"), false))?;
         next.carry_forward(prev);
         // A store that DOES read is a different question, decided by
@@ -1654,6 +1659,7 @@ mod tests {
             &secret,
             &SCOPES.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
             Duration::from_secs(30),
+            wheel_kernel::spawn::NodeUid::system(wheel_kernel::spawn::SystemUid::VaultCredential),
         )
         .await
         .unwrap_err();

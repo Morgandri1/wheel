@@ -22,6 +22,7 @@ use wheel_board::{ScriptConfig, ScriptLanguage};
 use wheel_core::derived::Script;
 use wheel_core::program::{Program, ProgramSource};
 use wheel_core::Extensions;
+use wheel_kernel::spawn::NodeUid;
 use wheel_std_extensions::adapters::program::{CommandProgram, CommandSpec};
 
 /// A `script` node's authored code, as a [`Script`].
@@ -39,6 +40,8 @@ pub struct ScriptProgram {
 }
 
 impl ScriptProgram {
+    /// Its program runs as `run_as`, which must own `work_root`.
+    ///
     /// Build it from a node's script config. `None` when this build carries no
     /// program for that language — reported to the caller, never a silent
     /// fallback to a different interpreter (which would execute authored code
@@ -47,6 +50,7 @@ impl ScriptProgram {
         name: impl Into<String>,
         config: &ScriptConfig,
         work_root: PathBuf,
+        run_as: NodeUid,
     ) -> Option<Self> {
         let language = language_name(config.language);
         let spec = CommandSpec::for_language(language)?;
@@ -55,6 +59,7 @@ impl ScriptProgram {
             spec,
             ProgramSource::inline(language, config.source.clone()),
             work_root,
+            run_as,
         );
         Some(Self {
             name: name.into(),
@@ -123,7 +128,7 @@ pub fn engine_extensions() -> Extensions {
 
 /// The [`Program`] a language resolves to, if this build carries one. The one
 /// place a caller asks instead of naming an executable.
-pub fn program_for_language(language: &str) -> Option<Arc<dyn Program>> {
+pub fn program_for_language(language: &str, run_as: NodeUid) -> Option<Arc<dyn Program>> {
     let spec = CommandSpec::for_language(language)?;
     let source = ProgramSource::inline(language, "");
     Some(Arc::new(CommandProgram::new(
@@ -131,12 +136,17 @@ pub fn program_for_language(language: &str) -> Option<Arc<dyn Program>> {
         spec,
         source,
         std::env::temp_dir(),
+        run_as,
     )))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn me() -> NodeUid {
+        NodeUid::for_slot(0).unwrap()
+    }
     use wheel_core::program::ProgramInput;
 
     fn root() -> PathBuf {
@@ -152,7 +162,7 @@ mod tests {
             source: "print('hi')".into(),
             timeout_secs: None,
         };
-        let script = ScriptProgram::from_config("s", &cfg, root()).unwrap();
+        let script = ScriptProgram::from_config("s", &cfg, root(), me()).unwrap();
         assert_eq!(script.language(), "python");
         assert_eq!(script.source(), "print('hi')");
         assert_eq!(script.program().language(), "python");
@@ -174,7 +184,7 @@ mod tests {
                 source: String::new(),
                 timeout_secs: None,
             };
-            let script = ScriptProgram::from_config("s", &cfg, root()).unwrap();
+            let script = ScriptProgram::from_config("s", &cfg, root(), me()).unwrap();
             assert_eq!(script.language(), expected);
         }
     }
@@ -186,7 +196,7 @@ mod tests {
             source: "print('from a real python')".into(),
             timeout_secs: Some(10),
         };
-        let script = ScriptProgram::from_config("s", &cfg, root()).unwrap();
+        let script = ScriptProgram::from_config("s", &cfg, root(), me()).unwrap();
         let outcome = script.run(vec![]).await.unwrap();
         assert_eq!(outcome.stdout.trim(), "from a real python");
     }
@@ -195,7 +205,7 @@ mod tests {
     /// that program — which is the brief's "execute what it is given".
     #[tokio::test]
     async fn a_script_over_an_arbitrary_program_runs_that_program() {
-        let program = program_for_language("sh").unwrap();
+        let program = program_for_language("sh", me()).unwrap();
         let script = ScriptProgram::over("s", "sh", "ignored", program);
         let outcome = script.run(vec![]).await.unwrap();
         // The registered `sh` program has empty source, so it succeeds with no

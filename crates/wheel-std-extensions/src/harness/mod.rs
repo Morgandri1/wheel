@@ -119,6 +119,13 @@ pub struct SpawnSpec {
     /// Per-node config/credential directory, so two agents can be two accounts.
     pub config_dir: PathBuf,
     pub cwd: PathBuf,
+    /// The uid the child runs as. Stopping it has to be done as that uid.
+    pub run_as: wheel_kernel::spawn::NodeUid,
+    /// The system prompt's text, for a driver that sends it in a request: the
+    /// engine cannot read `prompt_file` back.
+    pub prompt: Option<String>,
+    /// The contents of `mcp_config`, for the same reason.
+    pub mcp_servers: Option<String>,
 }
 
 /// What the engine understood from one line of harness stdout.

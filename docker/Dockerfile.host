@@ -106,7 +106,9 @@ COPY --from=build /src/target/release/wheel /usr/local/bin/wheel
 COPY --from=build /src/target/release/wheel-host /usr/local/bin/wheel-host
 
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY docker/git-askpass.sh /usr/local/libexec/wheel-git-askpass
 RUN chmod +x /usr/local/bin/entrypoint.sh \
+    && chmod 0755 /usr/local/libexec/wheel-git-askpass \
     && test -x /usr/bin/tini \
     && test -x /usr/local/bin/wheel && /usr/local/bin/wheel --help >/dev/null \
     && test -x /usr/local/bin/wheel-host && test -x /usr/local/bin/wheel-engine
