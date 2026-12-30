@@ -268,9 +268,12 @@ script run dir.
         performs every setuid/setgid/setgroups for that project's children and validates the request
         against the block. The engine then holds NO `CAP_SETUID`/`CAP_SETGID`. This needs Morgan's
         sign-off (a long-lived root process per project).
-     3. Otherwise, a named residual accepted by PM: "a compromised engine can join other projects'
-        groups", with group-shared dirs across projects kept to none (every cross-project dir is
-        root-owned and not group-accessible).
+     3. Otherwise, a named Medium residual accepted by PM (adversary accepts it for this task, since
+        it needs an engine compromise first): "a compromised engine can join any group, including
+        other projects' agent and shared-workspace groups and system groups, and reach their
+        group-permitted files; containment against that rests on the engine not being compromised."
+        Group-shared dirs across projects are kept to none (every cross-project dir is root-owned and
+        not group-accessible). Option 1 stays the follow-up.
      Gate test for 1 or 2: from the engine, `setgroups([<another project's base + 1>])` fails.
      - **U2a, user namespaces:** with `CAP_SETUID` in the parent namespace, a `uid_map` write can map any
        uid, and seccomp cannot filter that write. So `clone`, `unshare` and `setns` carrying
