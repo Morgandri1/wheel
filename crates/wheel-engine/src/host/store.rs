@@ -182,10 +182,7 @@ impl Store {
                uid_split        INTEGER NOT NULL DEFAULT 0,
                -- The uid split migration's back-off (plan U4), JSON; root's own record, for the
                -- same reason as uid_split: the data dir is the engine's to change.
-               migrate_backoff  TEXT,
-               -- The pre-migration snapshot (E1), JSON; root's own, kept until the migration is
-               -- through so a retry after a crash reuses it instead of retaking it.
-               migrate_snapshot TEXT
+               migrate_backoff  TEXT
              );
              -- The uid watermark lives outside the projects table on purpose. Deriving the next
              -- uid from max(uid_base) looked right and was not: deleting a project removes its
@@ -204,7 +201,6 @@ impl Store {
             [],
         );
         let _ = conn.execute("ALTER TABLE projects ADD COLUMN migrate_backoff TEXT", []);
-        let _ = conn.execute("ALTER TABLE projects ADD COLUMN migrate_snapshot TEXT", []);
         #[cfg(unix)]
         refuse_if_exposed(path)?;
         Ok(Store {
@@ -406,38 +402,6 @@ impl Store {
             "UPDATE projects SET migrate_backoff = ?2 WHERE id = ?1",
             rusqlite::params![id.to_string(), record],
         )?;
-        Ok(())
-    }
-
-    /// The project's pre-migration snapshot as root stored it (JSON), if any.
-    pub async fn migrate_snapshot(&self, id: &Uuid) -> Result<Option<String>> {
-        let c = self.conn.lock().await;
-        Ok(c.query_row(
-            "SELECT migrate_snapshot FROM projects WHERE id = ?1",
-            rusqlite::params![id.to_string()],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .optional()?
-        .flatten())
-    }
-
-    /// Stores (`Some`) or clears (`None`) the snapshot. A stored one is checkpointed into the
-    /// database file before this returns: the engine's migration step runs next, and a crash after
-    /// it must find the snapshot (synchronous=NORMAL alone does not sync a WAL commit).
-    pub async fn set_migrate_snapshot(&self, id: &Uuid, snapshot: Option<&str>) -> Result<()> {
-        let c = self.conn.lock().await;
-        let n = c.execute(
-            "UPDATE projects SET migrate_snapshot = ?2 WHERE id = ?1",
-            rusqlite::params![id.to_string(), snapshot],
-        )?;
-        anyhow::ensure!(n == 1, "no project {id} to keep a migration snapshot for");
-        if snapshot.is_some() {
-            let busy: i64 = c.query_row("PRAGMA wal_checkpoint(FULL)", [], |r| r.get(0))?;
-            anyhow::ensure!(
-                busy == 0,
-                "host.db: the checkpoint that makes the snapshot durable was blocked"
-            );
-        }
         Ok(())
     }
 
@@ -1038,32 +1002,6 @@ mod journal_mode_tests {
         );
         store.set_migrate_backoff(&id, None).await.unwrap();
         assert_eq!(store.migrate_backoff(&id).await.unwrap(), None);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[tokio::test]
-    async fn the_migration_snapshot_is_roots_survives_an_upsert_and_needs_a_project() {
-        let dir = std::env::temp_dir().join(format!("wheel-host-snap-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("host.db").display().to_string();
-        let store = Store::open(&path).unwrap();
-        let id = Uuid::new_v4();
-        assert!(
-            store.set_migrate_snapshot(&id, Some("{}")).await.is_err(),
-            "never silently dropped"
-        );
-        store.upsert(&id, "s", "dg").await.unwrap();
-        assert_eq!(store.migrate_snapshot(&id).await.unwrap(), None);
-        store.set_migrate_snapshot(&id, Some("{}")).await.unwrap();
-        store.upsert(&id, "s2", "dg2").await.unwrap();
-        drop(store);
-        let reopened = Store::open(&path).unwrap();
-        assert_eq!(
-            reopened.migrate_snapshot(&id).await.unwrap().as_deref(),
-            Some("{}")
-        );
-        reopened.set_migrate_snapshot(&id, None).await.unwrap();
-        assert_eq!(reopened.migrate_snapshot(&id).await.unwrap(), None);
         std::fs::remove_dir_all(&dir).ok();
     }
 

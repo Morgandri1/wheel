@@ -97,33 +97,25 @@ impl Block<'_> {
             };
             std::future::ready(done)
         };
-        let keep = |s: Option<snapshot::Snapshot>| {
-            let done = match s {
-                Some(s) => snapshot::write(data, &s),
-                None => {
-                    snapshot::clear(data);
-                    Ok(())
-                }
-            };
-            std::future::ready(done)
-        };
-        let records = Records {
-            prior: backoff::read(data),
+        self.migrate_with_backoff(
+            recorded,
+            explicit,
+            backoff::read(data),
             persist,
-            snapshot: snapshot::read(data),
-            keep,
-        };
-        self.migrate_with_backoff(recorded, explicit, records, run_migrate_uids)
-            .await
+            run_migrate_uids,
+        )
+        .await
     }
 
-    /// [`Self::migrate_if_needed`] with the migration's records kept wherever the caller keeps
-    /// them ([`Records`]).
-    pub async fn migrate_with_backoff<F, Fut, P, PFut, K, KFut>(
+    /// [`Self::migrate_if_needed`] with the back-off record kept wherever the caller keeps it:
+    /// `prior` is the record as it stands, and `persist` stores a new one (`Some`) or clears it
+    /// (`None`, after a migration went through).
+    pub async fn migrate_with_backoff<F, Fut, P, PFut>(
         &self,
         recorded: bool,
         explicit: bool,
-        records: Records<P, K>,
+        prior: Option<backoff::Record>,
+        persist: P,
         run_migrate_uids: F,
     ) -> Result<()>
     where
@@ -131,15 +123,7 @@ impl Block<'_> {
         Fut: Future<Output = Result<()>>,
         P: Fn(Option<backoff::Record>) -> PFut,
         PFut: Future<Output = Result<()>>,
-        K: Fn(Option<snapshot::Snapshot>) -> KFut,
-        KFut: Future<Output = Result<()>>,
     {
-        let Records {
-            prior,
-            persist,
-            snapshot,
-            keep,
-        } = records;
         let data = self.data;
         if recorded || std::fs::symlink_metadata(data).is_err() || migrate::is_marked(data)? {
             return Ok(());
@@ -177,10 +161,8 @@ impl Block<'_> {
         // Only once nothing of the block runs, so no live agent can grow what is measured
         // (adversary 4 on ef07aaa7).
         crate::host::blocking(|| self.check_space())?;
-        // Once per migration, stored before the engine's step changes anything: a retry after a
-        // host crash between that step and root's reuses it, so the stores the first run made are
-        // never mistaken for plants that were already there (E1, sdk's ruling).
-        let (repos_before, quarantines_before) = self.snapshot(snapshot, &keep).await?.sets();
+        let repos_before = migrate::repos_snapshot(data)?;
+        let quarantines_before = migrate::quarantines_snapshot(data)?;
         if has_db {
             layout::ensure_dir(&self.engine_tmp(), self.base, self.base, 0o700)?;
             if let Err(e) = run_migrate_uids(false).await {
@@ -190,33 +172,7 @@ impl Block<'_> {
             self.ensure_quiet()?;
         }
         crate::host::blocking(|| self.split(has_db, repos_before, quarantines_before))?;
-        persist(None).await?;
-        // Migrated either way: a snapshot left behind is never read again.
-        if let Err(e) = keep(None).await {
-            tracing::warn!(project = %self.label, error = %format!("{e:#}"), "could not clear the pre-migration snapshot");
-        }
-        Ok(())
-    }
-
-    /// The snapshot an earlier attempt stored, or one taken now and stored (durably, by `keep`)
-    /// before it is returned.
-    async fn snapshot<K, KFut>(
-        &self,
-        stored: Option<snapshot::Snapshot>,
-        keep: &K,
-    ) -> Result<snapshot::Snapshot>
-    where
-        K: Fn(Option<snapshot::Snapshot>) -> KFut,
-        KFut: Future<Output = Result<()>>,
-    {
-        if let Some(s) = stored {
-            return Ok(s);
-        }
-        let s = crate::host::blocking(|| snapshot::Snapshot::take(self.data))?;
-        keep(Some(s.clone()))
-            .await
-            .context("refusing to migrate: could not store the pre-migration snapshot")?;
-        Ok(s)
+        persist(None).await
     }
 
     fn check_space(&self) -> Result<()> {
@@ -326,17 +282,6 @@ impl Block<'_> {
     }
 }
 
-/// Where a backend keeps a project's migration records, all root's own: the back-off as it stands
-/// (`prior`) and `persist` to store a new one (`Some`) or clear it (`None`, after a migration went
-/// through); the pre-migration snapshot, if an earlier attempt stored one, and `keep` to store or
-/// clear it. A store must be durable before it returns: the engine's step runs after it.
-pub struct Records<P, K> {
-    pub prior: Option<backoff::Record>,
-    pub persist: P,
-    pub snapshot: Option<snapshot::Snapshot>,
-    pub keep: K,
-}
-
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -352,6 +297,7 @@ fn unix_now() -> u64 {
 /// dir; no process of the block is alive while the project is held, and a record anyone else made
 /// is ignored.
 pub(crate) mod backoff {
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
     use std::path::Path;
 
     use anyhow::Result;
@@ -430,7 +376,19 @@ pub(crate) mod backoff {
 
     /// The record, if root wrote it.
     pub fn read(data: &Path) -> Option<Record> {
-        super::root_file::read(data, RECORD, RECORD_MAX)
+        let dir = migrate::open_dir(data).ok()?;
+        let fd = migrate::open_nofollow(dir.as_fd(), RECORD).ok()??;
+        let st = migrate::fstat(fd.as_fd()).ok()?;
+        // SAFETY: no arguments, cannot fail.
+        let me = unsafe { libc::geteuid() };
+        if migrate::kind(&st) != libc::S_IFREG
+            || st.st_nlink != 1
+            || st.st_uid != me
+            || st.st_size > RECORD_MAX
+        {
+            return None;
+        }
+        serde_json::from_reader(std::fs::File::from(fd)).ok()
     }
 
     #[cfg(test)]
@@ -486,57 +444,17 @@ pub(crate) mod backoff {
 
     /// A migration that went through.
     pub fn clear(data: &Path) {
-        super::root_file::clear(data, RECORD);
-    }
-
-    pub fn write(data: &Path, record: &Record) -> Result<()> {
-        super::root_file::write(data, RECORD, record)
-    }
-}
-
-/// A record root keeps in a data dir it does not own: one JSON file, root's own and single-link.
-/// The engine owns the dir, so it can delete the file but never forge one; each user of this says
-/// what a deleted record costs.
-pub(crate) mod root_file {
-    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-    use std::path::Path;
-
-    use anyhow::Result;
-    use serde::{de::DeserializeOwned, Serialize};
-
-    use crate::host::migrate;
-
-    /// The record at `name`, if root wrote it: a regular single-link file this process's uid owns,
-    /// at most `max` bytes, that parses.
-    pub fn read<T: DeserializeOwned>(data: &Path, name: &str, max: i64) -> Option<T> {
-        let dir = migrate::open_dir(data).ok()?;
-        let fd = migrate::open_nofollow(dir.as_fd(), name).ok()??;
-        let st = migrate::fstat(fd.as_fd()).ok()?;
-        // SAFETY: no arguments, cannot fail.
-        let me = unsafe { libc::geteuid() };
-        if migrate::kind(&st) != libc::S_IFREG
-            || st.st_nlink != 1
-            || st.st_uid != me
-            || st.st_size > max
-        {
-            return None;
-        }
-        serde_json::from_reader(std::fs::File::from(fd)).ok()
-    }
-
-    pub fn clear(data: &Path, name: &str) {
         if let Ok(dir) = migrate::open_dir(data) {
-            if let Ok(name) = migrate::cstr(name) {
+            if let Ok(name) = migrate::cstr(RECORD) {
                 // SAFETY: valid fd and name; unlinks the name, never follows it.
                 unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
             }
         }
     }
 
-    /// Written under a fresh name, synced, then renamed over `name`, and the dir synced.
-    pub fn write<T: Serialize>(data: &Path, name: &str, record: &T) -> Result<()> {
+    pub fn write(data: &Path, record: &Record) -> Result<()> {
         let dir = migrate::open_dir(data)?;
-        let staged = migrate::cstr(&format!("{name}.{}", uuid::Uuid::new_v4().simple()))?;
+        let staged = migrate::cstr(&format!("{RECORD}.{}", uuid::Uuid::new_v4().simple()))?;
         // SAFETY: valid fd and name; O_EXCL with O_NOFOLLOW never opens anything already there.
         let fd = unsafe {
             libc::openat(
@@ -547,91 +465,29 @@ pub(crate) mod root_file {
             )
         };
         if fd < 0 {
-            return Err(migrate::last_os(format!("writing {name}")));
+            return Err(migrate::last_os("writing the migration refusal"));
         }
         // SAFETY: just opened.
         let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
         std::io::Write::write_all(&mut &file, serde_json::to_string(record)?.as_bytes())?;
         file.sync_all()?;
-        let target = migrate::cstr(name)?;
+        let name = migrate::cstr(RECORD)?;
         // SAFETY: valid fd and names; rename replaces whatever is at the name, never follows it.
         if unsafe {
             libc::renameat(
                 dir.as_raw_fd(),
                 staged.as_ptr(),
                 dir.as_raw_fd(),
-                target.as_ptr(),
+                name.as_ptr(),
             )
         } != 0
         {
-            let e = migrate::last_os(format!("placing {name}"));
+            let e = migrate::last_os("placing the migration refusal");
             // SAFETY: valid fd and name.
             unsafe { libc::unlinkat(dir.as_raw_fd(), staged.as_ptr(), 0) };
             return Err(e);
         }
-        // SAFETY: valid fd; makes the rename itself durable.
-        if unsafe { libc::fsync(dir.as_raw_fd()) } != 0 {
-            return Err(migrate::last_os(format!("syncing the dir of {name}")));
-        }
         Ok(())
-    }
-}
-
-/// What was in the data dir before the engine's first `--migrate-uids` run, by (dev, ino): the
-/// `repos/` children and the top-level quarantines (adversary E1). Taken once per migration and
-/// kept until the whole migration is through, so a retry after a host crash between the engine's
-/// step and root's never counts the stores that first run made as already there.
-pub(crate) mod snapshot {
-    use std::collections::HashSet;
-    use std::path::Path;
-
-    use anyhow::Result;
-    use serde::{Deserialize, Serialize};
-
-    use crate::host::migrate;
-
-    pub const RECORD: &str = ".uid-split-snapshot";
-    /// Entries by (dev, ino).
-    pub type Inodes = HashSet<(u64, u64)>;
-    const RECORD_MAX: i64 = 64 << 20;
-
-    #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    pub struct Snapshot {
-        pub repos: Vec<(u64, u64)>,
-        pub quarantines: Vec<(u64, u64)>,
-    }
-
-    impl Snapshot {
-        pub fn take(data: &Path) -> Result<Self> {
-            let mut repos: Vec<_> = migrate::repos_snapshot(data)?.into_iter().collect();
-            let mut quarantines: Vec<_> =
-                migrate::quarantines_snapshot(data)?.into_iter().collect();
-            repos.sort_unstable();
-            quarantines.sort_unstable();
-            Ok(Self { repos, quarantines })
-        }
-
-        pub fn sets(self) -> (Inodes, Inodes) {
-            (
-                self.repos.into_iter().collect(),
-                self.quarantines.into_iter().collect(),
-            )
-        }
-    }
-
-    /// The snapshot, if root wrote it. The engine can delete the file (its dir), never forge it:
-    /// a deleted one is taken again, which only ever quarantines more.
-    pub fn read(data: &Path) -> Option<Snapshot> {
-        super::root_file::read(data, RECORD, RECORD_MAX)
-    }
-
-    pub fn write(data: &Path, snapshot: &Snapshot) -> Result<()> {
-        super::root_file::write(data, RECORD, snapshot)
-    }
-
-    pub fn clear(data: &Path) {
-        super::root_file::clear(data, RECORD);
     }
 }
 
@@ -1019,148 +875,6 @@ mod quarantine_tests {
             !data.join(layout::ENGINE_TMP).exists(),
             "nothing was changed"
         );
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    /// E1 across a host crash: the snapshot is stored before the engine's step runs, and an
-    /// attempt after one whose host step never finished reuses it rather than taking it again, so
-    /// the stores the first run made never count as already there.
-    #[test]
-    fn the_pre_migration_snapshot_is_stored_before_the_engines_step_and_reused_after_a_crash() {
-        use std::os::unix::fs::MetadataExt;
-        let root = std::env::temp_dir().join(format!("wheel-prep-{}", uuid::Uuid::new_v4()));
-        let (data, scratch, proc_root) = (root.join("p"), root.join("s"), root.join("proc"));
-        std::fs::create_dir_all(data.join("repos/planted")).unwrap();
-        std::fs::create_dir_all(&proc_root).unwrap();
-        std::fs::write(data.join("wheel.db"), "db").unwrap();
-        let id_of = |p: &Path| {
-            let m = std::fs::symlink_metadata(p).unwrap();
-            (m.dev(), m.ino())
-        };
-        let planted = id_of(&data.join("repos/planted"));
-        if me().0 != me().1 {
-            // engine-tmp is made base:base, and the block here is this process's own uid.
-            eprintln!("skipped: needs uid == gid, or root");
-            std::fs::remove_dir_all(&root).unwrap();
-            return;
-        }
-        let block = Block {
-            data: &data,
-            scratch: &scratch,
-            proc_root: &proc_root,
-            base: me().0,
-            stride: 64,
-            label: "t",
-        };
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let stored = std::cell::RefCell::new(None::<snapshot::Snapshot>);
-        let stores = std::cell::Cell::new(0);
-        let attempt = |prior: Option<snapshot::Snapshot>| {
-            let records = Records {
-                prior: None,
-                persist: |_| async { Ok(()) },
-                snapshot: prior,
-                keep: |s: Option<snapshot::Snapshot>| {
-                    if s.is_some() {
-                        stores.set(stores.get() + 1);
-                    }
-                    *stored.borrow_mut() = s;
-                    async { Ok(()) }
-                },
-            };
-            rt.block_on(block.migrate_with_backoff(false, false, records, |check| {
-                if !check {
-                    assert!(
-                        stored.borrow().is_some(),
-                        "the snapshot is kept before the engine changes anything"
-                    );
-                    std::fs::create_dir_all(data.join("repos/run1")).unwrap();
-                }
-                async { Ok(()) }
-            }))
-        };
-        // The engine's step went through; root's did not (no manifest stands in for the crash).
-        assert!(attempt(None).is_err());
-        let first = stored
-            .borrow()
-            .clone()
-            .expect("kept: the migration is not through");
-        let run1 = id_of(&data.join("repos/run1"));
-        assert!(
-            first.repos.contains(&planted),
-            "the plant was already there"
-        );
-        assert!(!first.repos.contains(&run1), "run 1's store was not");
-
-        assert!(attempt(Some(first.clone())).is_err());
-        assert_eq!(stores.get(), 1, "the retry took no snapshot of its own");
-        assert_eq!(
-            stored.borrow().as_ref(),
-            Some(&first),
-            "and left the first in place"
-        );
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn a_stored_snapshot_is_returned_as_is_and_a_new_one_is_stored_before_it_is_used() {
-        let root = std::env::temp_dir().join(format!("wheel-prep-{}", uuid::Uuid::new_v4()));
-        let data = root.join("p");
-        std::fs::create_dir_all(data.join("repos/planted")).unwrap();
-        let block = Block {
-            data: &data,
-            scratch: &root,
-            proc_root: &root,
-            base: 40_000,
-            stride: 64,
-            label: "t",
-        };
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let kept = std::cell::RefCell::new(Vec::new());
-        let keep = |s: Option<snapshot::Snapshot>| {
-            kept.borrow_mut().push(s);
-            async { Ok(()) }
-        };
-        let first = rt.block_on(block.snapshot(None, &keep)).unwrap();
-        assert_eq!(first.repos.len(), 1);
-        assert_eq!(*kept.borrow(), [Some(first.clone())]);
-        std::fs::create_dir(data.join("repos/run1")).unwrap();
-        let again = rt
-            .block_on(block.snapshot(Some(first.clone()), &keep))
-            .unwrap();
-        assert_eq!(again, first, "run 1's store is not in it");
-        assert_eq!(kept.borrow().len(), 1, "nothing taken or stored again");
-        let refused = rt.block_on(block.snapshot(None, &|_| async { anyhow::bail!("disk full") }));
-        assert!(refused.unwrap_err().to_string().contains("could not store"));
-        std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn a_snapshot_record_root_did_not_write_counts_for_nothing() {
-        let root = std::env::temp_dir().join(format!("wheel-prep-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&root).unwrap();
-        let s = snapshot::Snapshot {
-            repos: vec![(1, 2)],
-            quarantines: vec![(3, 4)],
-        };
-        snapshot::write(&root, &s).unwrap();
-        assert_eq!(snapshot::read(&root), Some(s));
-        std::fs::rename(root.join(snapshot::RECORD), root.join("real")).unwrap();
-        std::fs::hard_link(root.join("real"), root.join(snapshot::RECORD)).unwrap();
-        assert_eq!(
-            snapshot::read(&root),
-            None,
-            "a second link is not root's record"
-        );
-        std::fs::remove_file(root.join(snapshot::RECORD)).unwrap();
-        std::os::unix::fs::symlink(root.join("real"), root.join(snapshot::RECORD)).unwrap();
-        assert_eq!(snapshot::read(&root), None, "nor is a link");
-        snapshot::clear(&root);
-        assert!(std::fs::symlink_metadata(root.join(snapshot::RECORD)).is_err());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
