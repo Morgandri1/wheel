@@ -4,7 +4,8 @@
 
 //! Uid split: stopping a session ends everything under its uid, `setsid`
 //! children included, and never the session that replaces it. And every kind of
-//! child the engine starts is given temporary files of its node's own.
+//! child the engine starts is given temporary files of its node's own. And the
+//! disk cap trims a node's build output as that node, and no other's.
 //!
 //! Needs root: `cargo test -p wheel-engine --test uid_split_stop -- --ignored`.
 //! Its own `main` (no libtest), because the supervisor acts as a node by
@@ -28,10 +29,12 @@ use wheel_engine::supervisor::{ClearReason, StopReason, Supervisor};
 use wheel_engine::Config;
 use wheel_kernel::config::{HarnessAuthPolicy, DEFAULT_STARTUP_DEADLINE_SECS};
 use wheel_kernel::layout;
-use wheel_kernel::spawn::{run_children_in, NodeUid, UidBlock};
+use wheel_kernel::spawn::{child_command, run_children_in, NodeUid, UidBlock};
 
 const BASE: u32 = 52300;
 const FETCH_UID: u32 = BASE + 61;
+/// Small enough for the test to go over, and far more than a session leaves.
+const NODE_CAP: u64 = 4 << 20;
 const NAME: &str = "a_setsid_child_dies_with_its_session_and_the_next_session_lives";
 
 /// Leaves a child outside its process group, records both, and reads until killed.
@@ -238,6 +241,70 @@ async fn a_script_program_childs_tmpdir_is_its_run_directory(cfg: &Config, root:
     assert_eq!(said.parent(), Some(work.as_path()), "{}", out.stderr);
 }
 
+fn uid_of(db: &Mutex<rusqlite::Connection>, node: uuid::Uuid) -> NodeUid {
+    let slots = wheel_kernel::db::slots::all(&db.lock().unwrap()).unwrap();
+    let held = slots.iter().find(|held| held.node == node).unwrap();
+    NodeUid::for_slot(held.slot).unwrap()
+}
+
+/// Try to make a file of twice the cap as `node`.
+async fn fill(node: NodeUid, file: &Path) -> std::process::Output {
+    let size = (NODE_CAP * 2).to_string();
+    child_command("python3", node, Path::new("/"))
+        .args([
+            "-I",
+            "-c",
+            "import sys; open(sys.argv[1], 'wb').write(b'x' * int(sys.argv[2]))",
+        ])
+        .arg(file)
+        .arg(size)
+        .output()
+        .await
+        .unwrap()
+}
+
+/// Both nodes end up over their cap; only the one that starts is trimmed.
+async fn a_start_trims_its_own_build_output_and_no_one_elses(
+    sup: &Arc<Supervisor>,
+    db: &Mutex<rusqlite::Connection>,
+    project_scratch: &Path,
+    a: uuid::Uuid,
+) {
+    let other = wheel_board::Node::new(
+        uuid::Uuid::new_v4(),
+        "two".parse().unwrap(),
+        wheel_board::Position::default(),
+        wheel_board::NodeConfig::Agent(wheel_board::AgentConfig::default()),
+    );
+    board::create(&db.lock().unwrap(), &other).unwrap();
+    let b = other.id;
+    // Its first start makes its directories.
+    sup.start(b).await.unwrap();
+    sup.stop(b, StopReason::User).await.unwrap();
+
+    let target = |node: uuid::Uuid| {
+        project_scratch
+            .join(&node.simple().to_string()[..12])
+            .join("target")
+    };
+    for node in [a, b] {
+        let out = fill(uid_of(db, node), &target(node).join("built")).await;
+        assert!(out.status.success(), "{out:?}");
+    }
+    let out = fill(uid_of(db, a), &target(b).join("planted")).await;
+    assert!(
+        !out.status.success(),
+        "one node wrote another's build output"
+    );
+    assert!(!target(b).join("planted").exists());
+
+    sup.start(b).await.unwrap();
+    assert!(!target(b).join("built").exists(), "not trimmed");
+    let kept = std::fs::metadata(target(a).join("built")).unwrap();
+    assert_eq!(kept.len(), NODE_CAP * 2);
+    sup.stop(b, StopReason::User).await.unwrap();
+}
+
 /// The `(leader, setsid child)` of each session so far.
 fn sessions(pids: &Path) -> Vec<[u32; 2]> {
     std::fs::read_to_string(pids)
@@ -341,6 +408,7 @@ async fn run(root: PathBuf) {
         !second.iter().any(|&p| alive(p))
     })
     .await;
+    a_start_trims_its_own_build_output_and_no_one_elses(&sup, &db, &own, node.id).await;
     std::fs::remove_dir_all(&own).unwrap();
 }
 
@@ -359,6 +427,7 @@ fn main() {
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
     // Before there is a second thread to read the environment.
     shim_git(&root);
+    std::env::set_var("WHEEL_SCRATCH_NODE_CAP_BYTES", NODE_CAP.to_string());
     tokio::runtime::Runtime::new()
         .unwrap()
         .block_on(run(root.clone()));
