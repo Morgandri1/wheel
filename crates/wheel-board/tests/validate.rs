@@ -594,3 +594,35 @@ fn extension_settings_are_checked_for_version_and_size_only() {
     let too_big = config(1, wheel_board::MAX_EXTENSION_SETTINGS_BYTES);
     assert!(wheel_board::validate_config(&too_big).is_err());
 }
+
+fn agent_with_workspaces(paths: &[&str]) -> NodeConfig {
+    let workspaces: Vec<_> = paths
+        .iter()
+        .map(|p| serde_json::json!({"path": p}))
+        .collect();
+    serde_json::from_value(serde_json::json!({
+        "type": "agent",
+        "harness": "claude",
+        "system_prompt": "",
+        "run_on_startup": false,
+        "ephemeral_context": false,
+        "workspaces": workspaces,
+    }))
+    .unwrap()
+}
+
+#[test]
+fn duplicate_workspace_paths_are_refused_after_normalisation() {
+    for paths in [["a", "a"], ["a", "./a"], ["a/", "a"], ["a//b", "./a/b/"]] {
+        let expected = normalize_chest_key(paths[0]).unwrap();
+        assert_eq!(
+            validate_config(&agent_with_workspaces(&paths)),
+            Err(ConfigError::DuplicateWorkspacePath(expected)),
+            "{paths:?}"
+        );
+    }
+    assert_eq!(
+        validate_config(&agent_with_workspaces(&["a", "b", "a/b", "A"])),
+        Ok(())
+    );
+}

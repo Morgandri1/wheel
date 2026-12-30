@@ -49,6 +49,8 @@ pub enum ConfigError {
     BadVaultKey(String),
     #[error("workspace path must be relative, with no '..' or absolute segments")]
     BadWorkspacePath,
+    #[error("two workspaces have the path {0:?}")]
+    DuplicateWorkspacePath(String),
     #[error("workspace git url must be http(s):// or file:// — an ssh URL cannot authenticate from the credential helper and would hang on a key prompt")]
     BadWorkspaceUrl,
     #[error("workspace git url must not contain credentials: put the token in a vault, never in a URL that is written to .git/config")]
@@ -190,8 +192,12 @@ pub fn validate_config_with(cfg: &NodeConfig, allow_hosts: &[String]) -> Result<
                     max: MAX_SYSTEM_PROMPT,
                 });
             }
+            let mut paths = std::collections::HashSet::new();
             for ws in &a.workspaces {
-                validate_workspace(ws)?;
+                let path = validate_workspace(ws)?;
+                if !paths.insert(path.clone()) {
+                    return Err(ConfigError::DuplicateWorkspacePath(path));
+                }
             }
             Ok(())
         }
@@ -391,12 +397,13 @@ fn validate_tool(cfg: &ToolConfig, allow_hosts: &[String]) -> Result<(), ConfigE
 /// A workspace is a directory the engine creates and a repository it clones, so
 /// both halves are attacker-reachable in the way §2 means: an agent that can
 /// place or update a node writes this config, and an agent is untrusted code.
-pub fn validate_workspace(ws: &crate::node::Workspace) -> Result<(), ConfigError> {
+/// Returns the normalised path.
+pub fn validate_workspace(ws: &crate::node::Workspace) -> Result<String, ConfigError> {
     // Same rules as a chest key: relative, no traversal, no absolute paths.
-    normalize_chest_key(&ws.path).map_err(|_| ConfigError::BadWorkspacePath)?;
+    let path = normalize_chest_key(&ws.path).map_err(|_| ConfigError::BadWorkspacePath)?;
 
     let Some(git) = &ws.git else {
-        return Ok(());
+        return Ok(path);
     };
 
     // A URL carrying `user:password@` is the exact shape that put a live PAT
@@ -424,7 +431,7 @@ pub fn validate_workspace(ws: &crate::node::Workspace) -> Result<(), ConfigError
     {
         return Err(ConfigError::BadWorkspaceUrl);
     }
-    Ok(())
+    Ok(path)
 }
 
 /// Normalise and validate a chest blob key: relative, no `..`, no absolute
