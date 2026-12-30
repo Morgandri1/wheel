@@ -9,8 +9,13 @@
 //! uses a uid block at the very top of the 31-bit range that allocation never reaches. It re-runs
 //! itself through the real launch path ([`super::engine_drop`] then [`super::seccomp`]) and checks,
 //! from inside, what an engine would hold. One line per check; exit 0 only if every line passes.
+//! Before it reports, nothing of the probe block may be left: no process, no entry in a shared temp
+//! dir, no SysV IPC object (adversary ff5571cd). The allocator never hands that block out either.
 
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::{Duration, Instant};
 
 use super::{engine_drop, seccomp};
 
@@ -210,7 +215,154 @@ fn from_host(base: u32) -> Vec<Line> {
         }
         Err(e) => lines.push(line(false, "engine launch", e.to_string())),
     }
+    lines.push(clear_block(&(base..base + seccomp::BLOCK), &Places::host()));
     lines
+}
+
+/// Where the probe block could leave something behind, so a test can point it at temp dirs.
+struct Places {
+    proc_root: PathBuf,
+    temp: Vec<PathBuf>,
+    sysvipc: PathBuf,
+}
+
+impl Places {
+    fn host() -> Self {
+        Places {
+            proc_root: "/proc".into(),
+            temp: ["/tmp", "/var/tmp", "/dev/shm"].map(PathBuf::from).to_vec(),
+            sysvipc: "/proc/sysvipc".into(),
+        }
+    }
+}
+
+const CLEAR_GRACE: Duration = Duration::from_secs(2);
+
+/// Kills every process of the block and removes whatever it owns in a shared temp dir or SysV IPC,
+/// then checks again: a FAIL names what is still there.
+fn clear_block(block: &Range<u32>, places: &Places) -> Line {
+    const NAME: &str = "probe block cleared";
+    let deadline = Instant::now() + CLEAR_GRACE;
+    loop {
+        let pids = pids_in(&places.proc_root, block);
+        if pids.is_empty() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            return line(false, NAME, format!("processes survived SIGKILL: {pids:?}"));
+        }
+        for pid in pids {
+            // SAFETY: a signal to a pid read from /proc; at worst it has already exited.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut removed = Vec::new();
+    for entry in owned_temp_entries(&places.temp, block) {
+        let gone = match std::fs::symlink_metadata(&entry) {
+            Ok(m) if m.is_dir() => std::fs::remove_dir_all(&entry),
+            _ => std::fs::remove_file(&entry),
+        };
+        if gone.is_ok() {
+            removed.push(entry.display().to_string());
+        }
+    }
+    for (kind, id) in ipc_objects(&places.sysvipc, block) {
+        if remove_ipc(kind, id).is_ok() {
+            removed.push(format!("SysV {kind} {id}"));
+        }
+    }
+    let mut left: Vec<String> = owned_temp_entries(&places.temp, block)
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    left.extend(
+        ipc_objects(&places.sysvipc, block)
+            .into_iter()
+            .map(|(kind, id)| format!("SysV {kind} {id}")),
+    );
+    match (left.is_empty(), removed.is_empty()) {
+        (false, _) => line(false, NAME, format!("could not remove {left:?}")),
+        (true, true) => line(true, NAME, "nothing left"),
+        (true, false) => line(true, NAME, format!("removed {removed:?}")),
+    }
+}
+
+/// Live processes any of whose uids is in `block`. A zombie holds nothing and is not counted.
+fn pids_in(proc_root: &Path, block: &Range<u32>) -> Vec<i32> {
+    let Ok(dir) = std::fs::read_dir(proc_root) else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .filter_map(|e| {
+            let pid: i32 = e.file_name().to_str()?.parse().ok()?;
+            let status = std::fs::read_to_string(e.path().join("status")).ok()?;
+            let zombie = status_field(&status, "State").is_some_and(|s| s.starts_with('Z'));
+            let held = status_field(&status, "Uid")?
+                .split_whitespace()
+                .filter_map(|v| v.parse::<u32>().ok())
+                .any(|u| block.contains(&u));
+            (held && !zombie).then_some(pid)
+        })
+        .collect()
+}
+
+/// Top-level entries of the shared temp dirs that a uid of `block` owns. Links are not followed.
+fn owned_temp_entries(temp: &[PathBuf], block: &Range<u32>) -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    temp.iter()
+        .filter_map(|root| std::fs::read_dir(root).ok())
+        .flat_map(|dir| dir.flatten())
+        .filter(|e| std::fs::symlink_metadata(e.path()).is_ok_and(|m| block.contains(&m.uid())))
+        .map(|e| e.path())
+        .collect()
+}
+
+/// SysV IPC objects whose owner or creator is in `block`, as `(shm|msg|sem, id)`.
+fn ipc_objects(sysvipc: &Path, block: &Range<u32>) -> Vec<(&'static str, i32)> {
+    let mut found = Vec::new();
+    for kind in ["shm", "msg", "sem"] {
+        let Ok(listing) = std::fs::read_to_string(sysvipc.join(kind)) else {
+            continue;
+        };
+        let mut lines = listing.lines();
+        let cols: Vec<&str> = lines
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect();
+        let at = |name| cols.iter().position(|c| *c == name);
+        let (Some(uid), Some(cuid)) = (at("uid"), at("cuid")) else {
+            continue;
+        };
+        for l in lines {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            let owned = [uid, cuid].iter().any(|&i| {
+                f.get(i)
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .is_some_and(|u| block.contains(&u))
+            });
+            if let (true, Some(id)) = (owned, f.get(1).and_then(|v| v.parse().ok())) {
+                found.push((kind, id));
+            }
+        }
+    }
+    found
+}
+
+fn remove_ipc(kind: &str, id: i32) -> std::io::Result<()> {
+    // SAFETY: IPC_RMID reads no buffer; a null one is accepted.
+    let rc = unsafe {
+        match kind {
+            "shm" => libc::shmctl(id, libc::IPC_RMID, std::ptr::null_mut()),
+            "msg" => libc::msgctl(id, libc::IPC_RMID, std::ptr::null_mut()),
+            _ => libc::semctl(id, 0, libc::IPC_RMID),
+        }
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Parses a line the `--as-engine` child printed, so the parent's exit code counts it.
@@ -613,6 +765,113 @@ mod tests {
             "{}",
             l.detail
         );
+    }
+
+    fn temp_places() -> (PathBuf, Places) {
+        let root = std::env::temp_dir().join(format!("wheel-probe-clear-{}", uuid::Uuid::new_v4()));
+        let places = Places {
+            proc_root: root.join("proc"),
+            temp: vec![root.join("tmp"), root.join("shm")],
+            sysvipc: root.join("sysvipc"),
+        };
+        for d in [
+            &places.proc_root,
+            &places.temp[0],
+            &places.temp[1],
+            &places.sysvipc,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        (root, places)
+    }
+
+    fn own_uid() -> u32 {
+        // SAFETY: no arguments, cannot fail.
+        unsafe { libc::geteuid() }
+    }
+
+    #[test]
+    fn what_the_block_owns_in_shared_temp_is_removed_and_nothing_else() {
+        let (root, places) = temp_places();
+        let me = own_uid();
+        std::fs::create_dir_all(places.temp[0].join("left/deep")).unwrap();
+        std::fs::write(places.temp[1].join("seg"), "").unwrap();
+        let elsewhere = me + 1..me + 2;
+        assert!(clear_block(&elsewhere, &places).verdict == Verdict::Pass);
+        assert!(
+            places.temp[0].join("left").exists(),
+            "another uid's entry is kept"
+        );
+
+        let block = me..me + 1;
+        let l = clear_block(&block, &places);
+        assert_eq!(l.verdict, Verdict::Pass, "{l}");
+        assert!(l.detail.starts_with("removed"), "{l}");
+        assert!(owned_temp_entries(&places.temp, &block).is_empty());
+        assert_eq!(clear_block(&block, &places).detail, "nothing left");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn processes_of_the_block_are_found_and_zombies_are_not() {
+        let (root, places) = temp_places();
+        for (pid, uid, state) in [(10, 500, "S"), (11, 900, "R"), (12, 501, "Z"), (13, 0, "S")] {
+            let dir = places.proc_root.join(pid.to_string());
+            std::fs::create_dir_all(&dir).unwrap();
+            let status = format!("State:\t{state} (x)\nUid:\t0\t{uid}\t0\t0\n");
+            std::fs::write(dir.join("status"), status).unwrap();
+        }
+        std::fs::create_dir_all(places.proc_root.join("self")).unwrap();
+        assert_eq!(pids_in(&places.proc_root, &(500..564)), vec![10]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_process_that_outlives_sigkill_fails_the_line() {
+        let (root, places) = temp_places();
+        // A pid that cannot be signalled and never goes away: the fake /proc keeps listing it.
+        let dir = places.proc_root.join(i32::MAX.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("status"), "State:\tS\nUid:\t700\t700\t700\t700\n").unwrap();
+        let l = clear_block(&(700..764), &places);
+        assert_eq!(l.verdict, Verdict::Fail);
+        assert!(l.detail.contains("survived SIGKILL"), "{l}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ipc_objects_of_the_block_are_listed_by_owner_or_creator() {
+        let (root, places) = temp_places();
+        std::fs::write(
+            places.sysvipc.join("shm"),
+            "       key      shmid perms size cpid lpid nattch   uid   gid  cuid  cgid\n                      0      7   600   10    1    1      0   500   500     0     0\n                      0      8   600   10    1    1      0     0     0   501     0\n                      0      9   600   10    1    1      0     0     0     0     0\n",
+        )
+        .unwrap();
+        assert_eq!(
+            ipc_objects(&places.sysvipc, &(500..564)),
+            vec![("shm", 7), ("shm", 8)]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn as_root_a_probe_run_leaves_nothing_of_its_block() {
+        if own_uid() != 0 {
+            eprintln!("skipped: needs root");
+            return;
+        }
+        let base = 61_248;
+        let block = base..base + seccomp::BLOCK;
+        let lines = from_host(base);
+        let cleared = lines
+            .iter()
+            .find(|l| l.name == "probe block cleared")
+            .unwrap();
+        assert_eq!(cleared.verdict, Verdict::Pass, "{cleared}");
+        let host = Places::host();
+        assert!(pids_in(&host.proc_root, &block).is_empty());
+        assert!(owned_temp_entries(&host.temp, &block).is_empty());
+        assert!(ipc_objects(&host.sysvipc, &block).is_empty());
     }
 
     #[test]
