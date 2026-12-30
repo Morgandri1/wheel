@@ -327,10 +327,12 @@ e. Moving claude/codex token classification (kernel auth.rs matches on Harness) 
 4. **Point `wheel-core` at Wheel's own copy first:** a `[patch]` to the engine's bundled source, so Wheel's repository is
    never fetched. A patch changes `wheel-core`'s lock entry, and `--locked` then refuses (checked with cargo 1.101), so the
    host adjusts a **copy** of the committed `Cargo.lock` offline. Every entry in the copy is either unchanged from the
-   committed lock or, for `wheel-core` and what it needs, taken from Wheel's `Cargo.lock`; anything else refuses the
-   install. Then `cargo fetch --locked` and `cargo vendor --locked --versioned-dirs` against the copy. The host never
+   committed lock, byte for byte, or, for `wheel-core` and its dependency closure, taken from Wheel's `Cargo.lock`; anything
+   else refuses the install. A registry entry whose checksum differs from the committed lock refuses, and the newer value
+   is never taken. Then `cargo fetch --locked` and `cargo vendor --locked --versioned-dirs` against the copy. The host never
    picks a version itself: otherwise the operator's commit would pin the crate but not the code that runs. A missing or
-   stale committed lock is refused. Any failure stores nothing.
+   stale committed lock is refused. Any failure stores nothing. The local check behind the cargo 1.101 note used one git
+   dependency and **no registry dependencies**; QA's test plan needs a row for a crate that has them.
 5. Vendored crates that ship such files are **not** refused: Cargo reads config only from its working directory's ancestors
    and `CARGO_HOME`, never from a dependency's directory, and the pinned `RUSTUP_TOOLCHAIN` overrides a toolchain file. So
    every `cargo`, `rustc` and `rustup` call runs outside the checkout and vendor trees with `--manifest-path`. Test: a
@@ -393,8 +395,11 @@ fn main() -> std::process::ExitCode {
 
 ### 5.3 Scheduling
 
-- One host-wide build slot: one build at a time, nice'd, with LRU cleanup of the store under a disk cap that never removes a
-  binary in use.
+- One host-wide build slot: one build at a time, nice'd.
+- **Binary store cap:** 2 GiB per project (`extensions.store.per_project_bytes`). Least-recently-used binaries are
+  evicted down to the cap, never the one in use, so eviction never leaves a project with nothing. A single binary larger
+  than the cap refuses the build (`build_capped:store_bytes`) and the old binary stays. A binary shared by several projects
+  counts against each and is removed only when none keeps it.
 - **Build caps (K2)** are host config. Over any cap the build is killed, the old binary stays, and the audit records
   `build_capped:<which>`.
 
@@ -979,6 +984,27 @@ from it needs consent for that reason. What stays:
 message, and the message arrives as `type="extension"` with `node_type` (N7). It is created under the normal wire rules. It
 is not a manage (`write`) wire and needs no special consent tier.
 
+**Accepted residuals under O10** (adversary). These are accepted, not holes to close:
+
+- A handler that transforms a secret (encodes, slices or hashes it) slips past T5's exact-value masking. T5 catches
+  accidents and is not containment.
+- Confused deputy: an agent wired to a secret-holding extension node can make it **use** the secret on the agent's behalf.
+  That is the product, as with tool ops.
+- A malicious crate can leak secrets anyway (K4).
+
+**Must stay** (adversary). A change that drops any one of these needs a new ruling:
+
+1. Inject only: no vault read, no `secret_get`, no `SecretStore` or vault handle.
+2. A handler gets the selected keys only.
+3. Board apply, `place` and `grant` never create a vault or manage wire.
+4. Creating or widening an `inject` wire, and creating an extension→agent `write` wire, take a Session at most 1 h old on
+   hosted (§7.4).
+5. T3: an owned node takes no vault wire.
+6. A type with a vault or manage cell is not placeable.
+7. S1, with the refusal of a language change while the node holds a vault wire (§3.4).
+8. T5 masking.
+9. An extension→agent `send` is gated by the wire and arrives as `type="extension"`.
+
 Built-in script and tool nodes keep today's rules.
 
 ### 12.3 Engine handling
@@ -989,8 +1015,9 @@ pointer), then the handler's `validate`. `extension`, `kind` and `version` are f
 Schema 2020-12: `type`, `properties`, `required`, `items`, `prefixItems`, `enum`, `const`, `minimum`, `maximum`,
 `exclusiveMinimum`, `exclusiveMaximum`, `minLength`, `maxLength`, `pattern`, `minItems`, `maxItems`, `uniqueItems`,
 `additionalProperties`, `format` (annotation only), `title`, `description`, `default`, `examples`, `oneOf`, `anyOf`,
-`allOf`, `not`; `$ref` only to a local `#/...` pointer; and Wheel's marker `x-wheel-vault-ref`. Anything else is refused at
-registration. **A credential-bearing field is a vault reference, never an inline value.** The schema marks it with `x-wheel-vault-ref: true`, the engine
+`allOf`, `not`, `$defs`, `definitions` (draft-07 generator output), `$schema` (accepted as a string and never dereferenced),
+`$ref`, and Wheel's marker `x-wheel-vault-ref`. A `$ref` is local only: `#`, `#/$defs/…` or `#/definitions/…`; a remote or
+relative-file one is refused. Anything else is refused at registration. **A credential-bearing field is a vault reference, never an inline value.** The schema marks it with `x-wheel-vault-ref: true`, the engine
 resolves it at call time only over the node's own `inject` wire, and `/v1/board` never resolves it. A reference naming a
 vault, or a key, that the wire does not select is refused at PATCH and again at resolve. The engine can only guard
 fields the schema marks. This changes main's rule that settings hold no vault references (`extension.rs`).
@@ -1103,6 +1130,11 @@ Consent object (§12.2), each refusal checked to have created or changed nothing
 matching object creates the wire; renaming the vault afterwards leaves the wire and its consent working; widening the keys
 without a new object gives `consent_required`, with a stale or partial one `consent_mismatch`, and with a matching one
 succeeds; a matching object sent with an ApiToken, or with a Session older than 1 h, is still refused.
+
+Schema (§12.3): `$defs`, `definitions` and a string `$schema` register, a local `$ref` into each resolves, `$schema` causes
+no fetch, and a remote or relative-file `$ref` is refused. Build and store (§5): a changed registry checksum is refused and
+the committed one is not replaced; the store evicts least-recently-used to the cap, never the binary in use, and a binary
+over the cap is refused with the old one kept.
 
 Milestone **M1c**, after M1a: sdk-core (types, matrix, floor), sdk-runtime (verbs, store, events), sdk-extensions (decl,
 `wheel.std` as the first user), web later.
