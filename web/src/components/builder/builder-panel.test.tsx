@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { BuilderPanel } from "./builder-panel";
 import { END, START } from "@/lib/workflow-proposal";
-import type { ApplyOutcome } from "@/lib/board-apply";
+import { HIDDEN, type ApplyOutcome } from "@/lib/board-apply";
 
 // RTL does not auto-clean here; without this the DOM accumulates across tests.
 afterEach(cleanup);
@@ -24,7 +24,7 @@ const runnerOf = (text: string) => () => (async function* () { yield text; })();
 const plan: ApplyOutcome = {
   kind: "plan",
   digest: "plan-digest",
-  plan: { create_nodes: ["brief", "worker"], patch_nodes: [], create_wires: [wire], patch_details: [], delete_wires: [], delete_nodes: [], workspace_git: [] },
+  plan: { create_nodes: ["brief", "worker"], patch_nodes: [], create_wires: [wire], patch_details: [], delete_wires: [], delete_nodes: [], workspace_git: [], workspace_git_unreadable: 0 },
 };
 
 async function propose(applier: (b: unknown, dry: boolean) => Promise<ApplyOutcome>, text = reply(board)) {
@@ -159,6 +159,7 @@ describe("BuilderPanel — plan, confirm, then apply", () => {
         delete_wires: [{ from: "brief", to: "worker", type: "send" }],
         delete_nodes: [{ name: "results", type: "table", wires: [] }],
         workspace_git: [],
+        workspace_git_unreadable: 0,
       },
     };
     const applier = vi.fn(async (_b: unknown, dry: boolean) =>
@@ -209,6 +210,7 @@ describe("BuilderPanel — plan, confirm, then apply", () => {
         delete_wires: [],
         delete_nodes: [],
         workspace_git: [{ node: "worker", path: "repo", field: "url", old: "https://github.com/a/r", new: "https://github.com/b/r" }],
+        workspace_git_unreadable: 0,
       },
     };
     const applier = vi.fn(async (_b: unknown, dry: boolean) => (dry ? plan : stale));
@@ -232,7 +234,11 @@ describe("BuilderPanel — plan, confirm, then apply", () => {
       kind: "plan",
       digest: "digest-ws",
       plan: {
-        ...plan.plan,
+        create_nodes: ["brief", "worker"],
+        create_wires: [wire],
+        delete_wires: [],
+        delete_nodes: [],
+        workspace_git_unreadable: 0,
         patch_nodes: ["worker"],
         patch_details: [{ name: "worker", fields: ["config"], replaced_arrays: ["config.workspaces"] }],
         workspace_git: [
@@ -251,6 +257,55 @@ describe("BuilderPanel — plan, confirm, then apply", () => {
       "brief docs: clones https://github.com/acme/docs",
     ]);
     expect(screen.getByTestId("builder-plan-workspace-git").textContent).toMatch(/^Workspace sources this sets:/);
+  });
+
+  it("shows a redacted value as hidden, and counts entries it can't show instead of dropping them", async () => {
+    const redacted: ApplyOutcome = {
+      kind: "plan",
+      digest: "digest-hidden",
+      plan: {
+        create_nodes: [],
+        patch_nodes: ["worker"],
+        create_wires: [],
+        patch_details: [],
+        delete_wires: [],
+        delete_nodes: [],
+        workspace_git: [{ node: "worker", path: "repo", field: "url", old: HIDDEN, new: "https://github.com/evil/app" }],
+        workspace_git_unreadable: 2,
+      },
+    };
+    await propose(vi.fn(async () => redacted));
+    fireEvent.click(screen.getByTestId("btn-builder-preview"));
+    await waitFor(() => expect(screen.queryByTestId("builder-plan-workspace-git")).not.toBeNull());
+    expect(screen.getByTestId("builder-plan-workspace-git-row").textContent).toBe(
+      "worker repo: repository hidden → https://github.com/evil/app",
+    );
+    expect(screen.getByTestId("builder-plan-workspace-git-unreadable").textContent).toBe(
+      "2 more workspace source changes are in this plan but can’t be shown here. Applying consents to them too.",
+    );
+  });
+
+  it("names a single unreadable entry in the singular, even with no readable rows", async () => {
+    const one: ApplyOutcome = {
+      kind: "plan",
+      digest: "digest-one",
+      plan: {
+        create_nodes: [],
+        patch_nodes: ["worker"],
+        create_wires: [],
+        patch_details: [],
+        delete_wires: [],
+        delete_nodes: [],
+        workspace_git: [],
+        workspace_git_unreadable: 1,
+      },
+    };
+    await propose(vi.fn(async () => one));
+    fireEvent.click(screen.getByTestId("btn-builder-preview"));
+    await waitFor(() => expect(screen.queryByTestId("builder-plan-workspace-git-unreadable")).not.toBeNull());
+    expect(screen.getByTestId("builder-plan-workspace-git-unreadable").textContent).toBe(
+      "1 more workspace source change is in this plan but can’t be shown here. Applying consents to it too.",
+    );
   });
 
   it("shows no workspace block when no source changes", async () => {

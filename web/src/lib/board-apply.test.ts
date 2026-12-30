@@ -9,6 +9,7 @@ import {
   readOutcome,
   resultingNodeCount,
   workspaceGitLine,
+  HIDDEN,
   type ApplyPlan,
 } from "./board-apply";
 
@@ -21,6 +22,7 @@ const plan = (over: Partial<ApplyPlan> = {}): ApplyPlan => ({
   delete_wires: [],
   delete_nodes: [],
   workspace_git: [],
+  workspace_git_unreadable: 0,
   ...over,
 });
 
@@ -152,25 +154,46 @@ describe("workspace sources in the plan (finding 070)", () => {
     );
   });
 
-  it("reads an older API's plan as no rows, and drops a row it can't render faithfully", () => {
+  it("reads an older API's plan as no rows", () => {
     const older = readOutcome(200, { plan: { create_nodes: ["a"] } });
     expect(older.kind === "plan" && older.plan.workspace_git).toEqual([]);
+    expect(older.kind === "plan" && older.plan.workspace_git_unreadable).toBe(0);
+  });
 
+  it("shows a redacted value as hidden, never as empty or as no change", () => {
+    const o = readOutcome(200, {
+      plan: { workspace_git: [{ ...change, field: "vault_ref", old: { hidden: true }, new: "v2/T" }, { ...change, field: "url", old: "https://g/a", new: "<redacted>" }] },
+    });
+    expect(o.kind === "plan" && o.plan.workspace_git.map(workspaceGitLine)).toEqual([
+      "worker repo: token vault changed: hidden → v2/T",
+      "worker repo: repository https://g/a → <redacted>",
+    ]);
+    expect(workspaceGitLine({ ...change, field: "url", old: null, new: HIDDEN })).toBe("worker repo: clones hidden");
+    expect(workspaceGitLine({ ...change, field: "url", old: HIDDEN, new: null })).toBe("worker repo: no longer clones hidden");
+  });
+
+  it("counts an entry it can't show rather than dropping it, and skips one that changes nothing", () => {
     const good = { ...change, field: "url", old: "https://g/a", new: "https://g/b" };
     const o = readOutcome(200, {
       plan: {
         workspace_git: [
           good,
           { ...good, field: "branch" },
-          { ...good, old: 3 },
           { ...good, new: undefined },
           { ...good, path: null },
           { ...good, node: 1 },
-          { ...good, new: "https://g/a" },
           null,
+          { ...good, new: "https://g/a" },
+          { ...good, old: null, new: null },
         ],
       },
     });
     expect(o.kind === "plan" && o.plan.workspace_git).toEqual([good]);
+    expect(o.kind === "plan" && o.plan.workspace_git_unreadable).toBe(5);
+  });
+
+  it("reads a workspace_git that isn't a list as no rows", () => {
+    const o = readOutcome(200, { plan: { workspace_git: { node: "worker" } } });
+    expect(o.kind === "plan" && [o.plan.workspace_git, o.plan.workspace_git_unreadable]).toEqual([[], 0]);
   });
 });
