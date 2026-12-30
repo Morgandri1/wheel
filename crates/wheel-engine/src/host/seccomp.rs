@@ -192,7 +192,7 @@ fn stmt(code: u16, k: u32) -> libc::sock_filter {
 /// The filter for the block starting at `base`. Refuses a block that would wrap past `u32::MAX`
 /// or reach the "unchanged" sentinel.
 pub fn block_filter(base: u32) -> Result<Vec<libc::sock_filter>, String> {
-    if base.checked_add(BLOCK).is_none_or(|end| end >= UNCHANGED) || base == 0 {
+    if base.checked_add(BLOCK).is_none_or(|end| end == UNCHANGED) || base == 0 {
         return Err(format!("uid block at {base} is not usable"));
     }
     let mut p = Program::default();

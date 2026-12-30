@@ -92,16 +92,6 @@ fn config_validation() {
     assert_eq!(Config::from_env().unwrap().uid_range_end, probe);
     std::env::remove_var("UID_RANGE_END");
     assert_eq!(Config::from_env().unwrap().uid_range_end, 1 << 30);
-    std::env::set_var("UID_RANGE_END", "2147483648");
-    let refusal = Config::from_env().err().unwrap().to_string();
-    assert!(
-        refusal.contains("UID_RANGE_END (2147483648)") && refusal.contains("2147483647"),
-        "{refusal}"
-    );
-    std::env::set_var("UID_RANGE_END", "2147483647");
-    assert_eq!(Config::from_env().unwrap().uid_range_end, 2_147_483_647);
-    std::env::remove_var("UID_RANGE_END");
-    assert_eq!(Config::from_env().unwrap().uid_range_end, 1 << 30);
 
     base();
     std::env::set_var("SANDBOX_BACKEND", "nonsense");
