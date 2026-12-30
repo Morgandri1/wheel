@@ -212,7 +212,8 @@ made by the loader at engine start. A duplicate id (built-in or another extensio
 - **Precondition for `WHEEL_SCRIPT_EXEC=trusted` (finding 070; sdk-runtime's change).** The engine refuses to start in
   that mode, with a named reason, unless `wheel.db` (with `-wal` and `-shm`), the scripts directory and every ancestor
   of the run directory are unwritable by agent uids, and python runs with `-I` and a fixed `HOME`. Otherwise any agent
-  can change script source or wires with no API call, and `may_write_scripts` restricts nothing.
+  can change script source or wires with no API call, and `may_write_scripts` restricts nothing. sdk-runtime delivers this
+  through the engine uid split (`sdk/engine-uid-split-plan`, 54f1999e); **until then trusted mode refuses.**
 - **Script runs are trusted (Q16, Morgan).** This plan puts no containment on a run. **A script can read the project's
   secrets, and so can any agent allowed to write scripts.**
 - **A script cannot call `wheel` back today.** The runner passes no token and no engine URL, and stdin is closed,
@@ -305,8 +306,8 @@ How a run maps, the same for both shapes:
   query, so this one rule refuses every encoding (`%2e`, `%2f`, `%5c`, `%252e`, `%3F`, `%23`), dots, backslashes,
   control characters, spaces and non-ASCII. The query never takes part in routing and may hold percent-encoded values.
 - **No fragment, no smuggling (P2).** `#` is refused anywhere, query included: a URL parser would silently drop what
-  follows, and the query run would not be the one checked. The query also refuses control characters, spaces and
-  non-ASCII, since the request may go raw over the unix socket.
+  follows, and the query run would not be the one checked. The query is visible ASCII only (0x21 to 0x7E): no control
+  characters, spaces or non-ASCII, since the request may go raw over the unix socket.
 - **The runner builds the request (P3).** URL = fixed base + validated path + `?` + query, by concatenation: never
   `Url::join` or anything else that re-resolves the guest path. The only headers are `Authorization` (the run token)
   and `Content-Type`, never guest-supplied.
@@ -936,7 +937,8 @@ pipe, or attaches with ptrace, and those handles keep working after the mark (ad
   this route, and neither can any binary in a directory agents can write. The WASM runner is our binary and is
   installed this way; where that is not possible it stays in the project-boundary-only row.
 - **Precondition, asserted:** the component is spawned from a non-dumpable engine (task 26 V1). That is what closes the
-  window between fork and exec; if the engine is dumpable, no secret is sent.
+  window between fork and exec. The engine checks its own dumpable flag at boot and refuses every S1 component if it is
+  set.
 - After start and before sending anything, the engine checks all three: the executable is root-owned and not readable by
   the runtime uid; `/proc/<pid>/environ` has `st_uid == 0`, which observes the kernel's non-dumpable state directly; and
   `TracerPid` in `/proc/<pid>/status` is 0.
@@ -956,6 +958,7 @@ does not control (python, node and extension CLIs calling `wheel`), the run's to
 while the run lasts. That waits for task 26; **setting `WHEEL_SCRIPT_EXEC=trusted` is the operator accepting it.** The
 WASM runner closes this gap only where it is installed root-owned and exec-only (X1). Scripts are trusted (Q16): **a script can read the project's secrets, and so can any agent allowed to write scripts**
 (`may_write_scripts`, operator-set, default false). Morgan's assumption is that at most one or two agents have it.
+Trusted mode refuses to start until the 070 precondition in §3.4 holds.
 
 ### 8.3 Credential keys and vault rules
 
@@ -1046,7 +1049,7 @@ M0 to M2 follow sdk-harness's delivery order (§6.4).
 | | Content | Owners |
 |---|---|---|
 | M0 | Needs task 30 M0 merged. Snapshot tests taken first; then the provider registry and `ProviderId` (unknown ids load and refuse to run) with Claude and Codex as built-ins; `DriverRegistry` keyed by it, the ACP override explicit. Auth still matched by built-in id (§4.6 e). No argv, env or stored-value change. **Release boundary: the rollback floor, enforced as in task 31 D1 (C6).** | sdk-core, sdk-harness, sdk-runtime |
-| M1a | **Programs first:** task 30 M1 to M3 as task 30 defines them (language hook, engine-owned spawn, string config, web list, validate route), plus the script callback token with L1 and L2 (§3.4). Running a script needs `WHEEL_SCRIPT_EXEC=trusted`, not a task 26 sandbox (§3.4). | sdk-core, sdk-runtime, sdk-extensions, web, api |
+| M1a | **Programs first:** task 30 M1 to M3 as task 30 defines them (language hook, engine-owned spawn, string config, web list, validate route), plus the script callback token with L1 and L2 (§3.4). Running a script needs `WHEEL_SCRIPT_EXEC=trusted`, not a task 26 sandbox, and that mode refuses until the engine uid split meets the 070 precondition (§3.4). | sdk-core, sdk-runtime, sdk-extensions, web, api |
 | M1b | Providers: capability enforcement (§6.2); session ownership by provider id; registry-derived name sets; schema string; `providers` in engine info; web reads the list. | sdk-core, sdk-harness, sdk-runtime, web, api |
 | M2 | The operator's declaration (file, then manifest), verifying loader, generic ACP provider, `WHEEL_EXTENSIONS`, behind the flag. **`languages` first** (both shapes, `wheel-wasm-run`, the two examples, `docs/EXTENSIONS.md`), then providers. Includes the digest list, the load precondition, the root config and `wheeld extension install`, `remove`, `enable` and `disable` (C1, W1, A1), per-provider reserved names (§4.5), C4's kernel withholding (sdk-core). Tested with `qa/harness/fake-acp`. Options to API and web. `EXT-SWAP-1`. CI checklist: build `greet-wasm` and check that the module exports `wheel_alloc` (its `build.rs` asks the linker for it; not yet proven). Also check that an oversize `req_len` is refused before any guest copy. | sdk-core, sdk-extensions, sdk-harness, sdk-runtime |
 | M3 | Host store and fetch, API routes, CLI, web; store location (C8); restart on enable and disable (hosted), `EXT-SWAP-2`; on wheeld the named error that points to sudo. **api:** `install.sh`, run as root, places the root-owned `wheeld` copy (X2) and refreshes it on each run; it is never in the self-updater's `bin_dir`. | sdk-runtime, api, sdk-extensions, web |
@@ -1074,4 +1077,4 @@ Every milestone: adversary and QA review, coverage at least 90 % per touched cra
 | Q13 | Which seam gets call sites first? | **Answered (Morgan): programs** (§3.4). "I'd like to (personally) build an extension that implements the wheel interpreter, which can either run within the extension code or be built as a CLI tool like python3 and node." |
 | Q14 | May a WASM language pass task 26's script gate without Landlock? | **Withdrawn** (Q16): there is no sandbox gate to pass. |
 | Q15 | Single-uid wheeld: detect-only opt-in? | **Superseded by Morgan's ruling:** not shipped. Root-owned store; a user-owned store gives no protection and is refused (§8.1). |
-| Q16 | Are script runs confined to the script node's own wires? | **Answered (Morgan): scripts are trusted.** "Scripts are the black box, and you're right to be skeptical. I'm going to treat scripts as trusted, going under the assumption that max 1-2 agents will have write permissions to it." Not confined; no task 26 sandbox gate. Runs need `WHEEL_SCRIPT_EXEC=trusted`, and writing source needs `may_write_scripts`. The callback token is still scoped to the script node's wires, the normal wire model. |
+| Q16 | Are script runs confined to the script node's own wires? | **Answered (Morgan): scripts are trusted.** "Scripts are the black box, and you're right to be skeptical. I'm going to treat scripts as trusted, going under the assumption that max 1-2 agents will have write permissions to it." Not confined; no task 26 sandbox gate. Runs need `WHEEL_SCRIPT_EXEC=trusted`, and writing source needs `may_write_scripts`. The callback token is still scoped to the script node's wires, the normal wire model. Trusted mode refuses until the 070 precondition holds (§3.4). |
