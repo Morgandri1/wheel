@@ -469,7 +469,7 @@ impl<'a> Migration<'a> {
     /// Deletes `rel` under the data dir as the engine uid, which owns every pre-split tree, never as
     /// root (plan, adversary Q6): `rm` neither follows a link nor leaves the filesystem.
     fn remove_as_engine(&self, rel: &str) -> Result<()> {
-        let data = open_dir(self.data_dir)?;
+        let data = open_dir(&self.data_dir)?;
         rm_at(
             data.as_fd(),
             &cstr(rel)?,
