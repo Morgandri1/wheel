@@ -74,6 +74,16 @@ pub fn tier_from_headers(headers: &HeaderMap) -> ActorTier {
 /// is what pins them together.
 const ACTOR_ID: &str = "x-wheel-actor-id";
 
+/// How the caller signed in, set by the API the same way as [`ACTOR_ID`].
+const ACTOR_CREDENTIAL: &str = "x-wheel-actor-credential";
+
+/// Whether an interactive session made this request: exactly one header, saying so. Believe it
+/// only on the control plane, behind the engine secret.
+pub fn is_session(headers: &HeaderMap) -> bool {
+    let mut sent = headers.get_all(ACTOR_CREDENTIAL).iter();
+    matches!((sent.next(), sent.next()), (Some(only), None) if only == "session")
+}
+
 /// The same allowlist `wheel-api` enforces at its verification boundary.
 ///
 /// The rule itself lives in the kernel (`wheel_kernel::principal::is_valid`)

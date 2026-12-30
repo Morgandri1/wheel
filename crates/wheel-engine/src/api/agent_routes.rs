@@ -513,14 +513,20 @@ pub struct AuthComplete {
 
 /// `POST /v1/agents/:id/auth/complete`
 ///
+/// `save_to_vault` needs an interactive session, as in [`auth_begin`].
+///
 /// API-key mode today. The key is stored in the node's own credential
 /// directory, which is what lets two agents in one sandbox be two accounts.
 pub async fn auth_complete(
     State(s): State<AppState>,
     Path(id): Path<Uuid>,
+    headers: axum::http::HeaderMap,
     Json(body): Json<AuthComplete>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let harness = agent_harness(&s, id)?;
+    if body.save_to_vault.is_some() {
+        require_session(&headers)?;
+    }
 
     let supplied = [
         body.api_key.is_some(),
@@ -877,6 +883,19 @@ pub struct BeginLogin {
     pub save_to_vault: Option<String>,
 }
 
+/// Writing a credential into a shared vault is a person's to do: an agent holding its owner's API
+/// token could otherwise put an account of its choosing where other agents read one.
+fn require_session(headers: &axum::http::HeaderMap) -> ApiResult<()> {
+    if super::actor::is_session(headers) {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        StatusCode::FORBIDDEN,
+        "session_required",
+        "saving a credential to a vault needs a signed-in session, not an API token",
+    ))
+}
+
 /// `POST /v1/agents/:id/auth/begin`
 ///
 /// Starts a real sign-in against the user's own Anthropic account and returns
@@ -889,10 +908,14 @@ pub struct BeginLogin {
 pub async fn auth_begin(
     State(s): State<AppState>,
     Path(id): Path<Uuid>,
+    headers: axum::http::HeaderMap,
     body: Option<Json<BeginLogin>>,
 ) -> ApiResult<Json<wheel_board::AuthBegin>> {
     let for_vault = body.is_some_and(|Json(b)| b.save_to_vault.is_some());
     let harness = agent_harness(&s, id)?;
+    if for_vault {
+        require_session(&headers)?;
+    }
     // Before anything is spawned: on `api-key-only` no login session may
     // exist at all, not one that is refused when it finishes.
     if api_key_only(&s) {
@@ -2179,7 +2202,8 @@ mod tests {
         let body = serde_json::from_value(serde_json::json!({"codex_auth": {
             "tokens": {"access_token":"test-access", "refresh_token":"test-refresh", "id_token":"test-id"}
         }})).unwrap();
-        let result = auth_complete(State(state.clone()), Path(agent), Json(body))
+        let no_actor = axum::http::HeaderMap::new();
+        let result = auth_complete(State(state.clone()), Path(agent), no_actor, Json(body))
             .await
             .unwrap()
             .0;
@@ -2245,6 +2269,65 @@ mod tests {
                 Some(token)
             );
         }
+    }
+
+    fn credential_headers(values: &[&str]) -> axum::http::HeaderMap {
+        let mut headers = axum::http::HeaderMap::new();
+        for value in values {
+            headers.append("x-wheel-actor-credential", value.parse().unwrap());
+        }
+        headers
+    }
+
+    fn session_headers() -> axum::http::HeaderMap {
+        credential_headers(&["session"])
+    }
+
+    #[tokio::test]
+    async fn only_a_session_may_save_a_credential_to_a_vault() {
+        let rig = Signin::new("session-only", crate::config::HarnessAuthPolicy::OauthToken);
+        let to_vault = serde_json::json!({"api_key":"sk-ant-api03-provider-test", "save_to_vault":"anthropic"});
+        let refused: [&[&str]; 4] = [&[], &["api_token"], &["session", "api_token"], &["Session"]];
+        for sent in refused {
+            let why = rig
+                .complete_as(credential_headers(sent), to_vault.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (why.0, why.1),
+                (StatusCode::FORBIDDEN, "session_required"),
+                "{sent:?}"
+            );
+            let begun = auth_begin(
+                State(rig.state.clone()),
+                Path(rig.agent),
+                credential_headers(sent),
+                Some(Json(BeginLogin {
+                    save_to_vault: Some("anthropic".into()),
+                })),
+            )
+            .await;
+            assert_eq!(
+                begun.err().map(|e| e.1),
+                Some("session_required"),
+                "{sent:?}"
+            );
+        }
+        assert!(!vault_staging(&rig.state, rig.agent).exists());
+
+        let saved = rig.complete_as(session_headers(), to_vault).await.unwrap();
+        assert_eq!(saved["vault"]["stored"], true);
+    }
+
+    #[tokio::test]
+    async fn an_api_token_may_still_give_an_agent_its_own_credential() {
+        let rig = Signin::new("own-key", crate::config::HarnessAuthPolicy::OauthToken);
+        let body = serde_json::json!({"api_key":"sk-ant-api03-provider-test"});
+        let done = rig
+            .complete_as(credential_headers(&["api_token"]), body)
+            .await
+            .unwrap();
+        assert_eq!(done["authenticated"], true);
     }
 
     #[tokio::test]
@@ -2463,15 +2546,29 @@ mod tests {
         }
 
         async fn begin(&self) -> ApiResult<wheel_board::AuthBegin> {
-            auth_begin(State(self.state.clone()), Path(self.agent), None)
-                .await
-                .map(|j| j.0)
+            auth_begin(
+                State(self.state.clone()),
+                Path(self.agent),
+                session_headers(),
+                None,
+            )
+            .await
+            .map(|j| j.0)
         }
 
         async fn complete(&self, body: serde_json::Value) -> ApiResult<serde_json::Value> {
+            self.complete_as(session_headers(), body).await
+        }
+
+        async fn complete_as(
+            &self,
+            headers: axum::http::HeaderMap,
+            body: serde_json::Value,
+        ) -> ApiResult<serde_json::Value> {
             auth_complete(
                 State(self.state.clone()),
                 Path(self.agent),
+                headers,
                 Json(serde_json::from_value(body).unwrap()),
             )
             .await
