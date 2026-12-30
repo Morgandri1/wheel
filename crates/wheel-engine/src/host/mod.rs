@@ -25,6 +25,7 @@ pub mod proxy;
 pub mod sandbox;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod seccomp;
+pub mod self_probe;
 pub mod store;
 mod uid_floor;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -647,6 +648,8 @@ pub async fn healthz(State(state): State<HostState>) -> Json<serde_json::Value> 
         "disk_used_percent": disk_used_percent,
         // Non-null when projects cannot start on this kernel (finding 070), with the reason.
         "start_refusal": kernel::start_refusal(std::path::Path::new(kernel::PROTECTED_HARDLINKS)),
+        // What this platform grants the uid split, probed once at boot (finding 070 S0).
+        "uid_split_probe": self_probe::to_json(),
     }))
 }
 
@@ -821,6 +824,7 @@ pub async fn serve(cfg: config::Config) -> anyhow::Result<()> {
     // view; only liveness answers early, which is all the checker asks.
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     tracing::info!(addr = %bind, "listening");
+    self_probe::spawn(state.cfg.backend);
 
     // One line, at boot, because the day the volume filled nobody had this number: the platform's
     // dashboard said 127 MB of 5 GB while `df` said 100%, and the failure arrived disguised as a
