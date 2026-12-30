@@ -204,7 +204,8 @@ e. Moving claude/codex token classification (kernel auth.rs matches on Harness) 
 
 ### 5.1 Install (operator only; runs no crate code)
 
-1. Check the URL (`https`; the SSRF policy of §3d applied to its host) and the 40-hex commit.
+1. Check the URL (`https` only; the SSRF policy of §3d applied to its host; **no credentials, ever**, and no token or
+   userinfo in the URL) and the 40-hex commit.
 2. Fetch exactly that commit as the fetch uid, with a cleared environment, its own `CARGO_HOME`, no git config from any
    user, no hooks and no submodules. Verify `HEAD` equals the commit.
 3. `cargo fetch --locked` against **the crate's committed `Cargo.lock`**, then `cargo vendor --locked --versioned-dirs`.
@@ -228,18 +229,24 @@ fn main() -> std::process::ExitCode {
 }
 ```
 
-- Its sources are assembled from Wheel's vendor tree and those of **this set's crates only**. The set lockfile starts from
-  Wheel's `Cargo.lock` and is completed **offline** against that tree, so no version can appear that is not in Wheel's lock
-  or a committed one; the build checks this entry by entry. Then `cargo build --locked --offline --frozen`, with a
-  root-owned Wheel source tree and toolchain. No network at enable time.
-- **One limit on the pin.** A binary holds one copy of each semver-compatible dependency, so where Wheel's lock or another
-  crate's differs, a crate is built against that version and not the one its author locked (Wheel's first, otherwise the
-  highest committed). Every such substitution is listed in the audit row and shown at enable.
+- **Lock reconciliation (sdk ruling, K1).** The build lock starts from Wheel's `Cargo.lock` merged with the committed lock
+  of every crate in the set. Resolution must keep **every version present in any of them**; anything else is the named
+  failure `lock_conflict`, listing the package and versions. The one exception is `wheel-core`, replaced by Wheel's own
+  (§3.1). Sources are assembled from Wheel's vendor tree and those of this set's crates only, the lock is completed offline
+  and checked entry by entry, then `cargo build --frozen --offline` with a root-owned Wheel source tree and toolchain.
+  Every `build.rs` and proc macro in the graph runs at build time, which is why the whole graph is pinned. The audit row
+  records each commit and the final lock's sha256.
+- **What that costs.** One Cargo graph holds a single version of each semver-compatible package. A crate that locked
+  `serde 1.0.2` cannot be built into a Wheel that locks `1.0.3`, and two crates that differ cannot share a project. So
+  authors start from Wheel's lock (§6 of the guide), and **a Wheel update that moves a shared dependency leaves such crates
+  stale** until their authors push a new commit (§5.3). O9.
 - **Build key** = sha256(Wheel source commit, sorted (id, commit), set lockfile, rustc version, target). The last two are an
   addition to the ruling: without them a toolchain change silently reuses a binary. Binaries are cached by key; projects
   with the same set share one.
-- **Build uid:** not root, the engine, the daemon or an agent. `env_clear` plus an allowlist; no secrets; cannot read
-  `host.db` or any project's data.
+- **Build uid (K2):** never root, the engine, the daemon or an agent, and never inside a tenant sandbox. `env_clear` plus
+  an allowlist; no read access to `host.db`, any secret or any project data directory. Its own `CARGO_HOME` and target
+  directory outside every project tree; a project's agent-owned `.cargo` is never used. One build slot with memory caps.
+  Network for the fetch step only.
 - **No network during the build must be enforced by the kernel**, not only by `--offline`, which binds Cargo and not a
   `build.rs`. A network namespace may not be available (contract §5b spike), so recommended: a seccomp filter denying
   `AF_INET`/`AF_INET6` sockets, which needs no capability.
@@ -247,7 +254,8 @@ fn main() -> std::process::ExitCode {
 - **Self-check, run as the build uid:** the new binary runs `--check-extensions` (register, freeze, provider checks, exit).
   A duplicate name fails the build here, not at a project's start. Root never executes crate code.
 - **Root installs the output:** after killing the build uid's processes, it copies the one regular file (`O_NOFOLLOW`) to
-  `<store>/bin/<key>/wheel-engine`, root-owned 0755, and records its sha256, checked before each spawn. That hash says the
+  `<store>/bin/<key>/wheel-engine`, root-owned 0755, and records its sha256, **checked before every exec** (K3). A later build of the same key is compared and both digests
+  are recorded; builds are not assumed reproducible. That hash says the
   file has not changed **since install**; with no reproducible build it cannot say the build was honest.
 - **One weak point to decide.** The ruling keeps a persistent target directory per Wheel version. It is writable by the build
   uid, so one crate's `build.rs` could alter cached objects that later go into the binary of a project that never enabled
@@ -278,6 +286,9 @@ backend execs it directly; the docker backend mounts it read-only into an image 
 
 A running turn is drained first (task 28 §2.3a). Queued messages stay queued; parked agents resume. An agent whose provider
 is gone keeps its queue and session record and takes the `provider_unavailable` path.
+
+**Self-update on wheeld.** The daemon runs as the user and cannot start a root build, so a self-update leaves each set on
+its previous binary (floor permitting) until the operator rebuilds with `sudo`.
 
 **wheeld.** Today wheeld runs every project's engine inside its own process (`embedded.rs`), so it cannot give two projects
 different sets. Proposed: a project with a set runs its built engine as a child process; other projects stay embedded. This
@@ -425,8 +436,8 @@ operator file; options to API and web.
 |---|---|
 | install, remove | **Deployment operator only** (hosted: interactive Session, E1; wheeld: `sudo`) |
 | list installed, show one | Operator; a project admin sees the installed list |
-| enable, disable | Project **admin** tier, among installed crates (wheeld: `sudo`) |
-| anything | **Never** agents, scripts or node tokens: no route, CLI verb or MCP tool. Board apply, import and templates cannot install or enable, and nothing an agent does can start a build |
+| enable, disable | Project **admin** tier, among installed crates, and on hosted an interactive Session (they start builds: E1, K5); wheeld: `sudo` |
+| anything | **Never** agents, scripts or node tokens: no route, CLI verb, MCP tool or board or apply field triggers, steers or selects a fetch or build (K5) |
 
 ### 7.2 Store
 
@@ -448,8 +459,9 @@ wheel extension rm <id>@<commit>            refused while any project enables it
 
 - `--rev` is required. The operator's choice of commit is the trust decision.
 - Operator commands never use the node token: `--api-url` / `WHEEL_API_URL` and `--token-file` / `WHEEL_API_TOKEN_FILE`;
-  `install` and `rm` on hosted use the Session from `wheel login` (E1). With `WHEEL_TOKEN_FILE` set and no operator token the
+  `install`, `rm`, `enable` and `disable` on hosted use the Session from `wheel login` (E1, K5). With `WHEEL_TOKEN_FILE` set and no operator token the
   command refuses with exit 3 before any request.
+- **Hosted enable and disable start builds, so they take an interactive Session too (K5, E1).**
 - **wheeld:** `sudo /usr/local/libexec/wheel/wheeld extension install <url> --rev <sha>`, and `remove`, `enable`,
   `disable`. The API and CLI routes answer `409 extensions_managed_by_root` naming the command.
 
@@ -480,7 +492,8 @@ Fetch refusals are audited. Logs carry URLs without query strings or userinfo; a
 
 **Trust, plainly: enabling a crate trusts it like the engine.** Its code runs inside that project's engine with the engine's
 privileges, including the project's vault key, database and every agent's traffic. No capability check inside Wheel
-constrains it. **(a) and C4 below hold against agents, never against the extension itself (K4).** `build.rs` and proc macros additionally run at build time as the build uid; that uid protects **host**
+constrains it. **An extension runs inside the engine process and can read the vault key and every vault value. C4 and (a) hold against
+agents that run on an extension's provider, not against the extension itself (K4).** `build.rs` and proc macros additionally run at build time as the build uid; that uid protects **host**
 secrets from a build, not the project from the crate.
 
 The two properties kept are about agents:
@@ -503,8 +516,8 @@ The two properties kept are about agents:
 
 ### 8.2 (a)
 
-- A uid split is required: the engine and agents must be different uids, per node (070). Until then a shared uid lets an
-  agent read the engine's memory or files, with or without extensions.
+- **Precondition (K6):** the 070 split and per-node uids. Until both hold, the engine gives **no agent credential** to an
+  extension's provider and refuses to start its agents with a named reason.
 - Children an extension spawns go through `child_command(run_as)`: cleared environment, the agent's uid, only that node's
   wires and vault values. `child_command` lives in `wheel-kernel`, not `wheel-core`, so either a crate depends on that too or
   the engine offers spawning through the session context (recommended, §3.4).
@@ -521,8 +534,8 @@ The registry records who registered each name (task 30 M0 already keeps this; it
 under any key name, nor any value of the OAuth shape. `install` refuses to nest, so a registration cannot relabel itself as
 built-in by calling it.
 
-It works against **agents** running on an extension provider. It is no boundary against the extension: its code runs in the
-engine and can read the vault key and every value (K4).
+The withholding is done in the kernel (sdk-core). It holds against agents that run on an extension's provider. Against the
+extension itself it is protection from accidental exposure, **not a boundary** (K4).
 
 ### 8.4 Invariants
 
@@ -542,7 +555,13 @@ by any path; an API token cannot install or remove on hosted.
 
 | Id | Condition | Milestone |
 |---|---|---|
-| C1 | Store root-owned, weakest item decides, binary hash checked at spawn | M2 |
+| K1 | https and SSRF, no credentials; commit pin; committed lock; no version outside or missing from the merged locks | M2 |
+| K2 | Isolated build uid, own `CARGO_HOME` and target, caps, network for fetch only | M2 |
+| K3 | Root-owned store, digest before every exec, rollback floor on per-project binaries, rebuild digests recorded | M2 |
+| K4 | Say that extensions can read everything; C4 withholding is not a boundary against them | M0 |
+| K5 | Nothing an agent or board does triggers or steers a build; fetch and build behind an interactive Session | M2, M3 |
+| K6 | 070 split and per-node uids before agent credentials reach an extension provider | M1b |
+| C1 | Binary and source store root-owned, weakest item decides | M2 |
 | C4 | Claude subscription credentials withheld from crate-origin agents | M2 |
 | C6 | Rollback floor, including stale extension binaries | M0, M2 |
 | C8 | Store location does not loosen the host data dir | M3 |
@@ -604,6 +623,7 @@ Open, with recommendations:
 | O6 | A Rust toolchain on a user's machine is a new requirement for wheeld extensions | State it at install; root-owned toolchain only |
 | O7 | Store a node type as `type: "extension"` with `{extension, kind}`, not a new type string (§12.1)? | Yes: already on main, no migration, older engines that know `extension` keep loading it |
 | O8 | `NodeTypeHandler` in `wheel-core`, replacing the proposal's `NodeKind` in `wheel-kernel`? | Yes, so a crate has one dependency; sdk-core to confirm |
+| O9 | The strict lock rule means frequent `lock_conflict` and stale sets after Wheel dependency updates. Accept? | Ruled; if it hurts, relax to "Wheel's version wins within a compatible range, listed in the audit" after adversary review |
 | Q4, Q9 | Custom base URLs: built into the crate. Resume after a version change: try, surface a failure | |
 
 ## 12. Node types
