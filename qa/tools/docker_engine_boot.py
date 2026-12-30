@@ -6,17 +6,21 @@
 
 """BACK-docker-prod-image-boots: the PRODUCTION engine image boots the way docker.rs creates it.
 
-Why this exists: the integration job boots engines through docker.rs, but with
-`wheel-engine:test`, whose Dockerfile ends `USER agent`. That container starts non-root, so
-entrypoint.sh never reaches its root-only `setpriv` drop. The production image ends `USER root`,
-and docker.rs drops every capability, so `setpriv` without CAP_SETUID fails and the engine never
-starts. Every CI job was green while the shipped image could not boot under the docker backend.
+Why this exists: the integration job once booted engines only from `wheel-engine:test`, which
+started non-root, while the production image starts as root under docker.rs's cap_drop ALL. Every CI
+job was green while the shipped image could not boot under the docker backend.
 
 The container settings are READ FROM docker.rs, not restated here, so this check cannot drift
 from what the host actually creates: cap_drop ALL and no-new-privileges must still be present
 (else this fails and says so), and the container `user`, the `cap_add` list and, once docker.rs
-gives the engine one, its uid block (`WHEEL_UID_BASE`/`WHEEL_UID_STRIDE`) are passed through.
-docker.rs passing `WHEEL_ISOLATION` outside its tests is a failure: a hosted engine never shares a uid.
+gives the engine one, its uid block (`WHEEL_UID_BASE`/`WHEEL_UID_STRIDE`) are passed through. With
+a block, a root start goes through `wheel-host engine-entry`, and after healthz the engine process
+must hold the block's base uid and exactly SETUID|SETGID in CapEff, CapBnd and CapAmb.
+
+A hosted engine never shares a uid, so docker.rs's production code naming WHEEL_ISOLATION (as a
+literal or as `ENV_ISOLATION`), or the host's pass-through list `ENGINE_DISK_ENV` naming it, is a
+failure. This is a source-level backstop; the authority is docker.rs's own test on the real
+`env_for()` output.
 
     python3 qa/tools/docker_engine_boot.py [image]      # default wheel-engine:dev
 
@@ -57,6 +61,33 @@ def str_array_const(src: str, name: str) -> list[str] | None:
 def const_value(src: str, name: str) -> str | None:
     m = re.search(r"\bconst\s+" + re.escape(name) + r'\s*:\s*&(?:\'static\s+)?str\s*=\s*"([^"]+)"', src)
     return m.group(1) if m else None
+
+
+def without_test_items(src: str) -> str:
+    """docker.rs with every `#[cfg(test)]` item (a module, fn or const) cut out by brace matching."""
+    out, i = [], 0
+    while (at := src.find("#[cfg(test)]", i)) != -1:
+        out.append(src[i:at])
+        body = re.search(r"[{;]", src[at + len("#[cfg(test)]"):])
+        if body is None:
+            return "".join(out)
+        j = at + len("#[cfg(test)]") + body.start()
+        if src[j] == "{":
+            depth = 0
+            while j < len(src):
+                depth += {"{": 1, "}": -1}.get(src[j], 0)
+                j += 1
+                if depth == 0:
+                    break
+        else:
+            j += 1
+        i = j
+    out.append(src[i:])
+    return "".join(out)
+
+
+def names_isolation(src: str) -> bool:
+    return "WHEEL_ISOLATION" in src or re.search(r"\bENV_ISOLATION\b", src) is not None
 
 
 def container_settings(src: str) -> dict:
@@ -107,8 +138,11 @@ def container_settings(src: str) -> dict:
                 "cannot read DOCKER_BLOCK_BASE (docker.rs) or UID_BLOCK (host/config.rs) as a u32 literal."
             )
         block = (base, stride)
-    if "WHEEL_ISOLATION=" in src.split("#[cfg(test)]")[0]:
+    if names_isolation(without_test_items(src)):
         raise SystemExit("FAIL BACK-docker-prod-image-boots: docker.rs passes WHEEL_ISOLATION; a hosted engine never runs shared_uid.")
+    passthrough = str_array_const(open(HOST_CONFIG_RS).read(), "ENGINE_DISK_ENV") or []
+    if any("ISOLATION" in key for key in passthrough):
+        raise SystemExit("FAIL BACK-docker-prod-image-boots: the host passes WHEEL_ISOLATION through ENGINE_DISK_ENV.")
     return {"user": user, "cap_add": cap_add, "block": block}
 
 
