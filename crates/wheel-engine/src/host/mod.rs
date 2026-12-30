@@ -29,6 +29,8 @@ pub mod layout;
 pub mod migrate;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod migrate_check;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod migrate_reset;
 #[cfg(target_os = "linux")]
 pub mod prepare;
 pub mod proxy;
