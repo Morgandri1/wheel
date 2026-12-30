@@ -64,6 +64,7 @@ def start_engine():
         "docker", "run", "-d", "--name", NAME,
         "-e", "WHEEL_PROJECT_ID=" + str(uuid.uuid4()),
         "-e", "WHEEL_ENGINE_SECRET=" + SECRET,
+        "--user", "10001:10001",
         "-e", "WHEEL_ISOLATION=shared_uid",
         "-e", "WHEEL_VAULT_KEY=" + "A" * 43 + "=",
         "-e", "WHEEL_ROLE=engine",

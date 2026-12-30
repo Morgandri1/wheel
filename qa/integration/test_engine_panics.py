@@ -97,6 +97,7 @@ def start(name, port):
     sh("docker", "run", "-d", "--name", name,
        "-e", "WHEEL_PROJECT_ID=" + str(uuid.uuid4()),
        "-e", "WHEEL_ENGINE_SECRET=" + SECRET,
+       "--user", "10001:10001",
        "-e", "WHEEL_ISOLATION=shared_uid",
        "-e", "WHEEL_VAULT_KEY=" + key,
        "-e", "WHEEL_ROLE=engine",
