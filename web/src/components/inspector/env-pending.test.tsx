@@ -4,11 +4,17 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { EnvPending, stopCurrentTurn, stopOutcomeMessage } from "./env-pending";
+import { EnvPending, stopCurrentTurn, stopOutcomeMessage, stopTurnAndReport } from "./env-pending";
+import { toast, toastError } from "@/components/ui/toast";
 import { ApiError } from "@/lib/auth";
 import type { WheelNode } from "@/lib/schema";
 
-afterEach(cleanup);
+vi.mock("@/components/ui/toast", () => ({ toast: vi.fn(), toastError: vi.fn() }));
+
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+});
 
 const agent = (state: object) => ({ id: "a", name: "worker", type: "agent", state: { kind: "agent", ...state } }) as unknown as WheelNode;
 
@@ -126,5 +132,39 @@ describe("Stop now", () => {
     await expect(stopCurrentTurn({ interrupt: vi.fn().mockRejectedValue(failure) })).rejects.toBe(failure);
     const offline = new Error("offline");
     await expect(stopCurrentTurn({ interrupt: vi.fn().mockRejectedValue(offline) })).rejects.toBe(offline);
+  });
+});
+
+describe("Stop now from any panel (agent inspector and wire inspector share it)", () => {
+  const engine = (agentActions: { interrupt: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn> }) => ({
+    agent: vi.fn(() => agentActions),
+  });
+
+  it("sends one interrupt to that agent, never /stop, which would drop the session", async () => {
+    const actions = { interrupt: vi.fn().mockResolvedValue({ status: "parked" }), stop: vi.fn() };
+    const api = engine(actions);
+    const onChanged = vi.fn();
+    await stopTurnAndReport(api as never, agent({ status: "running", env_pending: true }), onChanged);
+    expect(api.agent).toHaveBeenCalledWith("a");
+    expect(actions.interrupt).toHaveBeenCalledOnce();
+    expect(actions.stop).not.toHaveBeenCalled();
+    expect(toast).toHaveBeenCalledWith("Stopped; it resumes with the new environment.");
+    expect(onChanged).toHaveBeenCalledOnce();
+  });
+
+  it("names Stop in the toast when the agent may keep narrowed values", async () => {
+    const actions = { interrupt: vi.fn().mockResolvedValue({ status: "idle", interrupted: false }), stop: vi.fn() };
+    await stopTurnAndReport(engine(actions) as never, agent({ status: "idle", env_pending: true, env_pending_narrows: true }), vi.fn());
+    expect(vi.mocked(toast).mock.calls[0]![0]).toContain("To cut it off now, use Stop (ends the session).");
+  });
+
+  it("reports a failed interrupt and leaves the board as it was", async () => {
+    const failure = new Error("offline");
+    const actions = { interrupt: vi.fn().mockRejectedValue(failure), stop: vi.fn() };
+    const onChanged = vi.fn();
+    await stopTurnAndReport(engine(actions) as never, agent({ status: "running", env_pending: true }), onChanged);
+    expect(toastError).toHaveBeenCalledWith(failure, "Couldn't stop the current turn.");
+    expect(onChanged).not.toHaveBeenCalled();
+    expect(actions.stop).not.toHaveBeenCalled();
   });
 });

@@ -39,12 +39,12 @@ import {
   type RegisteredKinds,
 } from "@/lib/wire-matrix";
 import { clampPosition, suggestName } from "@/lib/validate";
-import { drawnWireInject, envPendingNarrows, vaultWireBadge, vaultWireSource } from "@/lib/vault-wire";
+import { drawnWireInject, vaultWireBadge, vaultWireSource } from "@/lib/vault-wire";
 import { dropOverride, settleOverrides, storedPosition } from "@/lib/drag-overrides";
 import { newNodeInput } from "@/lib/node-defaults";
 import { useBoardStore } from "@/store/board";
 import { toast, toastError } from "@/components/ui/toast";
-import { stopCurrentTurn, stopOutcomeMessage } from "@/components/inspector/env-pending";
+import { stopTurnAndReport } from "@/components/inspector/env-pending";
 import type { EngineApi } from "@/lib/api";
 import type { InjectKey, NodeType, Position, WheelNode, WireType } from "@/lib/schema";
 
@@ -557,15 +557,7 @@ function CanvasInner({ nodes, api, onChanged, projectId, boardProjectId, nodeKin
               wire={inspected.wire}
               tier={tier}
               onSetInject={setInject}
-              onStopAgent={() => {
-                stopCurrentTurn(api.agent(inspected.from.id)).then(
-                  (outcome) => {
-                    toast(stopOutcomeMessage(outcome, envPendingNarrows(inspected.from)));
-                    onChanged();
-                  },
-                  (e: unknown) => toastError(e, "Couldn't stop the current turn."),
-                );
-              }}
+              onStopAgent={() => void stopTurnAndReport(api, inspected.from, onChanged)}
               onWireGone={() => {
                 setPickedWires([]);
                 onChanged();

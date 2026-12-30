@@ -5,6 +5,8 @@
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
 import { Button } from "@/components/ui";
+import { toast, toastError } from "@/components/ui/toast";
+import type { EngineApi } from "@/lib/api";
 import {
   ALREADY_PARKED,
   APPLIES_AFTER_TURN,
@@ -43,6 +45,17 @@ export async function stopCurrentTurn(agent: {
     if (e instanceof ApiError && e.status === 409) return "already_parked";
     throw e;
   }
+}
+
+/** Stop now for `node` from any panel: one interrupt, then the outcome as a toast and a board refresh. */
+export function stopTurnAndReport(api: Pick<EngineApi, "agent">, node: WheelNode, onChanged: () => void): Promise<void> {
+  return stopCurrentTurn(api.agent(node.id)).then(
+    (outcome) => {
+      toast(stopOutcomeMessage(outcome, envPendingNarrows(node)));
+      onChanged();
+    },
+    (e: unknown) => toastError(e, "Couldn't stop the current turn."),
+  );
 }
 
 /**

@@ -24,14 +24,13 @@ import { TablePanel } from "@/components/inspector/table-panel";
 import { ToolPanel } from "@/components/inspector/tool-panel";
 import { ScriptPanel } from "@/components/inspector/script-panel";
 import { VaultEnv } from "@/components/inspector/vault-env";
-import { EnvPending, stopCurrentTurn, stopOutcomeMessage } from "@/components/inspector/env-pending";
+import { EnvPending, stopTurnAndReport } from "@/components/inspector/env-pending";
 import { McpPanel } from "@/components/inspector/mcp-panel";
 import { VaultPanel } from "@/components/inspector/vault-panel";
 import { ChestPanel } from "@/components/inspector/chest-panel";
 import { useBoardStore } from "@/store/board";
 import { CollapseButton, SidebarRail } from "@/components/board/sidebar-rail";
 import type { EngineApi } from "@/lib/api";
-import { envPendingNarrows } from "@/lib/vault-wire";
 import type { AgentNode, ExtensionNode, Project, WheelNode } from "@/lib/schema";
 
 export function Inspector({
@@ -467,15 +466,7 @@ function AgentPanel({
 
       <EnvPending
         node={node}
-        onStop={() =>
-          void stopCurrentTurn(agent).then(
-            (outcome) => {
-              toast(stopOutcomeMessage(outcome, envPendingNarrows(node)));
-              onChanged();
-            },
-            (e: unknown) => toastError(e, "Couldn't stop the current turn."),
-          )
-        }
+        onStop={() => void stopTurnAndReport(api, node, onChanged)}
       />
 
       <VaultEnv node={node} nodes={nodes} />
