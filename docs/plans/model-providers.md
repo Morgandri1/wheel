@@ -124,15 +124,38 @@ rejected**:
 | Seam | What is missing | Milestone |
 |---|---|---|
 | program (Script languages, first per Q13) | The script runner must ask the registry. `ProgramInput` carries **no source**, and a registered `Program` is one instance per engine, while source is per node. There is no handle for calling the board under the node's wires | M1a |
-| agent | The supervisor takes `HarnessDriver`s, not `Agent`s. `Agent::open(resume)` gets **no per-agent context**: no credential, config directory, system prompt, ctx or tools. As written an agent crate cannot honour task 31's per-node vault rules | M1b |
+| agent | The supervisor takes `HarnessDriver`s (`wheel-std-extensions`), not `Agent`s. `Agent::open(resume)` gets **no per-agent context**, and `AgentSession` has no rate-limit, startup-failure or resume-rejected signal. As written an agent crate cannot run as a supervised agent | M1b |
 | provider | The registry kind itself, and drivers built from it | M1b |
 | codec | Call sites at the edges | M4 |
 | dialer, listener | Call sites; for listeners, the `extension` node as the only place input can enter | M5 |
 
-**Proposed (sdk-core, sdk-harness to decide):** `ProgramInput` gains `source: Option<String>` and an engine-provided board
-handle that enforces the script node's wires; agents are supplied through a provider that is opened with a per-agent session
-context (node, credential env, private config directory, system prompt, working directory), never through process-wide
-state. Task 30's data-only `LanguageCommand` registration stays the simple path for "run this CLI".
+**Programs (proposed; sdk-core to decide):** `ProgramInput` gains `source: Option<String>` and an engine-provided board
+handle that enforces the script node's wires. Task 30's data-only `LanguageCommand` registration stays the simple path for
+"run this CLI".
+
+**Agents and providers: the session contract (ruled by sdk on sdk-harness's review; sdk-core to confirm the `wheel-core`
+shape).** `wheel-core` owns one contract: `AgentSession`, plus signals for a rate limit, a startup failure with its kind
+(not logged in, resume failed, configuration error) and a rejected resume, opened with a per-agent context. The engine
+adapts it to `HarnessDriver`. Built-ins stay native `HarnessDriver`s, with no behaviour change. A crate depends on
+`wheel-core` only, never on `wheel-kernel` or `wheel-std-extensions`. This changes `Agent::open`, so it bumps
+`wheel-core`'s minor version (§3.1).
+
+The context carries:
+
+- node id and run id; resume id; model;
+- the system prompt (preamble and ctx); MCP servers;
+- cwd, config directory and `TMPDIR`;
+- the credential environment, **already filtered by the kernel** (`read` and `inject` modes, C4). The crate never filters;
+- an engine **spawn handle**. It wraps `child_command(run_as)` and owns the group kill, including on `Drop`. After 070 a
+  crate can neither read or write the config directory itself nor signal the child, so the handle also offers `as_node`
+  file access to that directory.
+
+Never through process-wide state. Rules on what a session reports:
+
+- **Usage** (cost, turns) is cumulative **for this child process only**. A provider whose own total survives a resume
+  (Claude does after a clean exit) subtracts the restored total, or the supervisor counts it twice.
+- `ToolCall` and `Delta` events are for display. The engine never executes a tool from them.
+- An `AgentTurn`'s content is the envelope the engine built, with role user.
 
 ## 4. Provider identity, registry, schema, credential names (sdk-core)
 
@@ -152,8 +175,9 @@ state. Task 30's data-only `LanguageCommand` registration stays the simple path 
 ### 4.2 Registry (no fork of task 30)
 - New kind "provider" in wheel_core::Extensions: `register_provider(id, Arc<dyn Provider>)`, `provider(id)`,
   `provider_names()`; same claim/Duplicate/freeze rules. No default provider.
-- wheel-core holds the trait and its data; driver and auth behaviour live in the harness crates, or in the crate that
-  registers the provider (which needs the session context of §3.4). Built-ins register claude and codex first.
+- wheel-core holds the trait, its data and the session contract of §3.4. A built-in's driver and auth behaviour live in
+  the harness crates; a crate implements the session contract and the engine adapts it. Built-ins register claude and
+  codex first.
 - The registry is frozen at boot, so enable and disable take effect with the next engine start.
 - Depends on task 30 M0 (not on main yet).
 
@@ -191,8 +215,9 @@ violation fails the build's self-check (§5.2).
   working. The set passed to the kernel is per agent (the built-ins' plus its own provider's), and a stored key that
   becomes reserved is skipped at spawn and reported in skipped_env (reason reserved).
 - The static `is_credential_key` and `reserved_env_name` become a names set (built-ins plus enabled providers) passed
-  explicitly into the kernel functions, not a global. Fallback splitting uses the union; auth detection uses the agent's
-  own provider's names.
+  explicitly into the kernel functions, not a global. Fallback splitting uses the union, so a crate provider's key in a
+  `fallback_vault` is still treated as a credential; a crate provider's agent takes nothing from a `fallback_vault` (§6.0).
+  Auth detection uses the agent's own provider's names.
 
 ### 4.6 sdk-core's open questions, with recommendations
 a. Unknown id: carry and refuse to run (above).
@@ -319,13 +344,19 @@ replaces "rebuild wheeld" and leaves the self-updated daemon binary alone. sdk-r
 
 ### 6.0 What an extension provider is (editor's reconciliation)
 
-sdk-harness wrote §6 when fetched providers were data. Now **an extension provider is compiled code** like a built-in one:
-the hooks of §6.1 are available to it, and `ProviderSpec` is what its registration supplies. The exceptions are C4 (§8.3)
-and `ApiKeyOnly`, which refuses crate-origin providers before any token-shape check. The operator's `adapters.toml` of
-`docs/proposals/configurable-adapters.md` (`sdk-harness/adapters-proposal` @ 659b944) is a separate, data-only feature and
-not part of this plan. Where §6 says "file-declared" or "file provider", it refers to that
-other feature. Nothing is ever loaded from board, vault or tenant data. §6.3's invariants are what a crate is
-**expected** to keep; being linked into the engine, it is not held to them by force.
+An extension provider is **compiled code** that implements the session contract of §3.4; `ProviderSpec` is the data its
+registration supplies. In v1 a crate provider has:
+
+- **vault-only auth**: its credential keys come from a wired vault. No login flow, stored token, CLI login or auth probe
+  hook, so it reports "authenticated" only as "an accepted key is wired";
+- **no `fallback_vault`**;
+- none of §6.1's hooks. Those are for built-ins; hooks for login flows may come later.
+
+C4 (§8.3) applies, and `ApiKeyOnly` refuses crate-origin providers before any token-shape check. The operator's
+`adapters.toml` of `docs/proposals/configurable-adapters.md` (`sdk-harness/adapters-proposal` @ 659b944) is a separate,
+data-only feature and not part of this plan. Where §6 says "file-declared" or "file provider", it refers to that other
+feature. Nothing is ever loaded from board, vault or tenant data. §6.3's invariants are what a crate is **expected** to
+keep; being linked into the engine, it is not held to them by force.
 
 ### 6.1 Claude and Codex as built-ins, zero behaviour change
 
@@ -356,7 +387,7 @@ A ProviderSpec declares:
 | "not logged in" markers | shared ACP list | Claude CLI's | shared ACP list |
 
 RECOMMEND: split the declaration in two. Data (ids, program, args, env names, keys, markers, pin) and behaviour HOOKS
-that are Rust, available only to compiled providers: login flows, credential materialisation, cost baseline, auth probe,
+that are Rust, for built-ins in v1: login flows, credential materialisation, cost baseline, auth probe,
 limit parsing. A file-declared provider gets no hooks. Do not turn the cost baseline or the OAuth flows into manifest
 options.
 
@@ -366,7 +397,9 @@ agent_routes/auth.rs, not exhaustive). RECOMMEND an optional hook; file provider
 accepted key is wired".
 
 Acceptance for zero change: stored boards byte-identical ("claude"/"codex" keep their spelling); per built-in and per
-build, a snapshot test of program, args, env names and new/load request params taken BEFORE the refactor.
+build, a snapshot test of program, args, env names and new/load request params, taken **after 070 lands** (it changes the
+spawn: `run_as`, `TMPDIR`, prompt and MCP content) and before the refactor. A baseline from before 070 compares against
+dead code.
 
 ### 6.2 Generalising AcpAdapter (harness/acp.rs:58)
 
@@ -405,16 +438,17 @@ in 5, exist today; the reserved env names (5) are a requirement the plan must ad
 1. One process per agent, one stdin writer (supervisor), one delivery per turn.
 2. Envelope framing and escaping: built by the engine before the driver sees it. For compiled drivers, keep the one-line
    stdin conformance tests (a4313f1d) and require them of any new driver.
+   An out-of-tree crate cannot run tests inside `harness/driver.rs`, so `wheel-core` **exports a conformance kit** (one-line
+   framing, F008 session match, turn completion) that items 2 to 4 are checked with.
 3. Event integrity (F008): events only from the child's protocol stdout, matched to the current run and session id;
-   content is never parsed as an event. Every new driver runs both conformance assertions in harness/driver.rs.
+   content is never parsed as an event. Built-in drivers run both assertions in harness/driver.rs; a crate runs the kit.
 4. Turn completion only from the protocol response, with the engine's own timeout and kill. A provider's "done" is not
    otherwise trusted.
-5. env_clear spawn, per-node config dir (**not** a per-node uid: none exists today, the boundary is the project until
-   task 26 V3),  secrets never in argv or logs; reserved env names refused (PATH, HOME,
-   IS_SANDBOX, NODE_OPTIONS, LD_*, WHEEL_*).
+5. env_clear spawn, per-node config dir and, once 070 lands, per-node uids (§8.2, K6); secrets never in argv or logs;
+   reserved env names refused (PATH, HOME, IS_SANDBOX, NODE_OPTIONS, LD_*, WHEEL_*).
 
-> Editor's note (sdk ruling): item 5 as sent listed a per-node uid. None exists today; the boundary is the project until
-> task 26 V3. The item above is corrected, and nothing in §6.1 to §6.4 may be read as relying on per-node uids.
+> Editor's note: per-node uids do not exist before 070. Built-ins do not rely on them until then, and no crate provider
+> starts until they do (K6).
 
 6. Wire checks on every CLI/MCP call: the capability is the node token, never anything the provider states.
 7. Credential rules: values arrive only over the node's own wires, under task 31's read/inject modes. **C4, task 15 policy (kept; approved by Morgan).**
@@ -443,7 +477,7 @@ host operator.
 
 sdk-harness's recommendations: (1) `ProviderId` newtype; tolerate unregistered ids on load, refuse on write and start.
 (2) A file entry may not override a built-in id. (3) No dynamic loading (§3.3). (4) Custom providers: vault-only
-auth, no `fallback_vault`, in v1. (5) Store the provider id beside `session_id` and compare before every stdin write
+auth, no `fallback_vault`, in v1 (ruled for crate providers, §6.0). (5) Store the provider id beside `session_id` and compare before every stdin write
 (sdk-runtime, sdk-core). (6) Order: snapshot tests; registry and id type with the built-ins; capability enforcement;
 operator file; options to API and web.
 
@@ -554,8 +588,8 @@ The two properties kept are about agents:
 - **Precondition (K6):** the 070 split and per-node uids. Until both hold, the engine gives **no agent credential** to an
   extension's provider and refuses to start its agents with a named reason.
 - Children an extension spawns go through `child_command(run_as)`: cleared environment, the agent's uid, only that node's
-  wires and vault values. `child_command` lives in `wheel-kernel`, not `wheel-core`, so either a crate depends on that too or
-  the engine offers spawning through the session context (recommended, §3.4).
+  wires and vault values. The engine spawns them through the session context's handle (§3.4); a crate takes no
+  `wheel-kernel` dependency.
 - A crate that spawns a child holding secrets that are not the agent's own follows S1: a separate uid, or non-dumpable from
   `execve` (root-owned, exec-only) with the secret sent over an inherited descriptor (X1).
 - A crate that runs agent-written source **inside** the engine process puts that source next to the vault key: an interpreter
@@ -630,9 +664,9 @@ engine conditions (W2 to W4 move to Appendix A), L3.
 
 | | Content | Owners |
 |---|---|---|
-| M0 | Task 30 M0 merged. Snapshot tests, then the provider registry and `ProviderId` with Claude and Codex built-in. No argv, env or stored-value change. Rollback floor (C6) | sdk-core, sdk-harness, sdk-runtime |
+| M0 | Task 30 M0 merged. Snapshot tests (after 070), then the provider registry and `ProviderId` with Claude and Codex built-in. No argv, env or stored-value change. Rollback floor (C6) | sdk-core, sdk-harness, sdk-runtime |
 | M1a | Programs call site: the script runner asks the registry; `ProgramInput` source and board handle; callback token with depth and concurrency limits (L1, L2) | sdk-core, sdk-runtime, sdk-extensions, web, api |
-| M1b | Agents and providers: per-agent session context, drivers from the registry, capability enforcement (§6.2), registrant accessor and C4 | sdk-core, sdk-harness, sdk-runtime, web, api |
+| M1b | Agents and providers: the session contract, its adapter and conformance kit, per-agent context, drivers from the registry, capability enforcement (§6.2), registrant accessor and C4 | sdk-core, sdk-harness, sdk-runtime, web, api |
 | M1c | Node types (§12) | sdk-core, sdk-runtime, sdk-extensions |
 | M2 | wheeld: `sudo` install, vendor, build, store, self-check, per-set child engine; the example crates built and tested; `docs/EXTENSIONS.md` checked against a real build | sdk-runtime, sdk-extensions, api, sdk-core |
 | M3 | Hosted: host store and build scheduler, API, CLI, web, self-update rebuild, `EXT-SWAP-2` | sdk-runtime, api, sdk-extensions, web |
@@ -658,11 +692,11 @@ Open, with recommendations:
 | | Question | Recommendation |
 |---|---|---|
 | O1 | `register(&mut Extensions)` rather than `&mut ExtensionsBuilder` (§3.1)? | Yes: it is what compiles against task 30 M0 |
-| O2 | How do agent and program traits get per-node context (§3.4)? | A session context and a source field; sdk-core and sdk-harness before M1 |
+| O2 | How do program traits get per-node context (§3.4)? Agents are ruled: the session contract | A source field and a board handle; sdk-core before M1a |
 | O3 | wheeld per-project sets (§5.4)? | Child engine process per project with a set |
 | O6 | A Rust toolchain on a user's machine is a new requirement for wheeld extensions | State it at install; root-owned toolchain only |
-| O7 | Store a node type as `type: "extension"` with `{extension, kind}`, not a new type string (§12.1)? | Yes: already on main, no migration, older engines that know `extension` keep loading it |
-| O8 | `NodeTypeHandler` in `wheel-core`, replacing the proposal's `NodeKind` in `wheel-kernel`? | Yes, so a crate has one dependency; sdk-core to confirm |
+| O7 | Store a node type as `type: "extension"` with `{extension, kind}`, not a new type string (§12.1)? | **Ruled yes** (sdk): already on main, no migration, older engines that know `extension` keep loading it |
+| O8 | `NodeTypeHandler` in `wheel-core`, replacing the proposal's `NodeKind` in `wheel-kernel`? | **Ruled yes** (sdk), so a crate has one dependency; sdk-core to confirm |
 | O9 | The strict lock rule means frequent `lock_conflict` and stale sets after Wheel dependency updates. Accept? | Ruled; if it hurts, relax to "Wheel's version wins within a compatible range, listed in the audit" after adversary review |
 | O10 | May a vault-using extension node's output reach agents by default (§12.2)? | No: per-wire consent, as written |
 | Q4, Q9 | Custom base URLs: built into the crate. Resume after a version change: try, surface a failure | |
