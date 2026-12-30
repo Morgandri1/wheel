@@ -371,6 +371,28 @@ unsafe fn become_ids(uid: libc::uid_t, gid: libc::gid_t, groups: &[libc::gid_t])
     if users != [uid; 3] || [r, e, s] != [gid; 3] {
         return Err(io::Error::from_raw_os_error(libc::EPERM));
     }
+    holds_exactly(groups)
+}
+
+/// The same groups in any order. `want` holds no duplicates.
+fn same_groups(held: &[libc::gid_t], want: &[libc::gid_t]) -> bool {
+    held.len() == want.len() && want.iter().all(|gid| held.contains(gid))
+}
+
+/// The supplementary groups are exactly `want`. Runs after the fork, so it must
+/// not allocate.
+#[cfg(target_os = "linux")]
+fn holds_exactly(want: &[libc::gid_t]) -> io::Result<()> {
+    let mut held = [0; MAX_GROUPS];
+    // SAFETY: the length passed is the buffer's. More groups than it holds is
+    // an error, which refuses too.
+    let count = unsafe { libc::getgroups(MAX_GROUPS as libc::c_int, held.as_mut_ptr()) };
+    let Ok(count) = usize::try_from(count) else {
+        return Err(io::Error::last_os_error());
+    };
+    if !same_groups(&held[..count], want) {
+        return Err(io::Error::from_raw_os_error(libc::EPERM));
+    }
     Ok(())
 }
 
@@ -469,6 +491,28 @@ fn inherit_platform_env(cmd: &mut Command) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn groups_match_only_as_the_same_set() {
+        assert!(same_groups(&[], &[]));
+        assert!(same_groups(&[3, 1, 2], &[1, 2, 3]));
+        for held in [&[1, 2][..], &[1, 2, 3, 4], &[1, 2, 4], &[1, 1, 2], &[]] {
+            assert!(!same_groups(held, &[1, 2, 3]), "{held:?}");
+        }
+        assert!(!same_groups(&[1], &[]), "a system uid holds none");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_group_the_process_does_not_hold_refuses() {
+        let mut held = [0; MAX_GROUPS];
+        // SAFETY: the length passed is the buffer's.
+        let count = unsafe { libc::getgroups(MAX_GROUPS as libc::c_int, held.as_mut_ptr()) };
+        let mut want = held[..usize::try_from(count).unwrap()].to_vec();
+        want.push(want.iter().max().map_or(1, |gid| gid + 1));
+        let refused = holds_exactly(&want).unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(libc::EPERM));
+    }
 
     #[test]
     fn a_node_uid_only_exists_inside_the_block() {
