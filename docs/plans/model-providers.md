@@ -88,8 +88,8 @@ The types are sdk-core's (§4.3): a manifest, pinned by its own SHA-256, that pi
   "id": "acme-models",
   "version": "1.2.0",
   "artifacts": [{
-    "platform": "linux-x86_64",
-    "url": "https://example.com/acme-1.2.0-linux-x86_64.tar.gz",
+    "platform": "x86_64-unknown-linux-gnu",
+    "url": "https://example.com/acme-1.2.0-x86_64-unknown-linux-gnu.tar.gz",
     "sha256": "<hex>",
     "size": 1048576,
     "runtime": "binary",
@@ -233,17 +233,19 @@ made by the loader at engine start. A duplicate id (built-in or another extensio
   never on argv or in env; for WASM the file is never inside the preopened dir.
 - **Recursion and fan-out (adversary L2).** With a callback a script can `wheel run` itself, or A → B → A, and an
   endpoint → script wire makes that reachable from public ingress. The run token carries a call depth (default limit 4), and a
-  project has a cap on concurrent script runs. Both refuse with a named reason. Test both.
+  project has a cap on concurrent script runs (default 8). They refuse with `script_depth_exceeded` and
+  `script_concurrency_exceeded`. Test both.
 
 **Manifest.** `languages` leaves the forward keys and becomes real in M2 (this amends the §4.3 text; sdk-core owns the
-type). `runtime` gains `"wasm"`, with `platform: "any"`.
+type). `runtime` gains `"wasm"`.
+**`platform` (sdk ruling):** required; `"any"` for `node` and `wasm`, a platform triple for `binary`.
 
 ```json
 {
   "manifest_version": 1,
   "id": "wheel-lang",
   "version": "0.1.0",
-  "artifacts": [{ "platform": "linux-x86_64", "url": "https://…/wheel-lang.tar.gz", "sha256": "<hex>",
+  "artifacts": [{ "platform": "x86_64-unknown-linux-gnu", "url": "https://…/wheel-lang.tar.gz", "sha256": "<hex>",
                   "size": 1048576, "runtime": "binary", "entrypoint": "bin/wheel-lang" }],
   "languages": [{
     "id": "wheel",
@@ -279,16 +281,26 @@ How a run maps, the same for both shapes:
 | | (a) CLI | (b) WASM |
 |---|---|---|
 | stdin | closed, as today | closed |
-| args | argv after the fixed lists | the module's WASI argv |
+| args | argv after the fixed lists | WASI argv; `argv[0]` is the language id, then the same lists, file and args |
 | env | cleared allowlist; `HOME` a per-run unwritable dir (R3b); no manifest env | only what the runner grants: none from the host by default |
-| files | the per-run script dir, under the script profile | that dir preopened **read-only**; nothing else |
+| files | the per-run script dir, under the script profile | that dir preopened **read-only** at guest path `/work`, the script passed as `/work/<main_file>`; nothing else |
 | network | as the script profile allows | none |
 | exit code | returned as is | `proc_exit` code; a trap is a failed run with one line on stderr |
 | output | stdout and stderr, 1,000,000-byte cap each | the same |
 | timeout | `timeout_secs` (default 60, max 300), process group killed | the same, plus a memory limit in the runner |
 | calling `wheel` back | the `wheel` CLI or HTTP, with the script node's token | a host import, `wheel.call`, served by the runner with that token; the module never sees the token |
 
-`wheel.call` exposes only the `/v1/cli/*` surface, so wire checks are the node's. Never load a precompiled (`.cwasm`)
+`wheel.call` exposes only the `/v1/cli/*` surface, so wire checks are the node's.
+
+**`wheel.call`, v1 ABI (sdk ruling; sdk-runtime implements it in M2).**
+`(import "wheel" "call" (req_ptr, req_len, resp_ptr, resp_cap, resp_len_ptr) -> i32)`.
+- The request is JSON `{method, path, body}`. `path` must start with `/v1/cli/` (the surface of the `wheel` CLI, gated
+  by the run token's wires); anything else is refused.
+- The result is the HTTP status, or: `-1` refused before sending (bad path or depth), `-2` the response is larger than
+  `resp_cap` (`resp_len_ptr` gets the size needed and the caller retries), `-3` runner error.
+- `*resp_len_ptr` is always written.
+
+ Never load a precompiled (`.cwasm`)
 module from anywhere a project can write: wasmtime treats it as trusted native code. **There is no compile cache in v1**: it compiles from the `.wasm`
 on every run. **Any later compile cache (adversary L3)** lives in a root-owned, project-unwritable dir keyed by the
 module's sha256, never in the run or project dir.
@@ -369,6 +381,8 @@ module's sha256, never in the run or project dir.
   one, naming the key and saying it needs a newer engine. `probe` on a provider is out of v1 (sdk ruling) and is a
   forward key too: present, it is refused the same way. A provider is authenticated only when an accepted credential
   key is wired. Their element types are defined when each milestone lands.
+- **(sdk ruling)** `providers` and `languages` both default to empty, and a manifest must have at least one of them
+  non-empty.
 - Read `manifest_version` before the strict parse, so a v2 manifest on a v1 engine reports the version, not a stray
   unknown field.
 
@@ -614,6 +628,11 @@ operator file; options to API and web.
   `PUT|DELETE /v1/projects/:id/extensions/:extension {manifest_sha256}`. The response says running and saved state, as flags do.
 - Enable and disable save at once, then the host restarts that project's engine once, after drain. The response lists
   the agents affected and whether the restart has happened.
+- **Upgrade (sdk ruling):** enabling a new hash of an already enabled id replaces it atomically, in one restart. No
+  disable first.
+- **M2 enable path (sdk ruling).** Hosted: the host passes `WHEEL_EXTENSIONS`
+  (`id@manifest_sha256@digest_list_sha256`) to the engine. wheeld: the root-owned `/etc/wheel` config lists the enabled
+  `id@sha256` per project; removal is `sudo wheeld extension remove <id>@<sha256>`.
 - Disabling a provider that agents use is allowed, and the response lists those agents. They stop being startable
   after the restart.
 - **Emergency revocation (adversary C7).** `POST /v1/admin/extensions/:extension/revoke {manifest_sha256}`, operator
@@ -722,6 +741,10 @@ wheel extension revoke <id>@<sha256>           emergency: disable everywhere and
   detected"** (adversary L4): an agent on this host has the daemon's uid, so it can rewrite the files and also whatever
   the daemon uses to remember the expected hashes. The check catches accidental or naive tampering, not a deliberate
   attacker. Test: a modified file alone stops the next spawn; the warning carries these words.
+- **Default limits (sdk ruling), operator-configurable in the root config:** archive 64 MiB, unpacked 256 MiB,
+  10,000 files; WASM memory 256 MiB, with CPU bounded by an epoch deadline equal to the script's `timeout_secs`
+  (default 60, max 300); 8 concurrent script runs per project. Refusal codes: `script_depth_exceeded`,
+  `script_concurrency_exceeded`.
 - No signatures in v1 (Q8): the operator choosing the hash is the trust decision.
 
 ### 8.2 What an installed extension can reach
