@@ -11,6 +11,7 @@ import {
   boardSizeWarning,
   deletionCost,
   patchSummary,
+  workspaceGitLine,
   planDestroys,
   planSummary,
   resultingNodeCount,
@@ -342,6 +343,7 @@ function Outcome({
             Changes existing nodes: {outcome.plan.patch_nodes.join(", ")}
           </p>
         ) : null}
+        <WorkspaceSources plan={outcome.plan} />
         <Removals plan={outcome.plan} />
         <p className="text-micro text-ink-faint" data-testid="builder-plan-total">
           Board goes from {currentNodes} to {resultingNodeCount(currentNodes, outcome.plan)} nodes.
@@ -367,6 +369,7 @@ function Outcome({
         <p className="text-micro text-ink-faint">
           Nothing was applied. This is what it would do now: {planSummary(outcome.plan)}.
         </p>
+        <WorkspaceSources plan={outcome.plan} />
         <Removals plan={outcome.plan} />
         <p className="text-micro text-ink-faint">Check it again to confirm this plan.</p>
       </div>
@@ -421,6 +424,21 @@ function Outcome({
           The board is half-built. Applying again creates only what is still missing.
         </p>
       ) : null}
+    </div>
+  );
+}
+
+/** Where each agent's workspace is cloned from, per row, because a swapped URL is what consent is for. */
+function WorkspaceSources({ plan }: { plan: ApplyPlan }) {
+  if (plan.workspace_git.length === 0) return null;
+  return (
+    <div className="mt-1 border-l-2 border-[var(--wire-write)] pl-2" data-testid="builder-plan-workspace-git">
+      <p className="text-micro text-ink">Workspace sources this sets:</p>
+      {plan.workspace_git.map((c) => (
+        <p key={`${c.node}|${c.path}|${c.field}`} className="break-all text-micro text-ink-faint" data-testid="builder-plan-workspace-git-row">
+          {workspaceGitLine(c)}
+        </p>
+      ))}
     </div>
   );
 }

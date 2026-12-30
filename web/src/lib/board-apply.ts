@@ -25,6 +25,19 @@ export interface DeleteNode {
   wires: PlanWire[];
 }
 
+/**
+ * One workspace source an apply would set or change: a repository URL, or the vault that holds its
+ * clone token. `old: null` is a source that does not exist yet (a new agent or workspace), `new: null`
+ * one that goes away. The plan digest covers these, so consenting binds to these exact values.
+ */
+export interface WorkspaceGitChange {
+  node: string;
+  path: string;
+  field: "url" | "vault_ref";
+  old: string | null;
+  new: string | null;
+}
+
 export interface ApplyPlan {
   create_nodes: string[];
   patch_nodes: string[];
@@ -32,6 +45,8 @@ export interface ApplyPlan {
   patch_details: PatchDetail[];
   delete_wires: PlanWire[];
   delete_nodes: DeleteNode[];
+  /** Absent from an older API; read as "nothing to show", never as "nothing changes". */
+  workspace_git: WorkspaceGitChange[];
 }
 
 /** What the user is being asked to allow, ready-made by the server rather than derived here. */
@@ -145,6 +160,7 @@ const normalisePlan = (p: ApplyPlan): ApplyPlan => ({
   patch_details: p.patch_details ?? [],
   delete_wires: (p.delete_wires ?? []).filter(isWire),
   delete_nodes: p.delete_nodes ?? [],
+  workspace_git: (p.workspace_git ?? []).filter(isWorkspaceGitChange),
 });
 
 const normaliseReport = (r: ApplyReport | undefined): ApplyReport => ({
@@ -179,6 +195,36 @@ function normaliseConsent(c: ApplyConsent | undefined): ApplyConsent | null {
 function isWire(w: unknown): w is PlanWire {
   const c = w as PlanWire;
   return !!c && typeof c.from === "string" && typeof c.to === "string" && typeof c.type === "string";
+}
+
+function isWorkspaceGitChange(c: unknown): c is WorkspaceGitChange {
+  const w = c as WorkspaceGitChange;
+  const text = (v: unknown) => v === null || typeof v === "string";
+  return (
+    !!w &&
+    typeof w.node === "string" &&
+    typeof w.path === "string" &&
+    (w.field === "url" || w.field === "vault_ref") &&
+    text(w.old) &&
+    text(w.new) &&
+    w.old !== w.new
+  );
+}
+
+/**
+ * One workspace source change, old → new, so a swapped repository or token vault is read before
+ * anyone consents to it. Never a generic "workspaces replaced".
+ */
+export function workspaceGitLine(c: WorkspaceGitChange): string {
+  const where = `${c.node} ${c.path}`;
+  if (c.field === "url") {
+    if (c.old === null) return `${where}: clones ${c.new}`;
+    if (c.new === null) return `${where}: no longer clones ${c.old}`;
+    return `${where}: repository ${c.old} → ${c.new}`;
+  }
+  if (c.old === null) return `${where}: clone token from vault ${c.new}`;
+  if (c.new === null) return `${where}: no clone token (was vault ${c.old})`;
+  return `${where}: token vault changed: ${c.old} → ${c.new}`;
 }
 
 /** What the plan will change, in one sentence, for the confirm button's own label. */
