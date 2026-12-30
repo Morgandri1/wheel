@@ -164,13 +164,17 @@ agent:
   directory is written by the agent's side, so do not trust it.
 
 Events gain `RateLimited`, `ForeignSession` (output for another session id), `Log` (your tool's stderr, redacted by the
-engine) and a `failure` on `Complete` and `Closed`: not logged in, resume rejected, or misconfigured. `AgentEvent` will be
+engine) and a `failure` on `Complete` and `Closed`: not logged in, resume rejected, misconfigured, or other. `AgentEvent` will be
 `#[non_exhaustive]`, so match it with a `_` arm.
 
 When you write one:
 
-- report cost and turns as totals **for this child process only**. If your tool restores its total on resume, subtract it;
-- if the resume id is refused, report `ResumeRejected`. Never start a fresh session in its place: the engine decides that;
+- report cost and turns as totals **for this child process only**, from zero. If your tool restores its total on resume, subtract it;
+- `open` returns once your process is started, and fails only if it could not be. Report a failed handshake as `Closed`;
+- report `Misconfigured` only for a configuration error you positively recognise: the engine keeps the stored session for it,
+  so as a catch-all it would retry a dead session for ever. Report anything you do not recognise, a crash included, as
+  `Other`. Report `ResumeRejected` if you can tell the session is gone. Never start a fresh session in its place: when a
+  session being resumed closes before `Started`, the engine clears it itself, except for `Misconfigured`;
 - `next` must be safe to cancel. `interrupt` may end the session (the engine reopens it with the resume id). `close` asks
   the process group to stop, waits, then kills it;
 - `ToolCall` and `Delta` events are only shown to people. The engine runs no tool because you reported it;
