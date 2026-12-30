@@ -108,10 +108,11 @@ impl Program for Greet {
 
 One instance serves the whole engine, while source belongs to each Script node.
 
-**Open, and it affects your code:**
+**Planned, and it changes your code (M1a, not built):**
 
-- **How your program receives a node's source.** The example reads `input.stdin`; expect this to change.
-- **How it calls the board.** A program will get a handle limited to its Script node's wires. It does not exist yet.
+- **The node's source** arrives as `input.source`. The example reads `input.stdin` for now.
+- **`run` takes a second argument**, a context beside the input, holding a board handle limited to the Script node's wires and
+  the engine handle for processes. Neither exists yet.
 
 Script runs are **trusted**. They need the operator's `WHEEL_SCRIPT_EXEC=trusted`, and only agents with
 `may_write_scripts` (operator-set, off by default) may edit source. That source is written by an agent, so treat it as
@@ -119,8 +120,9 @@ hostile to your interpreter:
 
 - an in-process panic, loop or runaway allocation is the **engine's**, and the vault key is in the same process;
 - so run source in a child process, or in an embedded runtime with memory and time limits;
-- a child you start must get a cleared environment and the agent's user id. The engine will spawn it for you; you take no
-  `wheel-kernel` dependency. **Open:** the handle a program does that with.
+- **start every child through the engine handle** (M1a). It clears the environment, runs the child as the node's user and
+  can kill it. A process you start yourself runs as the engine, with the engine's environment and access to the database and
+  vault key. You take no `wheel-kernel` dependency.
 
 A language that is just a command line (like `python3`) needs no code: task 30's data-only registration covers it.
 
@@ -148,8 +150,8 @@ plus signals for a rate limit, a startup failure and a rejected resume, opened w
 
 - node and run ids, resume id, model, system prompt, MCP servers, cwd, config directory and `TMPDIR`;
 - your credential environment, already filtered. Do not filter it again;
-- a **spawn handle** from the engine. Start child processes and read or write the config directory through it. You cannot
-  do either yourself: your agent's files and processes belong to another user id.
+- the **engine handle**. Start, signal and kill child processes, and read or write the config directory, through it. You
+  must: a process you start yourself runs as the engine, and your agent's config directory is closed to the engine.
 
 When you write one:
 
