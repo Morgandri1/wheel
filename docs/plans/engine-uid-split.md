@@ -32,7 +32,15 @@ migration (U1e), and a test enumerates a real data dir against it.
 | `oauth-refresh/<uuid>` (one vault OAuth renewal: the CLI's config dir) | vault-credential uid `base + 62` : its own gid `base + 62` | 0700 |
 | `chest/` | engine : engine | 0700 |
 | `scripts/` | engine : engine | 0711 (traverse only, so a script node's uid reaches its run dir but cannot list or write) |
-| `scripts/` run dirs and files | engine : engine | run dirs 0755, files 0644, set explicitly; never writable by any node uid |
+| `scripts/<id>/` (per script node) | engine : engine | 0711 (traverse only: sibling node uids cannot list run uuids) |
+| `scripts/<id>/<run uuid>/` run dirs and files | engine : engine | run dirs 0755, files 0644, set explicitly; never writable by any node uid |
+
+Residual (Low, adversary): script source and run files are readable by other node uids that know the
+path (the agent group shares `base + 1`, and the path can show in a live `/proc/<pid>/cmdline` without
+`hidepid`). Script source is user-visible board config, not a secret store: never put secrets in source.
+Nothing under `scripts/` is writable by any node uid, which is the property the gate relies on. The
+trusted-script gate (7afce48c `script_gate`) expects `scripts/` 0711 engine-owned under the split (not
+0700), with its no-group/world-write checks unchanged; S3 adjusts it.
 | `creds/`, `run/`, `oauth-staging/`, `tmp/` (per-node scratch) | engine : agent group | 1730 (sticky, group may create, nobody lists) |
 | `creds/<node>`, `run/<node>`, `oauth-staging/<node>`, `tmp/<node>` | node uid : agent group | 0700 |
 | `ws/`, `repos/` | engine : agent group | 1730 (sticky) |
