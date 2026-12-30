@@ -17,9 +17,9 @@ use wheel_board::{
         normalize_chest_key, url_host, validate_config, validate_endpoint_path, ConfigError,
         MAX_ENDPOINT_PATH, MAX_SCRIPT_TIMEOUT_SECS, MAX_SYSTEM_PROMPT, MAX_TABLE_COLUMNS,
     },
-    AgentConfig, ChestConfig, Column, ColumnType, CtxConfig, EndpointConfig, HttpMethod, McpConfig,
-    NodeConfig, ResponseMode, ScriptConfig, ScriptLanguage, TableConfig, VaultConfig,
-    MAX_VALUE_BYTES,
+    validate_workspaces, AgentConfig, ChestConfig, Column, ColumnType, CtxConfig, EndpointConfig,
+    HttpMethod, McpConfig, NodeConfig, ResponseMode, ScriptConfig, ScriptLanguage, TableConfig,
+    VaultConfig, Workspace, MAX_VALUE_BYTES,
 };
 
 fn col(name: &str) -> Column {
@@ -593,4 +593,232 @@ fn extension_settings_are_checked_for_version_and_size_only() {
     assert!(wheel_board::validate_config(&config(0, 8)).is_err());
     let too_big = config(1, wheel_board::MAX_EXTENSION_SETTINGS_BYTES);
     assert!(wheel_board::validate_config(&too_big).is_err());
+}
+
+fn agent_with_workspaces(paths: &[&str]) -> NodeConfig {
+    let workspaces: Vec<_> = paths
+        .iter()
+        .map(|p| serde_json::json!({"path": p}))
+        .collect();
+    serde_json::from_value(serde_json::json!({
+        "type": "agent",
+        "harness": "claude",
+        "system_prompt": "",
+        "run_on_startup": false,
+        "ephemeral_context": false,
+        "workspaces": workspaces,
+    }))
+    .unwrap()
+}
+
+#[test]
+fn duplicate_workspace_paths_are_refused_after_normalisation() {
+    for paths in [["a", "a"], ["a", "./a"], ["a/", "a"], ["a//b", "./a/b/"]] {
+        let expected = normalize_chest_key(paths[0]).unwrap();
+        assert_eq!(
+            validate_config(&agent_with_workspaces(&paths)),
+            Err(ConfigError::DuplicateWorkspacePath(expected)),
+            "{paths:?}"
+        );
+    }
+    assert_eq!(
+        validate_config(&agent_with_workspaces(&["a", "b", "a/b", "A"])),
+        Ok(())
+    );
+}
+
+#[test]
+fn hidden_characters_in_a_workspace_are_refused_by_field_and_code_point() {
+    let agent = |path: &str, url: &str, vault_ref: &str| -> NodeConfig {
+        serde_json::from_value(serde_json::json!({
+            "type": "agent",
+            "harness": "claude",
+            "system_prompt": "",
+            "run_on_startup": false,
+            "ephemeral_context": false,
+            "workspaces": [{"path": path, "git": {"url": url, "vault_ref": vault_ref}}],
+        }))
+        .unwrap()
+    };
+    let (path, url, vault_ref) = ("repo", "https://example.com/org/repo.git", "git/TOKEN");
+    assert_eq!(validate_config(&agent(path, url, vault_ref)), Ok(()));
+
+    // C0, C1, bidi control, zero-width.
+    for c in ['\u{0007}', '\u{0085}', '\u{202E}', '\u{200B}'] {
+        let tainted = |value: &str| format!("{value}{c}x");
+        for (field, cfg) in [
+            ("path", agent(&tainted(path), url, vault_ref)),
+            ("url", agent(path, &tainted(url), vault_ref)),
+            ("vault_ref", agent(path, url, &tainted(vault_ref))),
+        ] {
+            assert_eq!(
+                validate_config(&cfg),
+                Err(ConfigError::ForbiddenWorkspaceCharacter {
+                    field,
+                    code_point: c.into(),
+                }),
+                "{field} {c:?}"
+            );
+        }
+    }
+
+    for c in "\0\u{001F}\u{007F}\u{009F}\u{061C}\u{200D}\u{200E}\u{200F}\u{202A}\u{2060}\u{2066}\u{2069}\u{FEFF}"
+        .chars()
+    {
+        assert!(
+            validate_config(&agent(&format!("a{c}"), url, vault_ref)).is_err(),
+            "{c:?}"
+        );
+    }
+}
+
+#[test]
+fn a_hidden_character_in_a_git_ref_is_refused() {
+    let agent = |git_ref: &str| -> NodeConfig {
+        serde_json::from_value(serde_json::json!({
+            "type": "agent",
+            "harness": "claude",
+            "system_prompt": "",
+            "run_on_startup": false,
+            "ephemeral_context": false,
+            "workspaces": [{
+                "path": "repo",
+                "git": {"url": "https://example.com/org/repo.git", "ref": git_ref},
+            }],
+        }))
+        .unwrap()
+    };
+    assert_eq!(validate_config(&agent("release/v1.2")), Ok(()));
+    for c in ['\u{0007}', '\u{0085}', '\u{202E}', '\u{200B}'] {
+        assert_eq!(
+            validate_config(&agent(&format!("main{c}"))),
+            Err(ConfigError::ForbiddenWorkspaceCharacter {
+                field: "ref",
+                code_point: c.into(),
+            }),
+            "{c:?}"
+        );
+    }
+}
+
+fn agent_with_git(path: &str, url: &str, git_ref: &str, vault_ref: &str) -> NodeConfig {
+    serde_json::from_value(serde_json::json!({
+        "type": "agent",
+        "harness": "claude",
+        "system_prompt": "",
+        "run_on_startup": false,
+        "ephemeral_context": false,
+        "workspaces": [{
+            "path": path,
+            "git": {"url": url, "ref": git_ref, "vault_ref": vault_ref},
+        }],
+    }))
+    .unwrap()
+}
+
+const URL: &str = "https://example.com/org/repo.git";
+
+#[test]
+fn filler_and_format_characters_are_refused_in_a_path_and_a_ref() {
+    for c in [
+        '\u{00AD}',
+        '\u{034F}',
+        '\u{115F}',
+        '\u{1160}',
+        '\u{3164}',
+        '\u{FFA0}',
+        '\u{17B4}',
+        '\u{17B5}',
+        '\u{180E}',
+        '\u{2028}',
+        '\u{2029}',
+        '\u{2061}',
+        '\u{2064}',
+        '\u{206A}',
+        '\u{206F}',
+        '\u{FFF9}',
+        '\u{FFFB}',
+        '\u{E0000}',
+        '\u{E007F}',
+    ] {
+        let tainted = format!("a{c}");
+        for (field, cfg) in [
+            ("path", agent_with_git(&tainted, URL, "main", "git/TOKEN")),
+            ("ref", agent_with_git("repo", URL, &tainted, "git/TOKEN")),
+        ] {
+            assert_eq!(
+                validate_config(&cfg),
+                Err(ConfigError::ForbiddenWorkspaceCharacter {
+                    field,
+                    code_point: c.into(),
+                }),
+                "{field} {c:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_workspace_url_and_vault_ref_are_printable_ascii() {
+    assert_eq!(
+        validate_config(&agent_with_git("caf\u{e9}", URL, "caf\u{e9}", "git/TOKEN")),
+        Ok(())
+    );
+    for (value, code_point) in [("\u{e9}", 0xE9), (" ", 0x20), ("\u{0430}", 0x0430)] {
+        for (field, cfg) in [
+            (
+                "url",
+                agent_with_git("repo", &format!("{URL}{value}"), "main", "git/TOKEN"),
+            ),
+            (
+                "vault_ref",
+                agent_with_git("repo", URL, "main", &format!("git/TOKEN{value}")),
+            ),
+        ] {
+            assert_eq!(
+                validate_config(&cfg),
+                Err(ConfigError::ForbiddenWorkspaceCharacter { field, code_point }),
+                "{field} {value:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_workspace_may_not_go_through_a_git_directory() {
+    for path in [".git", "a/.git", "x/.GIT/hooks", "./.Git/"] {
+        let expected = normalize_chest_key(path).unwrap();
+        assert_eq!(
+            validate_config(&agent_with_workspaces(&[path])),
+            Err(ConfigError::GitDirWorkspacePath(expected)),
+            "{path:?}"
+        );
+    }
+    assert_eq!(
+        validate_config(&agent_with_workspaces(&[".github", "repo.git", "a/git"])),
+        Ok(())
+    );
+}
+
+#[test]
+fn stored_workspaces_can_be_checked_on_their_own() {
+    let workspaces = |paths: &[&str]| -> Vec<Workspace> {
+        paths
+            .iter()
+            .map(|p| Workspace {
+                path: (*p).into(),
+                git: None,
+            })
+            .collect()
+    };
+    assert_eq!(validate_workspaces(&[]), Ok(()));
+    assert_eq!(validate_workspaces(&workspaces(&["a", "b"])), Ok(()));
+    assert_eq!(
+        validate_workspaces(&workspaces(&["a", "./a"])),
+        Err(ConfigError::DuplicateWorkspacePath("a".into()))
+    );
+    assert_eq!(
+        validate_workspaces(&workspaces(&["b", "a/.git"])),
+        Err(ConfigError::GitDirWorkspacePath("a/.git".into()))
+    );
 }
