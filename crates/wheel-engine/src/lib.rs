@@ -144,10 +144,13 @@ pub async fn serve_until_with(
 
     // Before anything is opened or spawned: the database is only as private as
     // the directory it is in.
+    // Whatever touches a node's own files refuses a path with a link in it, so
+    // every path derived from here on starts from the resolved one.
+    std::fs::create_dir_all(&cfg.data_dir)
+        .and_then(|()| std::fs::canonicalize(&cfg.data_dir))
+        .map(|resolved| cfg.data_dir = resolved)
+        .with_context(|| format!("resolving {}", cfg.data_dir.display()))?;
     if let Some(block) = wheel_kernel::spawn::uid_block() {
-        // A node's own process refuses a path with a link in it.
-        cfg.data_dir = std::fs::canonicalize(&cfg.data_dir)
-            .with_context(|| format!("resolving {}", cfg.data_dir.display()))?;
         let scratch = std::env::var_os(supervisor::ENV_HOST_SCRATCH)
             .context("the host names a scratch directory for every split project")?;
         split::prepare(block, &cfg.data_dir, Path::new(&scratch))?;
