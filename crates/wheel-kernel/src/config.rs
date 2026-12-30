@@ -275,17 +275,7 @@ impl Config {
 
         let vault_key = std::env::var(ENV_VAULT_KEY).ok().filter(|v| !v.is_empty());
 
-        let optional = |k: &str| std::env::var(k).ok();
-        // SAFETY: neither call takes arguments or can fail.
-        let engine = unsafe { (libc::geteuid(), libc::getegid()) };
-        if let Some(block) = uid_block(
-            optional(ENV_ISOLATION).as_deref(),
-            optional(ENV_UID_BASE).as_deref(),
-            optional(ENV_UID_STRIDE).as_deref(),
-            engine,
-        )? {
-            crate::spawn::run_children_in(block).expect("boot sets the uid block once");
-        }
+        adopt_uid_block()?;
 
         // ADVERSARY 036/037: until per-node uids land (§3e, M2/M3), every
         // child of this engine shares ITS uid, so anything left in the
@@ -308,9 +298,9 @@ impl Config {
             project_id,
             engine_secret,
             vault_key,
-            data_dir: PathBuf::from(var(ENV_DATA_DIR).unwrap_or_else(|_| "/data".into())),
+            data_dir: data_dir(),
             listen,
-            json_logs: std::env::var(ENV_LOG).map(|v| v == "json").unwrap_or(false),
+            json_logs: json_logs(),
             tool_allow_hosts: tool_allow_hosts()?,
             startup_deadline_secs: std::env::var("WHEEL_STARTUP_DEADLINE_SECS")
                 .ok()
@@ -322,6 +312,13 @@ impl Config {
                 .map(|v| v == "diagnostic")
                 .unwrap_or(false),
         })
+    }
+
+    /// What `--migrate-uids` reads: the block, the data directory and whether to log JSON. It
+    /// needs neither the engine secret nor the vault key, so whatever runs it can leave both out.
+    pub fn for_migration() -> Result<(PathBuf, bool), ConfigError> {
+        adopt_uid_block()?;
+        Ok((data_dir(), json_logs()))
     }
 
     pub fn db_path(&self) -> PathBuf {
@@ -358,6 +355,32 @@ impl Config {
     pub fn node_run_dir(&self, node: uuid::Uuid) -> PathBuf {
         self.data_dir.join("run").join(node.to_string())
     }
+}
+
+fn adopt_uid_block() -> Result<(), ConfigError> {
+    let optional = |k: &str| std::env::var(k).ok();
+    // SAFETY: neither call takes arguments or can fail.
+    let engine = unsafe { (libc::geteuid(), libc::getegid()) };
+    if let Some(block) = uid_block(
+        optional(ENV_ISOLATION).as_deref(),
+        optional(ENV_UID_BASE).as_deref(),
+        optional(ENV_UID_STRIDE).as_deref(),
+        engine,
+    )? {
+        crate::spawn::run_children_in(block).expect("boot sets the uid block once");
+    }
+    Ok(())
+}
+
+fn data_dir() -> PathBuf {
+    std::env::var(ENV_DATA_DIR)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map_or_else(|| "/data".into(), PathBuf::from)
+}
+
+fn json_logs() -> bool {
+    std::env::var(ENV_LOG).map(|v| v == "json").unwrap_or(false)
 }
 
 /// Parse and police the tool allowlist.

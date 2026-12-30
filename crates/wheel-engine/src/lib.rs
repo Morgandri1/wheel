@@ -33,6 +33,7 @@ mod split;
 mod uid_recycle;
 
 pub use migrate::{check_uids, migrate_uids, migration_notes};
+pub use split::BootRefusal;
 
 /// Serves `__as-node` when that is what this process was started for, and says
 /// with what code to exit. Every binary that can run a split engine calls this
