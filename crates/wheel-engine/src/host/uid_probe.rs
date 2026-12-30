@@ -474,8 +474,14 @@ fn block_namespace(base: u32) -> Line {
 fn private_mount() -> Line {
     use std::os::unix::ffi::OsStrExt;
     const NAME: &str = "private mount (S2 scratch)";
-    let dir = std::env::temp_dir().join(format!("wheel-probe-mount-{}", std::process::id()));
-    if let Err(e) = std::fs::create_dir(&dir) {
+    use std::os::unix::fs::DirBuilderExt;
+    // An unguessable name: a tenant who pre-creates a predictable one in the shared `/tmp` would
+    // turn this line into "not tested" (adversary P2).
+    let dir = std::env::temp_dir().join(format!(
+        "wheel-probe-mount-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(&dir) {
         return info(NAME, format!("not tested: {e}"));
     }
     let marker = dir.join("inside");
