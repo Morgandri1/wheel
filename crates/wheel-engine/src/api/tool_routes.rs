@@ -876,7 +876,10 @@ mod tests {
     #[tokio::test]
     async fn a_forged_marker_hiding_in_a_tool_responses_json_key_is_wrapped() {
         use std::sync::Arc;
-        use tokio::{io::AsyncWriteExt, net::TcpListener};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -884,6 +887,14 @@ mod tests {
             let Ok((mut stream, _)) = listener.accept().await else {
                 return;
             };
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => request.extend_from_slice(&chunk[..n]),
+                }
+            }
             // The key itself carries a forged closing marker for the
             // wrapper defect #2 introduces — the same PoC shape as the
             // wheel-core golden test, moved into a live HTTP response.
