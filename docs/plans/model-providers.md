@@ -929,7 +929,8 @@ an agent what neither shows. Engine-enforced:
 - A wire **from** an extension type **to** a vault (`inject`) or to an agent (`write`, manage) is created **only by a
   user, through the UI or API, at the wire-create consent tier, with an interactive Session** (E1, §7.4), which names what it
   grants. Never by `place`, `grant` or board apply (PM): an apply carrying one is refused with `wire_needs_user`,
-  `allow_wire` or not, because apply accepts `wht_` API tokens. The user creates the wire afterwards.
+  `allow_wire` or not, because apply accepts `wht_` API tokens. The user creates the wire afterwards. The apply is refused
+  **whole**: nothing in its plan is created, the board is unchanged, and the `wire_needs_user` error names the wire.
 - An agent may place an extension node only if the type declares itself `placeable` **and** has no such outgoing cell.
   `may_place` alone is not enough.
 - C4 applies to these vault wires: no Claude subscription credential passes through one.
@@ -1082,7 +1083,8 @@ denied before the handler runs; an undeclared method is
 a `send` wire, the message arrives as `type="extension"` with its `node_type`, and creating that wire asks for no extra
 consent; an owned node takes no vault wire; no node token places a type that is not
 placeable or has a vault or manage cell, or creates such a wire; an apply carrying an extension-to-vault or
-extension-to-agent `write` wire is refused with `wire_needs_user`, `allow_wire` or not; a handler gets exactly the keys its
+extension-to-agent `write` wire is refused whole with `wire_needs_user` naming the wire, `allow_wire` or not, and the board
+is unchanged, including the nodes and other wires the same apply asked for; a handler gets exactly the keys its
 `inject` wire selects, and an unselected key, or any attempt at a vault API, yields nothing; the extension API has no
 vault-read symbol; a `read` cell to a vault fails registration; a disabled
 type's wires grant nothing; an ApiToken gets 403 on each consent wire of §7.4 (E1) and a Session succeeds; disable, restart and re-enable returns the same node, wires, settings and data; a schema change
