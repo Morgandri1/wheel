@@ -677,6 +677,26 @@ async fn healthz_reports_the_backend_in_use() {
     );
 }
 
+/// The uid split's boot self-probe (finding 070 S0) answers on healthz, behind the bearer. A host
+/// that does not drop to uid blocks says it did not probe, and why, rather than staying silent.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn healthz_carries_the_uid_split_self_probe() {
+    let (app, _, _) = harness(FakeSandbox::new());
+    wheel_engine::host::self_probe::spawn(wheel_engine::host::config::Backend::Docker);
+    let (status, body) = call(&app, "GET", "/host/v1/healthz", Some(SECRET), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["uid_split_probe"],
+        serde_json::json!({
+            "state": "not_run",
+            "reason": "only the process backend drops to a uid block"
+        })
+    );
+    let (_, liveness) = call(&app, "GET", "/healthz", None, None).await;
+    assert!(liveness.get("uid_split_probe").is_none(), "{liveness}");
+}
+
 /// The one deliberate exception to "every route requires the bearer".
 ///
 /// A platform health checker cannot present the host secret. With the whole router behind the
