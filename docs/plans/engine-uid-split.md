@@ -1,6 +1,6 @@
 # Engine uid split (finding 070)
 
-Status: plan rev 6 (code starts only after adversary clears it; PM). Folds adversary 946bdde2 (U1–U6) dbde65e8 (V1, the manifest, squatting, recycling, seccomp tests) aae8c202 (as_node AN1–AN6) and 43c9f9a9 (S1 socket placement, V1 toolchain/git detail). approved by PM including per-node uids in the same batch. Adversary's 54f1999e review (U1–U6) is folded in. Owner: sdk (integration). Top priority for sdk-runtime and api.
+Status: plan rev 7 (code starts only after adversary clears it; PM). Folds adversary 946bdde2 (U1–U6) dbde65e8 (V1, the manifest, squatting, recycling, seccomp tests) aae8c202 (as_node AN1–AN6) 43c9f9a9 (S1 socket placement, V1 toolchain/git detail) and PM b90c5f45 (per-node scratch, disk cost and caps). approved by PM including per-node uids in the same batch. Adversary's 54f1999e review (U1–U6) is folded in. Owner: sdk (integration). Top priority for sdk-runtime and api.
 
 ## Problem
 
@@ -25,21 +25,55 @@ migration (U1e), and a test enumerates a real data dir against it.
 | `chest/`, `oauth-refresh/`, `scripts/` (and run dirs) | engine : engine | 0700, except `scripts/`: run dirs 0755, files 0644, set explicitly |
 | `creds/`, `run/`, `oauth-staging/`, `tmp/` (per-node scratch) | engine : agent group | 1730 (sticky, group may create, nobody lists) |
 | `creds/<node>`, `run/<node>`, `oauth-staging/<node>`, `tmp/<node>` | node uid : agent group | 0700 |
-| `ws/`, `repos/`, `cargo/` | engine : agent group | 1730 (sticky) |
-| `ws/<workspace>` used by ONE node (the default), `repos/<node>` (that node's own git object store and common git dir: config, hooks), `cargo/<node>` (`CARGO_HOME`: registry and git caches only) | node uid : agent group | 0700 (V1: private) |
+| `ws/`, `repos/` | engine : agent group | 1730 (sticky) |
+| `ws/<workspace>` used by ONE node (the default), `repos/<node>` (that node's own git object store and common git dir: config, hooks)| node uid : agent group | 0700 (V1: private) |
 | `sock/` | engine : agent group | 0750 (`cli.sock` 0660 inside) |
 | `mirror/` (optional engine-fetched git mirrors, borrowed read-only through git alternates) | engine : agent group | 0750 dirs, 0640 files |
+| scratch root `S = /tmp/wheel-scratch/<P>` (off `/data`, on the container's large ephemeral disk) | engine : agent group | 1730 (sticky) |
+| `S/<node>/` holding `cargo/` (`CARGO_HOME`: registry and git caches only), `target/` (`CARGO_TARGET_DIR`) and `tmp/` (`TMPDIR`) | node uid : agent group | 0700 (V1: private) |
+| `S/vendor/` (optional engine-fetched crate sources, read-only to nodes) | engine : agent group | 0750 dirs, 0640 files |
 | `ws/<workspace>` the operator configured on SEVERAL nodes | first user's uid : that workspace's gid `g_ws` | 2770 (setgid; only the sharing nodes hold `g_ws`) |
 
 Toolchains: `RUSTUP_HOME` and the cargo/rustc proxies stay in the image's root-owned, read-only
 locations (`/opt/rust`), never under a node-writable `CARGO_HOME/bin`. Git: each node's clone keeps its
 own object store, config and hooks. To save disk it may borrow objects read-only from an engine-owned
 `mirror/` through `objects/info/alternates`. Only the engine fetches into the mirror (as `base`; a fetch
-runs no repository hooks), and no group-writable git config or hooks exist anywhere. The old shared
+runs no repository hooks), and no group-writable git config or hooks exist anywhere. Crates: the engine may run
+`cargo fetch --locked` as `base` into `S/vendor/` from a committed lockfile, and each node's own
+`S/<node>/cargo/config.toml` may point `[source]` at it, so a project downloads its registry once.
+Today's per-PROJECT shared `S/cargo-target` goes away: a target dir that one node writes and another
+executes (build scripts, test binaries) is a cross-node poisoning channel. Each node gets its own
+`S/<node>/target/`. The old shared
 `.cargo/` and the old contents of `repos/` go to quarantine; they are NOT copied, because
 they may already be poisoned. Per-node caches start empty and refill on the next fetch or build (a one-time
-cost). Workspace paths (`ws/<workspace>`) do not change, so resume keeps working. A shared `CARGO_HOME` or object store would let one node plant a `config.toml` runner or a
+cost). Old shared entries in `S` (such as `cargo-target`, and loose files) are removed at migration, and
+`S` is recreated with the modes above. Workspace paths (`ws/<workspace>`) do not change, so resume keeps working. A shared `CARGO_HOME` or object store would let one node plant a `config.toml` runner or a
 rewritten object that another node then executes as itself.
+
+### Disk cost and cleanup (PM: `/data` has hit ENOSPC repeatedly)
+
+Measured on wheel-dev on 2026-12-30: `/data` is 4.6 GiB with 1.5 GiB free; the scratch disk has
+about 2 TiB free; `.cargo/registry` is 624 MiB; `repos/` is 23 MiB; `ws/` is 1.7 GiB across all agents;
+`creds/` (harness transcripts) is 2.2 GiB.
+
+| Per node | Where | Cost | Policy |
+|---|---|---|---|
+| git clone (`repos/<node>` plus a worktree in `ws/`) | `/data` | about 25 MiB plus the worktree; a few MiB with `mirror/` alternates | kept |
+| `CARGO_HOME` registry | `S/<node>/cargo` | about 0.6 GiB, or about 0 with `S/vendor/` | kept; with `S/vendor/` the registry is paid once per project |
+| `CARGO_TARGET_DIR` | `S/<node>/target` | 2–6 GiB for a wheel workspace build | capped |
+| `TMPDIR` | `S/<node>/tmp` | small | emptied at each park |
+
+Caps. The defaults are per node 8 GiB of `S/<node>` and per project 48 GiB of `S`, both set by env. At
+each park, and before each spawn, the engine measures `S/<node>` through as_node (a new `usage(run_as,
+path)` op: a non-following byte total, capped at 10M entries). Over the node cap, it removes
+`S/<node>/target` (reproducible) and logs `scratch_trimmed`. Over the project cap, it trims the
+largest parked nodes' targets first, then refuses the spawn with `scratch_full`, naming both
+numbers. It never deletes `cargo/` caches of a running node.
+
+`/data` guard. Before a spawn, a clone or a workspace materialisation, the engine checks the free space
+on `/data`. Below 256 MiB (env) it refuses with `data_disk_low`, naming the free bytes, instead of
+failing with ENOSPC partway through a write. Nothing on `/data` is auto-deleted: `creds/` transcript
+growth is reported in the UI as disk use per node, and its retention is a separate task (outside 070).
 
 The host-level `host.db`, `master.key`, `sandbox-kind` and `update/` are outside every project's
 `<data>`, are root-owned, and are unchanged.
@@ -140,6 +174,7 @@ script run dir.
    - `signal_all(sig)` = `kill(-1, sig)` as the node uid. It catches processes that left the group with
      `setsid`, and is used on delete, slot retire and before recycle (AN3);
    - `list(dir) -> [{name, kind, mtime}]`, non-recursive, capped at 10k entries;
+   - `usage(path) -> bytes`, a non-following total (no device crossing), capped at 10M entries;
    - `read(path) -> bytes`, `O_NOFOLLOW` on every component;
    - `write(path, mode, bytes)`, with the content on stdin and `O_NOFOLLOW|O_EXCL` to a temp file, then a
      rename;
@@ -201,14 +236,14 @@ script run dir.
        - it is opened `O_NOFOLLOW` and must be a regular file with `nlink == 1`, under a size cap, and
          parsed with a strict schema;
        - every target uid is in `[base + 2, base + 64)`, the node → uid mapping is injective, and every
-         per-node path (`creds/<X>`, `run/<X>`, `tmp/<X>`, `repos/<X>`, `cargo/<X>`, private `ws/`) maps to
+         per-node path (`creds/<X>`, `run/<X>`, `tmp/<X>`, `repos/<X>`, `S/<X>`, private `ws/`) maps to
          node X's own uid;
        - a manifest that breaks any rule refuses the migration, changes nothing, and is reported.
     3. **Allowlist (U1e/f).** The host checks each top-level entry against the layout table. Unknown
        entries move to `<data>/.quarantine-<ts>` (engine : engine, 0700) and are logged. `scripts/` is
        wiped and recreated. `wheel.db-wal` and `-shm` are removed after the checkpoint, never chowned.
     4. **Agent trees (U1b/c).** Each manifest path must lie under `creds/`, `run/`, `oauth-staging/`,
-       `tmp/`, `ws/`, `repos/` or `cargo/`. The host walks it with
+       `tmp/`, `ws/`, `repos/` or `S/`. The host walks it with
        `openat(O_NOFOLLOW|O_DIRECTORY)` and `fchownat(AT_SYMLINK_NOFOLLOW)`, and never descends through a
        symlink. Any regular file with `st_nlink > 1` is moved to quarantine, not chowned, because it may be
        a hardlink to engine state.
@@ -242,6 +277,9 @@ script run dir.
 
 ## Gate tests (adversary 070 conditions 1–4 are acceptance)
 
+- Disk: node A's build cannot write `S/<B>/target`. Over the node cap, a parked node's `target/` is
+  trimmed and `cargo/` is kept. Over the project cap, a spawn refuses with `scratch_full`. With
+  `/data` free below the guard, a spawn refuses with `data_disk_low` and writes nothing.
 - With the engine running as `base` and an agent child spawned, the child can't open `wheel.db*`
   for write, can't create files in `scripts/` or any run dir, and can't create anything in an
   ancestor of either. Each is checked with real syscalls from the child.
@@ -254,7 +292,7 @@ script run dir.
   outside `[base + 1, base + 64)`. It allows `setuid(base + 2)` as the control. A node child (no caps)
   cannot `setuid` to a sibling slot.
 - V1: agent A cannot create, modify or read anything in agent B's private workspace, `repos/<B>`,
-  `cargo/<B>` or `tmp/<B>`. A third node not configured on a shared workspace cannot enter it.
+  `S/<B>` or `tmp/<B>`. A third node not configured on a shared workspace cannot enter it.
 - Script runs: a planted `usercustomize.py` or `.pth`, `~/.node_modules/x` or ancestor
   `node_modules/x` is not loaded.
 - Migration: a pre-split data dir starts, is converted, and the board, agents and workspaces still
@@ -300,7 +338,7 @@ choice that merges the sharers' trust domains.
   the lowest free slot on a node's first spawn. When slots run out, the spawn is refused with
   `uid_slots_exhausted`, naming the cap. It never falls back to sharing.
 - **Creation (squatting).** At node creation, BEFORE the id is visible on any route, the engine
-  creates `creds/<node>`, `run/<node>`, `oauth-staging/<node>`, `tmp/<node>`, `repos/<node>`, `cargo/<node>` and the node's
+  creates `creds/<node>`, `run/<node>`, `oauth-staging/<node>`, `tmp/<node>`, `repos/<node>`, `S/<node>` (with `cargo/`, `target/`, `tmp/`) and the node's
   private workspaces through a child dropped to that node's uid. Any later spawn that finds one of them
   not owned by the expected uid refuses with a named reason and never adopts it. A configured workspace
   path that already exists with an unexpected owner is refused, not cloned into.
