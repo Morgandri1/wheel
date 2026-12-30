@@ -165,7 +165,7 @@ impl wheel_core::SocketDialer for DialerFor {
 fn program_languages() -> Vec<String> {
     ["python", "js", "ts"]
         .into_iter()
-        .filter(|l| program_for_language(l).is_some())
+        .filter(|l| wheel_std_extensions::adapters::program::CommandSpec::for_language(l).is_some())
         .map(String::from)
         .collect()
 }

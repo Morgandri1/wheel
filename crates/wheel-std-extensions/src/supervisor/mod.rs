@@ -915,6 +915,15 @@ impl Supervisor {
         Ok(held.map(|slot| NodeUid::for_slot(slot.slot)).transpose()?)
     }
 
+    /// Who to read `node`'s own stores as; `None` when it has never been given
+    /// a uid, and so has none.
+    pub fn store_uid(&self, node: Uuid) -> Result<Option<NodeUid>> {
+        if wheel_kernel::spawn::uid_block().is_none() {
+            return Ok(Some(NodeUid::for_slot(0)?));
+        }
+        self.held_uid(node)
+    }
+
     /// Kill every process a deleted node left, backgrounded ones included: a
     /// survivor would be the next node given its uid.
     pub async fn kill_all_of(&self, run_as: NodeUid) {
@@ -1265,7 +1274,7 @@ impl Supervisor {
         );
         cmd.env(wheel_board::spawn::ENV_NODE, node.name.as_str());
         // What the CLI checks the other end of the socket against.
-        if let Some(uid) = node_socket(&self.cfg).and(engine_uid()) {
+        if let Some(uid) = engine_uid() {
             cmd.env(wheel_kernel::config::ENV_UID_BASE, uid);
         }
         // The cwd is already this path; the variable exists so an agent or a
