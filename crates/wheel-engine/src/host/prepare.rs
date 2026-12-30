@@ -122,8 +122,18 @@ impl Block<'_> {
     }
 
     /// Frees the slots of deleted nodes once nothing of theirs is left (H6). Runs after the layout
-    /// is in place and before the engine, which reads the freed list at boot.
+    /// is in place and before the engine, which reads the freed list at boot. Never refuses the
+    /// start (adversary M4): a slot that cannot be recycled, or a retired list that cannot be read
+    /// or answered, frees nothing, so every such slot stays retired and the engine never reissues
+    /// it. Each slot's own failure is a note; anything else is logged here.
     pub fn recycle_retired(&self) -> Result<()> {
+        if let Err(e) = self.try_recycle_retired() {
+            tracing::error!(project = %self.label, error = %format_args!("{e:#}"), "slot recycle freed nothing; every retired slot stays retired");
+        }
+        Ok(())
+    }
+
+    fn try_recycle_retired(&self) -> Result<()> {
         let ids = self.ids();
         let Some(retired) = recycle::read(self.data, ids)? else {
             return Ok(());
@@ -140,7 +150,7 @@ impl Block<'_> {
         for note in &notes {
             tracing::warn!(project = %self.label, "slot recycle: {note}");
         }
-        let freed = freed.context("refusing to start: recycling retired slots failed")?;
+        let freed = freed.context("recycling retired slots")?;
         tracing::info!(project = %self.label, ?freed, "recycled retired slots");
         Ok(())
     }
@@ -406,6 +416,36 @@ mod quarantine_tests {
             *calls.borrow(),
             [true],
             "checked before the block is found busy"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_retired_list_that_cannot_be_answered_frees_nothing_and_the_project_still_starts() {
+        let root = std::env::temp_dir().join(format!("wheel-prep-{}", uuid::Uuid::new_v4()));
+        let (data, scratch, proc_root) = (root.join("p"), root.join("s"), root.join("proc"));
+        std::fs::create_dir_all(data.join(layout::ENGINE_TMP)).unwrap();
+        std::fs::create_dir_all(&proc_root).unwrap();
+        std::fs::write(
+            data.join(layout::ENGINE_TMP).join(recycle::RETIRED),
+            "{ not the engine's list",
+        )
+        .unwrap();
+        let block = Block {
+            data: &data,
+            scratch: &scratch,
+            proc_root: &proc_root,
+            base: 40_000,
+            stride: 64,
+            label: "t",
+        };
+        assert!(block.recycle_retired().is_ok(), "the start goes on");
+        assert!(
+            !data
+                .join(layout::ENGINE_TMP)
+                .join(recycle::RECYCLED)
+                .exists(),
+            "nothing freed, so nothing is reissued"
         );
         std::fs::remove_dir_all(&root).unwrap();
     }
