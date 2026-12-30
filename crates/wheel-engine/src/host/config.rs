@@ -115,6 +115,9 @@ const MAX_SCRATCH_ROOT_LEN: usize = 107 - 29 - 40;
 /// Uids are never reissued, so the range has to outlast every project the host will ever have.
 const DEFAULT_UID_RANGE_END: u32 = 1 << 30;
 
+/// Uids per project block (finding 070 layout).
+pub const UID_BLOCK: u32 = 64;
+
 /// Past this a uid reads as negative to anything that holds it signed.
 const MAX_UID_RANGE_END: u32 = i32::MAX as u32;
 
