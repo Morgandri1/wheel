@@ -364,6 +364,18 @@ impl Store {
         Ok(())
     }
 
+    /// Whether the host means this project to run (`None`: no such project).
+    pub async fn desired_running(&self, id: &Uuid) -> Result<Option<bool>> {
+        let c = self.conn.lock().await;
+        Ok(c.query_row(
+            "SELECT desired_running FROM projects WHERE id = ?1",
+            rusqlite::params![id.to_string()],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .map(|v| v != 0))
+    }
+
     /// Whether root has recorded this project's data dir as migrated to the uid split.
     pub async fn uid_split(&self, id: &Uuid) -> Result<bool> {
         let c = self.conn.lock().await;
