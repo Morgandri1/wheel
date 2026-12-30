@@ -1293,3 +1293,28 @@ async fn a_database_from_before_inject_has_none_and_is_left_alone() {
     assert_eq!(std::fs::read(&db).unwrap(), before);
     assert!(!f.dir.join("projects/never-started/wheel.db").exists());
 }
+
+/// `[]` injects nothing today and everything once an older build reads it.
+#[tokio::test]
+async fn an_empty_or_unreadable_selection_still_blocks_a_rollback() {
+    for stored in ["[]", "not json"] {
+        let f = fixture(Mode::Prompt);
+        f.driver.previous_is_old.store(true, Ordering::SeqCst);
+        let (conn, agent, mcp, vault) = project_with_inject_wires(&f);
+        wheel_engine::db::board::remove_wire(&conn, mcp, vault, wheel_board::WireType::Read)
+            .unwrap();
+        conn.execute(
+            "UPDATE wires SET inject = ?1 WHERE from_id = ?2",
+            [stored.to_string(), agent.to_string()],
+        )
+        .unwrap();
+
+        assert_eq!(
+            f.updater.roll_back(&failed_build()).unwrap(),
+            RollBack::Refused,
+            "{stored}"
+        );
+        let why = floor::refusal(&f.dir, "old").unwrap();
+        assert!(why.contains("worker -> creds ()"), "{stored}: {why}");
+    }
+}
