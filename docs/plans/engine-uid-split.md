@@ -64,7 +64,9 @@ copied per node. Each node's new objects go into its own `repos/<node>`. The mir
   can change an agent's `workspaces`, and if one is ever added it must refuse `git.url`/`vault_ref` changes
   (gate test). Each URL is canonicalised and must be `https://`, with no userinfo, query or fragment, and pass
   the §3d SSRF policy, else that workspace refuses with `workspace_url_refused`. One mirror per canonical
-  URL at `mirror/<first 32 hex of HMAC-SHA256(mirror salt, canonical url)>/`, where the mirror salt is 32 random bytes
+  (URL, credential) at `mirror/<first 32 hex of HMAC-SHA256(mirror salt, canonical url + "\n" + credential id)>/`,
+  where credential id is `vault:<vault node id>/<key>` for a `vault_ref` or `anon` without one, so a node never
+  borrows objects fetched with a credential it was not given; where the mirror salt is 32 random bytes
   the engine creates once in `engine-tmp/` (0600). Since `mirror/` is 0711, a node finds only the mirrors its own
   gitdir's `objects/info/alternates` names, so a node with no workspace on a private repo cannot read its objects
   (S3 review note; residual: the path can show in a live fetch's `/proc/<pid>/cmdline` without `hidepid`). The `vault_ref` token is offered by askpass only
