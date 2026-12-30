@@ -288,6 +288,19 @@ jobs:
             | tee "$RUNNER_TEMP/uid-floor-root.log"
           grep -q 'test result: ok. 3 passed' "$RUNNER_TEMP/uid-floor-root.log"
 
+      # SEC-uid-split-wire-write-refused. This target needs root, so it is #[ignore]d everywhere
+      # else and run here with --ignored. The count check fails the step if it runs nothing
+      # (0 passed), so a rename or a lost filter cannot turn into a silent green.
+      - name: Uid-split root tests (SEC-uid-split-wire-write-refused)
+        run: |
+          set -o pipefail
+          sudo env "PATH=$PATH" \
+            "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=$RUNNER_TEMP/cargo-home-root" \
+            WHEEL_CI_HAS_ROOT=1 CARGO_TARGET_DIR=target-root \
+            "$(command -v cargo)" test --locked -p wheel-engine --test uid_split_forge -- --ignored \
+            | tee "$RUNNER_TEMP/uid-split-forge-root.log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed' "$RUNNER_TEMP/uid-split-forge-root.log"
+
   integration:
     name: integration (docker + fake harness)
     runs-on: ubuntu-latest
