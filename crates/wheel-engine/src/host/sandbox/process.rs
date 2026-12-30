@@ -666,6 +666,10 @@ impl Sandbox for ProcessSandbox {
         {
             bail!("refusing to start: {reason}");
         }
+        #[cfg(target_os = "linux")]
+        if let Some(why) = crate::host::migrate::scratch_reset_refusal(uid) {
+            bail!("{why}");
+        }
         // Leftovers first: nothing of an earlier run may be alive while the layout is checked.
         self.reap_leftovers(id, uid).await?;
         self.migrate_if_needed(id, secrets, uid).await?;

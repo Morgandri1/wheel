@@ -524,6 +524,7 @@ async fn clear_leftovers(state: &HostState) {
 /// rest stays and is named in the log for the operator.
 #[cfg(target_os = "linux")]
 fn reset_scratch_root(root: &std::path::Path, bases: Vec<u32>, stride: u32) {
+    let mut root_ok = true;
     match migrate::reset_scratch_root(root, &mut migrate::Kernel, 0) {
         Ok(None) => {}
         Ok(Some(old)) => {
@@ -533,19 +534,33 @@ fn reset_scratch_root(root: &std::path::Path, bases: Vec<u32>, stride: u32) {
             );
             std::thread::spawn(move || clear_quarantine(&old, &bases, stride));
         }
-        Err(e) => tracing::error!(error = ?e, "could not make the scratch root the host's own"),
+        Err(e) => {
+            root_ok = false;
+            tracing::error!(error = ?e, "could not make the scratch root the host's own")
+        }
     }
-    let unfinished = migrate::leftover_resets(root).unwrap_or_default();
+    let unfinished = migrate::leftover_resets(root, 0).unwrap_or_default();
     // Unconditionally, every boot: a block may be handed out again after a lost host.db
     // (finding 069), and no scratch may carry over into it. Removal runs in the background;
     // the holding dir is root's 0700, so nothing a project runs can reach it meanwhile.
+    // Fails closed (sdk on dc68c9ea): a scratch that could not be set aside refuses its
+    // project's start this boot, and a reset that could not run refuses every start.
     match migrate::reset_project_scratches(root, &mut migrate::Kernel, 0) {
-        Ok(Some(hold)) => {
-            tracing::info!(held = %hold, "set every project scratch aside; each start makes it anew");
-            remove_in_background(root, std::iter::once(hold).chain(unfinished).collect());
+        Ok(reset) if root_ok => {
+            migrate::record_scratch_reset(Ok(&reset));
+            if let Some(hold) = &reset.hold {
+                tracing::info!(held = %hold, "set every project scratch aside; each start makes it anew");
+            }
+            remove_in_background(root, reset.hold.into_iter().chain(unfinished).collect());
         }
-        Ok(None) => remove_in_background(root, unfinished),
-        Err(e) => tracing::error!(error = ?e, "could not set project scratch aside"),
+        Ok(reset) => {
+            migrate::record_scratch_reset(Err(()));
+            remove_in_background(root, reset.hold.into_iter().chain(unfinished).collect());
+        }
+        Err(e) => {
+            migrate::record_scratch_reset(Err(()));
+            tracing::error!(error = ?e, "could not set project scratch aside; every start is refused this boot")
+        }
     }
 }
 

@@ -1240,19 +1240,30 @@ pub fn reset_scratch_root(
 /// per-project `S` under the scratch root is moved, whatever its owner or mode, into one fresh
 /// root-only `.reset-<random>` dir under the root, so no scratch survives into a block the host may
 /// hand out again after losing `host.db` (finding 069). Each project's start makes its `S` anew.
-/// Returns the holding dir's name, `None` when there was nothing to move; the caller removes it.
+/// Every entry moves, dot names included, except a holding dir an earlier boot left (root's 0700
+/// `.reset-*` dir, not a link), which the caller removes. An entry that cannot be moved is named
+/// in `failed`, and the caller refuses that project's start until a later boot moves it.
+#[derive(Debug, Default, PartialEq)]
+pub struct ScratchReset {
+    /// The holding dir's name, `None` when there was nothing to move; the caller removes it.
+    pub hold: Option<String>,
+    pub failed: Vec<String>,
+}
+
 pub fn reset_project_scratches(
     root: &Path,
     owner: &mut dyn Chown,
     root_uid: u32,
-) -> Result<Option<String>> {
+) -> Result<ScratchReset> {
     let root_fd = open_dir(root)?;
-    let entries: Vec<CString> = names(root_fd.as_fd())?
-        .into_iter()
-        .filter(|n| !n.to_bytes().starts_with(b"."))
-        .collect();
+    let mut entries = Vec::new();
+    for n in names(root_fd.as_fd())? {
+        if !is_own_reset(root_fd.as_fd(), &n, root_uid)? {
+            entries.push(n);
+        }
+    }
     if entries.is_empty() {
-        return Ok(None);
+        return Ok(ScratchReset::default());
     }
     let hold = format!("{RESET_PREFIX}{}", Uuid::new_v4().simple());
     let hold_c = cstr(&hold)?;
@@ -1263,6 +1274,7 @@ pub fn reset_project_scratches(
     let hold_fd = open_dir_at(root_fd.as_fd(), &hold_c)?;
     owner.chown(hold_fd.as_fd(), None, root_uid, root_uid)?;
     fchmod(hold_fd.as_fd(), 0o700)?;
+    let mut failed = Vec::new();
     for name in entries {
         // SAFETY: valid fds and names; the rename moves a link as itself, and never replaces.
         let rc = unsafe {
@@ -1276,13 +1288,27 @@ pub fn reset_project_scratches(
             )
         };
         if rc != 0 {
-            return Err(last_os(format_args!(
-                "moving scratch {} aside",
-                name.to_string_lossy()
-            )));
+            let e = std::io::Error::last_os_error();
+            let shown = name.to_string_lossy().into_owned();
+            tracing::error!(scratch = %shown, error = %e, "could not move a project scratch aside");
+            failed.push(shown);
         }
     }
-    Ok(Some(hold))
+    Ok(ScratchReset {
+        hold: Some(hold),
+        failed,
+    })
+}
+
+/// A holding dir an earlier boot left: a `.reset-*` dir root owns, 0700, not a link. Anything
+/// else of that name is moved like the rest.
+fn is_own_reset(dir: BorrowedFd, name: &CStr, root_uid: u32) -> Result<bool> {
+    if !name.to_bytes().starts_with(RESET_PREFIX.as_bytes()) {
+        return Ok(false);
+    }
+    Ok(lstat_at(dir, name)?.is_some_and(|st| {
+        kind(&st) == libc::S_IFDIR && st.st_uid == root_uid && st.st_mode & 0o7777 == 0o700
+    }))
 }
 
 /// Prefix of the holding dirs [`reset_project_scratches`] makes.
@@ -1301,14 +1327,52 @@ pub fn remove_reset(root: &Path, hold: &str) -> Result<()> {
     rm_at(root_fd.as_fd(), &cstr(hold)?, None)
 }
 
-/// Holding dirs an earlier boot did not finish removing.
-pub fn leftover_resets(root: &Path) -> Result<Vec<String>> {
+/// Holding dirs an earlier boot did not finish removing: only root's own 0700 `.reset-*` dirs.
+pub fn leftover_resets(root: &Path, root_uid: u32) -> Result<Vec<String>> {
     let root_fd = open_dir(root)?;
-    Ok(names(root_fd.as_fd())?
-        .into_iter()
-        .filter_map(|n| n.into_string().ok())
-        .filter(|n| n.starts_with(RESET_PREFIX))
-        .collect())
+    let mut out = Vec::new();
+    for n in names(root_fd.as_fd())? {
+        if is_own_reset(root_fd.as_fd(), &n, root_uid)? {
+            out.extend(n.into_string().ok());
+        }
+    }
+    Ok(out)
+}
+
+/// Project scratches the last boot could not set aside: `None` = every one could be, `Some(None)`
+/// = the reset itself failed, so no project's is known clean. Set once per boot by the host, read
+/// at every start: the host's state, never anything in a data dir.
+static SCRATCH_UNRESET: std::sync::Mutex<Option<Option<HashSet<String>>>> =
+    std::sync::Mutex::new(None);
+
+/// Records this boot's reset outcome (sdk on dc68c9ea: a failed rename fails closed).
+pub fn record_scratch_reset(outcome: Result<&ScratchReset, ()>) {
+    let state = match outcome {
+        Ok(r) if r.failed.is_empty() => None,
+        Ok(r) => Some(Some(r.failed.iter().cloned().collect())),
+        Err(()) => Some(None),
+    };
+    *SCRATCH_UNRESET.lock().unwrap_or_else(|p| p.into_inner()) = state;
+}
+
+/// Why the project whose scratch is `/<root>/<base>` may not start this boot, if it may not.
+pub fn scratch_reset_refusal(base: u32) -> Option<String> {
+    refusal_for(
+        &SCRATCH_UNRESET.lock().unwrap_or_else(|p| p.into_inner()),
+        base,
+    )
+}
+
+fn refusal_for(unreset: &Option<Option<HashSet<String>>>, base: u32) -> Option<String> {
+    match unreset {
+        None => None,
+        Some(None) => Some(
+            "refusing to start: scratch_reset_failed: this boot could not set the project scratches aside; restart the host once the scratch root is fixed".into(),
+        ),
+        Some(Some(failed)) => failed.contains(&base.to_string()).then(|| {
+            format!("refusing to start: scratch_reset_failed: this boot could not set scratch {base} aside; restart the host once it can be moved")
+        }),
+    }
 }
 
 /// Renames `name` in `parent` to `<name>.quarantine-<random>`, never replacing anything, then
@@ -2198,35 +2262,107 @@ mod tests {
         std::fs::remove_dir_all(data).unwrap();
     }
 
+    /// A boot that could not set a project's scratch aside refuses that project's start, by name,
+    /// until a later boot can (sdk on dc68c9ea); one that could not reset at all refuses every one.
+    #[test]
+    fn a_scratch_the_boot_could_not_move_refuses_its_project_until_a_later_boot() {
+        let failed = ScratchReset {
+            hold: Some(".reset-x".into()),
+            failed: vec!["4000000000".into()],
+        };
+        record_scratch_reset(Ok(&failed));
+        let why = scratch_reset_refusal(4_000_000_000).unwrap();
+        assert!(why.contains("scratch_reset_failed"), "{why}");
+        assert_eq!(scratch_reset_refusal(4_000_000_064), None);
+        record_scratch_reset(Ok(&ScratchReset::default()));
+        assert_eq!(scratch_reset_refusal(4_000_000_000), None);
+        // The global state is shared with every other test's starts, so "the reset itself failed"
+        // is checked on the rule alone.
+        assert!(refusal_for(&Some(None), 20_000)
+            .is_some_and(|why| why.contains("scratch_reset_failed")));
+        assert_eq!(refusal_for(&None, 20_000), None);
+    }
+
+    /// A rename that fails leaves the entry where it is and names it; the rest still move. Moving
+    /// a dir to another parent needs write on the dir itself, so a 0500 dir cannot move for a
+    /// plain uid (root's DAC override would move it, so a root run only checks the rest).
+    #[test]
+    fn a_scratch_that_cannot_be_moved_is_named_and_the_rest_still_move() {
+        let root = tempdir();
+        write(&root.join("20000/x"), "x");
+        write(&root.join("20064/x"), "x");
+        std::fs::set_permissions(root.join("20064"), std::fs::Permissions::from_mode(0o500))
+            .unwrap();
+        let reset = reset_project_scratches(&root, &mut Recorder::default(), me()).unwrap();
+        assert!(std::fs::symlink_metadata(root.join("20000")).is_err());
+        if me() != 0 {
+            assert_eq!(reset.failed, ["20064"]);
+            assert!(root.join("20064/x").exists());
+        }
+        std::fs::set_permissions(
+            root.join(reset.hold.unwrap()),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .ok();
+        if root.join("20064").exists() {
+            std::fs::set_permissions(root.join("20064"), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn every_project_scratch_is_set_aside_at_boot_whatever_it_looks_like() {
         let root = tempdir();
         assert_eq!(
             reset_project_scratches(&root, &mut Recorder::default(), me()).unwrap(),
-            None
+            ScratchReset::default()
         );
         let outside = tempdir();
         write(&outside.join("keep"), "x");
         write(&root.join("20000/0123456789ab/target/x"), "x");
         std::fs::create_dir(root.join("20064")).unwrap();
         std::os::unix::fs::symlink(&outside, root.join("20128")).unwrap();
-        write(&root.join(".quarantine-old/x"), "x");
+        write(&root.join(".x/planted"), "x");
+        // A crashed boot's holding dir is kept for removal; a look-alike that is not root's 0700
+        // dir, or is a link, moves with the rest.
+        let stale = ".reset-0123456789abcdef0123456789abcdef";
+        std::fs::create_dir(root.join(stale)).unwrap();
+        std::fs::set_permissions(root.join(stale), std::fs::Permissions::from_mode(0o700)).unwrap();
+        write(&root.join(".reset-open/x"), "x");
+        std::os::unix::fs::symlink(&outside, root.join(".reset-link")).unwrap();
 
-        let hold = reset_project_scratches(&root, &mut Recorder::default(), me())
-            .unwrap()
-            .unwrap();
-        for s in ["20000", "20064", "20128"] {
+        let reset = reset_project_scratches(&root, &mut Recorder::default(), me()).unwrap();
+        assert!(reset.failed.is_empty(), "{reset:?}");
+        let hold = reset.hold.unwrap();
+        for s in [
+            "20000",
+            "20064",
+            "20128",
+            ".x",
+            ".reset-open",
+            ".reset-link",
+        ] {
             assert!(std::fs::symlink_metadata(root.join(s)).is_err(), "{s} kept");
+            assert!(
+                std::fs::symlink_metadata(root.join(&hold).join(s)).is_ok(),
+                "{s} lost"
+            );
         }
         assert!(
-            root.join(".quarantine-old/x").exists(),
-            "dot entries are not scratches"
+            root.join(stale).exists(),
+            "the stale holding dir is left for removal"
         );
         assert_eq!(
             std::fs::metadata(root.join(&hold)).unwrap().mode() & 0o7777,
             0o700
         );
-        assert_eq!(leftover_resets(&root).unwrap(), [hold.clone()]);
+        let mut left = leftover_resets(&root, me()).unwrap();
+        left.sort();
+        let mut want = vec![hold.clone(), stale.to_string()];
+        want.sort();
+        assert_eq!(left, want);
+        remove_reset(&root, stale).unwrap();
         remove_reset(&root, &hold).unwrap();
         assert!(!root.join(&hold).exists());
         assert!(remove_reset(&root, "../etc").is_err(), "only a reset dir");
