@@ -949,6 +949,11 @@ pub async fn auth_begin(
         .begin(id, &program, &staging, run_as)
         .await
         .map_err(login_error)?;
+    // A deletion while the CLI was starting cancelled a sign-in that did not exist yet.
+    if node_is_gone(&s, id)? {
+        s.logins.cancel(id).await;
+        return Err(login_error(crate::oauth::LoginError::Expired));
+    }
 
     Ok(Json(wheel_board::AuthBegin {
         mode: wheel_board::AuthMode::PasteCode,
@@ -959,6 +964,23 @@ pub async fn auth_begin(
             .to_string(),
         session,
     }))
+}
+
+/// Whether `id` has been deleted, or under a split has had its uid retired.
+fn node_is_gone(s: &AppState, id: Uuid) -> ApiResult<bool> {
+    let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
+    let exists = board::get(&conn, id)
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .is_some();
+    drop(conn);
+    if !exists || wheel_kernel::spawn::uid_block().is_none() {
+        return Ok(!exists);
+    }
+    let held = s
+        .supervisor
+        .held_uid(id)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(held.is_none())
 }
 
 async fn finish_paste_code(
@@ -973,7 +995,9 @@ async fn finish_paste_code(
     if code.trim().is_empty() {
         return Err(ApiError::invalid("the code is empty"));
     }
-    s.logins
+    // Held while the helpers below run as the login's uid: it keeps a sweep from killing them.
+    let signing_in = s
+        .logins
         .complete(id, session, code)
         .await
         .map_err(login_error)?;
@@ -995,6 +1019,9 @@ async fn finish_paste_code(
                 format!("the login reported success but left no usable credentials: {e}"),
             )
         })?;
+    if signing_in.cancelled() {
+        return Err(login_error(crate::oauth::LoginError::Expired));
+    }
 
     let mut refreshable = None;
     let vaulted = match save_to_vault {
@@ -1033,6 +1060,7 @@ async fn finish_paste_code(
         }
     };
     drop(staging);
+    drop(signing_in);
 
     resume_if_blocked(s, id).await?;
 
@@ -2594,6 +2622,39 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    /// A node deleted while its CLI is still starting is left no login child.
+    #[tokio::test]
+    async fn a_node_deleted_while_its_sign_in_starts_leaves_no_login_child() {
+        let rig = Signin::new("deleted", crate::config::HarnessAuthPolicy::OauthToken);
+        let (started, go) = (rig.dir.join("started"), rig.dir.join("go"));
+        // Over the fake: says its pid, then waits to be told to print the link.
+        std::fs::write(
+            rig.dir.join("claude.sh"),
+            format!(
+                "#!/bin/sh\necho $$ > '{0}.tmp' && mv '{0}.tmp' '{0}'\n\
+                 while [ ! -e '{1}' ]; do sleep 0.05; done\n\
+                 echo 'visit: https://claude.com/cai/oauth/authorize?code=true&state=abc123'\n\
+                 read code\n",
+                started.display(),
+                go.display()
+            ),
+        )
+        .unwrap();
+
+        let (begun, child) = tokio::join!(rig.begin(), async {
+            while !started.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(board::delete(&rig.state.db.lock().unwrap(), rig.agent).unwrap());
+            std::fs::write(&go, "").unwrap();
+            std::fs::read_to_string(&started).unwrap()
+        });
+
+        assert_eq!(begun.unwrap_err().1, "expired");
+        let child = std::path::Path::new("/proc").join(child.trim());
+        assert!(!child.exists(), "the login child outlived its node");
     }
 
     /// The VPS case: no browser, an SSH tunnel, and a login that has to be
