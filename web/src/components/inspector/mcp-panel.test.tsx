@@ -25,6 +25,6 @@ describe("the MCP environment field", () => {
     render(<McpPanel node={node} api={{} as EngineApi} onChanged={vi.fn()} />);
     const field = screen.getByLabelText("Environment — readable by the agent and the AI provider");
     expect(field.getAttribute("data-testid")).toBe("inspector-mcp-env");
-    expect(screen.getByText(/Not a secret store: these values are visible on the board\. Put secrets in a vault node\./)).toBeTruthy();
+    expect(screen.getByText(/Not a secret store: values are visible on the board and readable by the agent and its AI provider\. Keep secrets in a vault node and use them through a tool node, which never shows them to the agent\./)).toBeTruthy();
   });
 });

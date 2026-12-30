@@ -146,7 +146,7 @@ export function McpPanel({
       <Field
         label="Environment — readable by the agent and the AI provider"
         htmlFor="inspector-mcp-env"
-        hint="One KEY=value per line. Not a secret store: these values are visible on the board. Put secrets in a vault node."
+        hint="One KEY=value per line. Not a secret store: values are visible on the board and readable by the agent and its AI provider. Keep secrets in a vault node and use them through a tool node, which never shows them to the agent."
       >
         <textarea
           id="inspector-mcp-env"
