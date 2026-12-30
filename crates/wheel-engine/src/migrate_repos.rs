@@ -112,10 +112,12 @@ fn ref_content_ok(text: &str) -> bool {
 }
 
 /// The path of an open file, or of `name` inside an open directory.
+fn fd_path(open: &File) -> PathBuf {
+    Path::new("/proc/self/fd").join(open.as_raw_fd().to_string())
+}
+
 fn at(open: &File, name: impl AsRef<Path>) -> PathBuf {
-    Path::new("/proc/self/fd")
-        .join(open.as_raw_fd().to_string())
-        .join(name)
+    fd_path(open).join(name)
 }
 
 fn open_one(path: &Path) -> std::io::Result<File> {
@@ -538,7 +540,7 @@ fn copy(
         if let Some(to) = to {
             std::fs::create_dir_all(to)?;
         }
-        for entry in std::fs::read_dir(at(from, ""))? {
+        for entry in std::fs::read_dir(fd_path(from))? {
             let name = entry?.file_name();
             let next = open_one(&at(from, &name)).with_context(|| {
                 format!(
@@ -585,7 +587,7 @@ fn copy(
         // Two worktrees of one store share a copy, and an object is read-only once written.
         remove_if_there(to)?;
         // Through the descriptor that was judged, from its start: a ref has been read.
-        std::fs::copy(at(from, ""), to).with_context(|| format!("copying {}", shown.display()))?;
+        std::fs::copy(fd_path(from), to).with_context(|| format!("copying {}", shown.display()))?;
     }
     Ok(())
 }
