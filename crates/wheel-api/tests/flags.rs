@@ -1268,8 +1268,19 @@ async fn a_failed_push_keeps_the_write_and_the_next_one_converges() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(w.host.holds(p).unwrap().1, json!({"trial": true}));
-    let (_, list) = call(&w.app, "GET", "/v1/admin/flags", op, None).await;
-    assert_eq!(list["pending_push"], false);
+    // The host holds the layer once it has the PUT; the acknowledgement is recorded only after the
+    // answer comes back, so the pending mark clears a moment later.
+    loop {
+        let (_, list) = call(&w.app, "GET", "/v1/admin/flags", op, None).await;
+        if list["pending_push"] == false {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the retried push was never acknowledged"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test]
