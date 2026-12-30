@@ -59,7 +59,7 @@ describe("a vault wire in read mode", () => {
     show();
     expect(wording()).toContain("This agent can read every value in this vault");
     expect(screen.getByTestId("wire-mode-read").getAttribute("aria-pressed")).toBe("true");
-    expect(screen.getByTestId("wire-reserved-skipped").textContent).toContain("PATH");
+    expect(screen.getByTestId("wire-reserved-skipped").textContent).toBe("Would be skipped at spawn: reserved name PATH");
   });
 
   it("switches to inject directly, with the inference keys the vault holds pre-selected", async () => {
@@ -85,7 +85,7 @@ describe("a vault wire in inject mode", () => {
 
   it("marks a selected key the vault no longer holds", () => {
     show({ wire: injecting([{ key: "GONE" }]) });
-    expect(screen.getByText("not in the vault")).toBeTruthy();
+    expect(screen.getByText("Would be skipped at spawn: not in the vault")).toBeTruthy();
   });
 
   it("saves a new selection with its env names, only once something changed", async () => {

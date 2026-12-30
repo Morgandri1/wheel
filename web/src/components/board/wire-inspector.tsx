@@ -201,7 +201,7 @@ function ReservedSkipped({ keys }: { keys: readonly string[] }) {
   if (!reserved.length) return null;
   return (
     <p className="text-micro text-ink-faint" data-testid="wire-reserved-skipped">
-      Skipped at spawn (reserved name): <span className="ident">{reserved.join(", ")}</span>
+      Would be skipped at spawn: reserved name <span className="ident">{reserved.join(", ")}</span>
     </p>
   );
 }
@@ -284,7 +284,7 @@ function KeyPicker({
               />
             ) : null}
           </div>
-          {r.inVault ? null : <span className="text-micro text-[var(--danger)]">not in the vault</span>}
+          {r.inVault ? null : <span className="text-micro text-[var(--danger)]">Would be skipped at spawn: not in the vault</span>}
           {problems[i] ? <span className="text-micro text-[var(--danger)]">{problems[i]}</span> : null}
           {source === "agent" && !INFERENCE_KEYS.includes(r.key) ? (
             <span className="text-micro text-ink-faint">{NOT_FOR_AGENT_HINT}</span>
