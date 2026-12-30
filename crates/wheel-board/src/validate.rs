@@ -51,6 +51,11 @@ pub enum ConfigError {
     BadWorkspacePath,
     #[error("two workspaces have the path {0:?}")]
     DuplicateWorkspacePath(String),
+    #[error("workspace {field} contains the control or invisible character U+{code_point:04X}")]
+    HiddenWorkspaceCharacter {
+        field: &'static str,
+        code_point: u32,
+    },
     #[error("workspace git url must be http(s):// or file:// — an ssh URL cannot authenticate from the credential helper and would hang on a key prompt")]
     BadWorkspaceUrl,
     #[error("workspace git url must not contain credentials: put the token in a vault, never in a URL that is written to .git/config")]
@@ -397,8 +402,34 @@ fn validate_tool(cfg: &ToolConfig, allow_hosts: &[String]) -> Result<(), ConfigE
 /// A workspace is a directory the engine creates and a repository it clones, so
 /// both halves are attacker-reachable in the way §2 means: an agent that can
 /// place or update a node writes this config, and an agent is untrusted code.
+/// Control, bidi and zero-width characters make a value read as something other
+/// than what git and the filesystem are given.
+fn refuse_hidden_characters(field: &'static str, value: &str) -> Result<(), ConfigError> {
+    let hidden = |c: &char| {
+        c.is_control()
+            || matches!(c,
+                '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
+                | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+    };
+    match value.chars().find(hidden) {
+        Some(c) => Err(ConfigError::HiddenWorkspaceCharacter {
+            field,
+            code_point: c.into(),
+        }),
+        None => Ok(()),
+    }
+}
+
 /// Returns the normalised path.
 pub fn validate_workspace(ws: &crate::node::Workspace) -> Result<String, ConfigError> {
+    refuse_hidden_characters("path", &ws.path)?;
+    if let Some(git) = &ws.git {
+        refuse_hidden_characters("url", &git.url)?;
+        if let Some(vault_ref) = &git.vault_ref {
+            refuse_hidden_characters("vault_ref", vault_ref)?;
+        }
+    }
+
     // Same rules as a chest key: relative, no traversal, no absolute paths.
     let path = normalize_chest_key(&ws.path).map_err(|_| ConfigError::BadWorkspacePath)?;
 

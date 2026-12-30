@@ -626,3 +626,48 @@ fn duplicate_workspace_paths_are_refused_after_normalisation() {
         Ok(())
     );
 }
+
+#[test]
+fn hidden_characters_in_a_workspace_are_refused_by_field_and_code_point() {
+    let agent = |path: &str, url: &str, vault_ref: &str| -> NodeConfig {
+        serde_json::from_value(serde_json::json!({
+            "type": "agent",
+            "harness": "claude",
+            "system_prompt": "",
+            "run_on_startup": false,
+            "ephemeral_context": false,
+            "workspaces": [{"path": path, "git": {"url": url, "vault_ref": vault_ref}}],
+        }))
+        .unwrap()
+    };
+    let (path, url, vault_ref) = ("repo", "https://example.com/org/repo.git", "git/TOKEN");
+    assert_eq!(validate_config(&agent(path, url, vault_ref)), Ok(()));
+
+    // C0, C1, bidi control, zero-width.
+    for c in ['\u{0007}', '\u{0085}', '\u{202E}', '\u{200B}'] {
+        let tainted = |value: &str| format!("{value}{c}x");
+        for (field, cfg) in [
+            ("path", agent(&tainted(path), url, vault_ref)),
+            ("url", agent(path, &tainted(url), vault_ref)),
+            ("vault_ref", agent(path, url, &tainted(vault_ref))),
+        ] {
+            assert_eq!(
+                validate_config(&cfg),
+                Err(ConfigError::HiddenWorkspaceCharacter {
+                    field,
+                    code_point: c.into(),
+                }),
+                "{field} {c:?}"
+            );
+        }
+    }
+
+    for c in "\0\u{001F}\u{007F}\u{009F}\u{061C}\u{200D}\u{200E}\u{200F}\u{202A}\u{2060}\u{2066}\u{2069}\u{FEFF}"
+        .chars()
+    {
+        assert!(
+            validate_config(&agent(&format!("a{c}"), url, vault_ref)).is_err(),
+            "{c:?}"
+        );
+    }
+}
