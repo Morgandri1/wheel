@@ -3,7 +3,7 @@
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
 //! What root does to a project's data dir before its engine runs, the same for both backends
-//! (finding 070 H5/H6): the one-time uid split migration, the layout, and freeing retired slots.
+//! (plan H5/H6): the one-time uid split migration, the layout, and freeing retired slots.
 //! The process backend calls it from the host; the docker backend from `wheel-host engine-entry`
 //! inside the container.
 

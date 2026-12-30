@@ -521,7 +521,7 @@ async fn clear_leftovers(state: &HostState) {
     }
 }
 
-/// The scratch root is the host's own (finding 070 Q2). One left by a tenant before the split is
+/// The scratch root is the host's own (plan Q2). One left by a tenant before the split is
 /// quarantined, never walked by root: what a host block owns in it is deleted as that owner, the
 /// rest stays and is named in the log for the operator.
 #[cfg(target_os = "linux")]
@@ -574,8 +574,8 @@ fn reset_scratch_root(root: &std::path::Path, bases: Vec<u32>, stride: u32) {
         }
     }
     let unfinished = migrate::leftover_resets(root, 0).unwrap_or_default();
-    // Unconditionally, every boot: a block may be handed out again after a lost host.db
-    // (finding 069), and no scratch may carry over into it. Removal runs in the background;
+    // Unconditionally, every boot: a block may be handed out again after a lost host.db, and
+    // no scratch may carry over into it. Removal runs in the background;
     // the holding dir is root's 0700, so nothing a project runs can reach it meanwhile.
     // Fails closed (sdk on dc68c9ea): a scratch that could not be set aside refuses its
     // project's start this boot, and a reset that could not run refuses every start.
@@ -868,9 +868,9 @@ pub async fn healthz(State(state): State<HostState>) -> Json<serde_json::Value> 
         },
         "disk_free_mb": disk_free_mb,
         "disk_used_percent": disk_used_percent,
-        // Non-null when projects cannot start on this kernel (finding 070), with the reason.
+        // Non-null when projects cannot start on this kernel, with the reason.
         "start_refusal": kernel::start_refusal(std::path::Path::new(kernel::PROTECTED_HARDLINKS)),
-        // What this platform grants the uid split, probed once at boot (finding 070 S0).
+        // What this platform grants the uid split, probed once at boot (plan S0).
         "uid_split_probe": self_probe::to_json(),
         // Plan G1 option 3: what the split does not yet contain, stated rather than implied.
         "residuals": self_probe::residuals(state.cfg.backend),

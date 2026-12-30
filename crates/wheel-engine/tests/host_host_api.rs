@@ -720,7 +720,7 @@ async fn healthz_reports_the_backend_in_use() {
     );
 }
 
-/// The uid split's boot self-probe (finding 070 S0) answers on healthz, behind the bearer. A host
+/// The uid split's boot self-probe (plan S0) answers on healthz, behind the bearer. A host
 /// that does not drop to uid blocks says it did not probe, and why, rather than staying silent.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[tokio::test]
@@ -1173,7 +1173,7 @@ async fn healthz_reports_how_full_the_volume_is() {
     assert!(used <= 100, "{used}% used");
 }
 
-/// Finding 070 criterion 7: a kernel without hardlink protection shows on healthz as the reason
+/// Plan criterion 7: a kernel without hardlink protection shows on healthz as the reason
 /// projects will not start. This host's kernel decides which way it reads; both are named.
 #[tokio::test]
 async fn healthz_names_a_kernel_projects_cannot_start_on() {

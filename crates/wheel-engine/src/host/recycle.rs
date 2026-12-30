@@ -2,7 +2,7 @@
 // Licensed under the PolyForm Noncommercial License 1.0.0.
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
-//! Recycling a deleted node's uid (finding 070 H6, plan "Delete and slot reuse").
+//! Recycling a deleted node's uid (plan H6, plan "Delete and slot reuse").
 //!
 //! Deleting a node retires its slot; the engine lists retired slots in `engine-tmp/uid-retired.json`.
 //! At the project's next start, before the engine runs, root removes everything the old node left:

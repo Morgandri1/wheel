@@ -3,7 +3,7 @@
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
 //! `wheel-host engine-entry`: the docker backend's root step inside a project's container
-//! (finding 070 H7, plan "Docker").
+//! (plan H7, "Docker").
 //!
 //! The container starts as root holding only [`crate::host::sandbox::docker::CAP_ADD`], under
 //! Docker's default seccomp profile and `no-new-privileges`. This step does what the process
