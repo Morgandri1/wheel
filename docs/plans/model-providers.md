@@ -318,14 +318,14 @@ How a run maps, the same for both shapes:
   refused before sending, and `req_len` is checked against it **before any copy or
   allocation from guest memory**. Test: a `req_len` over 1 MiB with an out-of-bounds `req_ptr` returns `-1`, not a trap,
   so nothing was read.
+  The engine still applies each route's own limit (message 256 KiB, ctx or table row 1 MiB), so a chest blob over 1
+  MiB cannot go through `wheel.call` in v1, in either direction; the `wheel` CLI and chest routes carry it.
 - **Host memory (W4; sdk ruling).** Defaults: 4 concurrent runs per project, depth 4, 256 MiB per run. Worst case per
   project is about 1 GiB of module memory (4 × 256 MiB) plus about 32 MiB of buffers (4 × 4 × (1 MiB request + 1 MiB
   response)), counted against the runner and engine budget. Both the concurrency cap and the per-run memory cap are
   operator-configurable in host config (the root config on wheeld), never per request. If a deployment cannot spare
   this, the concurrency cap is what gives first. Test: at the cap, the runner's counted buffer
-  bytes stay within the bound, and one more run is refused with `script_concurrency_exceeded`. The engine still applies each route's own limit (message 256 KiB, ctx or table row 1 MiB), so
-  a chest blob over 1 MiB cannot go through `wheel.call` in v1, in either direction; the `wheel` CLI and chest routes
-  carry it.
+  bytes stay within the bound, and one more run is refused with `script_concurrency_exceeded`.
 - Tests: `/v1/cli/../agents/x/start`, `/v1/cli/%2e%2e/x` and `/v1//cli/` each give `-1`; a bad pointer traps; an
   oversize request gives `-1`; an oversize response gives `-4` and the call happened once; `/v1/cli/read?addr=notes%2Frow`
   passes and `/v1/cli/%2e%2e/x?y` is refused. Also `-1`: `/v1/cli/%2E%2E/x`, `/v1/cli/x%3F`, `/v1/cli/x%252e`, CR or LF
