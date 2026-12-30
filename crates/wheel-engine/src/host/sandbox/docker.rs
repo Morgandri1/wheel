@@ -540,6 +540,16 @@ impl Sandbox for DockerSandbox {
 mod tests {
     use super::*;
 
+    /// Without SETPCAP the entry's bounding-set trim is EPERM and every docker start fails
+    /// (adversary D2); without SETUID/SETGID the engine cannot reach its slots.
+    #[test]
+    fn the_entry_step_holds_what_the_drop_needs() {
+        for cap in ["SETPCAP", "SETUID", "SETGID"] {
+            assert!(CAP_ADD.contains(&cap), "{cap}");
+        }
+        assert_eq!(CONTAINER_USER, "0:0");
+    }
+
     // Review round 2, finding 2: Docker's own default stop timeout (10s) is shorter than an
     // engine's own ~25s shutdown budget (2s HTTP drain + up to 20s draining turns + 3s SIGTERM
     // grace for its agents), so leaving it at the default would SIGKILL the container mid-drain.
