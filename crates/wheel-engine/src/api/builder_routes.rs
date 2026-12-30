@@ -57,7 +57,8 @@ async fn start(s: &AppState, raw: serde_json::Value) -> Result<Response, Refused
         ))
     })?;
 
-    let (board, credential) = {
+    // The database is let go before anything is read as a node: that waits on a child.
+    let (board, source) = {
         let conn =
             s.db.lock()
                 .map_err(|_| refuse(ApiError::internal("db poisoned")))?;
@@ -82,10 +83,25 @@ async fn start(s: &AppState, raw: serde_json::Value) -> Result<Response, Refused
             Mode::New => None,
         };
 
-        let credential =
-            builder::resolve(&conn, &s.cfg, s.supervisor.vault_key(), request.credential)
-                .map_err(|e| Box::new(credential_refusal(&conn, &s.cfg, e)))?;
-        (board, credential)
+        let source = builder::source(&conn, s.supervisor.vault_key(), request.credential);
+        (board, source)
+    };
+    let credential = match source {
+        Ok(source) => {
+            let uid = match source.agent() {
+                Some(node) => s
+                    .supervisor
+                    .store_uid(node)
+                    .map_err(|e| refuse(ApiError::internal(e.to_string())))?,
+                None => None,
+            };
+            builder::resolve(&s.cfg, source, uid).await
+        }
+        Err(e) => Err(e),
+    };
+    let credential = match credential {
+        Ok(credential) => credential,
+        Err(e) => return Err(Box::new(credential_refusal(s, e).await)),
     };
 
     let input = builder::compose_input(request.mode, &request.turns, board.as_ref());
@@ -121,11 +137,7 @@ fn board_nodes(conn: &rusqlite::Connection) -> Result<Vec<wheel_board::Node>, Ap
 
 /// A credential refusal, and — when the answer is "nothing is stored" — what the user could point
 /// the builder at instead. A 409 that only says no sends them looking; this one says where to go.
-fn credential_refusal(
-    conn: &rusqlite::Connection,
-    cfg: &crate::config::Config,
-    error: CredentialError,
-) -> Response {
+async fn credential_refusal(s: &AppState, error: CredentialError) -> Response {
     let (status, code, message) = match error {
         CredentialError::NeedsAuth(m) => (StatusCode::CONFLICT, "needs_auth", m),
         CredentialError::Invalid(m) => (StatusCode::BAD_REQUEST, "invalid", m),
@@ -136,9 +148,26 @@ fn credential_refusal(
     };
     let mut body = serde_json::json!(ErrorBody::new(code, message));
     if code == "needs_auth" {
-        body["sources"] = builder::candidate_sources(conn, cfg);
+        match candidate_sources(s).await {
+            Ok(sources) => body["sources"] = sources,
+            Err(e) => tracing::warn!(error = %e, "could not list the builder's credential sources"),
+        }
     }
     (status, Json(body)).into_response()
+}
+
+async fn candidate_sources(s: &AppState) -> anyhow::Result<serde_json::Value> {
+    let candidates = {
+        let conn = s.db.lock().map_err(|_| anyhow::anyhow!("db poisoned"))?;
+        builder::candidates(&conn)
+    };
+    let mut uids = std::collections::HashMap::new();
+    for agent in candidates.agents() {
+        if let Some(uid) = s.supervisor.store_uid(agent)? {
+            uids.insert(agent, uid);
+        }
+    }
+    Ok(builder::candidate_sources(&s.cfg, candidates, &uids).await)
 }
 
 // --- the builder's own credential ------------------------------------------

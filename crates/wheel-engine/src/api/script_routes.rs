@@ -201,6 +201,10 @@ async fn execute(
         .stderr(std::process::Stdio::piped())
         // Its own process group, so a timeout reaches whatever the script itself started.
         .process_group(0);
+    if let Some(block) = wheel_kernel::spawn::uid_block() {
+        // What the CLI checks the other end of the socket against.
+        cmd.env(wheel_kernel::config::ENV_UID_BASE, block.base().to_string());
+    }
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
