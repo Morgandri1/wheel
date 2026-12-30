@@ -185,7 +185,7 @@ def run_args(image: str, name: str, volume: str, settings: dict) -> list[str]:
 
 # CAP_SETGID is bit 6 and CAP_SETUID bit 7: a split engine keeps exactly these two.
 SPLIT_ENGINE_CAPS = f"{(1 << 6) | (1 << 7):016x}"
-PINNED_CAP_LINES = ("CapEff", "CapBnd", "CapAmb")
+PINNED_CAP_LINES = ("CapPrm", "CapEff", "CapBnd", "CapAmb", "CapInh")
 ENGINE_STATUS = (
     'for p in /proc/[0-9]*; do '
     '[ "$(cat "$p/comm" 2>/dev/null)" = wheel-engine ] && { echo "pid ${p#/proc/}"; cat "$p/status"; }; '
@@ -194,8 +194,10 @@ ENGINE_STATUS = (
 
 
 def split_engine_problems(status_text: str, container_env: list[str], block: tuple[int, int]) -> list[str]:
-    """What is wrong with a split engine as /proc shows it; empty when it holds its block's engine uid
-    and exactly SETUID|SETGID, with no WHEEL_ISOLATION anywhere in the container's env."""
+    """What is wrong with a split engine as /proc shows it; empty when it runs as its block's base uid
+    and gid with no supplementary groups, holds exactly SETUID|SETGID in every capability set,
+    runs with no_new_privs and a seccomp filter, and no WHEEL_ISOLATION is in the container's env.
+    Mirrors host::engine_drop's own assertions on an exec'd engine."""
     problems = []
     pids = [l.split()[1] for l in status_text.splitlines() if l.startswith("pid ")]
     if len(pids) != 1:
@@ -205,9 +207,19 @@ def split_engine_problems(status_text: str, container_env: list[str], block: tup
         got = fields.get(name, "").strip()
         if got != SPLIT_ENGINE_CAPS:
             problems.append(f"{name} {got or 'missing'}, want {SPLIT_ENGINE_CAPS} (SETUID|SETGID)")
-    uids = fields.get("Uid", "").split()
-    if uids != [str(block[0])] * 4:
-        problems.append(f"Uid {' '.join(uids) or 'missing'}, want {block[0]} four times (the block's engine uid)")
+    for name in ("Uid", "Gid"):
+        ids = fields.get(name, "").split()
+        if ids != [str(block[0])] * 4:
+            problems.append(f"{name} {' '.join(ids) or 'missing'}, want {block[0]} four times (the block's engine id)")
+    if "Groups" not in fields or fields["Groups"].strip():
+        problems.append(f"Groups {fields.get('Groups', 'missing').strip()!r}, want none")
+    for name, want in (("NoNewPrivs", "1"), ("Seccomp", "2")):
+        got = fields.get(name, "").strip()
+        if got != want:
+            problems.append(f"{name} {got or 'missing'}, want {want}")
+    filters = fields.get("Seccomp_filters", "").strip()
+    if filters.isdigit() and int(filters) < 2:
+        problems.append(f"Seccomp_filters {filters}, want at least 2 (docker's profile plus the engine's own)")
     if any(e.startswith("WHEEL_ISOLATION=") for e in container_env):
         problems.append("the container env carries WHEEL_ISOLATION")
     return problems
@@ -266,7 +278,7 @@ def main() -> int:
                 ok, detail = False, "split engine: " + "; ".join(problems)
         if ok:
             print(f"PASS BACK-docker-prod-image-boots: /healthz 200 in {time.monotonic() - started:.1f}s"
-                  + (f"; engine uid {settings['block'][0]}, CapEff/CapBnd/CapAmb {SPLIT_ENGINE_CAPS}" if settings["block"] else ""))
+                  + (f"; engine uid {settings['block'][0]}, all Cap* sets {SPLIT_ENGINE_CAPS}, NoNewPrivs 1, Seccomp 2" if settings["block"] else ""))
             return 0
         print(f"FAIL BACK-docker-prod-image-boots: {detail}")
         print("---- container logs ----")
