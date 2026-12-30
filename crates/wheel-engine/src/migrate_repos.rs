@@ -13,7 +13,7 @@
 use std::collections::HashSet;
 use std::ffi::{CString, OsStr};
 use std::fs::File;
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -287,14 +287,31 @@ pub fn privatise(data_dir: &Path, agents: &[Agent]) -> Result<HashSet<Uuid>> {
     }
     for wt in &found {
         let gitdir = wt.private.join("worktrees").join(&wt.entry);
-        let next = wt.pointer.with_extension("uid-split");
-        remove_if_there(&next)?;
-        std::fs::write(&next, format!("gitdir: {}\n", gitdir.display()))?;
-        std::fs::rename(&next, &wt.pointer)
+        repoint(data_dir, &wt.pointer, &gitdir)
             .with_context(|| format!("repointing {}", wt.pointer.display()))?;
     }
     remove_staging(&staging)?;
     Ok(found.iter().map(|wt| wt.node).collect())
+}
+
+/// Replaces the pointer through its directory's descriptor, reached without following a link.
+fn repoint(data_dir: &Path, pointer: &Path, gitdir: &Path) -> Result<()> {
+    let (parent, name) = pointer
+        .parent()
+        .zip(pointer.file_name())
+        .context("a pointer is in a directory")?;
+    let dir =
+        open_beneath(data_dir, parent.strip_prefix(data_dir)?)?.context("the workspace is gone")?;
+    let next = at(&dir, Path::new(name).with_extension("uid-split"));
+    remove_if_there(&next)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&next)?
+        .write_all(format!("gitdir: {}\n", gitdir.display()).as_bytes())?;
+    std::fs::rename(&next, at(&dir, name))?;
+    Ok(())
 }
 
 /// A rename that fails rather than replace anything.

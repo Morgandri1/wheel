@@ -37,6 +37,13 @@ fn agent(data: &Data, name: &str) -> Uuid {
     node.id
 }
 
+/// With a process table of the test's own: this host's may really hold uids of the block.
+fn migrate(data: &Data) -> Result<Vec<NodeEntry>> {
+    let proc_root = data.0.join("proc");
+    std::fs::create_dir_all(&proc_root).unwrap();
+    migrate_uids_seeing(&data.0, block(), &proc_root)
+}
+
 fn written(data: &Data) -> PathBuf {
     data.0.join("engine-tmp").join(MANIFEST)
 }
@@ -59,7 +66,7 @@ fn each_node_is_given_its_own_uid_over_its_own_directories() {
     // Planted before the split: never handed to anyone.
     symlink(&data.0, data.0.join("ws/two")).unwrap();
 
-    let nodes = migrate_uids(&data.0, block()).unwrap();
+    let nodes = migrate(&data).unwrap();
     let of = |id: Uuid| nodes.iter().find(|n| n.node == id).unwrap();
     assert_eq!(of(one).paths, [format!("creds/{one}"), "ws/one".into()]);
     assert_eq!(of(two).paths, [format!("run/{two}")]);
@@ -74,7 +81,7 @@ fn each_node_is_given_its_own_uid_over_its_own_directories() {
     let mut fields: Vec<_> = json.as_object().unwrap().keys().collect();
     fields.sort();
     assert_eq!(fields, ["base", "nodes", "version"]);
-    assert_eq!(migrate_uids(&data.0, block()).unwrap(), nodes);
+    assert_eq!(migrate(&data).unwrap(), nodes);
 }
 
 /// No store can be a node's own before the split, so one found there is never claimed.
@@ -90,7 +97,7 @@ fn a_store_planted_under_a_nodes_id_is_left_out_of_the_manifest() {
         std::fs::write(planted.join(file), "planted").unwrap();
     }
 
-    let nodes = migrate_uids(&data.0, block()).unwrap();
+    let nodes = migrate(&data).unwrap();
 
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0].paths, Vec::<String>::new());
@@ -109,7 +116,7 @@ fn nodes_whose_scratch_keys_collide_are_refused_and_named() {
         );
         board::create(&conn, &node).unwrap();
     }
-    let why = format!("{:#}", migrate_uids(&data.0, block()).unwrap_err());
+    let why = format!("{:#}", migrate(&data).unwrap_err());
     assert!(why.contains("scratch_key_collision"), "{why}");
     assert!(why.contains("one") && why.contains("two"), "{why}");
     assert!(!written(&data).exists());
@@ -122,7 +129,7 @@ fn a_second_name_for_the_database_is_left_behind() {
     let (db_path, planted) = (data.0.join("wheel.db"), data.0.join("planted"));
     std::fs::hard_link(&db_path, &planted).unwrap();
 
-    migrate_uids(&data.0, block()).unwrap();
+    migrate(&data).unwrap();
 
     let kept = std::fs::metadata(&db_path).unwrap();
     assert_eq!((kept.nlink(), kept.mode() & 0o777), (1, 0o600));
@@ -152,7 +159,7 @@ fn a_linked_database_keeps_the_rows_still_in_its_log() {
     let old = std::fs::metadata(&db_path).unwrap();
     assert_eq!(other_names(&data.0, &old), [planted]);
 
-    migrate_uids(&data.0, block()).unwrap();
+    migrate(&data).unwrap();
 
     assert_eq!(std::fs::metadata(&db_path).unwrap().nlink(), 1);
     let left = std::fs::metadata(data.0.join("wheel.db-wal"));
@@ -169,7 +176,7 @@ fn a_linked_database_file_refuses_the_migration() {
         let path = data.0.join(name);
         let _ = std::fs::remove_file(&path);
         symlink(data.0.join("elsewhere"), &path).unwrap();
-        let why = format!("{:#}", migrate_uids(&data.0, block()).unwrap_err());
+        let why = format!("{:#}", migrate(&data).unwrap_err());
         assert!(why.contains("database_untrusted"), "{name}: {why}");
         assert!(!written(&data).exists());
     }
@@ -179,7 +186,7 @@ fn a_linked_database_file_refuses_the_migration() {
 fn every_node_token_ends_at_migration() {
     let data = data();
     agent(&data, "one");
-    migrate_uids(&data.0, block()).unwrap();
+    migrate(&data).unwrap();
     let conn = db::open(&data.0.join("wheel.db")).unwrap();
     let left: i64 = conn
         .query_row("SELECT count(*) FROM node_tokens", [], |r| r.get(0))
@@ -243,4 +250,54 @@ fn a_check_refuses_what_the_run_would_and_writes_nothing() {
     std::fs::create_dir(data.0.join("wheel.db-journal")).unwrap();
     let why = check_uids(&data.0, block()).unwrap_err();
     assert!(why.to_string().contains("database_untrusted"), "{why:#}");
+}
+
+#[test]
+fn a_block_with_a_process_still_in_it_is_refused() {
+    let data = data();
+    agent(&data, "one");
+    let proc_root = data.0.join("proc");
+    let status = |pid: u32, state: &str, uid: u32| {
+        let dir = proc_root.join(pid.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = format!("State:\t{state}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n");
+        std::fs::write(dir.join("status"), text).unwrap();
+    };
+    // Itself, a zombie, and another project's are no reason.
+    status(std::process::id(), "R", 20000);
+    status(1_000_001, "Z", 20002);
+    status(1_000_002, "S", 20064);
+    migrate_uids_seeing(&data.0, block(), &proc_root).unwrap();
+
+    for uid in [20000, 20002, 20063] {
+        status(1_000_003, "S", uid);
+        let why = migrate_uids_seeing(&data.0, block(), &proc_root).unwrap_err();
+        assert!(why.to_string().contains("uid_block_busy"), "{uid}: {why:#}");
+    }
+}
+
+#[test]
+fn a_log_that_does_not_fit_the_database_is_set_aside_unopened() {
+    let data = data();
+    agent(&data, "one");
+    let wal = data.0.join("wheel.db-wal");
+    // A sound magic over another page size.
+    let mut other = vec![0x37, 0x7f, 0x06, 0x82, 0, 0, 0, 0, 0, 0, 0x02, 0];
+    other.resize(64, 0);
+    for planted in [other, b"short".to_vec()] {
+        std::fs::write(&wal, &planted).unwrap();
+        assert!(check_uids(&data.0, block()).is_err());
+        assert_eq!(std::fs::read(&wal).unwrap(), planted);
+
+        migrate(&data).unwrap();
+
+        let aside = std::fs::read_dir(&data.0)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| {
+                p.to_string_lossy().contains("wheel.db-wal.set-aside-")
+                    && std::fs::read(p).unwrap() == planted
+            });
+        assert!(aside.is_some());
+    }
 }
