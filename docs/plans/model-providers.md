@@ -210,25 +210,48 @@ process-wide state.
 - `Log { line }` (stderr; the engine redacts it);
 - `Complete { .., failure: Option<Failure> }` and `Closed { exit_code, failure: Option<Failure>, reason }`.
 
-`Failure` is `#[non_exhaustive]`: `NotLoggedIn`, `ResumeRejected`, `Misconfigured(String)`, `Other(String)`. It is one enum
+`Failure` is `#[non_exhaustive]`: `NotLoggedIn`, `RateLimited`, `ResumeRejected`, `Misconfigured(String)`,
+`Other(String)`. It is one enum
 on both events, because authentication can fail at start or during a turn. Classification stays inside the driver, so
 `classify_startup_failure` leaves the engine-facing contract.
 
 - **`Misconfigured`** is only for a configuration error the driver positively recognises, whatever session is resumed. The
   engine keeps the session on it, so a driver that used it as a catch-all would retry a dead session id for ever.
 - **`Other`** is every failure the driver does not recognise, a crash included.
+- **`RateLimited`** is for a quota or rate limit the driver recognises as the reason it cannot go on.
 - **`ResumeRejected`** is for a driver that can tell the session is gone. Drivers usually cannot, so it is an explicit extra,
   not the only trigger for starting fresh. A driver must never silently start a fresh session.
 
 **Opening and failing.**
 
 - `open()` returns once the process is spawned, and errs only if it could not be. Handshake failures arrive as `Closed`.
-- **The engine rule:** `Closed` before `Started` with `ctx.resume` set clears the stored session, so the next start is fresh,
-  whatever the failure, `None` included. **The one exception is `Misconfigured`, which keeps it.** This changes today's
-  behaviour, where every exit before init while resuming clears the session: a fixed configuration now resumes.
-- Before `Started`, `Closed { failure: None }` is a plain stop, not an error. `NotLoggedIn` asks for auth; `Misconfigured`
-  and `Other` are errors with their text; `ResumeRejected` is a plain stop. After `Started`, `Closed`'s failure does not
-  affect status.
+- **The engine rule** for `Closed` before `Started` with `ctx.resume` set. It decides whether the stored session survives:
+
+  | What closed it | Stored session |
+  |---|---|
+  | the engine itself (stop, shutdown, park, interrupt), whatever the driver reports | kept |
+  | `failure: None` | **kept** |
+  | `NotLoggedIn` | kept: a login fixes it |
+  | `RateLimited`, or `Other` whose text the engine's quota fallback recognises | kept: waiting fixes it |
+  | `Misconfigured` | kept: a config change fixes it |
+  | `ResumeRejected` | cleared at once: the driver knows it is gone |
+  | `Other`, unrecognised | kept the first time, **cleared on the second consecutive one** for the same session id |
+
+  The first unrecognised failure leaves the session for one more start, which covers a passing network or disk error; the
+  second stops a corrupt session from looping. The count is stored with the session id, so it survives an engine restart.
+  It returns to zero on `Started` and goes when the session does. The kept rows neither add to it nor reset it. This rule
+  adds no retry timer: the retry is the next start.
+
+  This changes today's behaviour, where any exit before init with a stored session clears it.
+
+  Tests (QA assigns IDs):
+  - `failure: None` before `Started`, and a stop and a shutdown during startup, keep the session;
+  - `NotLoggedIn` and a rate limit, twice each, keep it;
+  - one unrecognised failure keeps it, and a `Started` between two of them resets the count;
+  - a corrupt session is cleared after exactly two failed starts, across an engine restart, and the third start is fresh.
+- Before `Started`, `Closed { failure: None }` is a plain stop, not an error. `NotLoggedIn` asks for auth; `RateLimited`
+  waits for the window as today; `Misconfigured` and `Other` are errors with their text; `ResumeRejected` is a plain stop.
+  After `Started`, `Closed`'s failure does not affect status.
 - `Complete { failure: Some(NotLoggedIn) }` replaces the supervisor's `classify_startup_failure` call on turn text. The
   engine **keeps** its quota text fallback, because `RateLimited` is optional.
 - **Login:** v1 crate providers are key-only (vault). There is no login trait.
