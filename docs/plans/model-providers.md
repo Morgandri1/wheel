@@ -233,8 +233,9 @@ already requires. Output is untrusted and goes through the normal envelope escap
 ### 4.6 sdk-core's open questions, with recommendations
 a. Unknown id: carry and refuse to run (above).
 b. Hot enable without restart: no in v1.
-c. Where the enable record lives: a kernel table per project (mine), artifacts cached on the host by sha256. Needs
-   api/host agreement.
+c. Where the enable record lives (**ruled by sdk**, replacing sdk-core's proposed per-project kernel table): the host is
+   authoritative. The installed set is in the host store, per-project enablement is in the API, and both are handed to
+   the engine at start. Any engine copy is only a cache. Artifacts are cached on the host by sha256.
 d. Provider base URLs: not from a vault (routing names are reserved) and not in v1; if needed later, a typed
    node/manifest field.
 e. Moving claude/codex token classification (kernel auth.rs matches on Harness) behind the trait: keep the built-in
@@ -403,11 +404,11 @@ operator file; options to API and web.
 | Point | §4 (sdk-core) | §6 (sdk-harness) or editor | Plan assumes |
 |---|---|---|---|
 | Id pattern | `^[a-z][a-z0-9-]{0,62}$` | `^[a-z0-9][a-z0-9-]{0,31}$` | §4 |
-| Claude subscription keys | refuses only `CLAUDE_OAUTH_SESSION` in a manifest | refuses both, and never exports or serves either to a non-built-in | §6 (stricter) |
+| Claude subscription keys | refuses only `CLAUDE_OAUTH_SESSION` in a manifest | **Ruled:** rule 7 (§6.3): neither ever goes to a non-built-in, engine-enforced | the ruling |
 | Auth probe | `probe` field in the manifest | none for file providers | §6; the field is unused in v1 |
 | `per-node uid` (§6.3 item 5) | | listed with env_clear | per-node uids are not in place (§8.2): the boundary today is the project |
 | Agent adapters per provider (goal 1) | `ProviderManifest` has none, and no config-dir or runtime field | editor: add `agents`, `default_agent`, the config-dir name and `runtime` (§3.2) | the additions |
-| Where the enable record lives (§4.6 c) | a kernel table per project | editor: the API's store, delivered by the host in the spawn env, which is what enforces "only host-installed" (§7.2) | the editor's, until api and sdk-runtime answer |
+| Where the enable record lives (§4.6 c) | (was: a kernel table per project) | **Ruled:** host authoritative, enablement in the API, engine copy only a cache | the ruling |
 
 ## 7. Host fetch and enable (API and CLI)
 
@@ -430,8 +431,8 @@ operator file; options to API and web.
   (409 while any project enables it).
 - `PUT /host/v1/projects/{id}` carries the project's enabled list; the host refuses entries it does not hold and sets
   `WHEEL_EXTENSIONS` in the spawn contract. The API stores the list in Postgres with an audit row
-  (`actor, project, id, manifest_sha256, action, ts`). sdk-core proposes a kernel table per project for the enable
-  record instead (§4.6 c); api and sdk-runtime to settle it.
+  (`actor, project, id, manifest_sha256, action, ts`). The host is authoritative over what may run; any engine copy
+  is only a cache (§4.6 c).
 - Public API: `GET|POST|DELETE /v1/admin/extensions`, `GET /v1/projects/:id/extensions`,
   `PUT|DELETE /v1/projects/:id/extensions/:extension {manifest_sha256}`. The response says running and saved state, as flags do.
 - Disabling a provider that agents use is allowed, and the response lists those agents. They stop being startable
@@ -494,13 +495,15 @@ with looping, allocating and oversized modules. A connector's frames are untrust
 length, no sender or wire fields), and its network reach is a child's, outside SSRF policy.
 
 ### 8.3 Credential keys and vault rules
-- The rules are §4.5, plus §6.3 item 7: an installed provider may not declare `CLAUDE_OAUTH_SESSION` or
+- The rules are §4.5, plus sdk-harness rule 7 (§6.3 item 7), **enforced by the engine, not merely shown**: an installed
+  provider may not declare `CLAUDE_OAUTH_SESSION` or
   `CLAUDE_CODE_OAUTH_TOKEN`, and its agents are never given either, by env or `secret get`, even over a `read` wire.
   This narrows task 31's `read` mode for those agents. A provider's names join the credential set, so auth detection and
   redaction apply. It has no `fallback_vault`.
 - Two providers may declare the same name, including `ANTHROPIC_API_KEY`. Declaring grants nothing: values still arrive
-  only over the node's own wires. But wiring a vault holding `ANTHROPIC_API_KEY` to an installed provider's agent hands
-  that code the key, so enable must show the declared names and the inspector the provider.
+  only over the node's own wires. Claude subscription credentials never reach an installed provider (rule 7 above).
+  Wiring a vault holding `ANTHROPIC_API_KEY` to one is the user's explicit choice and hands that code the key, so it is
+  shown at enable and in the inspector.
 - Disabling a provider removes its keys from the set: they become ordinary vault keys. Nothing is deleted.
 - A provider's credential reaches a node only through its own wires. The builder stays on Claude.
 
