@@ -555,9 +555,12 @@ Session reaches them; a project ApiToken gets 404 on enable and disable.
 **E1 also covers the consent wires (adversary).** Wherever §12 says a user consents, "a user, through the UI or API" means an
 **interactive Session**, never an ApiToken (`wht_`) or a node token, with the same one hour `auth_time` bound:
 
-- creating an extension-to-vault or extension-to-agent `write` wire through the wire routes;
-- board apply with `allow_wire` carrying such a wire (apply otherwise accepts ApiTokens);
-- creating the T1 per-wire taint-consent wire.
+- creating, or widening, an extension node's `inject` wire to a vault, through the wire routes;
+- creating an extension-to-agent `write` wire through the wire routes;
+- creating a wire that completes a path from a tainted node to an agent (T1).
+
+Board apply never creates the first two, whatever the credential and whether `allow_wire` is set: it accepts ApiTokens, so
+`allow_wire` is not a user's consent (§12.2).
 
 The API knows the credential and the engine knows the cell, so the API tells the engine the credential class on every
 proxied call, and drops any such claim a client sends (api to confirm the mechanism). Test: an ApiToken, and a Session
@@ -713,7 +716,8 @@ Answered, still in force:
 |---|---|
 | Q1 | Load at engine start; swap by restart. "make anything hot-swappable" |
 | Q7 | No per-node choice of a provider's agent in v1 |
-| Q11 | An extension node may read a vault (`inject` only), with its own review |
+| Q11 | An extension node may use a vault by `inject` only, with its own review |
+| O10 | A vault-using extension node's output reaches agents only as far as the user's inject-wire consent says (§12.2) |
 | Q13 | Programs first. "I'd like to (personally) build an extension that implements the wheel interpreter, which can either run within the extension code or be built as a CLI tool like python3 and node." |
 | Q16 | Scripts are trusted; runs need `WHEEL_SCRIPT_EXEC=trusted`, source edits need `may_write_scripts`, and trusted mode needs the uid split |
 
@@ -728,13 +732,12 @@ Open, with recommendations:
 | O7 | Store a node type as `type: "extension"` with `{extension, kind}`, not a new type string (§12.1)? | **Ruled yes** (sdk): already on main, no migration, older engines that know `extension` keep loading it |
 | O8 | `NodeTypeHandler` in `wheel-core`, replacing the proposal's `NodeKind` in `wheel-kernel`? | **Ruled yes** (sdk), so a crate has one dependency; sdk-core to confirm |
 | O9 | The strict lock rule means frequent `lock_conflict` and stale sets after Wheel dependency updates. Accept? | Ruled; if it hurts, relax to "Wheel's version wins within a compatible range, listed in the audit" after adversary review |
-| O10 | May a vault-using extension node's output reach agents by default (§12.2)? | No: per-wire consent, as written |
 | Q4, Q9 | Custom base URLs: built into the crate. Resume after a version change: try, surface a failure | |
 
 ## 12. Node types
 
 **Until M1c lands with these rules, the registry has no node-type kind**, so no crate can register one (R6). The rule of
-§12.2 also binds Q11: an extension node that reads a vault (`inject` only) is never placeable or grantable by agents.
+§12.2 also binds Q11: an extension node with an `inject` wire is never placeable or grantable by agents.
 
 Morgan's addition: a crate can also export new node types. The rulings are sdk's; where this section departs from one it
 says so (O7, O8).
@@ -775,28 +778,37 @@ Checked at registration; a violation fails the build:
 
 1. At least one end is one of the crate's own types. The other is its own or a built-in; never another crate's.
 2. No cell between two built-ins, and no built-in cell relaxed or altered.
-3. The wire kind is `read`, `write` or `send`, with its existing verbs.
+3. The wire kind is `read`, `write` or `send`, with its existing verbs. The only cell to a vault is `inject`: a `read` or
+   `write` cell to a vault fails.
 4. The built-in denials hold: nothing writes a vault, nothing wires to an endpoint, and `vault`, `table`, `chest` and `mcp`
    are never a wire's source.
 
 **No capability laundering (N3).** A handler acts with its node's wires on behalf of whoever calls it, so two wires can give
 an agent what neither shows. Engine-enforced:
 
-- A wire **from** an extension type **to** a vault (read or inject) or to an agent (`write`, manage) is created only by a
-  user or the operator, through the UI or API with an interactive Session (E1, §7.4), at the wire-create consent tier, which
-  names what it grants. Never by `place` auto-wiring or `grant`, and by board apply only with `allow_wire`.
+- A wire **from** an extension type **to** a vault (`inject`) or to an agent (`write`, manage) is created **only by a
+  user, through the UI or API, at the wire-create consent tier, with an interactive Session** (E1, §7.4), which names what it
+  grants. Never by `place`, `grant` or board apply (PM): an apply carrying one is refused with `wire_needs_user`,
+  `allow_wire` or not, because apply accepts `wht_` API tokens. The user creates the wire afterwards.
 - An agent may place an extension node only if the type declares itself `placeable` **and** has no such outgoing cell.
   `may_place` alone is not enough.
 - C4 applies to these vault wires: no Claude subscription credential passes through one.
 
+**Secrets: inject only (ruled: Morgan, PM).**
+
+- The extension API exposes no vault read, no `secret_get` and no `SecretStore` or vault handle.
+- A secret reaches a handler only as the keys selected on its node's `inject` wire, at call time.
+- v1 has no extension-owned secret store. A user who wants a secret for an extension puts it in a vault and wires an
+  `inject`. N4 stands (§12.3).
+- "Cannot read vaults" is a contract of the API, not a boundary: the code runs in the engine process (K4).
+
 **Vault taint (mandatory; review T1 to T5).** Data flows along a `write` or `send` wire from source to target, and along a
-`read` wire from target to source. An extension node with a vault `read` or inject wire is **tainted**, and so is
+`read` wire from target to source. An extension node with an `inject` wire is **tainted**, and so is
 everything its data can flow to, through built-in and extension nodes alike.
 
 - **No tainted flow reaches an agent**: not by the built-in `extension → agent (send)` cell, not through a `ctx`, `table` or
   `chest` an agent reads, not through another extension node. And no agent holds a wire into the node or into anything
-  whose data feeds it. The only exception is a **per-wire consent by a user in an interactive Session (E1), naming the
-  vault**, on the wire that would complete the path; it is never a default.
+  whose data feeds it. The only exceptions are the paths a user consented to (below); it is never a default.
 - **T2:** the closure is rechecked on **every** wire create, `grant`, apply, version enable (new cells) and restore, including
   wires that do not touch the extension node. A `grant` into a tainted component is refused with `vault_taint`.
 - **T3:** a node with `owner_node` set takes no vault wire, so its owner cannot redirect a secret by changing settings.
@@ -807,9 +819,10 @@ everything its data can flow to, through built-in and extension nodes alike.
 Built-in script and tool nodes keep today's rules. This guards (a) against honest handlers with a gap, not against the
 crate (K4).
 
-**Open (O10, for Morgan):** this makes an extension node that uses a secret unable to answer an agent without consent. The
-alternative is to treat it like a tool node, where agent-visible output is the product and T5 is the only guard. Only an
-explicit ruling changes the rule above.
+**Consent (O10, decided).** The user's consent to the `inject` wire is the consent. It covers only the paths that exist at
+that moment, and its text names the vault, the keys and the agents reachable then. A later wire that completes a new path
+stays under T2: refused for `grant`, `place` and apply, and one a user makes names the vault again. Widening the wire's keys
+is a new consent.
 
 ### 12.3 Engine handling
 
@@ -817,8 +830,8 @@ explicit ruling changes the rule above.
 pointer), then the handler's `validate`. `extension`, `kind` and `version` are fixed at creation; settings are at most
 64 KiB and show as `{}` to guests. Schema keywords that fetch or execute (a `$ref` to a URL and the like) are refused at
 registration. **A credential-bearing field is a vault reference, never an inline value.** The schema marks it, the engine
-resolves it at call time only over the node's own vault wire, and `/v1/board` never resolves it. A reference naming a vault
-the node is not wired to is refused at PATCH and again at resolve. The engine can only guard
+resolves it at call time only over the node's own `inject` wire, and `/v1/board` never resolves it. A reference naming a
+vault, or a key, that the wire does not select is refused at PATCH and again at resolve. The engine can only guard
 fields the schema marks. This changes main's rule that settings hold no vault references (`extension.rs`).
 
 **Storage.** The node is a row like any other. Handler data goes only through the engine's per-node store: a key and JSON
@@ -889,9 +902,8 @@ templates refuse extension nodes until the engine has a validate-only route.
 - **Envelope (N7):** `type` gains `extension`, with the node's type in a separate attribute:
   `<AgentPrompt id="…" from="jobs" type="extension" node_type="acme.queue">`. The engine generates every attribute; an
   extension node's message is never `user`, `system` or `agent`. Escaping stays in the engine.
-- **Wire consent:** extension-to-vault and extension-to-agent `write` wires need a user or operator (`allow_wire` on apply).
-  Never by `place` or `grant`. On hosted the user is an interactive Session, not an ApiToken (E1, §7.4). Adds the error
-  `wire_needs_user`.
+- **Wire consent:** extension-to-vault and extension-to-agent `write` wires are created only by a user through the UI or API,
+  with an interactive Session, never by `place`, `grant` or apply. Adds the error `wire_needs_user`.
 
 ### 12.7 Tests (QA assigns IDs)
 
@@ -901,7 +913,9 @@ denied before the handler runs; an undeclared method is
 through a table and through a send cell, including via a second extension node; an agent `grant` that would close a path is
 refused; an owned node takes no vault wire; a type chaining to a vault cell is not placeable; no node token places a type that is not
 placeable or has a vault or manage cell, or creates such a wire; an apply carrying an extension-to-vault or
-extension-to-agent `write` wire is refused with `wire_needs_user` without `allow_wire`, and creates the wire with it; a disabled
+extension-to-agent `write` wire is refused with `wire_needs_user`, `allow_wire` or not; a handler gets exactly the keys its
+`inject` wire selects, and an unselected key, or any attempt at a vault API, yields nothing; the extension API has no
+vault-read symbol; a `read` cell to a vault fails registration; an inject consent does not cover a path completed later; a disabled
 type's wires grant nothing; an ApiToken gets 403 on each consent wire of §7.4 (E1) and a Session succeeds; disable, restart and re-enable returns the same node, wires, settings and data; a schema change
 gives `config_invalid`; rollback below the floor is refused while such a node exists.
 
