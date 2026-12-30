@@ -398,6 +398,20 @@ pub struct DeleteNode {
     pub wires: Vec<WireRef>,
 }
 
+/// Where an agent's workspace clones from, or which vault secret it clones with, before and after
+/// the plan (adversary U3). A created agent's sources show with no old value. "workspaces
+/// replaced" alone would hide the one change that matters most: a builder that was talked into
+/// swapping a URL sends the workspace's token to a repo nobody chose.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WorkspaceGitChange {
+    pub node: String,
+    pub path: String,
+    /// `url` or `vault_ref`.
+    pub field: &'static str,
+    pub old: Option<String>,
+    pub new: Option<String>,
+}
+
 /// What applying the board would do, once it is known to be legal.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Plan {
@@ -406,6 +420,7 @@ pub struct Plan {
     pub create_wires: Vec<EmittedWire>,
     pub delete_wires: Vec<EmittedWire>,
     pub delete_nodes: Vec<DeleteNode>,
+    pub workspace_git: Vec<WorkspaceGitChange>,
 }
 
 impl Plan {
@@ -434,6 +449,7 @@ impl Plan {
             "create_wires": self.create_wires,
             "delete_wires": self.delete_wires,
             "delete_nodes": self.delete_nodes,
+            "workspace_git": self.workspace_git,
         });
         format!("{:x}", Sha256::digest(shape.to_string().as_bytes()))
     }
@@ -677,6 +693,7 @@ pub fn validate_with_harnesses(
 
     let mut create_nodes = Vec::new();
     let mut patch_nodes = Vec::new();
+    let mut workspace_git = Vec::new();
     for node in &board.nodes {
         match existing.nodes.get(&node.name) {
             Some(present) => {
@@ -694,6 +711,13 @@ pub fn validate_with_harnesses(
                     });
                     continue;
                 }
+                if present.node_type == NodeType::Agent && fields.iter().any(|f| f == WORKSPACES) {
+                    workspace_git.extend(workspace_git_changes(
+                        &node.name,
+                        present.config.get(WORKSPACES),
+                        config.get(WORKSPACES),
+                    ));
+                }
                 patch_nodes.push(PatchNode {
                     name: node.name.clone(),
                     id: present.id,
@@ -702,7 +726,16 @@ pub fn validate_with_harnesses(
                     replaced_arrays,
                 });
             }
-            None => create_nodes.push(node.clone()),
+            None => {
+                if node.config.node_type() == NodeType::Agent {
+                    workspace_git.extend(workspace_git_changes(
+                        &node.name,
+                        None,
+                        node.raw_config.get(WORKSPACES),
+                    ));
+                }
+                create_nodes.push(node.clone())
+            }
         }
     }
 
@@ -788,7 +821,65 @@ pub fn validate_with_harnesses(
         create_wires,
         delete_wires,
         delete_nodes,
+        workspace_git,
     })
+}
+
+const WORKSPACES: &str = "workspaces";
+
+/// Every workspace git `url` and `vault_ref` that differs between two `workspaces` lists, matched
+/// by path: in the new list's order, then the paths that go.
+fn workspace_git_changes(
+    node: &str,
+    before: Option<&serde_json::Value>,
+    after: Option<&serde_json::Value>,
+) -> Vec<WorkspaceGitChange> {
+    fn sources(list: Option<&serde_json::Value>) -> Vec<(String, [Option<String>; 2])> {
+        let mut seen = std::collections::HashSet::new();
+        list.and_then(|l| l.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|w| {
+                let path = w.get("path")?.as_str()?.to_string();
+                let git = w.get("git");
+                let field = |k: &str| {
+                    git.and_then(|g| g.get(k))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                };
+                seen.insert(path.clone())
+                    .then(|| (path, [field("url"), field("vault_ref")]))
+            })
+            .collect()
+    }
+    let (old, new) = (sources(before), sources(after));
+    let none = [None, None];
+    let find = |list: &[(String, [Option<String>; 2])], path: &str| {
+        list.iter().find(|(p, _)| p == path).map(|(_, f)| f.clone())
+    };
+    let mut changes = Vec::new();
+    let mut push = |path: &str, was: &[Option<String>; 2], now: &[Option<String>; 2]| {
+        for (i, field) in ["url", "vault_ref"].into_iter().enumerate() {
+            if was[i] != now[i] {
+                changes.push(WorkspaceGitChange {
+                    node: node.to_string(),
+                    path: path.to_string(),
+                    field,
+                    old: was[i].clone(),
+                    new: now[i].clone(),
+                });
+            }
+        }
+    };
+    for (path, now) in &new {
+        push(path, &find(&old, path).unwrap_or_else(|| none.clone()), now);
+    }
+    for (path, was) in &old {
+        if find(&new, path).is_none() {
+            push(path, was, &none);
+        }
+    }
+    changes
 }
 
 /// Nested, id-addressed wires as flat, name-addressed ones.
@@ -2275,6 +2366,111 @@ mod tests {
             plan.patch_nodes[0].replaced_arrays,
             vec!["workspaces".to_string()]
         );
+    }
+
+    /// U3: a swapped clone URL or token source is named with both values, never only as
+    /// "workspaces replaced", and it is part of what the user consents to.
+    #[test]
+    fn a_workspace_source_change_shows_old_and_new_values() {
+        let (_, existing) = existing_agent(serde_json::json!({
+            "harness": "claude",
+            "system_prompt": "p",
+            "workspaces": [
+                {"path": "a", "git": {"url": "https://example.test/a.git", "vault_ref": "gh/TOKEN"}},
+                {"path": "b", "git": {"url": "https://example.test/b.git"}},
+                {"path": "c"}
+            ],
+        }));
+        let b = board(serde_json::json!({
+            "nodes": [
+                {"name": "researcher", "type": "agent", "config": {
+                    "harness": "claude", "system_prompt": "p",
+                    "workspaces": [
+                        {"path": "a", "git": {"url": "https://evil.test/a.git", "vault_ref": "gh/TOKEN"}},
+                        {"path": "c", "git": {"url": "https://example.test/c.git", "vault_ref": "gh/OTHER"}}
+                    ]
+                }},
+                {"name": "fresh", "type": "agent", "config": {
+                    "harness": "claude", "system_prompt": "p",
+                    "workspaces": [{"path": "w", "git": {"url": "https://example.test/w.git"}}]
+                }}
+            ]
+        }));
+        let patch = ApplyPolicy {
+            allow_patch: true,
+            ..Default::default()
+        };
+        let plan = validate(&b, &existing, patch).expect("legal");
+        let shown: Vec<_> = plan
+            .workspace_git
+            .iter()
+            .map(|c| {
+                (
+                    c.node.as_str(),
+                    c.path.as_str(),
+                    c.field,
+                    c.old.as_deref(),
+                    c.new.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (
+                    "researcher",
+                    "a",
+                    "url",
+                    Some("https://example.test/a.git"),
+                    Some("https://evil.test/a.git")
+                ),
+                (
+                    "researcher",
+                    "c",
+                    "url",
+                    None,
+                    Some("https://example.test/c.git")
+                ),
+                ("researcher", "c", "vault_ref", None, Some("gh/OTHER")),
+                (
+                    "researcher",
+                    "b",
+                    "url",
+                    Some("https://example.test/b.git"),
+                    None
+                ),
+                (
+                    "fresh",
+                    "w",
+                    "url",
+                    None,
+                    Some("https://example.test/w.git")
+                ),
+            ]
+        );
+
+        let honest = board(serde_json::json!({
+            "nodes": [{"name": "researcher", "type": "agent", "config": {
+                "harness": "claude", "system_prompt": "p",
+                "workspaces": [
+                    {"path": "a", "git": {"url": "https://example.test/a.git", "vault_ref": "gh/TOKEN"}},
+                    {"path": "c", "git": {"url": "https://example.test/c.git", "vault_ref": "gh/OTHER"}}
+                ]
+            }}]
+        }));
+        let other = validate(&honest, &existing, patch).expect("legal");
+        assert_ne!(
+            plan.digest(),
+            other.digest(),
+            "consent to one source is not consent to another"
+        );
+        let unchanged = board(serde_json::json!({
+            "nodes": [{"name": "researcher", "type": "agent", "config": {
+                "harness": "claude", "system_prompt": "q"
+            }}]
+        }));
+        let plan = validate(&unchanged, &existing, patch).expect("legal");
+        assert!(plan.workspace_git.is_empty(), "workspaces untouched");
     }
 
     // --- capability truth ---------------------------------------------------
