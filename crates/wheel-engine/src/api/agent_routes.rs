@@ -824,6 +824,7 @@ async fn completed_staging(
     s: &AppState,
     id: Uuid,
     for_vault: bool,
+    split: bool,
 ) -> ApiResult<(NodeUid, std::path::PathBuf)> {
     if for_vault {
         let dir = vault_staging(s, id);
@@ -832,8 +833,10 @@ async fn completed_staging(
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(ApiError::internal(e.to_string()))
             }
-            Err(_) if wheel_kernel::spawn::uid_block().is_some() => {
-                return Err(ApiError::invalid(
+            Err(_) if split => {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "login_begun_without_vault",
                     "start this sign-in again, naming save_to_vault when you start it",
                 ))
             }
@@ -953,7 +956,8 @@ async fn finish_paste_code(
         .map_err(login_error)?;
 
     let harness = agent_harness(s, id)?;
-    let (run_as, dir) = completed_staging(s, id, save_to_vault.is_some()).await?;
+    let split = wheel_kernel::spawn::uid_block().is_some();
+    let (run_as, dir) = completed_staging(s, id, save_to_vault.is_some(), split).await?;
     let staging = crate::auth::ScratchDir(dir, run_as);
     // Read strictly, from the staging dir only: the CLI's own store file, a
     // regular file, and exactly its claude.ai login. The CLI exiting happily
@@ -2225,6 +2229,9 @@ mod tests {
             assert_eq!(response["vault"]["stored"], true);
             assert_eq!(response["vault"]["key"], exported);
             assert!(!response.to_string().contains(token));
+            // No sign-in happened, so nothing a split changes is on this path.
+            assert!(!login_staging(&rig.state, rig.agent).exists());
+            assert!(!vault_staging(&rig.state, rig.agent).exists());
             let conn = rig.state.db.lock().unwrap();
             assert_eq!(
                 crate::vault::get(
@@ -2237,6 +2244,25 @@ mod tests {
                 .as_deref(),
                 Some(token)
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn under_a_split_a_sign_in_begun_without_a_vault_cannot_be_saved_to_one() {
+        let rig = Signin::new(
+            "no-vault-begin",
+            crate::config::HarnessAuthPolicy::OauthToken,
+        );
+        let refused = completed_staging(&rig.state, rig.agent, true, true)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.0, StatusCode::BAD_REQUEST);
+        assert_eq!(refused.1, "login_begun_without_vault");
+        for (for_vault, split) in [(false, true), (true, false)] {
+            let (_, dir) = completed_staging(&rig.state, rig.agent, for_vault, split)
+                .await
+                .unwrap();
+            assert_eq!(dir, login_staging(&rig.state, rig.agent));
         }
     }
 
