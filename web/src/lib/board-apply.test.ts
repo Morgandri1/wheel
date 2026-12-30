@@ -241,8 +241,9 @@ describe("workspace sources in the plan (finding 070)", () => {
     expect(workspaceGitHost({ ...change, field: "vault_ref", old: "a/T", new: "b/T" })).toBeNull();
   });
 
-  it.each(["not a url", "file:///etc/passwd", "https://"])("fails closed on a URL with no host it can show: %s", (url) => {
-    const o = readOutcome(200, { plan: { workspace_git: [{ ...change, field: "url", old: null, new: url }] } });
-    expect(o.kind === "plan" && [o.plan.workspace_git.length, planHasUnshowable(o.plan)]).toEqual([0, true]);
+  it.each(["not a url", "file:///etc/passwd", "https://"])("shows a URL with no host as unparseable and fails closed: %s", (url) => {
+    const o = readOutcome(200, { plan: { workspace_git: [{ ...change, field: "url", old: "https://github.com/a", new: url }] } });
+    expect(o.kind === "plan" && planHasUnshowable(o.plan)).toBe(true);
+    expect(o.kind === "plan" && o.plan.workspace_git.map(workspaceGitHost)).toEqual(["repository host: github.com → unparseable URL"]);
   });
 });

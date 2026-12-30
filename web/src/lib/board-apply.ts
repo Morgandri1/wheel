@@ -211,14 +211,19 @@ function normaliseWorkspaceGit(raw: unknown): Pick<ApplyPlan, "workspace_git" | 
     const c = readWorkspaceGitChange(r);
     return c ? [c] : [];
   });
-  return { workspace_git, workspace_git_unreadable: raw.length - workspace_git.length };
+  const unparseable = workspace_git.filter(hasUnparseableUrl).length;
+  return { workspace_git, workspace_git_unreadable: raw.length - workspace_git.length + unparseable };
+}
+
+/** Shown, so the user sees which entry it is, but counted as unshowable: its host can't be named. */
+function hasUnparseableUrl(c: WorkspaceGitChange): boolean {
+  return c.field === "url" && [c.old, c.new].some((u) => u !== null && urlHost(u) === null);
 }
 
 function readValue(v: unknown): WorkspaceGitValue | undefined {
   return v === null || typeof v === "string" ? v : undefined;
 }
 
-/** A url entry is only showable when every URL in it parses to a host that can be shown on its own. */
 function readWorkspaceGitChange(r: unknown): WorkspaceGitChange | null {
   const w = (r ?? {}) as Record<string, unknown>;
   const before = readValue(w.old);
@@ -226,7 +231,6 @@ function readWorkspaceGitChange(r: unknown): WorkspaceGitChange | null {
   if (typeof w.node !== "string" || typeof w.path !== "string") return null;
   if (w.field !== "url" && w.field !== "ref" && w.field !== "vault_ref") return null;
   if (before === undefined || after === undefined) return null;
-  if (w.field === "url" && [before, after].some((u) => u !== null && urlHost(u) === null)) return null;
   return { node: w.node, path: w.path, field: w.field, old: before, new: after };
 }
 
@@ -284,7 +288,11 @@ export function workspaceGitLine(c: WorkspaceGitChange): string {
 /** The host a url entry points at, said on its own and before the URL, so it can't hide inside one. */
 export function workspaceGitHost(c: WorkspaceGitChange): string | null {
   if (c.field !== "url") return null;
-  const hosts = [c.old, c.new].flatMap((u) => (u === null ? [] : [visible(urlHost(u) ?? "")]));
+  const hosts = [c.old, c.new].flatMap((u) => {
+    if (u === null) return [];
+    const host = urlHost(u);
+    return [host === null ? "unparseable URL" : visible(host)];
+  });
   const [first, second] = hosts;
   if (second === undefined || first === second) return `repository host: ${first}`;
   return `repository host: ${first} → ${second}`;

@@ -436,7 +436,7 @@ function Outcome({
   );
 }
 
-const UNSHOWABLE = "This plan contains workspace changes this page can’t show — reload to update.";
+const UNSHOWABLE = "This plan changes a workspace source the app can’t display — reload to update.";
 
 /** Where each agent's workspace is cloned from, per row, because a swapped URL is what consent is for. */
 function WorkspaceSources({ plan }: { plan: ApplyPlan }) {
