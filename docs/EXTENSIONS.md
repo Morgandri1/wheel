@@ -175,7 +175,7 @@ what happens when a wired node uses it.
 ext.register_node_type(NodeTypeDecl {
     name: "acme.queue",                 // <your extension id>.<kind>
     config_schema,                      // JSON Schema, the subset tool nodes use
-    wires: vec![WireDecl::from_builtin("agent", WireKind::Write)],
+    wires: vec![WireDecl::from_builtin("agent", WireType::Write)],
     handler: Arc::new(Queue),
 })?;
 ```
@@ -221,6 +221,10 @@ sends reaches the agent as `type="extension"` with your node type; you cannot se
 | `wheel write`, `wheel rm` | `write` | `write`, `rm` |
 | `wheel msg` | `send` | `msg` |
 | `wheel tool ls`, `wheel tool call` | `read` | `tool_list`, `tool_call` |
+
+Your methods are **synchronous**. The trait also has `action`, `turn_settled` and `may_deliver`, for nodes that drive an
+agent in a loop. They run inside the engine's database transaction: do no I/O and start no process there, and return what
+you want delivered; the engine sends it afterwards. To start a process from another method, use the engine handle.
 
 The same calls arrive from agents' MCP tools. Implement what makes sense; the rest answer `405 verb_not_supported`.
 
