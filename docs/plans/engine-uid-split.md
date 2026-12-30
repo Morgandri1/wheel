@@ -135,9 +135,12 @@ could pre-create another project's `S/<P>`, or the root itself, and plant build 
 - Before every use, the engine `lstat`-verifies owner, mode and not-a-symlink at both levels (the root
   and `S`) and at `S/<node>`. Anything wrong refuses with `scratch_root_untrusted`, naming the path; it
   is never adopted.
-- Migration moves today's `/tmp/wheel-scratch` aside to `/tmp/wheel-scratch.quarantine-<ts>`
-  (root:root 0700), then recreates it. The host renames it first, then sets owner and mode with
-  `fchown`/`fchmod` on an `O_NOFOLLOW | O_DIRECTORY` fd of the renamed dir, never by path.
+- Migration moves today's `/tmp/wheel-scratch` aside to an unpredictable `mkdtemp`-style
+  `/tmp/wheel-scratch.quarantine-XXXXXX` (root:root 0700), then recreates it. It runs at host boot
+  BEFORE any project-uid process exists (pre-split the old root is project-owned and its owner could
+  swap it in sticky `/tmp`). The host renames it first, then sets owner and mode with
+  `fchown`/`fchmod` on an `O_NOFOLLOW | O_DIRECTORY` fd of the renamed dir, never by path. The new root
+  is made with `mkdir`; on `EEXIST` it quarantines again or refuses, never adopts or chowns by path.
 - Gate test: a root or an `S/<P>` pre-created by another uid is refused, and nothing is built in it.
 - `S/<P>` stays engine : agent group 1730, like `creds/` and `tmp/`; the host never creates `S/<node>`
   (PM). Gate tests: an `S/<node>` pre-created by a sibling node's uid (or a symlink there) refuses
