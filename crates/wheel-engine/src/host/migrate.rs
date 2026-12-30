@@ -2426,6 +2426,53 @@ pub(crate) mod tests {
         }
     }
 
+    /// A host stop between the engine's step and root's: the retry's snapshot is taken afresh, so
+    /// it counts the store run 1 made as already there. That fails closed: the store is quarantined
+    /// whole, never handed over, and so is the plant; the agent re-clones (runbook).
+    #[test]
+    fn after_a_crash_a_fresh_snapshot_quarantines_run_ones_store_and_adopts_nothing() {
+        let text = format!(
+            r#"{{"version":1,"base":{b},"nodes":[
+            {{"node":"{}","key":"a","scratch_key":"0123456789ab","uid":{},"paths":["creds/a","repos/a"]}},
+            {{"node":"{}","key":"p","scratch_key":"0123456789ac","uid":{},"paths":["creds/p","repos/p"]}}]}}"#,
+            Uuid::new_v4(),
+            me() + 2,
+            Uuid::new_v4(),
+            me() + 3,
+            b = me()
+        );
+        let data = pre_split();
+        write(&data.join("repos/p/hooks/post-checkout"), "evil");
+        // Run 1 of the engine: its store and its manifest. Then the host stops.
+        write(&data.join("repos/a/HEAD"), "ref: refs/heads/main");
+        write_manifest(&data, &text);
+        let before = repos_snapshot(&data).unwrap();
+        let mut rec = Recorder::default();
+        let mut mig = Migration::new(&data, ids(), &mut rec)
+            .unwrap()
+            .with_repos_before(before);
+        let m = mig.manifest().unwrap();
+        mig.apply(&m).unwrap();
+        drop(mig);
+        let handed = |key: &str| {
+            rec.0
+                .iter()
+                .any(|(p, ..)| p.starts_with(data.join("repos").join(key)))
+        };
+        for key in ["a", "p"] {
+            assert!(
+                !handed(key),
+                "repos/{key} never chowned to a node: {:?}",
+                rec.0
+            );
+            assert!(
+                !data.join("repos").join(key).exists(),
+                "repos/{key} moved aside"
+            );
+        }
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
     #[test]
     fn a_node_cannot_claim_the_old_builder_name() {
         let m = manifest(vec![node("builder", BASE + 2, &["creds/builder"])]);
