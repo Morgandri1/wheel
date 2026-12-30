@@ -1544,11 +1544,21 @@ impl Supervisor {
             .map(|(id, _)| id);
         // An environment that can no longer be computed (two vaults now offer
         // one name) is a change too: the next start says why.
-        let changed = wheel_kernel::vault::spawn_env(&conn, vk, agent, fallback, r.on_fallback)
-            .map_or(true, |env| env.vars != r.vault_env);
-        if changed != r.env_changed {
+        let next = wheel_kernel::vault::spawn_env(&conn, vk, agent, fallback, r.on_fallback);
+        let changed = next.as_ref().map_or(true, |env| env.vars != r.vault_env);
+        // One that cannot be computed cannot be shown to keep anything.
+        let narrows = next.as_ref().map_or(true, |env| {
+            r.vault_env.iter().any(|held| !env.vars.contains(held))
+        });
+        let mut news = changed != r.env_changed;
+        if news {
             r.env_changed = changed;
             board::set_env_pending(&conn, agent, changed);
+        }
+        if changed && narrows {
+            news |= board::set_env_pending_narrows(&conn, agent);
+        }
+        if news {
             publish_state(&self.events, &conn, agent);
         }
         changed && r.in_flight.is_none()
@@ -5875,6 +5885,39 @@ done
         vault.id
     }
 
+    fn put_in(sup: &Supervisor, vault: Uuid, key: &str, value: &str) {
+        let conn = sup.db.lock().unwrap();
+        let vk = sup.vault_key().unwrap();
+        wheel_kernel::vault::put(&conn, vk, vault, key, value).unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_a_pending_change_that_takes_something_away_says_it_narrows() {
+        let (sup, id, dir) = shim_supervisor("narrow-says", HELD_TURN_HARNESS);
+        let vault = agent_reading_a_vault(&sup, id);
+        std::fs::write(dir.join("hold"), "").unwrap();
+        enqueue(&sup, id, "first");
+        sup.start(id).await.unwrap();
+        until("the turn to be in flight", || dir.join("turns").exists()).await;
+
+        put_in(&sup, vault, "ADDED", "more");
+        sup.vault_env_changed().await;
+        let widened = state_of(&sup, id);
+        assert!(widened.env_pending && !widened.env_pending_narrows);
+
+        put_in(&sup, vault, "SERVICE_TOKEN", "rotated");
+        sup.vault_env_changed().await;
+        assert!(state_of(&sup, id).env_pending_narrows, "a value is gone");
+
+        put_in(&sup, vault, "ADDED_LATER", "more");
+        sup.vault_env_changed().await;
+        assert!(state_of(&sup, id).env_pending_narrows, "it stays");
+
+        sup.stop(id, StopReason::User).await.unwrap();
+        let stopped = state_of(&sup, id);
+        assert!(!stopped.env_pending && !stopped.env_pending_narrows);
+    }
+
     fn narrow_to_nothing(sup: &Supervisor, id: Uuid, vault: Uuid) {
         let conn = sup.db.lock().unwrap();
         let read = wheel_board::WireType::Read;
@@ -5900,6 +5943,7 @@ done
 
         let during = state_of(&sup, id);
         assert!(during.env_pending, "shown until the park");
+        assert!(during.env_pending_narrows, "a name is lost");
         assert_eq!(during.status, AgentStatus::Running, "no mid-turn kill");
         assert_eq!(count(&dir.join("turns")), 1, "nothing more is written");
 

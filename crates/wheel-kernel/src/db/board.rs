@@ -1084,7 +1084,7 @@ pub fn agent_state(conn: &Connection, node_id: Uuid) -> Result<AgentState> {
         .prepare(
             "SELECT status, session_id, last_activity, last_error, hosted_on, turns, usd,
                     resets_at, resume_at, quota, fallback_until, skipped_env,
-                    env_pending
+                    env_pending, env_pending_narrows
              FROM agent_state WHERE node_id = ?1",
         )?
         .query_row(params![node_id.to_string()], |r| {
@@ -1118,6 +1118,7 @@ pub fn agent_state(conn: &Connection, node_id: Uuid) -> Result<AgentState> {
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_default(),
                 env_pending: r.get(12)?,
+                env_pending_narrows: r.get(13)?,
             })
         })
         .optional()?;
@@ -1178,11 +1179,24 @@ pub fn set_skipped_env(conn: &Connection, node: Uuid, skipped: &[SkippedEnv]) {
     );
 }
 
+/// Clearing also forgets that what was pending narrowed.
 pub fn set_env_pending(conn: &Connection, node: Uuid, pending: bool) {
     let _ = conn.execute(
-        "UPDATE agent_state SET env_pending = ?2 WHERE node_id = ?1",
+        "UPDATE agent_state SET env_pending = ?2, env_pending_narrows = env_pending_narrows AND ?2
+         WHERE node_id = ?1",
         params![node.to_string(), pending],
     );
+}
+
+/// The pending change takes something away. Stays until nothing is pending.
+/// True if this is news.
+pub fn set_env_pending_narrows(conn: &Connection, node: Uuid) -> bool {
+    conn.execute(
+        "UPDATE agent_state SET env_pending_narrows = 1
+         WHERE node_id = ?1 AND env_pending_narrows = 0",
+        params![node.to_string()],
+    )
+    .is_ok_and(|rows| rows > 0)
 }
 
 /// Every agent parked on a closed usage window, with when it is due back.
@@ -1454,9 +1468,14 @@ mod tests {
         assert!(!pending());
         assert_eq!(shown().get("env_pending"), None);
         set_env_pending(&conn, a.id, true);
+        assert!(set_env_pending_narrows(&conn, a.id));
+        assert!(!set_env_pending_narrows(&conn, a.id), "not news twice");
+        set_env_pending(&conn, a.id, true);
+        assert!(shown()["env_pending_narrows"] == true, "it stays");
         assert!(pending());
         assert_eq!(shown()["env_pending"], true);
         set_env_pending(&conn, a.id, false);
+        assert_eq!(shown().get("env_pending_narrows"), None);
         assert!(!pending());
     }
 

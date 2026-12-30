@@ -103,6 +103,11 @@ fn migrate(conn: &Connection) -> Result<()> {
     )?;
     add_column(
         conn,
+        "agent_state",
+        "env_pending_narrows INTEGER NOT NULL DEFAULT 0",
+    )?;
+    add_column(
+        conn,
         "messages",
         "limit_requeues INTEGER NOT NULL DEFAULT 0",
     )?;

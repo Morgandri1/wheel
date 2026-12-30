@@ -26,6 +26,10 @@
           "description": "The vault environment changed after this process started, so it still holds the old one until it next spawns.",
           "type": "boolean"
         },
+        "env_pending_narrows": {
+          "description": "What is pending takes something away: the running process holds a variable, or a value of one, that its next environment will not.",
+          "type": "boolean"
+        },
         "fallback_until": {
           "description": "Spawns use the agent's `fallback_vault` credential until this moment, because the primary credential's window is closed until then.",
           "anyOf": [

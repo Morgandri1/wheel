@@ -128,6 +128,10 @@ pub struct AgentState {
     /// holds the old one until it next spawns.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub env_pending: bool,
+    /// What is pending takes something away: the running process holds a
+    /// variable, or a value of one, that its next environment will not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub env_pending_narrows: bool,
 }
 
 /// One vault key a child was not given. Names only, never the value.
