@@ -200,7 +200,7 @@ impl Block<'_> {
 
     /// The snapshot an earlier attempt stored, or one taken now and stored (durably, by `keep`)
     /// before it is returned.
-    async fn snapshot<K, KFut>(
+    pub(crate) async fn snapshot<K, KFut>(
         &self,
         stored: Option<snapshot::Snapshot>,
         keep: &K,
