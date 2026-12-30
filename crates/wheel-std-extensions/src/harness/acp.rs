@@ -709,4 +709,72 @@ for line in sys.stdin:
             .iter()
             .any(|e| matches!(e, DriverEvent::RateLimited { .. })));
     }
+
+    // Keeps the raw bytes of each frame: binary `readline` splits on LF only.
+    const RAW_AGENT: &str = r#"
+import json, sys
+for raw in iter(sys.stdin.buffer.readline, b''):
+    req = json.loads(raw)
+    method = req.get('method')
+    if method == 'initialize':
+        result = {'protocolVersion':1,'agentCapabilities':{},'authMethods':[]}
+    elif method == 'session/new':
+        result = {'sessionId':'wheel-session'}
+    elif method == 'session/prompt':
+        open(sys.argv[1], 'wb').write(raw)
+        result = {'stopReason':'end_turn'}
+    else:
+        continue
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+"#;
+
+    #[tokio::test]
+    async fn a_hostile_delivery_is_one_frame_for_both_adapters() {
+        use crate::harness::framing_fixture::{hostile_envelope, one_json_line};
+
+        let envelope = hostile_envelope();
+        for adapter in [AcpAdapter::Claude, AcpAdapter::Codex] {
+            let dir = std::env::temp_dir().join(format!("wheel-acp-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let seen = dir.join("frame");
+            let driver = AcpDriver::with_program(
+                adapter,
+                "python3",
+                vec!["-c".into(), RAW_AGENT.into(), seen.clone().into()],
+            );
+            let spec = SpawnSpec {
+                node_id: uuid::Uuid::new_v4(),
+                node_name: "test".into(),
+                model: None,
+                prompt_file: dir.join("prompt"),
+                mcp_config: None,
+                resume: None,
+                config_dir: dir.clone(),
+                cwd: dir.clone(),
+            };
+            let cmd = wheel_kernel::spawn::child_command(driver.program());
+            let mut session = driver.launch(cmd, &spec).await.unwrap();
+            session
+                .send_turn(&driver.encode_turn(&envelope))
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match session.next_event().await {
+                        DriverEvent::TurnComplete { .. } => break,
+                        DriverEvent::Exited { .. } => panic!("the adapter exited"),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("the turn must complete");
+
+            let frame = one_json_line(&std::fs::read(&seen).unwrap());
+            assert_eq!(frame["method"], "session/prompt");
+            assert_eq!(frame["params"]["prompt"][0]["text"], envelope.as_str());
+            session.interrupt().await;
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
 }
