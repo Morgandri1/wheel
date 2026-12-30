@@ -72,57 +72,30 @@ pub fn strip_credentials(url: &str) -> Option<String> {
     Some(format!("{scheme}://{host}"))
 }
 
-/// Rewrite any credential-bearing remote under `root` to its clean form.
+/// Rewrite any credential-bearing remote of a checkout under `root` to its
+/// clean form, and say how many there were.
 ///
-/// Returns how many URLs were rewritten. Existing clones are the reason this
-/// exists: fixing how we hand out credentials does nothing about the token
-/// already sitting in a `.git/config` from last week.
-pub fn sanitise_remotes(root: &Path) -> Result<usize> {
-    let mut cleaned = 0;
-    for config in git_configs(root, 0) {
-        let Ok(text) = std::fs::read_to_string(&config) else {
-            continue;
-        };
-        if let Some((out, urls)) = without_credentials(&text) {
-            // Written in place: the file's own permissions are git's business,
-            // and a temp file plus rename would change ownership under a uid
-            // that is not ours.
-            std::fs::write(&config, out)
-                .with_context(|| format!("rewriting {}", config.display()))?;
-            cleaned += urls;
-            warn_cleaned(&config);
-        }
-    }
-    Ok(cleaned)
-}
-
-/// [`sanitise_remotes`] for a workspace that may be a node's own.
+/// Existing clones are the reason this exists: fixing how we hand out
+/// credentials does nothing about the token already sitting in a `.git/config`
+/// from last week. An error means not every config was looked at, so the node
+/// must not start. Nothing at `root` is nothing to clean.
 ///
-/// Under a split every directory listed costs a helper process, so this looks
-/// only where a checkout normally is: `root` and one level below it. What it
-/// misses, only that node can read.
-pub async fn sanitise_remotes_as(run_as: NodeUid, root: &Path) -> Result<usize> {
-    if run_as.uid().is_none() {
-        return sanitise_remotes(root);
-    }
-    let entries = match as_node::list(run_as, root).await {
-        Ok(entries) => entries,
+/// The search is bounded and follows no link: a workspace is a tree an agent
+/// controls.
+pub async fn sanitise_remotes(run_as: NodeUid, root: &Path) -> Result<usize> {
+    let files = match as_node::find(run_as, root, "config", as_node::MAX_FIND_DEPTH).await {
+        Ok(files) => files,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e).with_context(|| format!("listing {}", root.display())),
+        Err(e) => return Err(e).with_context(|| format!("searching {}", root.display())),
     };
-    let checkouts = std::iter::once(root.to_path_buf()).chain(
-        entries
-            .iter()
-            .filter(|e| e.kind == as_node::Kind::Dir && e.name != ".git")
-            .map(|e| root.join(&e.name)),
-    );
     let mut cleaned = 0;
-    for checkout in checkouts {
-        let config = checkout.join(".git").join("config");
-        // `.git` is a file in a worktree, and absent outside a checkout.
-        let Ok(bytes) = as_node::read(run_as, &config, MAX_CONFIG_BYTES).await else {
+    for config in files.into_iter().map(|file| file.path) {
+        if config.parent().and_then(Path::file_name) != Some(".git".as_ref()) {
             continue;
-        };
+        }
+        let bytes = as_node::read(run_as, &config, MAX_CONFIG_BYTES)
+            .await
+            .with_context(|| format!("reading {}", config.display()))?;
         let Some((out, urls)) = without_credentials(&String::from_utf8_lossy(&bytes)) else {
             continue;
         };
@@ -165,46 +138,13 @@ fn without_credentials(config: &str) -> Option<(String, usize)> {
     (cleaned > 0).then_some((out, cleaned))
 }
 
-/// Every `.git/config` under `root`, to a bounded depth.
-///
-/// Bounded because this runs on every agent start and a workspace is a tree an
-/// agent controls: an unbounded walk is something an agent can make expensive.
-fn git_configs(dir: &Path, depth: usize) -> Vec<PathBuf> {
-    const MAX_DEPTH: usize = 6;
-    let mut found = Vec::new();
-    if depth > MAX_DEPTH {
-        return found;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return found;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        // Do not follow symlinks: an agent could point one at another node's
-        // directory and have us rewrite files that are not ours.
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            if path.file_name().is_some_and(|n| n == ".git") {
-                let cfg = path.join("config");
-                if cfg.is_file() {
-                    found.push(cfg);
-                }
-                continue;
-            }
-            found.extend(git_configs(&path, depth + 1));
-        }
-    }
-    found
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn me() -> NodeUid {
+        NodeUid::for_slot(0).unwrap()
+    }
 
     /// The shape found live on the production volume (finding 036).
     #[test]
@@ -237,8 +177,8 @@ mod tests {
 
     /// PM's assertion, on disk rather than in a string: after this runs, the
     /// token is not in `.git/config` and would not fall out of `git remote -v`.
-    #[test]
-    fn an_existing_poisoned_clone_is_repaired_in_place() {
+    #[tokio::test]
+    async fn an_existing_poisoned_clone_is_repaired_in_place() {
         let root = std::env::temp_dir().join(format!("wheel-gitcreds-{}", std::process::id()));
         let git = root.join("wheel").join(".git");
         std::fs::create_dir_all(&git).unwrap();
@@ -252,7 +192,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(sanitise_remotes(&root).unwrap(), 1);
+        assert_eq!(sanitise_remotes(me(), &root).await.unwrap(), 1);
 
         let after = std::fs::read_to_string(&config).unwrap();
         assert!(
@@ -269,15 +209,15 @@ mod tests {
         assert!(after.contains("fetch = +refs/heads/*"), "{after}");
 
         // Idempotent: a second start must not keep reporting a repair.
-        assert_eq!(sanitise_remotes(&root).unwrap(), 0);
+        assert_eq!(sanitise_remotes(me(), &root).await.unwrap(), 0);
 
         std::fs::remove_dir_all(&root).ok();
     }
 
     /// A symlink is not followed: an agent could otherwise point one at another
     /// node's directory and have the engine rewrite files that are not its own.
-    #[test]
-    fn a_symlinked_directory_is_not_walked() {
+    #[tokio::test]
+    async fn a_symlinked_directory_is_not_walked() {
         let root = std::env::temp_dir().join(format!("wheel-gitlink-{}", std::process::id()));
         let outside = root.join("outside").join(".git");
         std::fs::create_dir_all(&outside).unwrap();
@@ -291,7 +231,7 @@ mod tests {
         std::os::unix::fs::symlink(root.join("outside"), ws.join("link")).unwrap();
 
         assert_eq!(
-            sanitise_remotes(&ws).unwrap(),
+            sanitise_remotes(me(), &ws).await.unwrap(),
             0,
             "the walk followed a symlink out of the workspace"
         );

@@ -1272,14 +1272,19 @@ impl Supervisor {
         // remote URL. Clones made before this ran keep that token for ever, so
         // repairing them is part of starting, not a migration someone
         // remembers to run.
-        match git_creds::sanitise_remotes_as(run_as, &workspace).await {
+        match git_creds::sanitise_remotes(run_as, &workspace).await {
             Ok(0) => {}
             Ok(n) => tracing::warn!(
                 node = %node.name,
                 remotes = n,
                 "removed credentials from git remote URLs in this workspace; rotate those tokens"
             ),
-            Err(e) => tracing::warn!(node = %node.name, error = %e, "could not check git remotes"),
+            // Only this node: every workspace is searched by its own node's start.
+            Err(e) => {
+                let reason = format!("scrub_failed: {e:#}");
+                self.set_status(agent, AgentStatus::Error, Some(reason.clone()));
+                anyhow::bail!(reason);
+            }
         }
         make_node_dir(run_as, &workspace)
             .await
@@ -4666,6 +4671,38 @@ done
         std::fs::create_dir_all(&repo).unwrap();
         std::fs::write(repo.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         assert_eq!(sup.mirrored(id, url, None).await.unwrap(), repo);
+    }
+
+    #[tokio::test]
+    async fn a_workspace_that_cannot_be_searched_stops_that_node_and_no_other() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root reads a mode 000 directory
+        }
+        let (sup, blocked, dir) = fake_supervisor("scrub-a", serde_json::Value::Null, |_| {});
+        let other = wheel_board::Node::new(
+            Uuid::new_v4(),
+            "scrub-b".parse().unwrap(),
+            wheel_board::Position::default(),
+            wheel_board::NodeConfig::Agent(wheel_board::AgentConfig {
+                system_prompt: "test".into(),
+                ..Default::default()
+            }),
+        );
+        board::create(&sup.db.lock().unwrap(), &other).unwrap();
+        let shut = sup.cfg.workspace_dir("scrub-a").join("shut");
+        std::fs::create_dir_all(&shut).unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0)).unwrap();
+
+        let why = sup.start(blocked).await.unwrap_err().to_string();
+        assert!(why.starts_with("scrub_failed: "), "{why}");
+        assert_eq!(status_of(&sup, blocked), AgentStatus::Error);
+        sup.start(other.id).await.unwrap();
+
+        sup.stop(other.id, StopReason::User).await.ok();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     fn choose_fallback(sup: &Supervisor, agent: Uuid, vault: Uuid) {
