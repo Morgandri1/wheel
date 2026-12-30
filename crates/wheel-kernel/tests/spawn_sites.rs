@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use sources::{production, rust_files};
 
 enum Proof {
-    /// The name of the test that reads the child's `TMPDIR`.
+    /// `file under crates/::function` of the test that reads the child's
+    /// `TMPDIR`.
     Test(&'static str),
     /// Why the child needs none.
     NoTempFiles(&'static str),
@@ -36,22 +37,30 @@ const ALLOWED: &[(&str, &str, Proof)] = &[
     (
         "wheel-kernel/src/oauth.rs",
         "begin",
-        Test("login_and_renewal_children_keep_temporary_files_in_their_own_dir"),
+        Test(
+            "wheel-kernel/src/oauth.rs::login_and_renewal_children_keep_temporary_files_in_their_own_dir",
+        ),
     ),
     (
         "wheel-kernel/src/oauth.rs",
         "refresh_via_cli",
-        Test("login_and_renewal_children_keep_temporary_files_in_their_own_dir"),
+        Test(
+            "wheel-kernel/src/oauth.rs::login_and_renewal_children_keep_temporary_files_in_their_own_dir",
+        ),
     ),
     (
         "wheel-std-extensions/src/adapters/program.rs",
         "run",
-        Test("the_input_cannot_move_tmpdir_out_of_the_run_directory_under_a_split"),
+        Test(
+            "wheel-std-extensions/tests/uid_split_program.rs::a_program_childs_tmpdir_is_its_run_directory_whatever_the_input_says",
+        ),
     ),
     (
         "wheel-std-extensions/src/builder.rs",
         "spawn_turn",
-        Test("the_builder_child_keeps_its_temporary_files_in_its_own_run_directory"),
+        Test(
+            "wheel-std-extensions/tests/uid_split_builder.rs::the_host_made_directory_passes_and_the_turn_runs_as_the_builder",
+        ),
     ),
     (
         "wheel-std-extensions/src/supervisor/mirror.rs",
@@ -61,7 +70,9 @@ const ALLOWED: &[(&str, &str, Proof)] = &[
     (
         "wheel-std-extensions/src/supervisor/mod.rs",
         "start",
-        Test("the_child_actually_receives_the_off_volume_scratch_dirs"),
+        Test(
+            "wheel-std-extensions/src/supervisor/mod.rs::the_child_actually_receives_the_off_volume_scratch_dirs",
+        ),
     ),
     (
         "wheel-std-extensions/src/supervisor/workspace.rs",
@@ -179,9 +190,9 @@ fn every_child_command_caller_is_listed_with_its_tmpdir_test() {
             {
                 None => wrong.insert(format!("{shown}:{function}: not listed")),
                 Some((_, _, Test(test))) => {
-                    let declared = texts
-                        .iter()
-                        .any(|(_, t)| t.lines().any(|l| declared_fn(l) == Some(*test)));
+                    let (file, name) = test.split_once("::").unwrap();
+                    let declared = std::fs::read_to_string(crates.join(file))
+                        .is_ok_and(|t| t.lines().any(|l| declared_fn(l) == Some(name)));
                     !declared && wrong.insert(format!("{shown}:{function}: no test `{test}`"))
                 }
                 Some((_, _, NoTempFiles(why) | Todo(why))) => {
