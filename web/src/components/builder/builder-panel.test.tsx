@@ -279,14 +279,14 @@ describe("BuilderPanel — plan, confirm, then apply", () => {
     fireEvent.click(screen.getByTestId("btn-builder-preview"));
     await waitFor(() => expect(screen.queryByTestId("builder-plan-unshowable")).not.toBeNull());
     expect(screen.getByTestId("builder-plan-unshowable").textContent).toBe(
-      "This plan contains workspace changes this page can’t show — reload to update.",
+      "This plan changes a workspace source the app can’t display — reload to update.",
     );
     expect(screen.getByTestId("builder-plan-workspace-git-row").textContent).toBe(
       "worker repo: repository https://github.com/acme/app → https://github.com/acme/app2",
     );
     const apply = screen.getByTestId("btn-builder-apply") as HTMLButtonElement;
     expect(apply.disabled).toBe(true);
-    expect(apply.title).toBe("This plan contains workspace changes this page can’t show — reload to update.");
+    expect(apply.title).toBe("This plan changes a workspace source the app can’t display — reload to update.");
   });
 
   it("says so and disables Apply even when the only workspace change is one it can't show", async () => {
@@ -331,6 +331,19 @@ describe("BuilderPanel — plan, confirm, then apply", () => {
     expect(block.textContent).not.toContain("\u202E");
     expect(screen.getByTestId("builder-plan-workspace-git-row").textContent).toContain("⟨U+202E⟩");
     expect(block.textContent!.indexOf("repository host:")).toBeLessThan(block.textContent!.indexOf("https://"));
+  });
+
+  it("shows an unparseable URL as such and disables Apply", async () => {
+    const outcome = readOutcome(200, { plan: { patch_nodes: ["worker"], workspace_git: [{ ...good, new: "not a url" }] }, plan_digest: "d" });
+    await propose(vi.fn(async () => outcome));
+    fireEvent.click(screen.getByTestId("btn-builder-preview"));
+    await waitFor(() => expect(screen.queryByTestId("builder-plan-workspace-git-host")).not.toBeNull());
+    expect(screen.getByTestId("builder-plan-workspace-git-host").textContent).toBe("repository host: github.com → unparseable URL");
+    expect(screen.getByTestId("builder-plan-workspace-git-row").textContent).toBe(
+      "worker repo: repository https://github.com/acme/app → not a url",
+    );
+    expect(screen.getByTestId("builder-plan-unshowable")).toBeDefined();
+    expect((screen.getByTestId("btn-builder-apply") as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("shows both of two entries the server sent with the same node, path and field", async () => {
