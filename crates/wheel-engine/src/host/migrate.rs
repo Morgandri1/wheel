@@ -376,7 +376,7 @@ pub struct Migration<'a> {
     owner: &'a mut dyn Chown,
     quarantine: Option<OwnedFd>,
     quarantine_name: String,
-    moved: usize,
+    moved: u32,
     /// What was moved aside or skipped, for the log.
     pub notes: Vec<String>,
     /// `repos/` children that existed before the engine's migration run, by (dev, ino).
@@ -479,7 +479,7 @@ impl<'a> Migration<'a> {
     /// directory on the way is opened without following a link, and rm is given the leaf only
     /// (adversary RM-L1): a planted `run` link cannot aim it elsewhere.
     fn remove_as_engine(&self, rel: &str) -> Result<()> {
-        let mut dir = open_dir(self.data_dir)?;
+        let mut dir = open_dir(&self.data_dir)?;
         let mut parts: Vec<&str> = rel.split('/').collect();
         let leaf = parts.pop().unwrap_or_default();
         anyhow::ensure!(
@@ -563,11 +563,7 @@ impl<'a> Migration<'a> {
         let engines = kind(&st) == libc::S_IFDIR
             && st.st_uid == self.ids.engine_uid
             && st.st_mode & 0o7777 == 0o700;
-        if engines
-            && !self
-                .quarantines_before
-                .contains(&(st.st_dev as u64, st.st_ino as u64))
-        {
+        if engines && !self.quarantines_before.contains(&(st.st_dev, st.st_ino)) {
             return Ok(());
         }
         self.quarantine(data, name, "a quarantine this migration cannot attribute")
@@ -685,10 +681,8 @@ impl<'a> Migration<'a> {
     }
 
     fn existed_before(&self, dir: BorrowedFd, name: &CStr) -> Result<bool> {
-        Ok(lstat_at(dir, name)?.is_some_and(|st| {
-            self.repos_before
-                .contains(&(st.st_dev as u64, st.st_ino as u64))
-        }))
+        Ok(lstat_at(dir, name)?
+            .is_some_and(|st| self.repos_before.contains(&(st.st_dev, st.st_ino))))
     }
 
     /// One claimed directory and everything under it, without following a link or crossing a
@@ -879,7 +873,7 @@ pub fn repos_snapshot(data_dir: &Path) -> Result<HashSet<(u64, u64)>> {
     let mut out = HashSet::new();
     for child in names(repos.as_fd())? {
         if let Some(st) = lstat_at(repos.as_fd(), &child)? {
-            out.insert((st.st_dev as u64, st.st_ino as u64));
+            out.insert((st.st_dev, st.st_ino));
         }
     }
     Ok(out)
@@ -893,7 +887,7 @@ pub fn quarantines_snapshot(data_dir: &Path) -> Result<HashSet<(u64, u64)>> {
     for name in names(data.as_fd())? {
         if name.to_bytes().starts_with(QUARANTINE_PREFIX.as_bytes()) {
             if let Some(st) = lstat_at(data.as_fd(), &name)? {
-                out.insert((st.st_dev as u64, st.st_ino as u64));
+                out.insert((st.st_dev, st.st_ino));
             }
         }
     }
@@ -1807,7 +1801,7 @@ pub(crate) fn gone(e: &std::io::Error) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::PathBuf;
@@ -2035,7 +2029,9 @@ mod tests {
         data
     }
 
-    fn migrated(data: &Path) -> (Result<()>, Vec<(PathBuf, u32, u32)>, Vec<String>) {
+    type Migrated = (Result<()>, Vec<(PathBuf, u32, u32)>, Vec<String>);
+
+    fn migrated(data: &Path) -> Migrated {
         let mut rec = Recorder::default();
         let mut mig = Migration::new(data, ids(), &mut rec).unwrap();
         let m = mig.manifest().unwrap();
@@ -2091,7 +2087,13 @@ mod tests {
                 "{gone} is still in place"
             );
         }
-        assert_eq!(notes.len(), 4, "{notes:?}");
+        assert_eq!(notes.len(), 6, "{notes:?}");
+        for why in [
+            "engine-tmp: made fresh after the manifest is read",
+            "a: a claimed path that is not a directory",
+        ] {
+            assert!(notes.iter().any(|n| n.ends_with(why)), "{why}: {notes:?}");
+        }
         let mode = |p: &str| std::fs::symlink_metadata(data.join(p)).unwrap().mode() & 0o7777;
         assert_eq!(mode("creds"), 0o1730);
         assert_eq!(mode("creds/a"), 0o700);
@@ -2132,8 +2134,10 @@ mod tests {
         let (out, chowns, notes) = migrated(&data);
         let err = out.unwrap_err().to_string();
         assert!(err.contains("wheel.db has 2 links"), "{err}");
-        assert!(notes.iter().any(|n| n.contains("db-link")), "{notes:?}");
-        assert!(chowns.iter().all(|(p, ..)| !p.ends_with("db-link")));
+        // Every refusal comes before any change (adversary L1): the link is not even moved.
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(chowns.is_empty(), "{chowns:?}");
+        assert!(data.join("creds/a/sub/db-link").exists());
         assert!(!is_marked(&data).unwrap(), "a refused migration runs again");
         std::fs::remove_dir_all(&data).unwrap();
     }
@@ -2750,15 +2754,22 @@ mod tests {
     }
 
     /// A chain `depth` deep, made one level at a time through fds: no path is ever that long.
+    /// Some sandboxes refuse a mkdirat whose full path would pass about 8 KiB (ENAMETOOLONG, near
+    /// 4,000 levels here); the chain then stops there, still far past the walker's cap.
     pub(crate) fn deep_chain(parent: &Path, name: &str, depth: usize) {
         let mut dir = open_dir(parent).unwrap();
         let mut next = cstr(name).unwrap();
-        for _ in 0..depth {
+        for level in 0..depth {
             // SAFETY: valid fd and name.
-            assert_eq!(
-                unsafe { libc::mkdirat(dir.as_raw_fd(), next.as_ptr(), 0o700) },
-                0
-            );
+            if unsafe { libc::mkdirat(dir.as_raw_fd(), next.as_ptr(), 0o700) } != 0 {
+                let e = std::io::Error::last_os_error();
+                assert!(
+                    e.raw_os_error() == Some(libc::ENAMETOOLONG) && level > 8 * REMOVE_MAX_DEPTH,
+                    "mkdirat at level {level}: {e}"
+                );
+                eprintln!("deep_chain: this filesystem stops at {level} levels");
+                return;
+            }
             dir = open_dir_at(dir.as_fd(), &next).unwrap();
             next = cstr("d").unwrap();
         }
