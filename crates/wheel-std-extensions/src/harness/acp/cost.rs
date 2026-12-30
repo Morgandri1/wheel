@@ -95,9 +95,11 @@ pub(super) async fn baseline(
 }
 
 /// The last saved-cost record in `lines`; `Some(None)` if it cannot be read.
+/// A final line with no newline is still being written, and is left alone.
 fn last_record(lines: &[u8]) -> Option<Option<f64>> {
+    let written = lines.iter().rposition(|b| *b == b'\n').unwrap_or(0);
     let mut last = None;
-    for line in lines.split(|b| *b == b'\n') {
+    for line in lines[..written].split(|b| *b == b'\n') {
         let line = String::from_utf8_lossy(line);
         if !line.contains("\"cost-state\"") {
             continue;
@@ -160,13 +162,25 @@ mod tests {
     async fn a_missing_transcript_or_malformed_record_is_an_explained_error() {
         for transcript in [
             None,
-            Some("{\"type\":\"cost-state\",\"totalCo"),
+            Some("{\"type\":\"cost-state\",\"totalCo\n"),
             Some("{\"type\":\"cost-state\",\"total\":1.0}\n"),
             Some("{\"type\":\"cost-state\",\"totalCostUSD\":-1}\n"),
         ] {
             let warning = read(transcript).await.unwrap_err();
             assert!(warning.contains("s1"), "{warning}");
             assert!(warning.contains("projects"), "{warning}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_half_written_last_line_is_skipped() {
+        let record = "{\"type\":\"cost-state\",\"totalCostUSD\":2}\n";
+        for half in [
+            "{\"type\":\"cost-state\",\"totalCo",
+            "{\"type\":\"cost-state\",\"totalCostUSD\":9}",
+        ] {
+            assert_eq!(read(Some(&format!("{record}{half}"))).await, Ok(2.0));
+            assert_eq!(read(Some(half)).await, Ok(0.0));
         }
     }
 

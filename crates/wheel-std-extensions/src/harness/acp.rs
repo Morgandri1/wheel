@@ -688,7 +688,7 @@ for line in sys.stdin:
             ("0.120.1", None),
             (
                 "0.120.1",
-                Some("{\"type\":\"cost-state\",\"tot".to_string()),
+                Some("{\"type\":\"cost-state\",\"tot\n".to_string()),
             ),
             ("9.9.9", Some(saved(1.2))),
             // More than the adapter reports: it restored nothing.
