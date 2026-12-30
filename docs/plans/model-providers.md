@@ -145,6 +145,16 @@ wires, and the engine handle are a **separate context argument** to `Program::ru
 `Deserialize` and `PartialEq`, so it cannot carry them. Task 30's data-only `LanguageCommand` registration stays the simple
 path for "run this CLI".
 
+**Vault values and in-process programs (S1, adversary; applies the inject-only ruling of §12.2).** A `Program` registered by a
+crate runs in the engine, so it is extension code. For its Script nodes the engine puts **no vault-derived value** in
+`ProgramInput.env`: a script→vault `read` wire gives it nothing, however the wire was made (by hand, `grant` or `place`).
+Secrets reach it only over an `inject` wire on the script node, under the extension-node rules: Session consent (§7.4), the
+selected keys only, T1 taint, and no vault wire on an owned node (T3). Changing a Script node's language to such a program
+is refused while the node holds a vault wire, so an existing wire is never turned into consent. A data-only
+`LanguageCommand` child is its own process under the node's uid and keeps built-in script rules. Any exception is for PM or
+Morgan to rule. Test: an in-process program on a node with a vault `read` wire sees no vault value; with an `inject` wire it
+sees exactly the selected keys; the language change is refused.
+
 **Agents and providers: the session contract (ruled by sdk on sdk-harness's review; sdk-core to confirm the `wheel-core`
 shape).** `wheel-core` owns one contract: `AgentSession`, plus signals for a rate limit, a startup failure with its kind
 (not logged in, resume failed, configuration error) and a rejected resume, opened with a per-agent context. The engine
@@ -555,7 +565,8 @@ Session reaches them; a project ApiToken gets 404 on enable and disable.
 **E1 also covers the consent wires (adversary).** Wherever §12 says a user consents, "a user, through the UI or API" means an
 **interactive Session**, never an ApiToken (`wht_`) or a node token, with the same one hour `auth_time` bound:
 
-- creating, or widening, an extension node's `inject` wire to a vault, through the wire routes;
+- creating, or widening, the `inject` wire to a vault of an extension node, or of a Script node an in-process extension
+  program runs (§3.4, S1), through the wire routes;
 - creating an extension-to-agent `write` wire through the wire routes;
 - creating a wire that completes a path from a tainted node to an agent (T1).
 
