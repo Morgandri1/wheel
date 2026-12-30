@@ -26,8 +26,11 @@ wheeld (`WHEEL_ISOLATION=shared_uid`) does not migrate.
    - deletes the old shared caches (`.cargo`, `.rustup` …) as the engine uid;
    - writes the root-owned `.uid-split` marker last.
    - **Held, not retried (plan U4).** If step 2 or 4 refuses with `migration_workspace_failed`
-     (the engine names every failing workspace in one error), root records
-     `<data>/.uid-split-refused` (its own single-link file) and the project is held: no start
+     (the engine names every failing workspace in one error), root records the refusal and the
+     project is held. Process backend: the record is in host.db (`projects.migrate_backoff`), root's
+     own, which nothing in the data dir can reset. Docker backend, which has no host.db: in
+     `<data>/.uid-split-refused` (root's single-link file); a named residual, since the engine owns
+     that dir and can delete the file to lift the hold. Held means: no start
      nobody asked for migrates it again. That covers the boot reconcile and docker's restart policy;
      each is refused at once with the recorded reason, and nothing is copied. Only an explicit start
      (`POST /host/v1/projects/:id/start` or `/restart`, which is what the UI's start and the API's

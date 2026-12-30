@@ -248,11 +248,32 @@ impl ProcessSandbox {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(id);
+        // Root's own record in host.db, never the in-dir file: the data dir is the engine's, and
+        // it could unlink even a root-owned file there to reset the back-off (sdk on U4).
+        let prior = self.migrate_backoff(id).await?;
+        let store = &self.store;
+        let persist = |r: Option<crate::host::prepare::backoff::Record>| async move {
+            let json = r.map(|r| serde_json::to_string(&r)).transpose()?;
+            store.set_migrate_backoff(id, json.as_deref()).await
+        };
         self.block(&data, &scratch, &label, uid)
-            .migrate_if_needed(recorded, explicit, |check| {
+            .migrate_with_backoff(recorded, explicit, prior, persist, |check| {
                 self.run_migrate_uids(id, secrets, uid, check)
             })
             .await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn migrate_backoff(
+        &self,
+        id: &Uuid,
+    ) -> Result<Option<crate::host::prepare::backoff::Record>> {
+        match self.store.migrate_backoff(id).await? {
+            None => Ok(None),
+            Some(text) => Ok(Some(
+                serde_json::from_str(&text).context("reading the migration back-off in host.db")?,
+            )),
+        }
     }
 
     /// Frees the slots of deleted nodes ([`crate::host::prepare::Block::recycle_retired`]).
@@ -782,8 +803,11 @@ impl Sandbox for ProcessSandbox {
     }
 
     #[cfg(target_os = "linux")]
-    fn held_back(&self, id: &Uuid) -> Option<String> {
-        crate::host::prepare::backoff::read(&self.project_dir(id)).map(|r| r.to_string())
+    async fn held_back(&self, id: &Uuid) -> Option<String> {
+        match self.migrate_backoff(id).await {
+            Ok(r) => r.map(|r| r.to_string()),
+            Err(e) => Some(format!("{e:#}")),
+        }
     }
 
     fn asked_to_start(&self, id: &Uuid) {
@@ -1244,6 +1268,51 @@ mod tests {
         assert!(e.contains("wheel.db is 2 links"), "{e}");
         std::fs::remove_dir_all(&dir).ok();
         std::fs::remove_dir_all(&run).ok();
+    }
+
+    /// On the process backend the migration back-off is root's record in host.db: the engine
+    /// owns the data dir and could unlink an in-dir file to reset it, and that changes nothing
+    /// (sdk on U4). Only an explicit start retries.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn deleting_an_in_dir_backoff_file_does_not_lift_a_process_backend_hold() {
+        use crate::host::prepare::backoff;
+        let dir = tempdir();
+        let sb = sandbox_in(&dir);
+        let id = Uuid::new_v4();
+        sb.store.upsert(&id, "s", "k").await.unwrap();
+        let uid = sb.uid_for(&id).await.unwrap();
+        let data = sb.project_dir(&id);
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("wheel.db"), "x").unwrap();
+        let held = backoff::Record {
+            refusals: 1,
+            at: u64::MAX / 2,
+            reason: format!("{}: ws/a cannot be split", backoff::WORKSPACE_FAILED),
+        };
+        sb.store
+            .set_migrate_backoff(&id, Some(&serde_json::to_string(&held).unwrap()))
+            .await
+            .unwrap();
+        // Whatever the engine does to the data dir: write the file, then delete it.
+        backoff::write(&data, &held).unwrap();
+        std::fs::remove_file(data.join(backoff::RECORD)).unwrap();
+
+        let secrets = Secrets {
+            engine_secret: "s".into(),
+            vault_key: "k".into(),
+        };
+        let e = format!(
+            "{:#}",
+            sb.migrate_if_needed(&id, &secrets, uid).await.unwrap_err()
+        );
+        assert!(e.contains(backoff::WORKSPACE_FAILED), "{e}");
+        assert!(sb
+            .held_back(&id)
+            .await
+            .unwrap()
+            .contains(backoff::WORKSPACE_FAILED));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The layout the supervisor puts under the directory this names, `tmp/<12 hex>`, and a

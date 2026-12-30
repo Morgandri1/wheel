@@ -54,6 +54,9 @@ impl Block<'_> {
     /// `recorded` is root's own record that the dir was migrated (host.db); the in-dir marker
     /// only counts when it is root's single-link file. `explicit` is a start someone asked for
     /// (the host's start or restart route), the only kind that retries a refused migration (U4).
+    /// The back-off record lives in the data dir ([`backoff::RECORD`]): the docker backend's
+    /// only place, a named residual since the engine owns that dir and can delete it. The
+    /// process backend keeps it in host.db ([`Self::migrate_with_backoff`]).
     pub async fn migrate_if_needed<F, Fut>(
         &self,
         recorded: bool,
@@ -65,17 +68,71 @@ impl Block<'_> {
         Fut: Future<Output = Result<()>>,
     {
         let data = self.data;
+        let persist = |r: Option<backoff::Record>| {
+            let done = match r {
+                Some(r) => backoff::write(data, &r),
+                None => {
+                    backoff::clear(data);
+                    Ok(())
+                }
+            };
+            std::future::ready(done)
+        };
+        self.migrate_with_backoff(
+            recorded,
+            explicit,
+            backoff::read(data),
+            persist,
+            run_migrate_uids,
+        )
+        .await
+    }
+
+    /// [`Self::migrate_if_needed`] with the back-off record kept wherever the caller keeps it:
+    /// `prior` is the record as it stands, and `persist` stores a new one (`Some`) or clears it
+    /// (`None`, after a migration went through).
+    pub async fn migrate_with_backoff<F, Fut, P, PFut>(
+        &self,
+        recorded: bool,
+        explicit: bool,
+        prior: Option<backoff::Record>,
+        persist: P,
+        run_migrate_uids: F,
+    ) -> Result<()>
+    where
+        F: Fn(bool) -> Fut,
+        Fut: Future<Output = Result<()>>,
+        P: Fn(Option<backoff::Record>) -> PFut,
+        PFut: Future<Output = Result<()>>,
+    {
+        let data = self.data;
         if recorded || std::fs::symlink_metadata(data).is_err() || migrate::is_marked(data)? {
             return Ok(());
         }
         let has_db = std::fs::symlink_metadata(data.join("wheel.db")).is_ok();
         let now = unix_now();
-        if let Some(held) = backoff::holds(data, explicit, now) {
+        if let Some(held) = backoff::holds_in(prior.as_ref(), explicit, now) {
             bail!("refusing to start: {held}");
         }
-        let backed_off = |e: anyhow::Error| backoff::on_refusal(data, e, now);
+        let refused = |e: anyhow::Error| {
+            let next = backoff::refusal(prior.as_ref(), &e, now);
+            let persisted = next.map(|r| persist(Some(r)));
+            async move {
+                match persisted {
+                    None => e,
+                    Some(p) => match p.await {
+                        Ok(()) => {
+                            e.context("held: no migration of this project until an explicit start")
+                        }
+                        Err(w) => e.context(format!("could not record the refusal: {w:#}")),
+                    },
+                }
+            }
+        };
         if has_db {
-            run_migrate_uids(true).await.map_err(backed_off)?;
+            if let Err(e) = run_migrate_uids(true).await {
+                return Err(refused(e).await);
+            }
         }
         self.ensure_quiet()?;
         // Only once nothing of the block runs, so no live agent can grow what is measured
@@ -85,10 +142,13 @@ impl Block<'_> {
         let quarantines_before = migrate::quarantines_snapshot(data)?;
         if has_db {
             layout::ensure_dir(&self.engine_tmp(), self.base, self.base, 0o700)?;
-            run_migrate_uids(false).await.map_err(backed_off)?;
+            if let Err(e) = run_migrate_uids(false).await {
+                return Err(refused(e).await);
+            }
             self.ensure_quiet()?;
         }
-        crate::host::blocking(|| self.split(has_db, repos_before, quarantines_before))
+        crate::host::blocking(|| self.split(has_db, repos_before, quarantines_before))?;
+        persist(None).await
     }
 
     fn check_space(&self) -> Result<()> {
@@ -124,7 +184,6 @@ impl Block<'_> {
             tracing::warn!(project = %self.label, "uid split migration: {note}");
         }
         applied.context("refusing to start: the uid split migration failed")?;
-        backoff::clear(data);
         // The old scratch was the engine uid's and may hold gigabytes of build output: it is
         // deleted as that uid. Owned by anyone else, it is quarantined whole. The layout step
         // makes the split one.
@@ -227,7 +286,7 @@ pub(crate) mod backoff {
     const REASON_MAX: usize = 2048;
     const RECORD_MAX: i64 = 8192;
 
-    #[derive(Debug, Serialize, Deserialize, PartialEq)]
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
     pub struct Record {
         pub refusals: u32,
         /// When the last refusal was recorded, unix seconds.
@@ -271,20 +330,34 @@ pub(crate) mod backoff {
     /// The refusal that keeps this start from migrating, if any: every one that is not explicit,
     /// and an explicit one within the debounce of the last refusal.
     pub fn holds(data: &Path, explicit: bool, now: u64) -> Option<Record> {
-        read(data).filter(|r| !explicit || now < r.at.saturating_add(DEBOUNCE_SECS))
+        holds_in(read(data).as_ref(), explicit, now)
     }
 
-    /// A refusal from the engine's migration: a workspace failure is recorded and held; anything
-    /// else passes through as it was.
-    pub fn on_refusal(data: &Path, e: anyhow::Error, now: u64) -> anyhow::Error {
+    /// [`holds`], for a record kept anywhere.
+    pub fn holds_in(prior: Option<&Record>, explicit: bool, now: u64) -> Option<Record> {
+        prior
+            .filter(|r| !explicit || now < r.at.saturating_add(DEBOUNCE_SECS))
+            .cloned()
+    }
+
+    /// The record a refusal from the engine's migration leaves: a workspace failure or a timeout
+    /// is held; anything else (`None`) passes through as it was.
+    pub fn refusal(prior: Option<&Record>, e: &anyhow::Error, now: u64) -> Option<Record> {
         let text = format!("{e:#}");
         if !text.contains(WORKSPACE_FAILED) && !text.contains(TIMED_OUT) {
-            return e;
+            return None;
         }
-        let record = Record {
-            refusals: read(data).map_or(0, |r| r.refusals).saturating_add(1),
+        Some(Record {
+            refusals: prior.map_or(0, |r| r.refusals).saturating_add(1),
             at: now,
             reason: text.chars().take(REASON_MAX).collect(),
+        })
+    }
+
+    /// A refusal recorded in the data dir (the docker backend).
+    pub fn on_refusal(data: &Path, e: anyhow::Error, now: u64) -> anyhow::Error {
+        let Some(record) = refusal(read(data).as_ref(), &e, now) else {
+            return e;
         };
         match write(data, &record) {
             Ok(()) => e.context("held: no migration of this project until an explicit start"),
@@ -302,7 +375,7 @@ pub(crate) mod backoff {
         }
     }
 
-    fn write(data: &Path, record: &Record) -> Result<()> {
+    pub fn write(data: &Path, record: &Record) -> Result<()> {
         let dir = migrate::open_dir(data)?;
         let staged = migrate::cstr(&format!("{RECORD}.{}", uuid::Uuid::new_v4().simple()))?;
         // SAFETY: valid fd and name; O_EXCL with O_NOFOLLOW never opens anything already there.

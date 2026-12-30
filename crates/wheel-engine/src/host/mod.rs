@@ -860,7 +860,7 @@ pub async fn get_project(State(state): State<HostState>, Path(id): Path<Uuid>) -
         Err(e) => internal(e, "reading project record"),
         Ok(None) => (StatusCode::NOT_FOUND, Json(json!({"error": "not_found"}))).into_response(),
         Ok(Some(_)) => match state.sandbox.status(&id).await {
-            Ok(status) if status != Status::Running => match state.sandbox.held_back(&id) {
+            Ok(status) if status != Status::Running => match state.sandbox.held_back(&id).await {
                 Some(why) => (
                     StatusCode::OK,
                     Json(json!({ "status": "error", "last_error": why })),

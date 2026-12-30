@@ -125,7 +125,7 @@ impl Sandbox for FakeSandbox {
     fn engine_base(&self, _: &Uuid) -> String {
         self.engine_base.clone()
     }
-    fn held_back(&self, _: &Uuid) -> Option<String> {
+    async fn held_back(&self, _: &Uuid) -> Option<String> {
         self.held_back.clone()
     }
     fn asked_to_start(&self, id: &Uuid) {

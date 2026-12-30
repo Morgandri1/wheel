@@ -56,7 +56,7 @@ pub trait Sandbox: Send + Sync {
     fn engine_base(&self, id: &Uuid) -> String;
     /// Why the project is being kept from starting, if something is (plan U4's migration
     /// back-off), for its status.
-    fn held_back(&self, _id: &Uuid) -> Option<String> {
+    async fn held_back(&self, _id: &Uuid) -> Option<String> {
         None
     }
     /// The next start of this project is one someone asked for (the host's start or restart

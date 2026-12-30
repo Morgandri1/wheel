@@ -179,7 +179,10 @@ impl Store {
                uid_base         INTEGER UNIQUE,
                -- Set by root once the project's data dir is in the uid-split layout. Root's own
                -- record: a marker in the data dir is the engine's to delete (adversary B2).
-               uid_split        INTEGER NOT NULL DEFAULT 0
+               uid_split        INTEGER NOT NULL DEFAULT 0,
+               -- The uid split migration's back-off (plan U4), JSON; root's own record, for the
+               -- same reason as uid_split: the data dir is the engine's to change.
+               migrate_backoff  TEXT
              );
              -- The uid watermark lives outside the projects table on purpose. Deriving the next
              -- uid from max(uid_base) looked right and was not: deleting a project removes its
@@ -197,6 +200,7 @@ impl Store {
             "ALTER TABLE projects ADD COLUMN uid_split INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        let _ = conn.execute("ALTER TABLE projects ADD COLUMN migrate_backoff TEXT", []);
         #[cfg(unix)]
         refuse_if_exposed(path)?;
         Ok(Store {
@@ -375,6 +379,28 @@ impl Store {
         c.execute(
             "UPDATE projects SET uid_split = 1 WHERE id = ?1",
             rusqlite::params![id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// The project's uid split back-off record as root stored it (JSON), if any.
+    pub async fn migrate_backoff(&self, id: &Uuid) -> Result<Option<String>> {
+        let c = self.conn.lock().await;
+        Ok(c.query_row(
+            "SELECT migrate_backoff FROM projects WHERE id = ?1",
+            rusqlite::params![id.to_string()],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten())
+    }
+
+    /// Stores (`Some`) or clears (`None`) the back-off record.
+    pub async fn set_migrate_backoff(&self, id: &Uuid, record: Option<&str>) -> Result<()> {
+        let c = self.conn.lock().await;
+        c.execute(
+            "UPDATE projects SET migrate_backoff = ?2 WHERE id = ?1",
+            rusqlite::params![id.to_string(), record],
         )?;
         Ok(())
     }
@@ -952,6 +978,30 @@ mod journal_mode_tests {
         store.mark_uid_split(&id).await.unwrap();
         store.upsert(&id, "s2", "dg2").await.unwrap();
         assert!(store.uid_split(&id).await.unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn the_migration_backoff_is_roots_and_survives_a_secret_rotation() {
+        let dir = std::env::temp_dir().join(format!("wheel-host-backoff-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("host.db").display().to_string()).unwrap();
+        let id = Uuid::new_v4();
+        assert_eq!(
+            store.migrate_backoff(&id).await.unwrap(),
+            None,
+            "no project"
+        );
+        store.upsert(&id, "s", "dg").await.unwrap();
+        assert_eq!(store.migrate_backoff(&id).await.unwrap(), None);
+        store.set_migrate_backoff(&id, Some("{}")).await.unwrap();
+        store.upsert(&id, "s2", "dg2").await.unwrap();
+        assert_eq!(
+            store.migrate_backoff(&id).await.unwrap().as_deref(),
+            Some("{}")
+        );
+        store.set_migrate_backoff(&id, None).await.unwrap();
+        assert_eq!(store.migrate_backoff(&id).await.unwrap(), None);
         std::fs::remove_dir_all(&dir).ok();
     }
 
