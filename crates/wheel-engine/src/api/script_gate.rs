@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use axum::http::StatusCode;
 use wheel_board::Node;
+use wheel_kernel::spawn::UidBlock;
 
 use super::{ApiError, ApiResult};
 use crate::config::Config;
@@ -36,29 +37,32 @@ pub(crate) fn require_may_write_scripts(caller: &Node) -> ApiResult<()> {
 /// A run's HOME: nothing is there, and only root could put something there.
 pub(crate) const RUN_HOME: &str = "/nonexistent";
 
-/// The uid agents and scripts run as. The engine drops to no other one for
-/// either, so it is its own, and it owns everything it writes.
-pub(crate) fn agent_uid() -> u32 {
+fn engine_uid() -> u32 {
     // SAFETY: geteuid takes no arguments and cannot fail.
     unsafe { libc::geteuid() }
 }
 
-/// Whether `uid` can change a file or directory with this owner and mode. An
-/// owner counts whatever the mode, since it can change the mode back. Any group
-/// or world write bit counts, sticky or not.
-fn writable(owner: u32, mode: u32, uid: u32) -> bool {
-    uid == 0 || owner == uid || mode & 0o022 != 0
+/// Whether a child can change a file or directory with this owner and mode:
+/// every uid of the block but the engine's is some child's. An owner counts
+/// whatever the mode, since it can change the mode back. Any group or world
+/// write bit counts, sticky or not.
+fn writable(owner: u32, mode: u32, engine: u32, block: UidBlock) -> bool {
+    // Two uids below the first node's, and three system uids above the last.
+    let end = block.base() + 2 + block.slots() + 3;
+    (owner != engine && (block.base()..end).contains(&owner)) || mode & 0o022 != 0
 }
 
-/// The first of `path` and its ancestors that `uid` can change, following links
+/// The first of `path` and its ancestors that a child can change, following links
 /// and also looking along the path as written. What does not exist yet is judged
 /// by the directories that would hold it.
-fn first_writable(path: &Path, uid: u32) -> Result<Option<PathBuf>, String> {
+fn first_writable(path: &Path, engine: u32, block: UidBlock) -> Result<Option<PathBuf>, String> {
     let resolved = path.canonicalize().ok();
     for chain in std::iter::once(path).chain(resolved.as_deref()) {
         for step in chain.ancestors().filter(|p| !p.as_os_str().is_empty()) {
             match std::fs::metadata(step) {
-                Ok(m) if writable(m.uid(), m.mode(), uid) => return Ok(Some(step.to_path_buf())),
+                Ok(m) if writable(m.uid(), m.mode(), engine, block) => {
+                    return Ok(Some(step.to_path_buf()))
+                }
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(format!("{} cannot be checked: {e}", step.display())),
@@ -155,27 +159,55 @@ fn wrong_mode(path: &Path, want: u32) -> Option<String> {
     }
 }
 
-/// Why a trusted script may not run here: something it would read its code from
-/// is writable by `uid`, the board is open to more than the engine, or the
-/// scripts are not the engine's to change alone.
-pub(crate) fn trusted_refusal(cfg: &Config, uid: u32) -> Option<String> {
+/// What `node` would load from above the run directory: it looks for modules,
+/// and for how to read a file, in every ancestor of the file it runs.
+fn loadable_above(scripts: &Path) -> Option<String> {
+    let resolved = scripts.canonicalize().ok();
+    for chain in std::iter::once(scripts).chain(resolved.as_deref()) {
+        for step in chain.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            for name in ["node_modules", "package.json"] {
+                let found = step.join(name);
+                match std::fs::symlink_metadata(&found) {
+                    Ok(_) => return Some(format!("{} would be read by a run", found.display())),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Some(format!("{} cannot be checked: {e}", found.display())),
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Why a trusted script may not run here: there is no uid split, something it
+/// would read its code from is writable by a child, the board is open to more
+/// than the engine, the scripts are not the engine's to change alone, or
+/// something above them would be loaded.
+pub(crate) fn trusted_refusal(cfg: &Config, block: Option<UidBlock>) -> Option<String> {
+    let Some(block) = block else {
+        return Some(
+            "agents run as the engine's own uid (isolation: shared_uid), so they can change \
+             whatever it can"
+                .into(),
+        );
+    };
+    let engine = engine_uid();
     let path_var = std::env::var_os("PATH").unwrap_or_default();
-    refusal_over(&read_by_a_run(cfg, &path_var), uid)
+    refusal_over(&read_by_a_run(cfg, &path_var), engine, block)
         .or_else(|| {
             private(cfg)
                 .iter()
                 .find_map(|(path, mode)| wrong_mode(path, *mode))
         })
-        // SAFETY: takes no arguments and cannot fail.
-        .or_else(|| scripts_untrusted(&cfg.scripts_dir(), unsafe { libc::geteuid() }))
+        .or_else(|| scripts_untrusted(&cfg.scripts_dir(), engine))
+        .or_else(|| loadable_above(&cfg.scripts_dir()))
 }
 
-fn refusal_over(paths: &[PathBuf], uid: u32) -> Option<String> {
+fn refusal_over(paths: &[PathBuf], engine: u32, block: UidBlock) -> Option<String> {
     paths.iter().find_map(|path| {
-        let why = match first_writable(path, uid) {
+        let why = match first_writable(path, engine, block) {
             Ok(None) => return None,
             Ok(Some(step)) => format!(
-                "{} is writable by the agents' uid {uid}, so an agent can change {}",
+                "{} is writable by a child's uid, so an agent can change {}",
                 step.display(),
                 path.display()
             ),
@@ -222,17 +254,27 @@ mod tests {
         }
     }
 
+    /// A block none of this machine's real uids are in.
+    fn block() -> UidBlock {
+        UidBlock::new(3_000_000, 64).unwrap()
+    }
+
     #[test]
-    fn ownership_or_a_shared_write_bit_makes_a_path_writable() {
-        for (owner, mode, uid, can) in [
-            (10, 0o500, 10, true),
-            (0, 0o755, 10, false),
-            (0, 0o775, 10, true),
-            (0, 0o1777, 10, true),
-            (99, 0o700, 10, false),
-            (99, 0o700, 0, true),
+    fn a_childs_ownership_or_a_shared_write_bit_makes_a_path_writable() {
+        let block = UidBlock::new(1000, 64).unwrap();
+        for (owner, mode, can) in [
+            (1000, 0o700, false),
+            (0, 0o755, false),
+            (999, 0o700, false),
+            (1064, 0o700, false),
+            (1001, 0o500, true),
+            (1002, 0o500, true),
+            (1063, 0o500, true),
+            (0, 0o775, true),
+            (0, 0o1777, true),
+            (1000, 0o720, true),
         ] {
-            assert_eq!(writable(owner, mode, uid), can, "{owner} {mode:o} {uid}");
+            assert_eq!(writable(owner, mode, 1000, block), can, "{owner} {mode:o}");
         }
     }
 
@@ -242,9 +284,8 @@ mod tests {
         let open = dir.join("open");
         std::fs::create_dir_all(&open).unwrap();
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
-        let someone_else = agent_uid() + 1;
 
-        let why = refusal_over(&[open.join("not-yet/scripts")], someone_else).unwrap();
+        let why = refusal_over(&[open.join("not-yet/scripts")], engine_uid(), block()).unwrap();
 
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(
@@ -254,8 +295,34 @@ mod tests {
     }
 
     #[test]
-    fn a_path_only_root_can_change_passes_for_another_uid() {
-        assert_eq!(refusal_over(&[PathBuf::from("/usr/bin")], 54_321), None);
+    fn a_path_only_root_can_change_passes() {
+        assert_eq!(
+            refusal_over(&[PathBuf::from("/usr/bin")], engine_uid(), block()),
+            None
+        );
+    }
+
+    #[test]
+    fn nothing_above_the_scripts_may_be_loadable() {
+        let dir = std::env::temp_dir().join(format!("wheel-gate-{}", uuid::Uuid::new_v4()));
+        let scripts = dir.join("data/scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        assert_eq!(loadable_above(&scripts), None);
+        for name in ["node_modules", "package.json"] {
+            let planted = dir.join(name);
+            std::fs::create_dir(&planted).unwrap();
+            let why = loadable_above(&scripts).unwrap();
+            assert!(why.starts_with(&planted.display().to_string()), "{why}");
+            std::fs::remove_dir(&planted).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn trusted_needs_a_uid_split() {
+        let state = crate::api::test_state();
+        let why = trusted_refusal(&state.cfg, None).unwrap();
+        assert!(why.contains("shared_uid"), "{why}");
     }
 
     #[test]
@@ -286,7 +353,7 @@ mod tests {
     #[test]
     fn the_scripts_may_be_traversed_and_read_but_changed_by_the_engine_alone() {
         let scripts = std::env::temp_dir().join(format!("wheel-gate-{}", uuid::Uuid::new_v4()));
-        let engine = agent_uid();
+        let engine = engine_uid();
         assert_eq!(scripts_untrusted(&scripts, engine), None, "not created yet");
         let run = scripts.join("node/run");
         std::fs::create_dir_all(&run).unwrap();
@@ -324,7 +391,10 @@ mod tests {
     #[test]
     fn a_runs_home_is_nowhere_an_agent_can_write() {
         assert!(!Path::new(RUN_HOME).exists());
-        assert_eq!(refusal_over(&[PathBuf::from(RUN_HOME)], 54_321), None);
+        assert_eq!(
+            refusal_over(&[PathBuf::from(RUN_HOME)], engine_uid(), block()),
+            None
+        );
     }
 
     #[test]

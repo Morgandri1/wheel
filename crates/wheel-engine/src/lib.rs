@@ -140,7 +140,7 @@ pub async fn serve_until_with(
         ),
     }
     if cfg.script_execution == config::ScriptExec::Trusted {
-        if let Some(why) = api::script_gate::trusted_refusal(&cfg, api::script_gate::agent_uid())
+        if let Some(why) = api::script_gate::trusted_refusal(&cfg, wheel_kernel::spawn::uid_block())
         {
             tracing::warn!("trusted script runs will be refused: {why}");
         }

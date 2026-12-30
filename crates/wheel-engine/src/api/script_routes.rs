@@ -71,7 +71,7 @@ pub async fn run(
 ) -> ApiResult<Json<serde_json::Value>> {
     let cfg = s.cfg.clone();
     run_if(&s, id, body, || {
-        script_gate::trusted_refusal(&cfg, script_gate::agent_uid())
+        script_gate::trusted_refusal(&cfg, wheel_kernel::spawn::uid_block())
     })
     .await
 }
@@ -567,7 +567,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trusted_refuses_while_an_agent_can_write_what_a_run_reads() {
+    async fn trusted_refuses_without_a_uid_split() {
         let mut s = test_state();
         s.cfg = std::sync::Arc::new(crate::config::Config {
             script_execution: ScriptExec::Trusted,
@@ -578,7 +578,7 @@ mod tests {
         let err = run(State(s), Path(id), None).await.unwrap_err();
 
         assert_eq!((err.0, err.1), (StatusCode::SERVICE_UNAVAILABLE, "config"));
-        assert!(err.2.contains("is writable by the agents' uid"), "{}", err.2);
+        assert!(err.2.contains("shared_uid"), "{}", err.2);
     }
 
     /// docs/proposals/script-execution-scope.md's gate, as code: a deployment
