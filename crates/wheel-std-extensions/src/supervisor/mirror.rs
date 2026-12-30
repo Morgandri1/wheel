@@ -108,13 +108,12 @@ pub async fn fetch(
     fetched.map(|()| repo)
 }
 
-async fn fetch_in(
+/// Make the run directory, put the token in a file there, and return git's environment.
+async fn stage(
     run_as: NodeUid,
-    repo: &Path,
     run: &Path,
-    url: &str,
     token: Option<&str>,
-) -> Result<()> {
+) -> Result<Vec<(&'static str, String)>> {
     let home = run.join("home");
     as_node::mkdir(run_as, &home, 0o700)
         .await
@@ -129,7 +128,17 @@ async fn fetch_in(
         }
         None => None,
     };
-    let env = fetch_env(&home, token_file.as_deref());
+    Ok(fetch_env(&home, token_file.as_deref()))
+}
+
+async fn fetch_in(
+    run_as: NodeUid,
+    repo: &Path,
+    run: &Path,
+    url: &str,
+    token: Option<&str>,
+) -> Result<()> {
+    let env = stage(run_as, run, token).await?;
     // Readable by every node whatever the engine's umask, writable by the fetch uid alone. The
     // empty template leaves no hooks. Safe to repeat.
     let init = ["init", "--quiet", "--bare", "--shared=0644", "--template="]
@@ -145,20 +154,36 @@ async fn fetch_in(
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_fetch_states_its_policy_on_the_command_line_and_carries_no_secret() {
+    #[tokio::test]
+    async fn the_fetch_states_its_policy_on_the_command_line_and_carries_no_secret() {
         let args = fetch_args(Path::new("/d/mirror/r"), "https://example.invalid/r.git");
-        for setting in ["protocol.allow=never", "protocol.https.allow=always"] {
+        for setting in [
+            "protocol.allow=never",
+            "protocol.https.allow=always",
+            // Empty: no helper, so nothing caches the token.
+            "credential.helper=",
+        ] {
             let at = args.iter().position(|a| a == setting).unwrap();
             assert_eq!(args[at - 1], "-c");
             assert!(at < args.iter().position(|a| a == "fetch").unwrap());
         }
-        let env = fetch_env(Path::new("/d/run/home"), Some(Path::new("/d/run/token")));
+
+        let run = std::env::temp_dir().join(format!("wheel-mirror-{}", Uuid::new_v4()));
+        let run_as = NodeUid::system(SystemUid::Fetch);
+        let env = stage(run_as, &run, Some("s3cret-fixture")).await.unwrap();
+        let token_file = run.join("token");
+        assert_eq!(
+            std::fs::read_to_string(&token_file).unwrap(),
+            "s3cret-fixture"
+        );
+        assert!(env.contains(&(ENV_ASKPASS_FILE, token_file.display().to_string())));
         assert!(env.contains(&("GIT_TERMINAL_PROMPT", "0".into())));
         assert!(env.contains(&("GIT_CONFIG_NOSYSTEM", "1".into())));
         assert!(env.contains(&("GIT_CONFIG_GLOBAL", "/dev/null".into())));
-        assert!(env.contains(&(ENV_ASKPASS_FILE, "/d/run/token".into())));
         assert!(!env.iter().any(|(k, _)| k.starts_with("GIT_CONFIG_KEY")));
+        let said = args.iter().chain(env.iter().map(|(_, v)| v));
+        assert!(!said.into_iter().any(|s| s.contains("s3cret")));
+        std::fs::remove_dir_all(&run).unwrap();
     }
 
     #[tokio::test]
