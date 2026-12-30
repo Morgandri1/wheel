@@ -206,7 +206,8 @@ never sees a call that is not; the engine tells you who called and over which wi
 Wires from your node to a vault, or that manage an agent, are made only by a user, in the UI or API, with confirmation.
 Board apply refuses them (`wire_needs_user`), whether or not `allow_wire` is set, and so does `grant`. An agent can place
 your node only if you declare it placeable and it has no such cell. On a hosted deployment, making such a wire takes a
-`wheel login` or UI session signed in within the last hour: an API token is refused.
+`wheel login` or UI session signed in within the last hour: an API token is refused. On `wheeld` your own token is the only
+credential and makes these wires, so do not put it in a vault: an agent reading that vault could make them too.
 
 A node with an `inject` wire can answer agents like any other: what it returns is the point of it, as with a tool node.
 The engine masks your node's vault values in what it outputs, which catches accidents and is not containment, so do not
