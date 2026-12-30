@@ -43,9 +43,19 @@ struct Recycled {
 
 /// Write the current list of retired slots for the host.
 pub fn list_retired(conn: &Connection, data_dir: &Path, block: UidBlock) -> Result<()> {
+    list_retired_but(conn, data_dir, block, &[])
+}
+
+/// The retired slots, leaving out those in `freeing`.
+fn list_retired_but(
+    conn: &Connection,
+    data_dir: &Path,
+    block: UidBlock,
+    freeing: &[u32],
+) -> Result<()> {
     let nodes = slots::all(conn)?
         .into_iter()
-        .filter(|slot| slot.retired)
+        .filter(|slot| slot.retired && !freeing.contains(&slot.slot))
         .map(|slot| entry(slot.node, block.base() + 2 + slot.slot))
         .collect();
     let retired = Retired {
@@ -73,32 +83,45 @@ fn entry(node: Uuid, uid: u32) -> NodeEntry {
     }
 }
 
-/// Free the slots the host reports clean, then list what is still retired. Run at boot, before
+/// Free the slots the host reports clean, and list what is still retired. Run at boot, before
 /// anything is given a slot.
+///
+/// The list is rewritten before a slot is freed: root removes what a listed uid owns, so the list
+/// must never name a uid that a node can be given.
 pub fn free_recycled(conn: &Connection, data_dir: &Path, block: UidBlock) -> Result<()> {
     let report = data_dir.join(layout::ENGINE_TMP.name).join(RECYCLED);
-    match std::fs::read(&report) {
-        Ok(text) => {
-            let recycled: Recycled =
-                serde_json::from_slice(&text).context("parsing the recycled uids")?;
-            anyhow::ensure!(
-                recycled.version == 1 && recycled.base == block.base(),
-                "the recycled uids are for version {} of block {}",
-                recycled.version,
-                recycled.base
-            );
-            for uid in recycled.recycled {
-                // `release` frees only a retired slot, so a wrong report cannot free a live one.
-                if let Some(slot) = uid.checked_sub(block.base() + 2) {
-                    slots::release(conn, slot)?;
-                }
-            }
-            std::fs::remove_file(&report).context("removing the recycled list")?;
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).context("reading the recycled uids"),
+    let clean = read_recycled(&report, block)?;
+    let freeing: Vec<u32> = clean
+        .iter()
+        .flatten()
+        .filter_map(|uid| uid.checked_sub(block.base() + 2))
+        .collect();
+    list_retired_but(conn, data_dir, block, &freeing)?;
+    for slot in freeing {
+        // `release` frees only a retired slot, so a wrong report cannot free a live one.
+        slots::release(conn, slot)?;
     }
-    list_retired(conn, data_dir, block)
+    if clean.is_some() {
+        std::fs::remove_file(&report).context("removing the recycled list")?;
+    }
+    Ok(())
+}
+
+/// The uids the host reports clean, or `None` if it left no report.
+fn read_recycled(report: &Path, block: UidBlock) -> Result<Option<Vec<u32>>> {
+    let text = match std::fs::read(report) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).context("reading the recycled uids"),
+    };
+    let recycled: Recycled = serde_json::from_slice(&text).context("parsing the recycled uids")?;
+    anyhow::ensure!(
+        recycled.version == 1 && recycled.base == block.base(),
+        "the recycled uids are for version {} of block {}",
+        recycled.version,
+        recycled.base
+    );
+    Ok(Some(recycled.recycled))
 }
 
 #[cfg(test)]
@@ -137,6 +160,48 @@ mod tests {
         let left: Vec<_> = slots::all(&conn).unwrap().iter().map(|s| s.node).collect();
         assert_eq!(left, [live]);
         assert!(!path.exists());
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn a_crash_between_the_list_and_the_release_never_leaves_a_free_uid_listed() {
+        let data = std::env::temp_dir().join(format!("wheel-recycle-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(data.join("engine-tmp")).unwrap();
+        let conn = db::open(&data.join("wheel.db")).unwrap();
+        let block = UidBlock::new(20000, 64).unwrap();
+        let gone = Uuid::new_v4();
+        let slot = slots::slot_for(&conn, gone, block.slots()).unwrap();
+        slots::retire(&conn, gone).unwrap();
+        list_retired(&conn, &data, block).unwrap();
+        let report = data.join("engine-tmp").join(RECYCLED);
+        let clean = serde_json::json!({
+            "version": 1,
+            "base": 20000,
+            "recycled": [20002 + slot],
+        });
+        std::fs::write(&report, clean.to_string()).unwrap();
+        let listed = || {
+            let text = std::fs::read(data.join("engine-tmp").join(RETIRED)).unwrap();
+            let listed: serde_json::Value = serde_json::from_slice(&text).unwrap();
+            listed["nodes"].as_array().unwrap().len()
+        };
+
+        // Stops the engine where a crash would: after the list, before the slot is free.
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER crash BEFORE DELETE ON node_slots
+             BEGIN SELECT RAISE(ABORT, 'crash'); END;",
+        )
+        .unwrap();
+        free_recycled(&conn, &data, block).unwrap_err();
+        assert_eq!(listed(), 0);
+        assert!(slots::all(&conn).unwrap()[0].retired);
+        assert!(report.exists());
+
+        conn.execute_batch("DROP TRIGGER crash").unwrap();
+        free_recycled(&conn, &data, block).unwrap();
+        assert_eq!(listed(), 0);
+        assert!(slots::all(&conn).unwrap().is_empty());
+        assert!(!report.exists());
         std::fs::remove_dir_all(&data).unwrap();
     }
 }

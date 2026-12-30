@@ -97,26 +97,40 @@ pub fn check_uids(data_dir: &Path, block: UidBlock) -> Result<()> {
     let data_dir = &std::fs::canonicalize(data_dir)?;
     let nodes = board_of(data_dir)?;
     distinct_scratch_keys(&nodes)?;
-    let needed = nodes
+    enough_slots(data_dir, &nodes, block)?;
+    migrate_repos::check(data_dir, &agents(&nodes))
+}
+
+/// Every node that runs children needs a uid, and deleted nodes' retired ones are not free yet.
+fn enough_slots(data_dir: &Path, nodes: &[Node], block: UidBlock) -> Result<()> {
+    let conn = read_only(data_dir)?;
+    // A board from before the split has no table of them.
+    let taken = slots::all(&conn).unwrap_or_default();
+    let without = nodes
         .iter()
         .filter(|n| matches!(n.node_type(), NodeType::Agent | NodeType::Script))
+        .filter(|n| !taken.iter().any(|s| !s.retired && s.node == n.id))
         .count();
+    let needed = taken.len() + without;
     anyhow::ensure!(
         needed <= block.slots() as usize,
-        "uid_slots_exhausted: {needed} nodes run children and a project has {} uids",
+        "uid_slots_exhausted: {needed} uids are needed and a project has {}",
         block.slots()
     );
-    migrate_repos::check(data_dir, &agents(&nodes))
+    Ok(())
+}
+
+fn read_only(data_dir: &Path) -> Result<Connection> {
+    Ok(Connection::open_with_flags(
+        data_dir.join("wheel.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?)
 }
 
 /// The board, read without writing to it.
 fn board_of(data_dir: &Path) -> Result<Vec<Node>> {
     database_names(data_dir)?;
-    let conn = Connection::open_with_flags(
-        data_dir.join("wheel.db"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    board::list(&conn)
+    board::list(&read_only(data_dir)?)
 }
 
 /// What the migration will not refuse and an operator should still know, for `--check` and the
@@ -151,6 +165,8 @@ fn anonymous_workspaces(nodes: &[Node]) -> impl Iterator<Item = String> + '_ {
 pub fn migrate_uids(data_dir: &Path, block: UidBlock) -> Result<Vec<NodeEntry>> {
     // Git records real paths, and the workspaces' pointers are matched against them.
     let data_dir = &std::fs::canonicalize(data_dir)?;
+    // Everything that can refuse is asked first, so a refused board is left as it was.
+    check_uids(data_dir, block)?;
     // Before anything writes to it.
     unlink_database_copies(data_dir)?;
     let conn = db::open(&data_dir.join("wheel.db"))?;
@@ -313,7 +329,8 @@ fn other_names(data_dir: &Path, old: &std::fs::Metadata) -> Vec<std::path::PathB
 }
 
 /// A new file of the engine's own, renamed into place: whatever was at `path`
-/// is replaced, never written through.
+/// is replaced, never written through. Both the file and the rename are on disk
+/// on return.
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
     let mut file = std::fs::OpenOptions::new()
@@ -324,7 +341,13 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         .with_context(|| format!("creating {}", temp.display()))?;
     file.write_all(bytes)?;
     file.sync_all()?;
-    std::fs::rename(&temp, path).with_context(|| format!("writing {}", path.display()))
+    std::fs::rename(&temp, path).with_context(|| format!("writing {}", path.display()))?;
+    let dir = path
+        .parent()
+        .with_context(|| format!("{} is in no directory", path.display()))?;
+    std::fs::File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .with_context(|| format!("syncing {}", dir.display()))
 }
 
 #[cfg(test)]

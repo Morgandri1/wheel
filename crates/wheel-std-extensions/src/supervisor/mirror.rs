@@ -433,6 +433,43 @@ mod tests {
     }
 
     #[test]
+    fn a_punycode_host_is_one_remote_however_it_is_cased_and_its_unicode_form_is_refused() {
+        let one = canonical("https://xn--bcher-kva.invalid/r").unwrap();
+        let other = canonical("HTTPS://XN--BCHER-KVA.Invalid.:443/r/").unwrap();
+        assert_eq!(one, other);
+        assert!(canonical("https://b\u{fc}cher.invalid/r").is_err());
+    }
+
+    #[test]
+    fn askpass_gives_the_token_only_to_the_host_that_was_checked() {
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docker/git-askpass.sh");
+        let file = std::env::temp_dir().join(format!("wheel-askpass-{}", Uuid::new_v4()));
+        std::fs::write(&file, "s3cret-fixture").unwrap();
+        let asked = |prompt: &str| {
+            std::process::Command::new("sh")
+                .args([script, prompt])
+                .env(ENV_ASKPASS_HOST, "example.invalid")
+                .env(ENV_ASKPASS_FILE, &file)
+                .output()
+                .unwrap()
+        };
+        let ours = asked("Password for 'https://x-access-token@example.invalid': ");
+        assert_eq!(ours.stdout, b"s3cret-fixture");
+        for elsewhere in [
+            "Password for 'https://x-access-token@other.invalid': ",
+            "Password for 'https://x-access-token@example.invalid.other.invalid': ",
+            "Password for 'http://x-access-token@example.invalid': ",
+        ] {
+            let out = asked(elsewhere);
+            assert!(
+                !out.status.success() && out.stdout.is_empty(),
+                "{elsewhere}"
+            );
+        }
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
     fn only_a_branch_is_taken_as_the_remotes_head() {
         let listing = "ref: refs/heads/trunk\tHEAD\n0000\tHEAD\n";
         assert_eq!(head_of(listing), Some("refs/heads/trunk"));
