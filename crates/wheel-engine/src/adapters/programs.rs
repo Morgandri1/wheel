@@ -53,11 +53,12 @@ impl ScriptProgram {
         config: &ScriptConfig,
         work_root: PathBuf,
         run_as: NodeUid,
+        cli_socket: Option<PathBuf>,
     ) -> Option<Self> {
         if wheel_kernel::spawn::uid_block().is_none() || run_as.uid().is_none() {
             return None;
         }
-        Self::ungated(name, config, work_root, run_as)
+        Self::ungated(name, config, work_root, run_as, cli_socket)
     }
 
     fn ungated(
@@ -65,6 +66,7 @@ impl ScriptProgram {
         config: &ScriptConfig,
         work_root: PathBuf,
         run_as: NodeUid,
+        cli_socket: Option<PathBuf>,
     ) -> Option<Self> {
         let language = language_name(config.language);
         let spec = CommandSpec::for_language(language)?;
@@ -74,7 +76,8 @@ impl ScriptProgram {
             ProgramSource::inline(language, config.source.clone()),
             work_root,
             run_as,
-        );
+        )
+        .with_cli_socket(cli_socket);
         Some(Self {
             name: name.into(),
             language: language.to_string(),
@@ -142,16 +145,15 @@ pub fn engine_extensions() -> Extensions {
 
 /// The [`Program`] a language resolves to, if this build carries one. The one
 /// place a caller asks instead of naming an executable.
-pub fn program_for_language(language: &str, run_as: NodeUid) -> Option<Arc<dyn Program>> {
+pub fn program_for_language(
+    language: &str,
+    run_as: NodeUid,
+    cli_socket: Option<PathBuf>,
+) -> Option<Arc<dyn Program>> {
     let spec = CommandSpec::for_language(language)?;
     let source = ProgramSource::inline(language, "");
-    Some(Arc::new(CommandProgram::new(
-        language,
-        spec,
-        source,
-        std::env::temp_dir(),
-        run_as,
-    )))
+    let program = CommandProgram::new(language, spec, source, std::env::temp_dir(), run_as);
+    Some(Arc::new(program.with_cli_socket(cli_socket)))
 }
 
 #[cfg(test)]
@@ -176,7 +178,7 @@ mod tests {
             source: "print('hi')".into(),
             timeout_secs: None,
         };
-        assert!(ScriptProgram::from_config("s", &cfg, root(), me()).is_none());
+        assert!(ScriptProgram::from_config("s", &cfg, root(), me(), None).is_none());
     }
 
     #[test]
@@ -186,7 +188,7 @@ mod tests {
             source: "print('hi')".into(),
             timeout_secs: None,
         };
-        let script = ScriptProgram::ungated("s", &cfg, root(), me()).unwrap();
+        let script = ScriptProgram::ungated("s", &cfg, root(), me(), None).unwrap();
         assert_eq!(script.language(), "python");
         assert_eq!(script.source(), "print('hi')");
         assert_eq!(script.program().language(), "python");
@@ -208,7 +210,7 @@ mod tests {
                 source: String::new(),
                 timeout_secs: None,
             };
-            let script = ScriptProgram::ungated("s", &cfg, root(), me()).unwrap();
+            let script = ScriptProgram::ungated("s", &cfg, root(), me(), None).unwrap();
             assert_eq!(script.language(), expected);
         }
     }
@@ -220,7 +222,7 @@ mod tests {
             source: "print('from a real python')".into(),
             timeout_secs: Some(10),
         };
-        let script = ScriptProgram::ungated("s", &cfg, root(), me()).unwrap();
+        let script = ScriptProgram::ungated("s", &cfg, root(), me(), None).unwrap();
         let outcome = script.run(vec![]).await.unwrap();
         assert_eq!(outcome.stdout.trim(), "from a real python");
     }
@@ -229,7 +231,7 @@ mod tests {
     /// that program — which is the brief's "execute what it is given".
     #[tokio::test]
     async fn a_script_over_an_arbitrary_program_runs_that_program() {
-        let program = program_for_language("sh", me()).unwrap();
+        let program = program_for_language("sh", me(), None).unwrap();
         let script = ScriptProgram::over("s", "sh", "ignored", program);
         let outcome = script.run(vec![]).await.unwrap();
         // The registered `sh` program has empty source, so it succeeds with no

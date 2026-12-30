@@ -388,6 +388,23 @@ fn node_engine_url(cfg: &Config) -> String {
     )
 }
 
+/// What every child of a node that may run `wheel` is given: where the engine is, and under a
+/// split the uid the CLI checks is serving there.
+pub fn engine_env(cfg: &Config) -> Vec<(&'static str, String)> {
+    engine_vars(node_engine_url(cfg), wheel_kernel::spawn::uid_block())
+}
+
+fn engine_vars(
+    url: String,
+    block: Option<wheel_kernel::spawn::UidBlock>,
+) -> Vec<(&'static str, String)> {
+    let mut vars = vec![(wheel_board::spawn::ENV_ENGINE_URL, url)];
+    if let Some(block) = block {
+        vars.push((wheel_kernel::config::ENV_UID_BASE, block.base().to_string()));
+    }
+    vars
+}
+
 /// The engine's uid, which under a split is the block's base.
 fn engine_uid() -> Option<String> {
     wheel_kernel::spawn::uid_block().map(|block| block.base().to_string())
@@ -1402,12 +1419,8 @@ impl Supervisor {
         // the CLI errors loudly if it finds one, so a future regression that
         // reintroduces an env token is noisy rather than silent.
         cmd.env(wheel_board::spawn::ENV_TOKEN_FILE, &token_file);
-        cmd.env(wheel_board::spawn::ENV_ENGINE_URL, &engine_url);
+        cmd.envs(engine_env(&self.cfg));
         cmd.env(wheel_board::spawn::ENV_NODE, node.name.as_str());
-        // What the CLI checks the other end of the socket against.
-        if let Some(uid) = engine_uid() {
-            cmd.env(wheel_kernel::config::ENV_UID_BASE, uid);
-        }
         // The cwd is already this path; the variable exists so an agent or a
         // script can NAME it without relying on not having moved. Set only when
         // a workspace was actually materialised — an empty value would read as
@@ -7149,6 +7162,23 @@ done
         until("the agent to start again", || runs(&dir) == 2).await;
         assert_ne!(status_of(&sup, id), AgentStatus::Error);
         sup.stop(id, StopReason::User).await.unwrap();
+    }
+
+    #[test]
+    fn under_a_split_a_child_is_told_where_the_engine_is_and_who_serves_there() {
+        let url = "unix:///data/sock/cli.sock".to_string();
+        let block = wheel_kernel::spawn::UidBlock::new(20_000, 64);
+        assert_eq!(
+            engine_vars(url.clone(), block),
+            [
+                (wheel_board::spawn::ENV_ENGINE_URL, url.clone()),
+                (wheel_kernel::config::ENV_UID_BASE, "20000".to_string()),
+            ]
+        );
+        assert_eq!(
+            engine_vars(url.clone(), None),
+            [(wheel_board::spawn::ENV_ENGINE_URL, url)]
+        );
     }
 
     fn send_user(sup: &Supervisor, to: Uuid, body: &str) -> Uuid {
