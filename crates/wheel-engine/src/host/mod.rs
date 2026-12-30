@@ -18,6 +18,7 @@ pub mod disk;
 pub mod docker_proxy;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod engine_drop;
+pub mod kernel;
 #[cfg(unix)]
 pub mod layout;
 pub mod proxy;
@@ -644,6 +645,8 @@ pub async fn healthz(State(state): State<HostState>) -> Json<serde_json::Value> 
         },
         "disk_free_mb": disk_free_mb,
         "disk_used_percent": disk_used_percent,
+        // Non-null when projects cannot start on this kernel (finding 070), with the reason.
+        "start_refusal": kernel::start_refusal(std::path::Path::new(kernel::PROTECTED_HARDLINKS)),
     }))
 }
 

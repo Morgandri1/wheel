@@ -490,6 +490,11 @@ impl Sandbox for ProcessSandbox {
 
         let uid = self.uid_for(id).await?;
         let gid = uid;
+        if let Some(reason) =
+            crate::host::kernel::start_refusal(&self.proc_root.join("sys/fs/protected_hardlinks"))
+        {
+            bail!("refusing to start: {reason}");
+        }
         // Leftovers first: nothing of an earlier run may be alive while the layout is checked.
         self.reap_leftovers(id, uid).await?;
         self.provision(id, secrets).await?;
@@ -1176,6 +1181,8 @@ mod tests {
     /// A fake /proc: one directory per pid, each with a `status` file shaped like the real one.
     fn fake_proc(entries: &[(&str, &str)]) -> PathBuf {
         let root = tempdir();
+        std::fs::create_dir_all(root.join("sys/fs")).unwrap();
+        std::fs::write(root.join("sys/fs/protected_hardlinks"), "1\n").unwrap();
         for (name, status) in entries {
             let d = root.join(name);
             std::fs::create_dir_all(&d).unwrap();
@@ -1442,6 +1449,33 @@ mod tests {
         );
         assert!(sb.children.lock().await.is_empty(), "an engine was spawned");
         std::fs::remove_dir_all(run).ok();
+    }
+
+    /// Finding 070 criterion 7: without hardlink protection an agent could link the engine's files
+    /// into its own tree, so no project starts, and nothing is provisioned or spawned.
+    #[tokio::test]
+    async fn start_refuses_on_a_kernel_without_hardlink_protection() {
+        let proc = fake_proc(&[]);
+        std::fs::write(proc.join("sys/fs/protected_hardlinks"), "0\n").unwrap();
+        let dir = tempdir();
+        let store = Arc::new(Store::open(&dir.join("host.db").display().to_string()).unwrap());
+        let sb = ProcessSandbox::new(Config::for_tests(&dir.display().to_string()), store)
+            .with_proc_root(proc);
+        let id = Uuid::new_v4();
+        sb.store.upsert(&id, "s", "v").await.unwrap();
+        let secrets = Secrets {
+            engine_secret: "engine-secret-at-least-16-chars".into(),
+            vault_key: "dmF1bHQta2V5".into(),
+        };
+
+        let error = sb.start(&id, &secrets).await.unwrap_err();
+
+        assert!(
+            format!("{error:#}").contains("protected_hardlinks_off"),
+            "{error:#}"
+        );
+        assert!(sb.children.lock().await.is_empty(), "an engine was spawned");
+        assert!(!sb.project_dir(&id).exists(), "the project was provisioned");
     }
 
     #[test]

@@ -1071,6 +1071,26 @@ async fn healthz_reports_how_full_the_volume_is() {
     assert!(used <= 100, "{used}% used");
 }
 
+/// Finding 070 criterion 7: a kernel without hardlink protection shows on healthz as the reason
+/// projects will not start. This host's kernel decides which way it reads; both are named.
+#[tokio::test]
+async fn healthz_names_a_kernel_projects_cannot_start_on() {
+    let (app, _calls, _store) = harness(FakeSandbox::new());
+    let (_, body) = call(&app, "GET", "/host/v1/healthz", Some(SECRET), None).await;
+    let protected =
+        std::fs::read_to_string("/proc/sys/fs/protected_hardlinks").is_ok_and(|v| v.trim() == "1");
+    if protected {
+        assert!(body["start_refusal"].is_null(), "{body}");
+    } else {
+        assert!(
+            body["start_refusal"]
+                .as_str()
+                .is_some_and(|r| r.starts_with("protected_hardlinks_")),
+            "{body}"
+        );
+    }
+}
+
 /// A slow reconcile must look slow, not dead — and must not take N × the start timeout.
 ///
 /// Serially, fourteen projects that each take a moment to answer outlast any platform's
