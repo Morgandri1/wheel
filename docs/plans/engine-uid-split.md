@@ -1,6 +1,6 @@
 # Engine uid split (finding 070)
 
-Status: plan rev 5 (code starts only after adversary clears it; PM). Folds adversary 946bdde2 (U1–U6) dbde65e8 (V1, the manifest, squatting, recycling, seccomp tests) and aae8c202 (as_node AN1–AN6). approved by PM including per-node uids in the same batch. Adversary's 54f1999e review (U1–U6) is folded in. Owner: sdk (integration). Top priority for sdk-runtime and api.
+Status: plan rev 6 (code starts only after adversary clears it; PM). Folds adversary 946bdde2 (U1–U6) dbde65e8 (V1, the manifest, squatting, recycling, seccomp tests) aae8c202 (as_node AN1–AN6) and 43c9f9a9 (S1 socket placement, V1 toolchain/git detail). approved by PM including per-node uids in the same batch. Adversary's 54f1999e review (U1–U6) is folded in. Owner: sdk (integration). Top priority for sdk-runtime and api.
 
 ## Problem
 
@@ -26,10 +26,17 @@ migration (U1e), and a test enumerates a real data dir against it.
 | `creds/`, `run/`, `oauth-staging/`, `tmp/` (per-node scratch) | engine : agent group | 1730 (sticky, group may create, nobody lists) |
 | `creds/<node>`, `run/<node>`, `oauth-staging/<node>`, `tmp/<node>` | node uid : agent group | 0700 |
 | `ws/`, `repos/`, `cargo/` | engine : agent group | 1730 (sticky) |
-| `ws/<workspace>` used by ONE node (the default), `repos/<node>` (git object store), `cargo/<node>` (`CARGO_HOME`) | node uid : agent group | 0700 (V1: private) |
+| `ws/<workspace>` used by ONE node (the default), `repos/<node>` (that node's own git object store and common git dir: config, hooks), `cargo/<node>` (`CARGO_HOME`: registry and git caches only) | node uid : agent group | 0700 (V1: private) |
+| `sock/` | engine : agent group | 0750 (`cli.sock` 0660 inside) |
+| `mirror/` (optional engine-fetched git mirrors, borrowed read-only through git alternates) | engine : agent group | 0750 dirs, 0640 files |
 | `ws/<workspace>` the operator configured on SEVERAL nodes | first user's uid : that workspace's gid `g_ws` | 2770 (setgid; only the sharing nodes hold `g_ws`) |
 
-The old shared `.cargo/` and the old contents of `repos/` go to quarantine; they are NOT copied, because
+Toolchains: `RUSTUP_HOME` and the cargo/rustc proxies stay in the image's root-owned, read-only
+locations (`/opt/rust`), never under a node-writable `CARGO_HOME/bin`. Git: each node's clone keeps its
+own object store, config and hooks. To save disk it may borrow objects read-only from an engine-owned
+`mirror/` through `objects/info/alternates`. Only the engine fetches into the mirror (as `base`; a fetch
+runs no repository hooks), and no group-writable git config or hooks exist anywhere. The old shared
+`.cargo/` and the old contents of `repos/` go to quarantine; they are NOT copied, because
 they may already be poisoned. Per-node caches start empty and refill on the next fetch or build (a one-time
 cost). Workspace paths (`ws/<workspace>`) do not change, so resume keeps working. A shared `CARGO_HOME` or object store would let one node plant a `config.toml` runner or a
 rewritten object that another node then executes as itself.
@@ -110,8 +117,14 @@ script run dir.
 6. **How children reach the engine.** Today a child's `wheel` and mcp-serve reach the engine over the
    control socket, which admits only the engine's own uid and root (`peercred.rs`). After the split
    that would shut every node out. So the engine listens on a second, CLI-only socket
-   `run/cli.sock` (engine : agent group, 0660). It serves only `/v1/cli/*`, and its `SO_PEERCRED`
-   admission accepts uids in `[base + 2, base + 64)`.
+   `sock/cli.sock`. It serves only `/v1/cli/*`, and its `SO_PEERCRED` admission accepts uids in
+   `[base + 2, base + 64)`.
+   - **Placement (S1).** `sock/` is engine : agent group 0750, which is NOT group-writable, so no node
+     can bind an impostor there while the engine is down. `cli.sock` inside it is 0660. The engine
+     unlinks, binds, then `lstat`-verifies the socket's owner and mode.
+   - **The client verifies the server.** `wheel` and mcp-serve check the server's `SO_PEERCRED` uid
+     equals `WHEEL_UID_BASE` and otherwise refuse with a named error. Gate: an impostor socket is
+     refused.
    - Every CLI request must carry a node token whose node's slot uid EQUALS the peer uid. A token read
      from another node is therefore useless, which also closes the token-theft route around
      `may_write_scripts`.
