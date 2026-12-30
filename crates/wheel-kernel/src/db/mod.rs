@@ -16,6 +16,7 @@ use rusqlite::Connection;
 
 pub mod board;
 pub mod messages;
+pub mod slots;
 pub mod tables;
 pub mod tokens;
 

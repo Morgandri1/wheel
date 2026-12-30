@@ -14,11 +14,21 @@
 //! Every failure is an error. `NotFound` means only that the target is not
 //! there: a caller must not read any other error as absence.
 //!
-//! Paths must be absolute and free of `..`, and no component may be a symlink.
+//! Paths must be absolute and free of `..`. Every component is opened with
+//! `openat` and `O_NOFOLLOW`, so none may be a symlink. The walk to the parent
+//! may cross mounts, as the data directory is one; nothing below the parent is
+//! followed onto another device.
+//!
+//! What comes back is untrusted: the node's own processes can swap the files or
+//! trace the helper. Parse it strictly, and let it affect only that node.
+//!
+//! The signals fork and never exec, so a node at its process limit cannot stop
+//! itself being signalled. The file operations do exec, and fail at that limit.
+//! A signal returns `ESRCH` when there was nothing left to signal.
 
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -35,10 +45,16 @@ use crate::spawn::{self, NodeUid};
 /// The hidden subcommand: `<binary> __as-node <op> …`.
 pub const SUBCOMMAND: &str = "__as-node";
 
-/// The most [`read`] returns, and [`write`] accepts.
+/// The ceiling on what [`read`] and [`tail`] return and [`write`] accepts.
 pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// For the operations that walk a whole tree, such as a build directory.
+const TREE_TIMEOUT: Duration = Duration::from_secs(300);
+/// The most [`tail`] looks back.
+pub const MAX_TAIL: u64 = 1024 * 1024;
+/// The most entries [`usage`] counts before giving up.
+const MAX_COUNTED: u64 = 10_000_000;
 /// Starts every answer, so a binary that never wired [`serve`] is not mistaken
 /// for a helper that succeeded or failed.
 const OK: &[u8] = b"as-node ok\n";
@@ -61,11 +77,75 @@ pub struct Stat {
     /// Permission bits, setuid, setgid and sticky included.
     pub mode: u32,
     pub len: u64,
+    /// Bytes of disk it occupies.
+    pub disk: u64,
     pub modified: SystemTime,
 }
 
-pub async fn read(run_as: NodeUid, path: &Path) -> io::Result<Vec<u8>> {
-    call(run_as, "read", path, 0, &[]).await
+/// The most [`list`] returns; a longer directory is an error, not a prefix.
+pub const MAX_ENTRIES: usize = 10_000;
+
+/// One name in a directory, as [`list`] found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub name: OsString,
+    pub kind: Kind,
+    pub modified: SystemTime,
+}
+
+/// The entries of `dir`, not recursing. An empty result means an empty
+/// directory: every failure is an error.
+pub async fn list(run_as: NodeUid, dir: &Path) -> io::Result<Vec<Entry>> {
+    decode_entries(&call(run_as, "list", dir, 0, &[]).await?)
+}
+
+/// The whole file, or an error if it is longer than `max_bytes`: never a
+/// truncation. A `max_bytes` above [`MAX_BYTES`] means [`MAX_BYTES`].
+pub async fn read(run_as: NodeUid, path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    call(run_as, "read", path, max_bytes.min(MAX_BYTES), &[]).await
+}
+
+/// The whole lines within the last `max_bytes` of a file, at most
+/// [`MAX_TAIL`], for logs and transcripts that only grow. A line that starts
+/// before the window, or has no newline yet, is left out.
+pub async fn tail(run_as: NodeUid, path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    call(run_as, "tail", path, max_bytes.min(MAX_TAIL), &[]).await
+}
+
+/// A file [`find`] matched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub path: PathBuf,
+    pub modified: SystemTime,
+    pub size: u64,
+}
+
+/// Regular files named exactly `name`, at most `max_depth` (1 or 2) levels
+/// below `dir`. No symlink is followed and no device crossed.
+pub async fn find(
+    run_as: NodeUid,
+    dir: &Path,
+    name: &str,
+    max_depth: u32,
+) -> io::Result<Vec<Found>> {
+    if !(1..=2).contains(&max_depth) || name.is_empty() || name.contains('/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "find takes a file name and a depth of 1 or 2",
+        ));
+    }
+    let answer = call(run_as, "find", dir, max_depth.into(), name.as_bytes()).await?;
+    decode_found(dir, &answer)
+}
+
+/// The bytes of disk that `path` and everything under it occupy, following no
+/// symlink and crossing no device.
+pub async fn usage(run_as: NodeUid, path: &Path) -> io::Result<u64> {
+    let answer = call(run_as, "usage", path, 0, &[]).await?;
+    std::str::from_utf8(&answer)
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| io::Error::other("the as-node helper answered usage with nonsense"))
 }
 
 /// Replace `path` with `bytes` at `mode`, whole or not at all. A symlink at
@@ -74,13 +154,17 @@ pub async fn write(run_as: NodeUid, path: &Path, mode: u32, bytes: &[u8]) -> io:
     if bytes.len() as u64 > MAX_BYTES {
         return Err(too_large());
     }
-    call(run_as, "write", path, mode, bytes).await.map(drop)
+    call(run_as, "write", path, mode.into(), bytes)
+        .await
+        .map(drop)
 }
 
 /// Make `path` and any missing parents, as `mkdir -p`. An existing `path` is
 /// accepted, and set to `mode`, only if it is a directory this node owns.
 pub async fn mkdir(run_as: NodeUid, path: &Path, mode: u32) -> io::Result<()> {
-    call(run_as, "mkdir", path, mode, &[]).await.map(drop)
+    call(run_as, "mkdir", path, mode.into(), &[])
+        .await
+        .map(drop)
 }
 
 /// Remove `path` and everything under it, following no symlink.
@@ -98,10 +182,22 @@ pub async fn stat(run_as: NodeUid, path: &Path) -> io::Result<Stat> {
 /// This forks but never execs, so a node at its process limit cannot stop
 /// itself being signalled.
 pub async fn signal_group(run_as: NodeUid, pgid: libc::pid_t, signal: i32) -> io::Result<()> {
+    signal_group_blocking(run_as, pgid, signal)
+}
+
+/// [`signal_group`] for `Drop`, where nothing can be awaited. Blocks only for
+/// as long as a fork and its exit take.
+pub fn signal_group_blocking(run_as: NodeUid, pgid: libc::pid_t, signal: i32) -> io::Result<()> {
     if pgid <= 1 {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
     spawn::signal_child(-pgid, signal, run_as)
+}
+
+/// Signal every process the node owns, backgrounded ones included. `ESRCH`
+/// means it had none. Refused without a uid split.
+pub async fn signal_all(run_as: NodeUid, signal: i32) -> io::Result<()> {
+    spawn::signal_every(signal, run_as)
 }
 
 /// Kill one child and reap it, in place of `Child::kill`.
@@ -166,20 +262,24 @@ async fn call(
     run_as: NodeUid,
     op: &'static str,
     path: &Path,
-    mode: u32,
+    arg: u64,
     input: &[u8],
 ) -> io::Result<Vec<u8>> {
     let timed_out =
         |_| io::Error::new(io::ErrorKind::TimedOut, format!("{op} as a node timed out"));
+    let limit = match op {
+        "remove" | "usage" => TREE_TIMEOUT,
+        _ => TIMEOUT,
+    };
     if spawn::uid_block().is_none() && !ALWAYS_HELPER.load(Ordering::SeqCst) {
         let (path, input) = (path.to_path_buf(), input.to_vec());
-        let work = tokio::task::spawn_blocking(move || perform(op, &path, mode, &input));
-        return tokio::time::timeout(TIMEOUT, work)
+        let work = tokio::task::spawn_blocking(move || perform(op, &path, arg, &input));
+        return tokio::time::timeout(limit, work)
             .await
             .map_err(timed_out)?
             .map_err(io::Error::other)?;
     }
-    tokio::time::timeout(TIMEOUT, ask_helper(run_as, op, path, mode, input))
+    tokio::time::timeout(limit, ask_helper(run_as, op, path, arg, input))
         .await
         .map_err(timed_out)?
 }
@@ -188,7 +288,7 @@ async fn ask_helper(
     run_as: NodeUid,
     op: &str,
     path: &Path,
-    mode: u32,
+    arg: u64,
     input: &[u8],
 ) -> io::Result<Vec<u8>> {
     // The running image, even if the file on disk has since been replaced.
@@ -204,8 +304,6 @@ async fn ask_helper(
         .arg(SUBCOMMAND)
         .arg(op)
         .arg(path)
-        .arg(mode.to_string())
-        .arg(input.len().to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -215,9 +313,12 @@ async fn ask_helper(
     let mut stdin = child.stdin.take().expect("stdin piped");
     let stdout = child.stdout.take().expect("stdout piped");
 
+    let header = format!("{arg} {}\n", input.len());
     let send = async move {
         // A helper that refuses early closes the pipe; its answer says why.
-        let _ = stdin.write_all(input).await;
+        if stdin.write_all(header.as_bytes()).await.is_ok() {
+            let _ = stdin.write_all(input).await;
+        }
     };
     let mut answer = Vec::new();
     let mut bounded = stdout.take(MAX_BYTES + 1024);
@@ -288,16 +389,31 @@ pub fn serve(args: impl IntoIterator<Item = OsString>) -> i32 {
 }
 
 fn serve_request(args: Vec<OsString>) -> io::Result<Vec<u8>> {
+    // The helper runs as a node. Holding any of the engine's variables would
+    // hand them to it.
+    if std::env::vars_os().any(|(k, _)| k.as_bytes().starts_with(b"WHEEL_")) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "as-node will not run with WHEEL_ variables set",
+        ));
+    }
     let bad = || io::Error::new(io::ErrorKind::InvalidInput, "malformed as-node request");
-    let [op, path, mode, len]: [OsString; 4] = args.try_into().map_err(|_| bad())?;
-    let number = |v: &OsStr| v.to_str().and_then(|v| v.parse::<u64>().ok());
+    let [op, path]: [OsString; 2] = args.try_into().map_err(|_| bad())?;
     let op = op.to_str().ok_or_else(bad)?;
-    let mode = number(&mode)
-        .and_then(|m| u32::try_from(m).ok())
+    let mut stdin = io::stdin().lock();
+    let mut header = String::new();
+    (&mut stdin).take(64).read_line(&mut header)?;
+    let (arg, len) = header
+        .strip_suffix('\n')
+        .and_then(|h| h.split_once(' '))
         .ok_or_else(bad)?;
-    let len = number(&len).filter(|l| *l <= MAX_BYTES).ok_or_else(bad)?;
+    let arg: u64 = arg.parse().map_err(|_| bad())?;
+    let len: u64 = len.parse().map_err(|_| bad())?;
+    if len > MAX_BYTES {
+        return Err(too_large());
+    }
     let mut input = Vec::new();
-    io::stdin().lock().take(len).read_to_end(&mut input)?;
+    stdin.take(len).read_to_end(&mut input)?;
     // A sender that died part way must not leave half a file behind.
     if input.len() as u64 != len {
         return Err(io::Error::new(
@@ -305,18 +421,33 @@ fn serve_request(args: Vec<OsString>) -> io::Result<Vec<u8>> {
             "the content arrived incomplete",
         ));
     }
-    perform(op, Path::new(&path), mode, &input)
+    perform(op, Path::new(&path), arg, &input)
 }
 
-fn perform(op: &str, path: &Path, mode: u32, input: &[u8]) -> io::Result<Vec<u8>> {
+/// The same hardened operations as the engine itself, for directories only it
+/// owns.
+pub(crate) fn here(op: &str, path: &Path, arg: u64, input: &[u8]) -> io::Result<Vec<u8>> {
+    perform(op, path, arg, input)
+}
+
+fn perform(op: &str, path: &Path, arg: u64, input: &[u8]) -> io::Result<Vec<u8>> {
     let (parents, name) = split(path)?;
+    // For `write` and `mkdir` the argument is a mode; for the reads, a cap.
+    let mode = u32::try_from(arg & 0o7777).unwrap_or_default();
     let dir = open_dirs(&parents, (op == "mkdir").then_some(mode))?;
     match op {
-        "read" => read_at(&dir, &name),
+        "read" => read_at(&dir, &name, arg.min(MAX_BYTES)),
+        "tail" => tail_at(&dir, &name, arg.min(MAX_BYTES)),
         "write" => write_at(&dir, &name, mode, input).map(|()| Vec::new()),
         "mkdir" => make_dir_at(&dir, &name, mode).map(|_| Vec::new()),
         "remove" => remove_at(&dir, &name).map(|()| Vec::new()),
         "stat" => stat_at(&dir, &name).map(|s| encode_stat(&s)),
+        "list" => list_at(&dir, &name),
+        "find" => find_at(&dir, &name, input, arg),
+        "usage" => {
+            let mut counted = 0;
+            usage_at(&dir, &name, &mut counted).map(|n| n.to_string().into_bytes())
+        }
         _ => Err(io::Error::from_raw_os_error(libc::EINVAL)),
     }
 }
@@ -396,8 +527,10 @@ fn make_dir_at(dir: &OwnedFd, name: &CStr, mode: u32) -> io::Result<OwnedFd> {
         _ => {}
     }
     let opened = File::from(open_at(dir, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?);
+    let meta = opened.metadata()?;
+    same_device(dir, meta.dev())?;
     // SAFETY: cannot fail.
-    if opened.metadata()?.uid() != unsafe { libc::geteuid() } {
+    if meta.uid() != unsafe { libc::geteuid() } {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "the directory already exists and belongs to someone else",
@@ -408,29 +541,71 @@ fn make_dir_at(dir: &OwnedFd, name: &CStr, mode: u32) -> io::Result<OwnedFd> {
     Ok(opened.into())
 }
 
-fn read_at(dir: &OwnedFd, name: &CStr) -> io::Result<Vec<u8>> {
+/// Refuse what is mounted over an entry: it is not part of the node's tree.
+fn same_device(dir: &OwnedFd, dev: u64) -> io::Result<()> {
+    if File::from(dir.try_clone()?).metadata()?.dev() != dev {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "as-node does not cross onto another device",
+        ));
+    }
+    Ok(())
+}
+
+fn open_file(dir: &OwnedFd, name: &CStr) -> io::Result<(File, u64)> {
     // Non-blocking, so a planted FIFO cannot hang the helper.
     let file = File::from(open_at(dir, name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?);
     let meta = file.metadata()?;
+    same_device(dir, meta.dev())?;
     if !meta.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "not a regular file",
         ));
     }
-    if meta.len() > MAX_BYTES {
+    Ok((file, meta.len()))
+}
+
+fn read_at(dir: &OwnedFd, name: &CStr, cap: u64) -> io::Result<Vec<u8>> {
+    let (file, len) = open_file(dir, name)?;
+    if len > cap {
         return Err(too_large());
     }
     let mut out = Vec::new();
-    file.take(MAX_BYTES + 1).read_to_end(&mut out)?;
-    if out.len() as u64 > MAX_BYTES {
+    // One past the cap, to notice a file that grew.
+    file.take(cap + 1).read_to_end(&mut out)?;
+    if out.len() as u64 > cap {
         return Err(too_large());
     }
     Ok(out)
 }
 
+fn tail_at(dir: &OwnedFd, name: &CStr, cap: u64) -> io::Result<Vec<u8>> {
+    let (mut file, len) = open_file(dir, name)?;
+    // One byte early, to tell a line that starts on the window's edge from one
+    // that was cut by it.
+    let start = len.saturating_sub(cap.saturating_add(1));
+    file.seek(SeekFrom::Start(start))?;
+    let mut out = Vec::new();
+    file.take(len - start).read_to_end(&mut out)?;
+    let cut = len > cap;
+    let end = out.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    out.truncate(end);
+    if cut {
+        let first = out
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(out.len(), |i| i + 1);
+        out.drain(..first);
+    }
+    Ok(out)
+}
+
 fn too_large() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "larger than as-node will move")
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "larger than this as-node call allows",
+    )
 }
 
 fn write_at(dir: &OwnedFd, name: &CStr, mode: u32, content: &[u8]) -> io::Result<()> {
@@ -479,6 +654,7 @@ fn stat_at(dir: &OwnedFd, name: &CStr) -> io::Result<Stat> {
         #[allow(clippy::unnecessary_cast)]
         mode: raw.st_mode as u32 & 0o7777,
         len: raw.st_size.max(0) as u64,
+        disk: (raw.st_blocks.max(0) as u64).saturating_mul(512),
         modified: UNIX_EPOCH
             + Duration::new(
                 raw.st_mtime.max(0) as u64,
@@ -490,12 +666,13 @@ fn stat_at(dir: &OwnedFd, name: &CStr) -> io::Result<Stat> {
 fn encode_stat(s: &Stat) -> Vec<u8> {
     let at = s.modified.duration_since(UNIX_EPOCH).unwrap_or_default();
     format!(
-        "{} {} {} {} {} {} {}",
+        "{} {} {} {} {} {} {} {}",
         s.kind as u8,
         s.uid,
         s.gid,
         s.mode,
         s.len,
+        s.disk,
         at.as_secs(),
         at.subsec_nanos()
     )
@@ -509,22 +686,200 @@ fn decode_stat(bytes: &[u8]) -> io::Result<Stat> {
         .split(' ')
         .map(|f| f.parse().map_err(|_| bad()))
         .collect::<io::Result<_>>()?;
-    let [kind, uid, gid, mode, len, secs, nanos]: [u64; 7] =
+    let [kind, uid, gid, mode, len, disk, secs, nanos]: [u64; 8] =
         fields.try_into().map_err(|_| bad())?;
     let small = |v: u64| u32::try_from(v).map_err(|_| bad());
     Ok(Stat {
-        kind: match kind {
-            0 => Kind::File,
-            1 => Kind::Dir,
-            2 => Kind::Symlink,
-            _ => Kind::Other,
-        },
+        kind: kind_from(kind),
         uid: small(uid)?,
         gid: small(gid)?,
         mode: small(mode)?,
         len,
+        disk,
         modified: UNIX_EPOCH + Duration::new(secs, small(nanos)?),
     })
+}
+
+/// Each entry as `kind secs nanos NUL name NUL`: a name may hold any other byte.
+fn list_at(dir: &OwnedFd, name: &CStr) -> io::Result<Vec<u8>> {
+    let inner = open_at(dir, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+    same_device(dir, File::from(inner.try_clone()?).metadata()?.dev())?;
+    let names = entries(&inner)?;
+    if names.len() > MAX_ENTRIES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "more entries than as-node will list",
+        ));
+    }
+    let mut out = Vec::new();
+    for entry in names {
+        let stat = match stat_at(&inner, &entry) {
+            Ok(stat) => stat,
+            // Removed since it was read.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let at = stat.modified.duration_since(UNIX_EPOCH).unwrap_or_default();
+        write!(
+            out,
+            "{} {} {}\0",
+            stat.kind as u8,
+            at.as_secs(),
+            at.subsec_nanos()
+        )?;
+        out.extend_from_slice(entry.as_bytes_with_nul());
+    }
+    Ok(out)
+}
+
+fn decode_entries(bytes: &[u8]) -> io::Result<Vec<Entry>> {
+    let bad = || io::Error::other("the as-node helper answered list with nonsense");
+    let mut fields = bytes.split(|b| *b == 0);
+    let mut out = Vec::new();
+    loop {
+        let head = fields.next().ok_or_else(bad)?;
+        // The split's last piece, after the final terminator.
+        if head.is_empty() {
+            return Ok(out);
+        }
+        let name = fields.next().filter(|n| !n.is_empty()).ok_or_else(bad)?;
+        let head = std::str::from_utf8(head).map_err(|_| bad())?;
+        let numbers: Vec<u64> = head
+            .split(' ')
+            .map(|n| n.parse().map_err(|_| bad()))
+            .collect::<io::Result<_>>()?;
+        let [kind, secs, nanos]: [u64; 3] = numbers.try_into().map_err(|_| bad())?;
+        out.push(Entry {
+            name: OsString::from_vec(name.to_vec()),
+            kind: kind_from(kind),
+            modified: UNIX_EPOCH + Duration::new(secs, u32::try_from(nanos).map_err(|_| bad())?),
+        });
+    }
+}
+
+fn kind_from(code: u64) -> Kind {
+    match code {
+        0 => Kind::File,
+        1 => Kind::Dir,
+        2 => Kind::Symlink,
+        _ => Kind::Other,
+    }
+}
+
+/// A directory below `dir`, held open. `None` when it is on another device,
+/// which a walk steps over.
+fn open_below(dir: &OwnedFd, name: &CStr) -> io::Result<Option<OwnedFd>> {
+    let inner = open_at(dir, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+    let dev = File::from(inner.try_clone()?).metadata()?.dev();
+    Ok(same_device(dir, dev).is_ok().then_some(inner))
+}
+
+/// `stat` of an entry a walk just read, or `None` if it has since gone.
+fn still_there(dir: &OwnedFd, name: &CStr) -> io::Result<Option<Stat>> {
+    match stat_at(dir, name) {
+        Ok(stat) => Ok(Some(stat)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Each match as `secs nanos size NUL relative-path NUL`.
+fn find_at(dir: &OwnedFd, name: &CStr, wanted: &[u8], depth: u64) -> io::Result<Vec<u8>> {
+    let top = open_at(dir, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+    same_device(dir, File::from(top.try_clone()?).metadata()?.dev())?;
+    let mut out = Vec::new();
+    let mut matches = 0;
+    let mut pending = vec![(top, Vec::new(), 1)];
+    while let Some((at, prefix, level)) = pending.pop() {
+        for entry in entries(&at)? {
+            let Some(stat) = still_there(&at, &entry)? else {
+                continue;
+            };
+            let mut relative: Vec<u8> = prefix.clone();
+            relative.extend_from_slice(entry.to_bytes());
+            if stat.kind == Kind::File && entry.to_bytes() == wanted {
+                matches += 1;
+                if matches > MAX_ENTRIES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "more matches than as-node will return",
+                    ));
+                }
+                let time = stat.modified.duration_since(UNIX_EPOCH).unwrap_or_default();
+                write!(
+                    out,
+                    "{} {} {}\0",
+                    time.as_secs(),
+                    time.subsec_nanos(),
+                    stat.len
+                )?;
+                out.extend_from_slice(&relative);
+                out.push(0);
+            } else if stat.kind == Kind::Dir && level < depth {
+                // Another node's subdirectory cannot be here; one this node
+                // cannot open is an error, not an empty result.
+                if let Some(inner) = open_below(&at, &entry)? {
+                    relative.push(b'/');
+                    pending.push((inner, relative, level + 1));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn decode_found(dir: &Path, bytes: &[u8]) -> io::Result<Vec<Found>> {
+    let bad = || io::Error::other("the as-node helper answered find with nonsense");
+    let mut fields = bytes.split(|b| *b == 0);
+    let mut out = Vec::new();
+    loop {
+        let head = fields.next().ok_or_else(bad)?;
+        if head.is_empty() {
+            return Ok(out);
+        }
+        let relative = fields.next().filter(|p| !p.is_empty()).ok_or_else(bad)?;
+        let relative = Path::new(OsStr::from_bytes(relative));
+        // It is joined to `dir`, so it must not be able to leave it.
+        if !relative
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+        {
+            return Err(bad());
+        }
+        let head = std::str::from_utf8(head).map_err(|_| bad())?;
+        let numbers: Vec<u64> = head
+            .split(' ')
+            .map(|n| n.parse().map_err(|_| bad()))
+            .collect::<io::Result<_>>()?;
+        let [secs, nanos, size]: [u64; 3] = numbers.try_into().map_err(|_| bad())?;
+        out.push(Found {
+            path: dir.join(relative),
+            modified: UNIX_EPOCH + Duration::new(secs, u32::try_from(nanos).map_err(|_| bad())?),
+            size,
+        });
+    }
+}
+
+fn usage_at(dir: &OwnedFd, name: &CStr, counted: &mut u64) -> io::Result<u64> {
+    *counted += 1;
+    if *counted > MAX_COUNTED {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "more entries than as-node will count",
+        ));
+    }
+    let Some(stat) = still_there(dir, name)? else {
+        return Ok(0);
+    };
+    let mut total = stat.disk;
+    if stat.kind == Kind::Dir {
+        if let Some(inner) = open_below(dir, name)? {
+            for entry in entries(&inner)? {
+                total = total.saturating_add(usage_at(&inner, &entry, counted)?);
+            }
+        }
+    }
+    Ok(total)
 }
 
 fn remove_at(dir: &OwnedFd, name: &CStr) -> io::Result<()> {
@@ -534,6 +889,7 @@ fn remove_at(dir: &OwnedFd, name: &CStr) -> io::Result<()> {
         return check(unsafe { libc::unlinkat(fd, name.as_ptr(), 0) });
     }
     let inner = open_at(dir, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+    same_device(dir, File::from(inner.try_clone()?).metadata()?.dev())?;
     for entry in entries(&inner)? {
         remove_at(&inner, &entry)?;
     }

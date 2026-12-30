@@ -98,3 +98,13 @@ CREATE TABLE IF NOT EXISTS chest_index (
     modified_at TEXT NOT NULL,
     PRIMARY KEY (node_id, key)
 ) STRICT;
+
+-- The uid slot each node's children run under. No foreign key: a deleted
+-- node's slot stays taken (retired) until the host has swept its uid.
+CREATE TABLE IF NOT EXISTS node_slots (
+    slot       INTEGER PRIMARY KEY NOT NULL,
+    node_id    TEXT NOT NULL,
+    retired_at TEXT
+) STRICT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS node_slots_live_idx ON node_slots(node_id) WHERE retired_at IS NULL;

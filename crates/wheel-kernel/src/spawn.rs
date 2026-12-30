@@ -23,6 +23,22 @@ use std::sync::OnceLock;
 
 use tokio::process::Command;
 
+/// The engine, the agent group, and the three [`SystemUid`]s.
+const RESERVED: u32 = 5;
+
+/// Work that no node owns, each under a uid of its own so none can read
+/// another's environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemUid {
+    /// Downloading crates into the shared store.
+    Fetch,
+    /// Running a harness CLI whose result goes into a vault: an OAuth refresh,
+    /// or a login saved to one. Never an LLM turn.
+    VaultCredential,
+    /// A Builder turn.
+    Builder,
+}
+
 /// The uids one project owns (docs/plans/engine-uid-split.md). The engine runs
 /// as `base` and no child ever does, so the engine's state, which every wire
 /// check rests on, is not writable by what it spawns. `base + 1` is only the
@@ -37,7 +53,7 @@ impl UidBlock {
     /// `None` for a block with root in it, no room for a node, or an id that
     /// would reach `u32::MAX`, which the set*id calls read as "unchanged".
     pub fn new(base: u32, stride: u32) -> Option<Self> {
-        (base != 0 && stride > 2 && base.checked_add(stride).is_some())
+        (base != 0 && stride > RESERVED && base.checked_add(stride).is_some())
             .then_some(Self { base, stride })
     }
 
@@ -51,7 +67,17 @@ impl UidBlock {
 
     /// How many nodes can hold a uid at once.
     pub fn slots(self) -> u32 {
-        self.stride - 2
+        self.stride - RESERVED
+    }
+
+    /// The block's last three uids, never a node's.
+    fn system_uid(self, system: SystemUid) -> u32 {
+        let from_the_end = match system {
+            SystemUid::Fetch => 3,
+            SystemUid::VaultCredential => 2,
+            SystemUid::Builder => 1,
+        };
+        self.base + self.stride - from_the_end
     }
 
     fn node_uid(self, slot: u32) -> Option<u32> {
@@ -60,9 +86,16 @@ impl UidBlock {
 }
 
 /// Who one node's children run as. There is no default, and
-/// [`NodeUid::for_slot`] is the only way to get one.
+/// [`NodeUid::for_slot`] and [`NodeUid::system`] are the only ways to get one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NodeUid(Option<u32>);
+pub struct NodeUid {
+    uid: Option<u32>,
+    /// One bit per shared workspace, so this stays `Copy`.
+    workspaces: u64,
+}
+
+/// The agent group and one group for every workspace slot.
+const MAX_GROUPS: usize = u64::BITS as usize + 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("uid slot {slot} is outside the project's {slots}")]
@@ -76,14 +109,45 @@ impl NodeUid {
     /// `wheeld`, every slot means the engine's own uid.
     pub fn for_slot(slot: u32) -> Result<Self, SlotOutOfRange> {
         match BLOCK.get() {
-            None => Ok(Self(None)),
+            None => Ok(Self::of(None)),
             Some(block) => Self::within(*block, slot),
         }
     }
 
+    /// A reserved uid that no node is ever given. With no uid block, the
+    /// engine's own.
+    pub fn system(system: SystemUid) -> Self {
+        Self::of(BLOCK.get().map(|block| block.system_uid(system)))
+    }
+
+    fn of(uid: Option<u32>) -> Self {
+        Self { uid, workspaces: 0 }
+    }
+
+    /// Also a member of each shared workspace's group. Name only the
+    /// workspaces the operator configured this node on: membership is access.
+    pub fn in_workspaces(
+        mut self,
+        workspaces: impl IntoIterator<Item = u32>,
+    ) -> Result<Self, SlotOutOfRange> {
+        let Some(block) = BLOCK.get() else {
+            return Ok(self);
+        };
+        for slot in workspaces {
+            if slot >= block.slots().min(u64::BITS) {
+                return Err(SlotOutOfRange {
+                    slot,
+                    slots: block.slots(),
+                });
+            }
+            self.workspaces |= 1 << slot;
+        }
+        Ok(self)
+    }
+
     fn within(block: UidBlock, slot: u32) -> Result<Self, SlotOutOfRange> {
         match block.node_uid(slot) {
-            Some(uid) => Ok(Self(Some(uid))),
+            Some(uid) => Ok(Self::of(Some(uid))),
             None => Err(SlotOutOfRange {
                 slot,
                 slots: block.slots(),
@@ -93,7 +157,7 @@ impl NodeUid {
 
     /// `None` when children share the engine's uid.
     pub fn uid(self) -> Option<u32> {
-        self.0
+        self.uid
     }
 }
 
@@ -192,6 +256,22 @@ pub(crate) fn signal_child(
     if target == 0 || target == -1 {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
+    signal_as(target, signal, run_as)
+}
+
+/// `kill(-1)` as the node: every process it owns, and nothing else. Without a
+/// split that would be every process of the engine's user, so it is refused.
+pub(crate) fn signal_every(signal: i32, run_as: NodeUid) -> io::Result<()> {
+    if BLOCK.get().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "signalling all of a node's processes needs a uid split",
+        ));
+    }
+    signal_as(-1, signal, run_as)
+}
+
+fn signal_as(target: libc::pid_t, signal: i32, run_as: NodeUid) -> io::Result<()> {
     let Some(&block) = BLOCK.get() else {
         // SAFETY: kill takes two integers.
         return match unsafe { libc::kill(target, signal) } {
@@ -247,10 +327,19 @@ fn check(result: libc::c_int) -> io::Result<()> {
 /// Only in a freshly forked, single-threaded child.
 unsafe fn drop_to(block: UidBlock, run_as: NodeUid) -> io::Result<()> {
     // A `NodeUid` made before the block was set would mean the engine's uid.
-    let Some(uid) = run_as.0 else {
+    let Some(uid) = run_as.uid else {
         return Err(io::Error::from_raw_os_error(libc::EPERM));
     };
-    become_ids(uid, block.agent_gid())?;
+    // On the stack: nothing may allocate after the fork.
+    let mut groups = [block.agent_gid(); MAX_GROUPS];
+    let mut count = 1;
+    for slot in 0..u64::BITS {
+        if run_as.workspaces & (1 << slot) != 0 {
+            groups[count] = block.base() + 2 + slot;
+            count += 1;
+        }
+    }
+    become_ids(uid, &groups[..count])?;
     drop_capabilities()?;
     // Group-writable, so nodes can share a workspace.
     libc::umask(0o007);
@@ -260,8 +349,9 @@ unsafe fn drop_to(block: UidBlock, run_as: NodeUid) -> io::Result<()> {
 /// All three of real, effective and saved, so there is no saved way back to
 /// the engine's ids.
 #[cfg(target_os = "linux")]
-unsafe fn become_ids(uid: libc::uid_t, gid: libc::gid_t) -> io::Result<()> {
-    check(libc::setgroups(1, &gid))?;
+unsafe fn become_ids(uid: libc::uid_t, groups: &[libc::gid_t]) -> io::Result<()> {
+    let gid = groups[0];
+    check(libc::setgroups(groups.len(), groups.as_ptr()))?;
     check(libc::setresgid(gid, gid, gid))?;
     check(libc::setresuid(uid, uid, uid))?;
     let (mut r, mut e, mut s) = (0, 0, 0);
@@ -276,7 +366,7 @@ unsafe fn become_ids(uid: libc::uid_t, gid: libc::gid_t) -> io::Result<()> {
 
 /// A split is a Linux thing; refuse rather than run a child as the engine.
 #[cfg(not(target_os = "linux"))]
-unsafe fn become_ids(_: libc::uid_t, _: libc::gid_t) -> io::Result<()> {
+unsafe fn become_ids(_: libc::uid_t, _: &[libc::gid_t]) -> io::Result<()> {
     Err(io::Error::from_raw_os_error(libc::ENOSYS))
 }
 
@@ -378,13 +468,21 @@ mod tests {
         assert!(UidBlock::new(u32::MAX - 64, 64).is_some());
 
         let block = UidBlock::new(20000, 64).unwrap();
-        assert_eq!((block.agent_gid(), block.slots()), (20001, 62));
+        assert_eq!((block.agent_gid(), block.slots()), (20001, 59));
         let uid = |slot| NodeUid::within(block, slot).map(NodeUid::uid);
         assert_eq!(uid(0), Ok(Some(20002)));
-        assert_eq!(uid(61), Ok(Some(20063)));
-        for slot in [62, u32::MAX] {
-            assert_eq!(uid(slot), Err(SlotOutOfRange { slot, slots: 62 }));
+        assert_eq!(uid(58), Ok(Some(20060)));
+        for slot in [59, u32::MAX] {
+            assert_eq!(uid(slot), Err(SlotOutOfRange { slot, slots: 59 }));
         }
+        let system = [
+            SystemUid::Fetch,
+            SystemUid::VaultCredential,
+            SystemUid::Builder,
+        ];
+        assert_eq!(system.map(|s| block.system_uid(s)), [20061, 20062, 20063]);
+        // No room for a node beside the reserved ids.
+        assert_eq!(UidBlock::new(20000, 5), None);
     }
 
     /// A child built here has no inherited environment beyond the allowlist.

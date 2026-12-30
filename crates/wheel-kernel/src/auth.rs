@@ -87,17 +87,8 @@ pub fn token_env(kind: CredentialKind, harness: Harness) -> &'static str {
     }
 }
 
-/// Store a credential for a node, readable only by the uid that will run it,
-/// and report which kind it turned out to be.
-///
-/// Written 0600 from the start rather than chmod-ed afterwards: a key that is
-/// briefly world-readable is a key that leaked.
-pub async fn store_token(
-    run_as: NodeUid,
-    config_dir: &Path,
-    key: &str,
-    harness: Harness,
-) -> Result<CredentialKind> {
+/// The key as it will be stored, or why it is no credential for this harness.
+fn usable_key(key: &str, harness: Harness) -> Result<&str> {
     let key = key.trim();
     if key.is_empty() {
         bail!("an empty api key is not a credential");
@@ -109,6 +100,21 @@ pub async fn store_token(
     if harness == Harness::Codex && key.starts_with(ANTHROPIC_PREFIX) {
         bail!("that is an Anthropic credential ({ANTHROPIC_PREFIX}…) but this is a codex node");
     }
+    Ok(key)
+}
+
+/// Store a credential for a node, readable only by the uid that will run it,
+/// and report which kind it turned out to be.
+///
+/// Written 0600 from the start rather than chmod-ed afterwards: a key that is
+/// briefly world-readable is a key that leaked.
+pub async fn store_token(
+    run_as: NodeUid,
+    config_dir: &Path,
+    key: &str,
+    harness: Harness,
+) -> Result<CredentialKind> {
+    let key = usable_key(key, harness)?;
     // The directory matters as much as the file: a 0755 parent lets a sibling
     // uid list and read what is inside.
     make_private(run_as, config_dir).await?;
@@ -136,6 +142,37 @@ pub async fn stored_token_kind(
 
 pub async fn clear_token(run_as: NodeUid, config_dir: &Path) -> Result<()> {
     remove_if_there(run_as, &config_dir.join(TOKEN_FILE)).await
+}
+
+/// [`store_token`] for a token the engine owns, in a directory no child can
+/// write: the Builder's. `file` is the token file itself.
+pub fn store_engine_token(file: &Path, key: &str, harness: Harness) -> Result<CredentialKind> {
+    let key = usable_key(key, harness)?;
+    as_node::here("write", file, 0o600, key.as_bytes())
+        .with_context(|| format!("writing {}", file.display()))?;
+    Ok(classify_token(key, harness))
+}
+
+/// `Ok(None)` only when there is no token.
+pub fn read_engine_token(file: &Path) -> Result<Option<String>> {
+    match as_node::here("read", file, MAX_STORE_BYTES, &[]) {
+        Ok(bytes) => {
+            let token = String::from_utf8(bytes)
+                .with_context(|| format!("{} is not text", file.display()))?;
+            Ok(Some(token.trim().to_string()).filter(|s| !s.is_empty()))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", file.display())),
+    }
+}
+
+pub fn clear_engine_token(file: &Path) -> Result<()> {
+    match as_node::here("remove", file, 0, &[]) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("removing {}", file.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Env additions that authenticate a child, if it has stored credentials.
@@ -282,13 +319,11 @@ pub struct ScratchDir(pub PathBuf, pub NodeUid);
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
-        let Err(e) = std::fs::remove_dir_all(&self.0) else {
-            return;
-        };
-        if e.kind() != io::ErrorKind::PermissionDenied {
+        if crate::spawn::uid_block().is_none() {
+            let _ = std::fs::remove_dir_all(&self.0);
             return;
         }
-        // The node's own, so only the node can empty it.
+        // The node's own, so only the node walks it: never the engine.
         let (dir, run_as) = (self.0.clone(), self.1);
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
@@ -537,27 +572,19 @@ async fn present(run_as: NodeUid, path: &Path) -> Result<Option<Stat>> {
 /// A regular file's text, read without following a symlink and no bigger than
 /// `cap`. `None` when it is not there.
 async fn read_capped(run_as: NodeUid, path: &Path, cap: u64) -> Result<Option<String>> {
-    let too_big = || {
-        anyhow::anyhow!(
-            "{} is larger than a credential store can be",
-            path.display()
-        )
-    };
-    let Some(stat) = present(run_as, path).await? else {
-        return Ok(None);
-    };
-    if stat.len > cap {
-        return Err(too_big());
-    }
-    let bytes = match as_node::read(run_as, path).await {
+    let bytes = match as_node::read(run_as, path, cap).await {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            return Err(e).with_context(|| {
+                format!(
+                    "{} is larger than a credential store can be",
+                    path.display()
+                )
+            })
+        }
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    // It can have grown since the stat.
-    if bytes.len() as u64 > cap {
-        return Err(too_big());
-    }
     String::from_utf8(bytes)
         .map(Some)
         .with_context(|| format!("{} is not text", path.display()))

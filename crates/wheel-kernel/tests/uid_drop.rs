@@ -8,7 +8,7 @@ use std::path::Path;
 
 use wheel_kernel::as_node::signal_group;
 use wheel_kernel::spawn::{
-    child_command, isolation, run_children_in, Isolation, NodeUid, UidBlock,
+    child_command, isolation, run_children_in, Isolation, NodeUid, SystemUid, UidBlock,
 };
 
 /// Both halves in one test: the first needs the block not yet set.
@@ -41,7 +41,18 @@ async fn once_set_every_child_and_signal_drops_first() {
     let node = NodeUid::for_slot(0).unwrap();
     assert_eq!(node.uid(), Some(base + 2));
     assert_ne!(NodeUid::for_slot(1).unwrap(), node);
-    assert!(NodeUid::for_slot(62).is_err());
+    assert_eq!(NodeUid::for_slot(58).unwrap().uid(), Some(base + 60));
+    assert!(NodeUid::for_slot(59).is_err());
+    let system = [
+        SystemUid::Fetch,
+        SystemUid::VaultCredential,
+        SystemUid::Builder,
+    ];
+    assert_eq!(
+        system.map(|s| NodeUid::system(s).uid().unwrap() - base),
+        [61, 62, 63]
+    );
+    assert!(node.in_workspaces([59]).is_err());
     let stale = child_command("true", shared, Path::new("/")).status().await;
     assert_eq!(stale.unwrap_err().kind(), ErrorKind::PermissionDenied);
 
@@ -60,11 +71,14 @@ async fn once_set_every_child_and_signal_drops_first() {
     let mut cat = child_command("cat", node, Path::new("/"));
     // SAFETY: runs after the drop, and `setuid` is async-signal-safe.
     unsafe {
-        cat.pre_exec(move || match libc::setuid(base) {
-            0 => Err(std::io::Error::other(
-                "the child got back to the engine's uid",
-            )),
-            _ => Ok(()),
+        cat.pre_exec(move || {
+            // The engine's, a sibling node's, and one outside the block.
+            for other in [base, base + 3, base + 64] {
+                if libc::setuid(other) == 0 {
+                    return Err(std::io::Error::from_raw_os_error(libc::EEXIST));
+                }
+            }
+            Ok(())
         });
     }
     let child = cat.arg("/proc/self/status").output().await;

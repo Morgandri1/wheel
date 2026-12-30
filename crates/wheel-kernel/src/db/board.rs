@@ -415,6 +415,9 @@ pub fn delete(conn: &Connection, id: Uuid) -> Result<bool> {
             tables::drop(conn, &node.name)?;
         }
     }
+    // Retired rather than freed, and before the node goes: its uid may still
+    // own files and processes.
+    super::slots::retire(conn, id)?;
     // Wires, agent_state, messages, tokens and logs all cascade via the schema.
     let n = conn.execute("DELETE FROM nodes WHERE id = ?1", params![id.to_string()])?;
     Ok(n > 0)

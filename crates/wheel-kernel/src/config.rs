@@ -120,7 +120,7 @@ pub const ENV_UID_BASE: &str = "WHEEL_UID_BASE";
 pub const ENV_UID_STRIDE: &str = "WHEEL_UID_STRIDE";
 
 /// Set by the host: `process` or `docker` make a uid block mandatory.
-pub const ENV_SANDBOX_BACKEND: &str = "WHEEL_SANDBOX_BACKEND";
+pub const ENV_ISOLATION: &str = "WHEEL_ISOLATION";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -147,8 +147,10 @@ pub enum ConfigError {
          or \"api-key-only\", or leave it unset for oauth-token's unrestricted default)"
     )]
     BadHarnessAuth(String),
-    #[error("{ENV_SANDBOX_BACKEND}={0:?} is not \"process\", \"docker\" or \"external\"")]
-    BadBackend(String),
+    #[error("{ENV_ISOLATION}={0:?} is not \"shared_uid\", the only value it takes")]
+    BadIsolation(String),
+    #[error("{ENV_ISOLATION}=shared_uid and a uid block contradict each other")]
+    IsolationContradiction,
     #[error("{0}={1:?} is not a number")]
     BadUidNumber(&'static str, String),
     #[error("{ENV_UID_BASE}={base} with {ENV_UID_STRIDE}={stride} is not a usable uid block")]
@@ -162,19 +164,19 @@ pub enum ConfigError {
 /// The uid block, from the host's three variables. `None` only where no backend
 /// demands one: the single-uid `wheeld`.
 fn uid_block(
-    backend: Option<&str>,
+    isolation: Option<&str>,
     base: Option<&str>,
     stride: Option<&str>,
     (uid, gid): (u32, u32),
 ) -> Result<Option<UidBlock>, ConfigError> {
-    let required = match backend.map(str::trim).unwrap_or_default() {
-        "process" | "docker" => true,
-        "" | "external" => false,
-        other => return Err(ConfigError::BadBackend(other.to_string())),
-    };
     let (base, stride) = (non_blank(base), non_blank(stride));
-    if base.is_none() && stride.is_none() && !required {
-        return Ok(None);
+    // Sharing the engine's uid is only ever chosen, never what a forgotten
+    // variable leads to.
+    match non_blank(isolation) {
+        None => {}
+        Some("shared_uid") if base.is_none() && stride.is_none() => return Ok(None),
+        Some("shared_uid") => return Err(ConfigError::IsolationContradiction),
+        Some(other) => return Err(ConfigError::BadIsolation(other.to_string())),
     }
     let base = number(ENV_UID_BASE, base)?;
     let stride = number(ENV_UID_STRIDE, stride)?;
@@ -230,7 +232,7 @@ impl Config {
         // SAFETY: neither call takes arguments or can fail.
         let engine = unsafe { (libc::geteuid(), libc::getegid()) };
         if let Some(block) = uid_block(
-            optional(ENV_SANDBOX_BACKEND).as_deref(),
+            optional(ENV_ISOLATION).as_deref(),
             optional(ENV_UID_BASE).as_deref(),
             optional(ENV_UID_STRIDE).as_deref(),
             engine,
@@ -362,31 +364,28 @@ fn harness_auth() -> Result<HarnessAuthPolicy, ConfigError> {
 mod tests {
     #[test]
     fn a_backend_refuses_to_start_without_a_consistent_uid_block() {
-        let parse = |backend, base, stride| uid_block(backend, base, stride, (20000, 20000));
-        let why = |backend, base, stride| parse(backend, base, stride).unwrap_err().to_string();
+        let parse = |isolation, base, stride| uid_block(isolation, base, stride, (20000, 20000));
+        let why = |isolation, base, stride| parse(isolation, base, stride).unwrap_err().to_string();
 
-        for backend in [Some("process"), Some("docker")] {
-            assert!(why(backend, None, None).contains(ENV_UID_BASE));
-            assert!(why(backend, Some("20000"), None).contains(ENV_UID_STRIDE));
-            assert!(why(backend, None, Some("64")).contains(ENV_UID_BASE));
-            assert!(why(backend, Some(" "), Some("")).contains(ENV_UID_BASE));
+        for unset in [None, Some(""), Some(" ")] {
+            assert!(why(unset, None, None).contains(ENV_UID_BASE));
+            assert!(why(unset, Some("20000"), None).contains(ENV_UID_STRIDE));
+            assert!(why(unset, None, Some("64")).contains(ENV_UID_BASE));
+            assert!(why(unset, Some(" "), Some("")).contains(ENV_UID_BASE));
             assert_eq!(
-                parse(backend, Some("20000"), Some("64")).unwrap(),
+                parse(unset, Some("20000"), Some("64")).unwrap(),
                 UidBlock::new(20000, 64)
             );
         }
-        for backend in [None, Some(""), Some("external")] {
-            assert_eq!(parse(backend, None, None).unwrap(), None);
-            // Half a block is a mistake wherever it happens.
-            assert!(parse(backend, Some("20000"), None).is_err());
-        }
-        assert!(why(Some("vm"), None, None).contains(ENV_SANDBOX_BACKEND));
+        assert_eq!(parse(Some("shared_uid"), None, None).unwrap(), None);
+        assert!(why(Some("shared_uid"), Some("20000"), Some("64")).contains("contradict"));
+        assert!(why(Some("none"), None, None).contains(ENV_ISOLATION));
 
         for bad in ["-1", "agent", "1.5", "4294967296"] {
             assert!(why(None, Some(bad), Some("64")).contains(ENV_UID_BASE));
             assert!(why(None, Some("20000"), Some(bad)).contains(ENV_UID_STRIDE));
         }
-        assert!(why(None, Some("20000"), Some("2")).contains("usable"));
+        assert!(why(None, Some("20000"), Some("3")).contains("usable"));
         assert!(why(None, Some("0"), Some("64")).contains("usable"));
         assert!(why(None, Some("19999"), Some("64")).contains("runs as uid 20000"));
         let in_group = uid_block(None, Some("20000"), Some("64"), (20000, 20001));
@@ -634,6 +633,9 @@ mod tests {
                 (ENV_LOG, None),
                 (ENV_TOOL_ALLOW_HOST, None),
                 (ENV_ENV, None),
+                (ENV_ISOLATION, Some("shared_uid")),
+                (ENV_UID_BASE, None),
+                (ENV_UID_STRIDE, None),
             ],
             || {
                 let cfg = Config::from_env().expect("a fully-specified env must configure");
@@ -679,6 +681,9 @@ mod tests {
                     (ENV_LOG, None),
                     (ENV_TOOL_ALLOW_HOST, None),
                     (ENV_ENV, None),
+                    (ENV_ISOLATION, Some("shared_uid")),
+                    (ENV_UID_BASE, None),
+                    (ENV_UID_STRIDE, None),
                     (ENV_LOG_MODE, value),
                 ],
                 || {
