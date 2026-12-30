@@ -59,8 +59,8 @@ impl Project {
         std::fs::write(
             &program,
             format!(
-                "#!/bin/sh\necho ran > '{}'\ncat >/dev/null\nprintf \
-                 '{{\"type\":\"result\",\"is_error\":false,\"result\":\"uid=%s\"}}\\n' \"$(id -u)\"\n",
+                "#!/bin/sh\necho ran > '{}'\ncat >/dev/null\n[ \"$TMPDIR\" -ef \"$PWD\" ] && t=own || t=other\n\
+                 printf '{{\"type\":\"result\",\"is_error\":false,\"result\":\"uid=%s tmpdir=%s\"}}\\n' \"$(id -u)\" \"$t\"\n",
                 ran.display()
             ),
         )
@@ -136,7 +136,10 @@ async fn the_host_made_directory_passes_and_the_turn_runs_as_the_builder() {
 
     let frame = p.turn().await.unwrap();
     assert!(frame.starts_with("event: done"), "{frame}");
-    assert!(frame.contains(&format!("uid={BUILDER_UID}")), "{frame}");
+    assert!(
+        frame.contains(&format!("uid={BUILDER_UID} tmpdir=own")),
+        "{frame}"
+    );
     assert!(p.ran.exists());
 }
 
