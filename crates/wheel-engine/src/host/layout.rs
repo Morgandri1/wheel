@@ -2,7 +2,7 @@
 // Licensed under the PolyForm Noncommercial License 1.0.0.
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
-//! The directories the host (root) creates for a project's engine and its nodes (finding 070 H4,
+//! The directories the host (root) creates for a project's engine and its nodes (plan H4,
 //! plan `engine-uid-split.md`, layout table).
 //!
 //! The host creates only what needs root: the project dir, the dirs whose group is the agent group
@@ -187,7 +187,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     /// The host creates exactly what the kernel's table says the engine and nodes may trust:
-    /// one table each side, and this keeps them the same (finding 070 B1/AN6).
+    /// one table each side, and this keeps them the same (plan B1/AN6).
     #[test]
     fn the_host_layout_is_the_kernels_table() {
         let block = wheel_kernel::spawn::UidBlock::new(20_000, 64).unwrap();

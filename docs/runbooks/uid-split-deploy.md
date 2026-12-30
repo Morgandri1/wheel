@@ -1,4 +1,4 @@
-# Deploying the uid split (finding 070)
+# Deploying the uid split
 
 The first start of each project after this release migrates its data dir to the split layout,
 once. This runbook is for `wheel-host` with `SANDBOX_BACKEND=process` (Railway) and `docker`.

@@ -2,7 +2,7 @@
 // Licensed under the PolyForm Noncommercial License 1.0.0.
 // See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
 
-//! `wheel-host probe-uid-split` (finding 070 S0), run as the real binary.
+//! `wheel-host probe-uid-split` (plan S0), run as the real binary.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 

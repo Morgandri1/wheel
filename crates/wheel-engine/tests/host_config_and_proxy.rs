@@ -90,7 +90,7 @@ fn config_validation() {
     std::env::set_var("UID_RANGE_END", "20065");
     assert_eq!(Config::from_env().unwrap().uid_range_end, 20_065);
     // The boot self-probe's block sits just under the 31-bit limit and no range may reach it
-    // (finding 070, adversary P1).
+    // (adversary P1).
     let probe = wheel_engine::host::config::PROBE_BLOCK_BASE;
     for reaching in ["2147483648", "2147483647", &(probe + 1).to_string()] {
         std::env::set_var("UID_RANGE_END", reaching);
@@ -106,7 +106,7 @@ fn config_validation() {
     std::env::remove_var("UID_RANGE_END");
     assert_eq!(Config::from_env().unwrap().uid_range_end, 1 << 30);
 
-    // The block layout and the engine's seccomp filter are both 64 uids (finding 070).
+    // The block layout and the engine's seccomp filter are both 64 uids.
     base();
     std::env::set_var("SANDBOX_BACKEND", "process");
     std::env::set_var("UID_STRIDE", "128");
