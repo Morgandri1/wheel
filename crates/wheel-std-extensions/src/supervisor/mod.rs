@@ -489,10 +489,6 @@ pub enum StopReason {
 /// the engine only uses what it finds there, and only if no other tenant could have arranged it.
 pub const ENV_HOST_SCRATCH: &str = "WHEEL_SCRATCH_DIR";
 
-/// Where a host puts those directories unless told otherwise. Short, as is every name below it:
-/// tools make unix sockets in `$TMPDIR`, and a socket's whole path has to fit in 107 bytes.
-pub const DEFAULT_HOST_SCRATCH_ROOT: &str = "/var/lib/wheel/s";
-
 /// Refuse a host-made scratch directory that another uid could rename, replace or read.
 #[cfg(unix)]
 fn check_host_scratch(dir: &std::path::Path, parent_owner: u32, own_uid: u32) -> Result<()> {
@@ -5923,7 +5919,7 @@ done
             .unwrap()
             .as_os_str()
             .len();
-        let hosted = format!("{DEFAULT_HOST_SCRATCH_ROOT}/{}", u32::MAX).len();
+        let hosted = format!("{}/{}", wheel_kernel::layout::SCRATCH_ROOT, u32::MAX).len();
         for root in [hosted, sup.scratch_root().as_os_str().len()] {
             let socket = root + 1 + below + 1 + 40;
             assert!(
