@@ -16,10 +16,30 @@ pub mod auth_limit;
 pub mod config;
 pub mod disk;
 pub mod docker_proxy;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod engine_drop;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod engine_entry;
+pub mod kernel;
+#[cfg(unix)]
+pub mod layout;
+#[cfg(target_os = "linux")]
+pub mod migrate;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod migrate_check;
+#[cfg(target_os = "linux")]
+pub mod prepare;
 pub mod proxy;
+#[cfg(target_os = "linux")]
+pub mod recycle;
 pub mod sandbox;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod seccomp;
+pub mod self_probe;
 pub mod store;
 mod uid_floor;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod uid_probe;
 pub mod vault_key;
 
 use anyhow::Context as _;
@@ -30,7 +50,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, put};
 use axum::{Json, Router};
 use config::{Backend, Config};
-use sandbox::{Sandbox, Secrets};
+use sandbox::{Sandbox, Secrets, Status};
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
@@ -444,6 +464,8 @@ async fn clear_leftovers(state: &HostState) {
             if let Err(e) = sandbox::process::kill_strays(&state.cfg, &state.store).await {
                 tracing::error!(error = ?e, "could not clear processes left under project uids");
             }
+            #[cfg(target_os = "linux")]
+            reset_scratch_root(std::path::Path::new(&state.cfg.scratch_dir));
         }
         match state.store.uid_bases().await {
             Ok(bases) => uid_floor::sweep_scratch(
@@ -456,6 +478,47 @@ async fn clear_leftovers(state: &HostState) {
             Err(e) => tracing::error!(error = ?e, "could not read uids; scratch not swept"),
         }
     }
+}
+
+/// The scratch root is the host's own (finding 070 Q2). One left by a tenant before the split is
+/// quarantined, not deleted: it may hold planted links, and the operator removes it.
+#[cfg(target_os = "linux")]
+fn reset_scratch_root(root: &std::path::Path) {
+    match migrate::reset_scratch_root(root, &mut migrate::Kernel, 0) {
+        Ok(None) => {}
+        Ok(Some(old)) => tracing::warn!(
+            quarantine = %old.display(),
+            "quarantined a scratch root the host did not make; it is root's 0700, delete it when convenient"
+        ),
+        Err(e) => tracing::error!(error = ?e, "could not make the scratch root the host's own"),
+    }
+    let unfinished = migrate::leftover_resets(root).unwrap_or_default();
+    // Unconditionally, every boot: a block may be handed out again after a lost host.db
+    // (finding 069), and no scratch may carry over into it. Removal runs in the background;
+    // the holding dir is root's 0700, so nothing a project runs can reach it meanwhile.
+    match migrate::reset_project_scratches(root, &mut migrate::Kernel, 0) {
+        Ok(Some(hold)) => {
+            tracing::info!(held = %hold, "set every project scratch aside; each start makes it anew");
+            remove_in_background(root, std::iter::once(hold).chain(unfinished).collect());
+        }
+        Ok(None) => remove_in_background(root, unfinished),
+        Err(e) => tracing::error!(error = ?e, "could not set project scratch aside"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn remove_in_background(root: &std::path::Path, holds: Vec<String>) {
+    if holds.is_empty() {
+        return;
+    }
+    let root = root.to_path_buf();
+    std::thread::spawn(move || {
+        for hold in holds {
+            if let Err(e) = migrate::remove_reset(&root, &hold) {
+                tracing::error!(error = ?e, held = %hold, "could not remove old project scratch; root's 0700, delete it by hand");
+            }
+        }
+    });
 }
 
 /// Restart whatever was running before we went down.
@@ -636,6 +699,12 @@ pub async fn healthz(State(state): State<HostState>) -> Json<serde_json::Value> 
         },
         "disk_free_mb": disk_free_mb,
         "disk_used_percent": disk_used_percent,
+        // Non-null when projects cannot start on this kernel (finding 070), with the reason.
+        "start_refusal": kernel::start_refusal(std::path::Path::new(kernel::PROTECTED_HARDLINKS)),
+        // What this platform grants the uid split, probed once at boot (finding 070 S0).
+        "uid_split_probe": self_probe::to_json(),
+        // Plan G1 option 3: what the split does not yet contain, stated rather than implied.
+        "residuals": self_probe::residuals(state.cfg.backend),
     }))
 }
 
@@ -678,6 +747,14 @@ pub async fn get_project(State(state): State<HostState>, Path(id): Path<Uuid>) -
         Err(e) => internal(e, "reading project record"),
         Ok(None) => (StatusCode::NOT_FOUND, Json(json!({"error": "not_found"}))).into_response(),
         Ok(Some(_)) => match state.sandbox.status(&id).await {
+            Ok(status) if status != Status::Running => match state.sandbox.held_back(&id) {
+                Some(why) => (
+                    StatusCode::OK,
+                    Json(json!({ "status": "error", "last_error": why })),
+                )
+                    .into_response(),
+                None => (StatusCode::OK, Json(json!({ "status": status }))).into_response(),
+            },
             Ok(status) => (StatusCode::OK, Json(json!({ "status": status }))).into_response(),
             Err(e) => {
                 tracing::warn!(project = %id, error = ?e, "status probe failed");
@@ -714,6 +791,7 @@ pub async fn start(State(state): State<HostState>, Path(id): Path<Uuid>) -> Resp
         engine_secret: rec.engine_secret,
         vault_key: rec.vault_key,
     };
+    state.sandbox.asked_to_start(&id);
     match state.sandbox.start(&id, &secrets).await {
         Ok(()) => {
             // Record intent only after the sandbox is actually up, so a failed start does not make
@@ -755,6 +833,7 @@ pub async fn restart(State(state): State<HostState>, Path(id): Path<Uuid>) -> Re
         engine_secret: rec.engine_secret,
         vault_key: rec.vault_key,
     };
+    state.sandbox.asked_to_start(&id);
     match state.sandbox.restart(&id, &secrets).await {
         Ok(()) => (StatusCode::OK, Json(json!({"status": "running"}))).into_response(),
         Err(e) => internal(e, "restarting sandbox"),
@@ -810,6 +889,7 @@ pub async fn serve(cfg: config::Config) -> anyhow::Result<()> {
     // view; only liveness answers early, which is all the checker asks.
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     tracing::info!(addr = %bind, "listening");
+    self_probe::spawn(state.cfg.backend);
 
     // One line, at boot, because the day the volume filled nobody had this number: the platform's
     // dashboard said 127 MB of 5 GB while `df` said 100%, and the failure arrived disguised as a

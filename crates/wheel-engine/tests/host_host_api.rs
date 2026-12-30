@@ -37,6 +37,8 @@ struct Calls {
     start_secrets: Vec<String>,
     /// Vault keys the host handed down, to prove the engine gets a key it can decode.
     start_vault_keys: Vec<String>,
+    /// Starts someone asked for, the only kind that retries a held migration (U4).
+    asked: Vec<Uuid>,
 }
 
 #[derive(Clone)]
@@ -50,6 +52,7 @@ struct FakeSandbox {
     engine_base: String,
     /// How long a start takes, for tests about how long a reconcile takes.
     start_delay: std::time::Duration,
+    held_back: Option<String>,
 }
 
 impl FakeSandbox {
@@ -63,6 +66,7 @@ impl FakeSandbox {
             fail_destroy: false,
             engine_base: "http://127.0.0.1:1".into(),
             start_delay: std::time::Duration::ZERO,
+            held_back: None,
         }
     }
 
@@ -121,6 +125,12 @@ impl Sandbox for FakeSandbox {
     fn engine_base(&self, _: &Uuid) -> String {
         self.engine_base.clone()
     }
+    fn held_back(&self, _: &Uuid) -> Option<String> {
+        self.held_back.clone()
+    }
+    fn asked_to_start(&self, id: &Uuid) {
+        self.calls.lock().unwrap().asked.push(*id);
+    }
 }
 
 fn test_config() -> Config {
@@ -150,6 +160,7 @@ fn test_config() -> Config {
         reconcile_concurrency: 8,
         engine_base_url: "http://127.0.0.1:1".into(),
         oauth_allowed_projects: Vec::new(),
+        engine_disk_env: Vec::new(),
         scratch_dir: std::env::temp_dir()
             .join(format!("wheel-scratch-test-{}", uuid::Uuid::new_v4()))
             .display()
@@ -509,6 +520,29 @@ async fn get_reports_status_for_a_known_project_only() {
 }
 
 #[tokio::test]
+async fn a_project_held_back_from_migrating_says_why_on_its_status() {
+    let why = "migration_workspace_failed: node a: .git is a directory".to_string();
+    let held = |status| FakeSandbox {
+        status,
+        held_back: Some(why.clone()),
+        ..FakeSandbox::new()
+    };
+    for (sandbox, want, error) in [
+        (held(Status::Stopped), "error", Some(why.as_str())),
+        (held(Status::Running), "running", None),
+    ] {
+        let (app, _, _) = harness(sandbox);
+        let id = Uuid::new_v4();
+        let path = format!("/host/v1/projects/{id}");
+        call(&app, "PUT", &path, Some(SECRET), Some(secrets())).await;
+        let (status, body) = call(&app, "GET", &path, Some(SECRET), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], want);
+        assert_eq!(body["last_error"].as_str(), error);
+    }
+}
+
+#[tokio::test]
 async fn restart_round_trips() {
     let (app, calls, _) = harness(FakeSandbox::new());
     let id = Uuid::new_v4();
@@ -677,6 +711,26 @@ async fn healthz_reports_the_backend_in_use() {
     );
 }
 
+/// The uid split's boot self-probe (finding 070 S0) answers on healthz, behind the bearer. A host
+/// that does not drop to uid blocks says it did not probe, and why, rather than staying silent.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[tokio::test]
+async fn healthz_carries_the_uid_split_self_probe() {
+    let (app, _, _) = harness(FakeSandbox::new());
+    wheel_engine::host::self_probe::spawn(wheel_engine::host::config::Backend::Docker);
+    let (status, body) = call(&app, "GET", "/host/v1/healthz", Some(SECRET), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["uid_split_probe"],
+        serde_json::json!({
+            "state": "not_run",
+            "reason": "only the process backend drops to a uid block"
+        })
+    );
+    let (_, liveness) = call(&app, "GET", "/healthz", None, None).await;
+    assert!(liveness.get("uid_split_probe").is_none(), "{liveness}");
+}
+
 /// The one deliberate exception to "every route requires the bearer".
 ///
 /// A platform health checker cannot present the host secret. With the whole router behind the
@@ -788,6 +842,45 @@ async fn boot_rewrites_a_stored_vault_key_the_engine_could_not_decode() {
         standard,
         "and the correction must be persisted, so the next boot is already clean"
     );
+}
+
+/// U4: a reconcile is a start nobody asked for, so it never retries a held migration; the start
+/// and restart routes are, so they mark the start as asked for before it runs.
+#[tokio::test]
+async fn only_the_start_and_restart_routes_ask_for_a_start_never_a_reconcile() {
+    let path = std::env::temp_dir().join(format!("wheel-host-test-{}.db", Uuid::new_v4()));
+    let store = Arc::new(Store::open(path.to_str().unwrap()).expect("open store"));
+    let id = Uuid::new_v4();
+    store
+        .upsert(&id, "engine-secret", "dmF1bHQta2V5LXh5eg==")
+        .await
+        .unwrap();
+    store.set_desired_running(&id, true).await.unwrap();
+    let sandbox = FakeSandbox::new();
+    let calls = sandbox.calls.clone();
+    let state = HostState {
+        cfg: test_config(),
+        sandbox: Arc::new(sandbox),
+        store: store.clone(),
+        http: reqwest::Client::new(),
+        auth_limiter: Arc::new(wheel_engine::host::auth_limit::AuthLimiter::new(30)),
+        ready: wheel_engine::host::Readiness::serving_from_start(),
+    };
+    wheel_engine::host::reconcile_on_boot(&state).await;
+    {
+        let c = calls.lock().unwrap();
+        assert_eq!(c.started, [id], "reconciled");
+        assert!(c.asked.is_empty(), "but nobody asked: {:?}", c.asked);
+    }
+
+    let (app, calls, _) = harness(FakeSandbox::new());
+    let path = format!("/host/v1/projects/{id}");
+    call(&app, "PUT", &path, Some(SECRET), Some(secrets())).await;
+    for route in ["start", "restart"] {
+        let (status, _) = call(&app, "POST", &format!("{path}/{route}"), Some(SECRET), None).await;
+        assert_eq!(status, StatusCode::OK, "{route}");
+    }
+    assert_eq!(calls.lock().unwrap().asked, [id, id]);
 }
 
 /// The boot path, driven over a real socket.
@@ -1069,6 +1162,26 @@ async fn healthz_reports_how_full_the_volume_is() {
     );
     let used = body["disk_used_percent"].as_u64().expect("used percent");
     assert!(used <= 100, "{used}% used");
+}
+
+/// Finding 070 criterion 7: a kernel without hardlink protection shows on healthz as the reason
+/// projects will not start. This host's kernel decides which way it reads; both are named.
+#[tokio::test]
+async fn healthz_names_a_kernel_projects_cannot_start_on() {
+    let (app, _calls, _store) = harness(FakeSandbox::new());
+    let (_, body) = call(&app, "GET", "/host/v1/healthz", Some(SECRET), None).await;
+    let protected =
+        std::fs::read_to_string("/proc/sys/fs/protected_hardlinks").is_ok_and(|v| v.trim() == "1");
+    if protected {
+        assert!(body["start_refusal"].is_null(), "{body}");
+    } else {
+        assert!(
+            body["start_refusal"]
+                .as_str()
+                .is_some_and(|r| r.starts_with("protected_hardlinks_")),
+            "{body}"
+        );
+    }
 }
 
 /// A slow reconcile must look slow, not dead — and must not take N × the start timeout.

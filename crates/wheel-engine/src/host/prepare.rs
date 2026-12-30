@@ -1,0 +1,568 @@
+// Copyright Morgan Metz
+// Licensed under the PolyForm Noncommercial License 1.0.0.
+// See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
+
+//! What root does to a project's data dir before its engine runs, the same for both backends
+//! (finding 070 H5/H6): the one-time uid split migration, the layout, and freeing retired slots.
+//! The process backend calls it from the host; the docker backend from `wheel-host engine-entry`
+//! inside the container.
+
+use std::future::Future;
+use std::os::fd::AsFd;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+
+use crate::host::{layout, migrate, recycle};
+
+/// One project's block and where its files are.
+pub struct Block<'a> {
+    pub data: &'a Path,
+    pub scratch: &'a Path,
+    pub proc_root: &'a Path,
+    pub base: u32,
+    pub stride: u32,
+    /// Names the project in log lines.
+    pub label: &'a str,
+}
+
+impl Block<'_> {
+    pub fn ids(&self) -> layout::Ids {
+        layout::Ids::for_block(self.base)
+    }
+
+    pub fn engine_tmp(&self) -> PathBuf {
+        self.data.join(layout::ENGINE_TMP)
+    }
+
+    /// Nothing of the block is alive, by any of its uids (plan U1a).
+    pub fn ensure_quiet(&self) -> Result<()> {
+        match migrate::block_process(self.proc_root, self.base, self.stride)? {
+            None => Ok(()),
+            Some(pid) => {
+                bail!("refusing to migrate: pid {pid} still runs in the project's uid block")
+            }
+        }
+    }
+
+    /// Brings a dir from before the uid split to its layout, once (plan Mechanism 11). The engine
+    /// says which node owns what (`run_migrate_uids` runs `wheel-engine --migrate-uids` as the
+    /// block's engine); root checks that answer, and the tree, while nothing of the block is
+    /// alive. A dir that never had a database has no owners to find. A missing or marked dir is
+    /// left alone. `run_migrate_uids(true)` is the engine's read-only `--check`, run first, before
+    /// anything is stopped or changed: a board the split cannot place refuses here, whole.
+    /// `recorded` is root's own record that the dir was migrated (host.db); the in-dir marker
+    /// only counts when it is root's single-link file. `explicit` is a start someone asked for
+    /// (the host's start or restart route), the only kind that retries a refused migration (U4).
+    pub async fn migrate_if_needed<F, Fut>(
+        &self,
+        recorded: bool,
+        explicit: bool,
+        run_migrate_uids: F,
+    ) -> Result<()>
+    where
+        F: Fn(bool) -> Fut,
+        Fut: Future<Output = Result<()>>,
+    {
+        let data = self.data;
+        if recorded || std::fs::symlink_metadata(data).is_err() || migrate::is_marked(data) {
+            return Ok(());
+        }
+        let needed = migrate::space_needed(data)?;
+        let free = crate::host::disk::space(data)?.free_bytes;
+        if free < needed {
+            bail!("refusing to start: migration_disk_low: the uid split migration needs {needed} bytes free on the data volume and {free} are");
+        }
+        let has_db = std::fs::symlink_metadata(data.join("wheel.db")).is_ok();
+        let now = unix_now();
+        if let Some(held) = backoff::holds(data, explicit, now) {
+            bail!("refusing to start: {held}");
+        }
+        let backed_off = |e: anyhow::Error| backoff::on_refusal(data, e, now);
+        if has_db {
+            run_migrate_uids(true).await.map_err(backed_off)?;
+        }
+        self.ensure_quiet()?;
+        if has_db {
+            layout::ensure_dir(&self.engine_tmp(), self.base, self.base, 0o700)?;
+            run_migrate_uids(false).await.map_err(backed_off)?;
+            self.ensure_quiet()?;
+        }
+        let mut owner = migrate::Kernel;
+        let mut mig = migrate::Migration::new(data, self.ids(), &mut owner)?;
+        let manifest = if has_db {
+            mig.manifest()?
+        } else {
+            migrate::Manifest::empty(self.base)
+        };
+        let applied = mig.apply(&manifest);
+        for note in &mig.notes {
+            tracing::warn!(project = %self.label, "uid split migration: {note}");
+        }
+        applied.context("refusing to start: the uid split migration failed")?;
+        backoff::clear(data);
+        // The old scratch was one uid's; it is quarantined whole, and the layout step makes the
+        // split one.
+        if let Some(aside) = quarantine_old_scratch(self.scratch)? {
+            tracing::warn!(project = %self.label, quarantine = %aside.display(), "quarantined the old scratch");
+        }
+        tracing::warn!(
+            project = %self.label,
+            "migrated to the uid split: every agent could read every other agent's credentials \
+             before it, so re-issue the OAuth and API credentials in creds/ and rotate vault values"
+        );
+        Ok(())
+    }
+
+    /// The layout under the data dir and the scratch root, then the split marker on a dir that
+    /// has none (a new one). Refuses a dir from before the split: that is the migration's.
+    pub fn ensure_layout(&self) -> Result<()> {
+        let ids = self.ids();
+        layout::ensure(self.data, ids)?;
+        migrate::check_engine_files(self.data, ids.engine_uid)?;
+        if !migrate::is_marked(self.data) {
+            let fd = migrate::open_dir(self.data)?;
+            migrate::write_marker(std::os::fd::AsFd::as_fd(&fd), &mut migrate::Kernel)?;
+        }
+        layout::ensure_scratch(self.scratch, ids)
+    }
+
+    /// Frees the slots of deleted nodes once nothing of theirs is left (H6). Runs after the layout
+    /// is in place and before the engine, which reads the freed list at boot. Never refuses the
+    /// start (adversary M4): a slot that cannot be recycled, or a retired list that cannot be read
+    /// or answered, frees nothing, so every such slot stays retired and the engine never reissues
+    /// it. Each slot's own failure is a note; anything else is logged here.
+    pub fn recycle_retired(&self) -> Result<()> {
+        if let Err(e) = self.try_recycle_retired() {
+            tracing::error!(project = %self.label, error = %format_args!("{e:#}"), "slot recycle freed nothing; every retired slot stays retired");
+        }
+        Ok(())
+    }
+
+    fn try_recycle_retired(&self) -> Result<()> {
+        let ids = self.ids();
+        let Some(retired) = recycle::read(self.data, ids)? else {
+            return Ok(());
+        };
+        let places = recycle::Places {
+            data_dir: self.data,
+            scratch: self.scratch,
+            proc_root: self.proc_root,
+            temp: recycle::SHARED_TEMP.map(PathBuf::from).to_vec(),
+            sysvipc: self.proc_root.join("sysvipc"),
+        };
+        let mut notes = Vec::new();
+        let freed = recycle::recycle(&places, &retired, ids, &mut migrate::Kernel, &mut notes);
+        for note in &notes {
+            tracing::warn!(project = %self.label, "slot recycle: {note}");
+        }
+        let freed = freed.context("recycling retired slots")?;
+        tracing::info!(project = %self.label, ?freed, "recycled retired slots");
+        Ok(())
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Holding back a board the split cannot place (plan U4). Every attempt copies each node's git
+/// store again, so once the engine refuses with `migration_workspace_failed` the project is never
+/// migrated again on its own: a reconcile, docker's restart policy or any other start nobody asked
+/// for is refused at once with the recorded reason. Only an explicit start retries, and not within
+/// [`backoff::DEBOUNCE_SECS`] of the last refusal, so a double submit or the API's own retry of
+/// that start does not run the copies twice. The record is root's single-link file in the data
+/// dir; no process of the block is alive while the project is held, and a record anyone else made
+/// is ignored.
+pub(crate) mod backoff {
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+    use std::path::Path;
+
+    use anyhow::Result;
+    use serde::{Deserialize, Serialize};
+
+    use crate::host::migrate;
+
+    pub const RECORD: &str = ".uid-split-refused";
+    /// What an engine refusal says when the board's workspaces cannot be split.
+    pub const WORKSPACE_FAILED: &str = "migration_workspace_failed";
+    pub const DEBOUNCE_SECS: u64 = 30;
+    const REASON_MAX: usize = 2048;
+    const RECORD_MAX: i64 = 8192;
+
+    #[derive(Debug, Serialize, Deserialize, PartialEq)]
+    pub struct Record {
+        pub refusals: u32,
+        /// When the last refusal was recorded, unix seconds.
+        pub at: u64,
+        pub reason: String,
+    }
+
+    impl std::fmt::Display for Record {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "{WORKSPACE_FAILED}: the uid split migration refused {} time(s), last at {} (unix); \
+                 it runs again only on an explicit start: {}",
+                self.refusals, self.at, self.reason
+            )
+        }
+    }
+
+    /// The record, if root wrote it.
+    pub fn read(data: &Path) -> Option<Record> {
+        let dir = migrate::open_dir(data).ok()?;
+        let fd = migrate::open_nofollow(dir.as_fd(), RECORD).ok()??;
+        let st = migrate::fstat(fd.as_fd()).ok()?;
+        // SAFETY: no arguments, cannot fail.
+        let me = unsafe { libc::geteuid() };
+        if migrate::kind(&st) != libc::S_IFREG
+            || st.st_nlink != 1
+            || st.st_uid != me
+            || st.st_size > RECORD_MAX
+        {
+            return None;
+        }
+        serde_json::from_reader(std::fs::File::from(fd)).ok()
+    }
+
+    /// The refusal that keeps this start from migrating, if any: every one that is not explicit,
+    /// and an explicit one within the debounce of the last refusal.
+    pub fn holds(data: &Path, explicit: bool, now: u64) -> Option<Record> {
+        read(data).filter(|r| !explicit || now < r.at.saturating_add(DEBOUNCE_SECS))
+    }
+
+    /// A refusal from the engine's migration: a workspace failure is recorded and held; anything
+    /// else passes through as it was.
+    pub fn on_refusal(data: &Path, e: anyhow::Error, now: u64) -> anyhow::Error {
+        let text = format!("{e:#}");
+        if !text.contains(WORKSPACE_FAILED) {
+            return e;
+        }
+        let record = Record {
+            refusals: read(data).map_or(0, |r| r.refusals).saturating_add(1),
+            at: now,
+            reason: text.chars().take(REASON_MAX).collect(),
+        };
+        match write(data, &record) {
+            Ok(()) => e.context("held: no migration of this project until an explicit start"),
+            Err(w) => e.context(format!("could not record the refusal: {w:#}")),
+        }
+    }
+
+    /// A migration that went through.
+    pub fn clear(data: &Path) {
+        if let Ok(dir) = migrate::open_dir(data) {
+            if let Ok(name) = migrate::cstr(RECORD) {
+                // SAFETY: valid fd and name; unlinks the name, never follows it.
+                unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
+            }
+        }
+    }
+
+    fn write(data: &Path, record: &Record) -> Result<()> {
+        let dir = migrate::open_dir(data)?;
+        let staged = migrate::cstr(&format!("{RECORD}.{}", uuid::Uuid::new_v4().simple()))?;
+        // SAFETY: valid fd and name; O_EXCL with O_NOFOLLOW never opens anything already there.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                staged.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(migrate::last_os("writing the migration refusal"));
+        }
+        // SAFETY: just opened.
+        let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        std::io::Write::write_all(&mut &file, serde_json::to_string(record)?.as_bytes())?;
+        file.sync_all()?;
+        let name = migrate::cstr(RECORD)?;
+        // SAFETY: valid fd and names; rename replaces whatever is at the name, never follows it.
+        if unsafe {
+            libc::renameat(
+                dir.as_raw_fd(),
+                staged.as_ptr(),
+                dir.as_raw_fd(),
+                name.as_ptr(),
+            )
+        } != 0
+        {
+            let e = migrate::last_os("placing the migration refusal");
+            // SAFETY: valid fd and name.
+            unsafe { libc::unlinkat(dir.as_raw_fd(), staged.as_ptr(), 0) };
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+/// How much of a failed `--migrate-uids --check` report goes into the refusal.
+const CHECK_REPORT_MAX: usize = 4096;
+
+/// A `--migrate-uids` run's exit as the start's outcome. A failed `--check` carries its whole
+/// report (capped); a failed migration its last line.
+pub(crate) fn migrate_outcome(
+    status: std::process::ExitStatus,
+    stderr: &[u8],
+    check: bool,
+) -> Result<()> {
+    if status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(stderr);
+    if check {
+        let report: String = stderr.chars().take(CHECK_REPORT_MAX).collect();
+        bail!("refusing to start: the uid split cannot place this board (wheel-engine --migrate-uids --check exited with {status}):\n{}", report.trim_end());
+    }
+    bail!(
+        "refusing to start: wheel-engine --migrate-uids exited with {status}: {}",
+        stderr.lines().last().unwrap_or("")
+    )
+}
+
+/// `S` as one uid left it before the split, moved aside under the scratch root (plan Q2), never
+/// walked. Absent is fine.
+fn quarantine_old_scratch(scratch: &Path) -> Result<Option<std::path::PathBuf>> {
+    let (Some(parent), Some(name)) = (scratch.parent(), scratch.file_name()) else {
+        anyhow::bail!("{} has no parent", scratch.display());
+    };
+    if std::fs::symlink_metadata(scratch).is_err() {
+        return Ok(None);
+    }
+    let parent_fd = migrate::open_dir(parent)?;
+    let name = migrate::cstr(name.to_str().context("the scratch dir is not utf-8")?)?;
+    // SAFETY: no arguments, cannot fail. Root in production; the caller in a test.
+    let me = unsafe { libc::geteuid() };
+    let aside = migrate::move_aside(parent_fd.as_fd(), &name, &mut migrate::Kernel, me)?;
+    Ok(Some(parent.join(aside)))
+}
+
+#[cfg(test)]
+mod quarantine_tests {
+    use super::*;
+
+    #[test]
+    fn the_old_scratch_is_moved_aside_whole_and_never_walked() {
+        let root = std::env::temp_dir().join(format!("wheel-prep-{}", uuid::Uuid::new_v4()));
+        let s = root.join("20000");
+        std::fs::create_dir_all(s.join("deep")).unwrap();
+        std::os::unix::fs::symlink("/etc", s.join("deep/planted")).unwrap();
+        let aside = quarantine_old_scratch(&s).unwrap().unwrap();
+        assert!(!s.exists());
+        assert!(std::fs::symlink_metadata(aside.join("deep/planted"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(std::fs::metadata(&aside).unwrap().mode() & 0o7777, 0o700);
+        assert_eq!(quarantine_old_scratch(&s).unwrap(), None, "absent is fine");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    #[test]
+    fn the_read_only_check_runs_first_and_a_refusal_stops_everything() {
+        let root = std::env::temp_dir().join(format!("wheel-prep-{}", uuid::Uuid::new_v4()));
+        let (data, scratch, proc_root) = (root.join("p"), root.join("s"), root.join("proc"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&proc_root).unwrap();
+        std::fs::write(data.join("wheel.db"), "db").unwrap();
+        let base = 40_000;
+        std::fs::create_dir(proc_root.join("9")).unwrap();
+        std::fs::write(
+            proc_root.join("9/status"),
+            format!("State:\tS\nUid:\t{base}\t{base}\t{base}\t{base}\n"),
+        )
+        .unwrap();
+        let block = Block {
+            data: &data,
+            scratch: &scratch,
+            proc_root: &proc_root,
+            base,
+            stride: 64,
+            label: "t",
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let calls = std::cell::RefCell::new(Vec::new());
+        assert!(rt
+            .block_on(block.migrate_if_needed(true, false, |_| async {
+                anyhow::bail!("a recorded split never migrates again")
+            }))
+            .is_ok());
+        let refused = rt.block_on(block.migrate_if_needed(false, false, |check| {
+            calls.borrow_mut().push(check);
+            async { anyhow::bail!("node x does not fit") }
+        }));
+        assert!(refused.is_err());
+        assert_eq!(*calls.borrow(), [true], "only the check ran");
+        assert!(
+            !data.join(layout::ENGINE_TMP).exists(),
+            "nothing was changed"
+        );
+
+        calls.borrow_mut().clear();
+        let busy = rt.block_on(block.migrate_if_needed(false, false, |check| {
+            calls.borrow_mut().push(check);
+            async { Ok(()) }
+        }));
+        assert!(busy.unwrap_err().to_string().contains("pid 9"));
+        assert_eq!(
+            *calls.borrow(),
+            [true],
+            "checked before the block is found busy"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_retired_list_that_cannot_be_answered_frees_nothing_and_the_project_still_starts() {
+        let root = std::env::temp_dir().join(format!("wheel-prep-{}", uuid::Uuid::new_v4()));
+        let (data, scratch, proc_root) = (root.join("p"), root.join("s"), root.join("proc"));
+        std::fs::create_dir_all(data.join(layout::ENGINE_TMP)).unwrap();
+        std::fs::create_dir_all(&proc_root).unwrap();
+        std::fs::write(
+            data.join(layout::ENGINE_TMP).join(recycle::RETIRED),
+            "{ not the engine's list",
+        )
+        .unwrap();
+        let block = Block {
+            data: &data,
+            scratch: &scratch,
+            proc_root: &proc_root,
+            base: 40_000,
+            stride: 64,
+            label: "t",
+        };
+        assert!(block.recycle_retired().is_ok(), "the start goes on");
+        assert!(
+            !data
+                .join(layout::ENGINE_TMP)
+                .join(recycle::RECYCLED)
+                .exists(),
+            "nothing freed, so nothing is reissued"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_board_whose_workspaces_cannot_split_runs_again_only_on_an_explicit_start() {
+        let root = std::env::temp_dir().join(format!("wheel-prep-{}", uuid::Uuid::new_v4()));
+        let (data, scratch, proc_root) = (root.join("p"), root.join("s"), root.join("proc"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&proc_root).unwrap();
+        std::fs::write(data.join("wheel.db"), "db").unwrap();
+        let block = Block {
+            data: &data,
+            scratch: &scratch,
+            proc_root: &proc_root,
+            base: 40_000,
+            stride: 64,
+            label: "t",
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let calls = std::cell::Cell::new(0);
+        let attempt = |explicit| {
+            rt.block_on(block.migrate_if_needed(false, explicit, |_| {
+                calls.set(calls.get() + 1);
+                async { anyhow::bail!("migration_workspace_failed: node a: .git is a directory") }
+            }))
+            .unwrap_err()
+            .to_string()
+        };
+        let first = attempt(false);
+        assert_eq!(calls.get(), 1);
+        assert!(first.contains("held"), "{first}");
+        let again = attempt(false);
+        assert_eq!(
+            calls.get(),
+            1,
+            "a start nobody asked for never migrates again"
+        );
+        assert!(
+            again.contains("migration_workspace_failed") && again.contains("node a"),
+            "the reason is surfaced: {again}"
+        );
+        attempt(true);
+        assert_eq!(
+            calls.get(),
+            1,
+            "nor does an explicit one within the debounce"
+        );
+
+        let rec = backoff::read(&data).unwrap();
+        assert_eq!(rec.refusals, 1);
+        let later = rec.at + backoff::DEBOUNCE_SECS;
+        assert!(
+            backoff::holds(&data, false, later + 3600).is_some(),
+            "time alone never frees it"
+        );
+        assert!(
+            backoff::holds(&data, true, later).is_none(),
+            "an explicit start retries"
+        );
+
+        let other = backoff::on_refusal(&data, anyhow::anyhow!("pid 9 still runs"), later);
+        assert!(
+            !format!("{other:#}").contains("held"),
+            "only a workspace refusal"
+        );
+        let e = backoff::on_refusal(
+            &data,
+            anyhow::anyhow!("migration_workspace_failed: x"),
+            later,
+        );
+        assert!(format!("{e:#}").contains("held"));
+        assert_eq!(backoff::read(&data).unwrap().refusals, 2);
+
+        backoff::clear(&data);
+        assert!(backoff::read(&data).is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_planted_refusal_record_counts_for_nothing() {
+        let root = std::env::temp_dir().join(format!("wheel-prep-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("real"), r#"{"refusals":1,"at":99,"reason":"x"}"#).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join(backoff::RECORD)).unwrap();
+        assert!(
+            backoff::read(&root).is_none(),
+            "a link is not root's record"
+        );
+        std::fs::remove_file(root.join(backoff::RECORD)).unwrap();
+        std::fs::hard_link(root.join("real"), root.join(backoff::RECORD)).unwrap();
+        assert!(backoff::read(&root).is_none(), "nor is a second link");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_check_carries_its_report_and_a_failed_migration_its_last_line() {
+        use std::os::unix::process::ExitStatusExt;
+        let failed = std::process::ExitStatus::from_raw(1 << 8);
+        let report = b"node a: no slot\nnode b: no slot\n";
+        let e = migrate_outcome(failed, report, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("node a: no slot") && e.contains("node b: no slot"),
+            "{e}"
+        );
+        let e = migrate_outcome(failed, report, false)
+            .unwrap_err()
+            .to_string();
+        assert!(!e.contains("node a") && e.contains("node b"), "{e}");
+        let long = vec![b'x'; CHECK_REPORT_MAX * 2];
+        let e = migrate_outcome(failed, &long, true)
+            .unwrap_err()
+            .to_string();
+        assert!(e.len() < CHECK_REPORT_MAX + 200);
+        assert!(migrate_outcome(std::process::ExitStatus::from_raw(0), b"", true).is_ok());
+    }
+}

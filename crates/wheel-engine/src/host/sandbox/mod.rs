@@ -54,6 +54,14 @@ pub trait Sandbox: Send + Sync {
     async fn status(&self, id: &Uuid) -> Result<Status>;
     /// Base URL of this project's engine control plane, for the host's proxy.
     fn engine_base(&self, id: &Uuid) -> String;
+    /// Why the project is being kept from starting, if something is (plan U4's migration
+    /// back-off), for its status.
+    fn held_back(&self, _id: &Uuid) -> Option<String> {
+        None
+    }
+    /// The next start of this project is one someone asked for (the host's start or restart
+    /// route), not a reconcile: only such a start retries a held migration (plan U4).
+    fn asked_to_start(&self, _id: &Uuid) {}
 }
 
 #[cfg(test)]

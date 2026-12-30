@@ -13,14 +13,20 @@ use std::path::{Path, PathBuf};
 
 /// `nobody` and the two "no such uid" values. Things that are not ours run and own files as these.
 pub(crate) fn is_reserved(uid: u32) -> bool {
-    matches!(uid, 65_534 | 65_535 | u32::MAX)
+    matches!(uid, 65_534 | 65_535 | u32::MAX) || probe_block().contains(&uid)
 }
 
-/// Whether the block at `base` would give a project `nobody` or its 16-bit "no such uid".
+fn probe_block() -> std::ops::Range<u32> {
+    let base = super::config::PROBE_BLOCK_BASE;
+    base..base + super::config::UID_BLOCK
+}
+
+/// Whether the block at `base` would give a project `nobody`, its 16-bit "no such uid", or any
+/// uid of the boot self-probe's block.
 pub(crate) fn holds_reserved(base: u32, stride: u32) -> bool {
-    [65_534, 65_535]
-        .iter()
-        .any(|&uid| uid >= base && uid - base < stride)
+    let block = base..base.saturating_add(stride);
+    [65_534, 65_535].iter().any(|uid| block.contains(uid))
+        || (block.start < probe_block().end && probe_block().start < block.end)
 }
 
 /// The first base above every uid in `uids` that owns a top-level entry of any of `dirs`, or `None`
@@ -109,6 +115,36 @@ pub(crate) fn sweep_scratch(scratch_root: &Path, uids: &Range<u32>, bases: &[u32
 }
 
 /// Remove whatever is at `path`, without following it if it is a link. Nothing there is fine.
+/// On Linux by `rm` in a child ([`crate::host::migrate::rm_at`], adversary M2): no tree, however
+/// deep, is walked by the host. Root runs it: what is here belongs to no project the host knows,
+/// so there is no one owner to run it as.
+#[cfg(target_os = "linux")]
+pub(crate) fn remove(path: &Path) -> std::io::Result<()> {
+    use std::os::fd::AsFd;
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(std::io::Error::other(format!(
+            "{} has no parent",
+            path.display()
+        )));
+    };
+    let parent = match crate::host::migrate::open_dir(parent) {
+        Ok(fd) => fd,
+        Err(e) if is_missing(&e) => return Ok(()),
+        Err(e) => return Err(std::io::Error::other(format!("{e:#}"))),
+    };
+    let name = std::ffi::CString::new(name.as_encoded_bytes())
+        .map_err(|_| std::io::Error::other("a nul in the name"))?;
+    crate::host::migrate::rm_at(parent.as_fd(), &name, None)
+        .map_err(|e| std::io::Error::other(format!("{e:#}")))
+}
+
+#[cfg(target_os = "linux")]
+fn is_missing(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+}
+
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn remove(path: &Path) -> std::io::Result<()> {
     let gone = std::fs::symlink_metadata(path).and_then(|meta| {
         if meta.is_dir() {
@@ -126,6 +162,23 @@ pub(crate) fn remove(path: &Path) -> std::io::Result<()> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_probe_block_is_never_a_projects() {
+        let probe = crate::host::config::PROBE_BLOCK_BASE;
+        assert!(holds_reserved(probe, 64));
+        assert!(
+            holds_reserved(probe - 32, 64),
+            "a block overlapping it from below"
+        );
+        assert!(holds_reserved(probe + 63, 64));
+        assert!(
+            !holds_reserved(probe - 64, 64),
+            "the block just under it is free"
+        );
+        assert!(is_reserved(probe) && is_reserved(probe + 63));
+        assert!(!is_reserved(probe - 1) && !is_reserved(probe + 64));
+    }
 
     #[test]
     fn the_sweep_removes_only_what_no_record_holds_and_follows_no_link() {

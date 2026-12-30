@@ -83,6 +83,8 @@ pub struct PlanPreview {
     /// Removals, kept as their own kinds so the UI can show them apart from everything else.
     pub delete_wires: Vec<WireRef>,
     pub delete_nodes: Vec<DeletePreview>,
+    /// Each agent workspace whose clone URL or token source changes, old and new (adversary U3).
+    pub workspace_git: Vec<crate::apply::WorkspaceGitChange>,
 }
 
 #[derive(Debug, Serialize)]
@@ -126,6 +128,7 @@ impl From<&Plan> for PlanPreview {
                     wires: n.wires.clone(),
                 })
                 .collect(),
+            workspace_git: p.workspace_git.clone(),
         }
     }
 }

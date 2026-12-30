@@ -171,14 +171,24 @@ fn host_config_validation() {
     // Agents' TMPDIR lives under it, and tools make unix sockets there.
     base();
     std::env::set_var("SANDBOX_BACKEND", "process");
-    std::env::set_var("WHEEL_SCRATCH_ROOT", format!("/{}", "s".repeat(37)));
-    assert!(Config::from_env().is_ok(), "38 bytes leave exactly enough");
-    std::env::set_var("WHEEL_SCRATCH_ROOT", format!("/{}", "s".repeat(38)));
-    let refused = Config::from_env()
-        .err()
-        .expect("39 bytes leave too little")
-        .to_string();
-    assert!(refused.contains("WHEEL_SCRATCH_ROOT"), "{refused}");
+    assert_eq!(
+        Config::from_env().unwrap().scratch_dir,
+        "/tmp/wheel-scratch",
+        "pinned by default"
+    );
+    std::env::set_var("WHEEL_SCRATCH_ROOT", "/tmp/wheel-scratch");
+    assert!(Config::from_env().is_ok());
+    for other in ["/var/lib/wheel/s", "/tmp/wheel-scratch/", "/tmp/s"] {
+        std::env::set_var("WHEEL_SCRATCH_ROOT", other);
+        let refused = Config::from_env()
+            .err()
+            .expect("any other root is refused at boot")
+            .to_string();
+        assert!(
+            refused.contains("WHEEL_SCRATCH_ROOT") && refused.contains("/tmp/wheel-scratch"),
+            "{refused}"
+        );
+    }
     std::env::set_var("SANDBOX_BACKEND", "docker");
     assert!(Config::from_env().is_ok(), "docker makes no scratch root");
     std::env::remove_var("WHEEL_SCRATCH_ROOT");

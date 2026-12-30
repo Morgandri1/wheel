@@ -205,6 +205,7 @@ fn cfg(data_dir: &str) -> Config {
         reconcile_concurrency: 8,
         engine_base_url: "http://127.0.0.1:7000".into(),
         oauth_allowed_projects: Vec::new(),
+        engine_disk_env: Vec::new(),
         scratch_dir: std::env::temp_dir()
             .join(format!("wheel-scratch-test-{}", uuid::Uuid::new_v4()))
             .display()
@@ -244,14 +245,22 @@ async fn the_container_we_ask_for_is_the_locked_down_one() {
     };
     let host = &body["HostConfig"];
 
-    // Unprivileged from the start: with no capabilities the entrypoint cannot drop to this itself.
-    assert_eq!(body["User"], serde_json::json!("10001:10001"));
+    // Root for `wheel-host engine-entry` only, which drops to the block's engine before the engine
+    // runs (finding 070 H7). Every capability dropped, and back only what that step needs: the
+    // engine keeps SETUID/SETGID for its children, the rest go with the drop.
+    assert_eq!(body["User"], serde_json::json!("0:0"));
     assert_eq!(host["CapDrop"], serde_json::json!(["ALL"]));
-    // No capability is added back. F007 (per-node uid isolation) is not yet implemented -- nothing
-    // in the engine calls setuid/setgid -- so granting SETUID/SETGID here would be capability
-    // surface on a hostile container with no code that uses it. Add it back in the same commit that
-    // lands the setuid/setgid calls.
-    assert_eq!(host["CapAdd"], serde_json::Value::Null);
+    assert_eq!(
+        host["CapAdd"],
+        serde_json::json!([
+            "SETUID",
+            "SETGID",
+            "SETPCAP",
+            "CHOWN",
+            "DAC_OVERRIDE",
+            "FOWNER"
+        ])
+    );
     assert_eq!(
         host["SecurityOpt"],
         serde_json::json!(["no-new-privileges"])

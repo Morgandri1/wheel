@@ -176,7 +176,10 @@ impl Store {
                desired_running  INTEGER NOT NULL DEFAULT 0,
                -- Base uid of this project's range, for the process backend. UNIQUE because two
                -- projects sharing a uid would mean two tenants sharing a filesystem identity.
-               uid_base         INTEGER UNIQUE
+               uid_base         INTEGER UNIQUE,
+               -- Set by root once the project's data dir is in the uid-split layout. Root's own
+               -- record: a marker in the data dir is the engine's to delete (adversary B2).
+               uid_split        INTEGER NOT NULL DEFAULT 0
              );
              -- The uid watermark lives outside the projects table on purpose. Deriving the next
              -- uid from max(uid_base) looked right and was not: deleting a project removes its
@@ -190,6 +193,10 @@ impl Store {
         // Migrate databases created before uid allocation existed. sqlite has no
         // ADD COLUMN IF NOT EXISTS, so a duplicate-column error here is the success case.
         let _ = conn.execute("ALTER TABLE projects ADD COLUMN uid_base INTEGER", []);
+        let _ = conn.execute(
+            "ALTER TABLE projects ADD COLUMN uid_split INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         #[cfg(unix)]
         refuse_if_exposed(path)?;
         Ok(Store {
@@ -349,6 +356,29 @@ impl Store {
         Ok(())
     }
 
+    /// Whether root has recorded this project's data dir as migrated to the uid split.
+    pub async fn uid_split(&self, id: &Uuid) -> Result<bool> {
+        let c = self.conn.lock().await;
+        let split: Option<i64> = c
+            .query_row(
+                "SELECT uid_split FROM projects WHERE id = ?1",
+                rusqlite::params![id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(split == Some(1))
+    }
+
+    /// Records the project's data dir as migrated. Never cleared: a split dir never goes back.
+    pub async fn mark_uid_split(&self, id: &Uuid) -> Result<()> {
+        let c = self.conn.lock().await;
+        c.execute(
+            "UPDATE projects SET uid_split = 1 WHERE id = ?1",
+            rusqlite::params![id.to_string()],
+        )?;
+        Ok(())
+    }
+
     pub async fn delete(&self, id: &Uuid) -> Result<()> {
         let c = self.conn.lock().await;
         c.execute(
@@ -356,6 +386,17 @@ impl Store {
             rusqlite::params![id.to_string()],
         )?;
         Ok(())
+    }
+
+    /// Every project the host has a record of.
+    pub async fn all_ids(&self) -> Result<Vec<Uuid>> {
+        let c = self.conn.lock().await;
+        let mut stmt = c.prepare("SELECT id FROM projects")?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .filter_map(|r| r.ok().and_then(|s| Uuid::parse_str(&s).ok()))
+            .collect();
+        Ok(ids)
     }
 
     /// Projects that were running when we last knew — the set to restore on boot.
@@ -507,6 +548,22 @@ mod tests {
             let id = project(&s).await;
             assert_eq!(s.allocate_uid(&id, 65_408, 64).await.unwrap(), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn allocation_never_hands_out_the_probe_block() {
+        let probe = crate::host::config::PROBE_BLOCK_BASE;
+        let (mut s, _) = store();
+        s.floor_uids_from(Vec::new(), probe - 64..probe + 192, 64)
+            .unwrap();
+        let mut bases = Vec::new();
+        for _ in 0..3 {
+            let id = project(&s).await;
+            bases.push(s.allocate_uid(&id, probe - 64, 64).await.unwrap());
+        }
+        assert_eq!(bases, [probe - 64, probe + 64, probe + 128]);
+        let id = project(&s).await;
+        assert!(s.allocate_uid(&id, probe - 64, 64).await.is_err());
     }
 
     #[test]
@@ -883,6 +940,21 @@ mod journal_mode_tests {
     /// On a filesystem that can host a `-shm` the host stays on an ordinary connection, so an
     /// operator can still open `host.db` with sqlite3 and a test can still break it from outside.
     /// Taking the lock everywhere would have removed both, and two host tests caught exactly that.
+    #[tokio::test]
+    async fn the_split_record_is_roots_and_survives_a_secret_rotation() {
+        let dir = std::env::temp_dir().join(format!("wheel-host-split-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("host.db").display().to_string()).unwrap();
+        let id = Uuid::new_v4();
+        assert!(!store.uid_split(&id).await.unwrap(), "no record");
+        store.upsert(&id, "s", "dg").await.unwrap();
+        assert!(!store.uid_split(&id).await.unwrap());
+        store.mark_uid_split(&id).await.unwrap();
+        store.upsert(&id, "s2", "dg2").await.unwrap();
+        assert!(store.uid_split(&id).await.unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[tokio::test]
     async fn a_normal_volume_is_left_open_to_other_readers() {
         let dir = std::env::temp_dir().join(format!("wheel-host-open-{}", Uuid::new_v4()));

@@ -24,7 +24,7 @@
 //!
 //! Pure: no I/O, no clock. The proxy in `super` owns the socket.
 
-use crate::host::sandbox::docker::ENGINE_USER;
+use crate::host::sandbox::docker::{CAP_ADD, CONTAINER_USER, DOCKER_BLOCK_BASE};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -334,15 +334,15 @@ impl Policy {
         if str_field(obj, "Image")? != self.image {
             return deny("image is not the configured engine image");
         }
-        if str_field(obj, "User")? != ENGINE_USER {
-            return deny("User is not the engine's unprivileged user");
+        if str_field(obj, "User")? != CONTAINER_USER {
+            return deny("User is not the engine entry's user");
         }
         let labels = labels(obj.get("Labels"), id, true)?;
         let env = self.env(id, obj.get("Env"))?;
         let host_config = self.host_config(id, obj.get("HostConfig"))?;
         Ok(json!({
             "Image": self.image,
-            "User": ENGINE_USER,
+            "User": CONTAINER_USER,
             "Env": env,
             "Labels": labels,
             "HostConfig": host_config,
@@ -375,6 +375,11 @@ impl Policy {
                 "WHEEL_DATA_DIR" => val == "/data",
                 "WHEEL_LOG" => val == "json",
                 "WHEEL_ROLE" => val == "engine",
+                "WHEEL_UID_BASE" => val == DOCKER_BLOCK_BASE.to_string(),
+                "WHEEL_UID_STRIDE" => val == crate::host::config::UID_BLOCK.to_string(),
+                k if crate::host::config::ENGINE_DISK_ENV.contains(&k) => {
+                    val.parse::<u64>().is_ok()
+                }
                 _ => return deny(format!("Env key {k:?} is not permitted")),
             };
             if !fits {
@@ -382,7 +387,7 @@ impl Policy {
             }
             found.push((k, val));
         }
-        const ORDER: [&str; 8] = [
+        const ORDER: [&str; 10] = [
             "WHEEL_PROJECT_ID",
             "WHEEL_ENGINE_SECRET",
             "WHEEL_VAULT_KEY",
@@ -391,8 +396,10 @@ impl Policy {
             "WHEEL_DATA_DIR",
             "WHEEL_LOG",
             "WHEEL_ROLE",
+            "WHEEL_UID_BASE",
+            "WHEEL_UID_STRIDE",
         ];
-        ORDER
+        let mut env = ORDER
             .iter()
             .map(|key| {
                 found
@@ -401,7 +408,19 @@ impl Policy {
                     .map(|(k, v)| format!("{k}={v}"))
                     .ok_or_else(|| Denied(format!("Env is missing {key}")))
             })
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        // The engine's disk caps are optional: present only when the host's operator set them.
+        env.extend(
+            crate::host::config::ENGINE_DISK_ENV
+                .iter()
+                .filter_map(|key| {
+                    found
+                        .iter()
+                        .find(|(k, _)| k == key)
+                        .map(|(k, v)| format!("{k}={v}"))
+                }),
+        );
+        Ok(env)
     }
 
     fn host_config(&self, id: &Uuid, hc: Option<&Value>) -> Result<Value, Denied> {
@@ -412,6 +431,7 @@ impl Policy {
             hc,
             &[
                 "CapDrop",
+                "CapAdd",
                 "SecurityOpt",
                 "Memory",
                 "MemorySwap",
@@ -431,6 +451,9 @@ impl Policy {
         };
         if strings("CapDrop")? != ["ALL"] {
             return deny("HostConfig.CapDrop must be exactly [\"ALL\"]");
+        }
+        if strings("CapAdd")? != CAP_ADD {
+            return deny("HostConfig.CapAdd must be exactly the engine entry's capabilities");
         }
         if strings("SecurityOpt")? != ["no-new-privileges"] {
             return deny("HostConfig.SecurityOpt must be exactly [\"no-new-privileges\"]");
@@ -464,6 +487,7 @@ impl Policy {
         }
         Ok(json!({
             "CapDrop": ["ALL"],
+            "CapAdd": CAP_ADD,
             "SecurityOpt": ["no-new-privileges"],
             "Memory": self.memory,
             "MemorySwap": self.memory,
@@ -656,7 +680,7 @@ mod tests {
     fn golden() -> Value {
         json!({
             "Image": "wheel-engine:test",
-            "User": "10001:10001",
+            "User": "0:0",
             "Env": [
                 format!("WHEEL_PROJECT_ID={}", id()),
                 "WHEEL_ENGINE_SECRET=engine-secret",
@@ -666,10 +690,13 @@ mod tests {
                 "WHEEL_DATA_DIR=/data",
                 "WHEEL_LOG=json",
                 "WHEEL_ROLE=engine",
+                "WHEEL_UID_BASE=10001",
+                "WHEEL_UID_STRIDE=64",
             ],
             "Labels": { "wheel.project": id().to_string() },
             "HostConfig": {
                 "CapDrop": ["ALL"],
+                "CapAdd": ["SETUID", "SETGID", "SETPCAP", "CHOWN", "DAC_OVERRIDE", "FOWNER"],
                 "SecurityOpt": ["no-new-privileges"],
                 "Memory": 1 << 30,
                 "MemorySwap": 1 << 30,
@@ -698,6 +725,43 @@ mod tests {
         assert_eq!(admitted.method, "POST");
     }
 
+    #[test]
+    fn the_engines_disk_caps_pass_when_numeric_and_stay_optional() {
+        let p = policy();
+        let target = format!("/containers/create?name=wheel-p-{}", id());
+        let mut body = golden();
+        let env = body["Env"].as_array_mut().unwrap();
+        env.push(json!("WHEEL_DATA_MIN_FREE_BYTES=1024"));
+        env.push(json!("WHEEL_SCRATCH_NODE_CAP_BYTES=4096"));
+        let sent = p
+            .decide("POST", &target, body.to_string().as_bytes())
+            .unwrap()
+            .body
+            .unwrap();
+        let sent: Value = serde_json::from_slice(&sent).unwrap();
+        let tail: Vec<_> = sent["Env"].as_array().unwrap()[10..].to_vec();
+        assert_eq!(
+            tail,
+            [
+                json!("WHEEL_SCRATCH_NODE_CAP_BYTES=4096"),
+                json!("WHEEL_DATA_MIN_FREE_BYTES=1024")
+            ],
+            "in the fixed order, after the required keys"
+        );
+        for bad in [
+            "WHEEL_SCRATCH_PROJECT_CAP_BYTES=lots",
+            "WHEEL_DATA_MIN_FREE_BYTES=-1",
+        ] {
+            let mut body = golden();
+            body["Env"].as_array_mut().unwrap().push(json!(bad));
+            assert!(
+                p.decide("POST", &target, body.to_string().as_bytes())
+                    .is_err(),
+                "{bad}"
+            );
+        }
+    }
+
     /// Each row is a create that is a container escape, a tenant crossing, or an unpinned resource,
     /// and each must be refused for the reason named — not merely refused by accident of an earlier
     /// check. Removing any one guard turns exactly its row red.
@@ -712,7 +776,11 @@ mod tests {
                 },
                 "User",
             ),
-            ("root user", |b| b["User"] = json!("0:0"), "User is not"),
+            (
+                "the pre-split engine user, with no entry step",
+                |b| b["User"] = json!("10001:10001"),
+                "User is not",
+            ),
             ("another user", |b| b["User"] = json!("1000:1000"), "User"),
             (
                 "privileged",
@@ -720,9 +788,17 @@ mod tests {
                 "\"Privileged\"",
             ),
             (
-                "added capability",
+                "the entry step's capabilities without SETPCAP",
+                |b| {
+                    b["HostConfig"]["CapAdd"] =
+                        json!(["SETUID", "SETGID", "CHOWN", "DAC_OVERRIDE", "FOWNER"])
+                },
+                "CapAdd",
+            ),
+            (
+                "a capability the entry step does not need",
                 |b| b["HostConfig"]["CapAdd"] = json!(["SYS_ADMIN"]),
-                "\"CapAdd\"",
+                "CapAdd",
             ),
             (
                 "host pid namespace",
@@ -784,6 +860,41 @@ mod tests {
                 "a partial capability drop",
                 |b| b["HostConfig"]["CapDrop"] = json!(["NET_RAW"]),
                 "CapDrop",
+            ),
+            (
+                "no capabilities added",
+                |b| b["HostConfig"]["CapAdd"] = json!([]),
+                "CapAdd",
+            ),
+            (
+                "an extra capability added",
+                |b| {
+                    b["HostConfig"]["CapAdd"] = json!([
+                        "SETUID",
+                        "SETGID",
+                        "SETPCAP",
+                        "CHOWN",
+                        "DAC_OVERRIDE",
+                        "FOWNER",
+                        "SYS_ADMIN"
+                    ])
+                },
+                "CapAdd",
+            ),
+            (
+                "another uid block",
+                |b| b["Env"][8] = json!("WHEEL_UID_BASE=0"),
+                "WHEEL_UID_BASE",
+            ),
+            (
+                "every node under one uid",
+                |b| {
+                    b["Env"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!("WHEEL_ISOLATION=shared_uid"))
+                },
+                "WHEEL_ISOLATION",
             ),
             (
                 "privilege gain allowed",

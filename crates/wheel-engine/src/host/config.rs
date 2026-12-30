@@ -67,6 +67,32 @@ pub struct Config {
     /// The process backend's build scratch, one directory per project. The host's alone to create
     /// in: whoever owns it can swap another project's directory for their own.
     pub scratch_dir: String,
+    /// The engine's disk limits (plan "Disk"), passed through to every engine when the operator
+    /// sets them: `WHEEL_SCRATCH_NODE_CAP_BYTES`, `WHEEL_SCRATCH_PROJECT_CAP_BYTES`,
+    /// `WHEEL_DATA_MIN_FREE_BYTES`. Unset ones keep the engine's defaults.
+    pub engine_disk_env: Vec<(&'static str, String)>,
+}
+
+/// The engine disk limits the host passes through, by name.
+pub const ENGINE_DISK_ENV: [&str; 3] = [
+    "WHEEL_SCRATCH_NODE_CAP_BYTES",
+    "WHEEL_SCRATCH_PROJECT_CAP_BYTES",
+    "WHEEL_DATA_MIN_FREE_BYTES",
+];
+
+/// Each set one must be a byte count, so a typo refuses the host rather than every engine.
+fn engine_disk_env() -> Result<Vec<(&'static str, String)>> {
+    let mut set = Vec::new();
+    for key in ENGINE_DISK_ENV {
+        if let Ok(v) = std::env::var(key) {
+            let n: u64 = v
+                .trim()
+                .parse()
+                .with_context(|| format!("{key} must be a number of bytes, got {v:?}"))?;
+            set.push((key, n.to_string()));
+        }
+    }
+    Ok(set)
 }
 
 fn var(k: &str) -> Result<String> {
@@ -108,15 +134,25 @@ fn parse_oauth_allowlist() -> Result<Vec<uuid::Uuid>> {
 /// Shortest secret accepted for a host that has a public domain.
 const PUBLIC_SECRET_MIN_LEN: usize = 32;
 
-/// A socket path holds 107 bytes: `<root>/<uid, 10>/tmp/<agent, 12>/` takes 29 past the root, and
-/// a tool's own socket name is allowed 40.
-const MAX_SCRATCH_ROOT_LEN: usize = 107 - 29 - 40;
+/// The one scratch root (plan Q2), pinned rather than configurable: the boot reset, each start's
+/// `S/<base>` and the docker entry all name it, and a second spelling would split them. It also
+/// leaves room for a unix socket under an agent's TMPDIR (107 bytes: 29 past the root, 40 for the
+/// socket's own name).
+pub const SCRATCH_ROOT: &str = "/tmp/wheel-scratch";
 
 /// Uids are never reissued, so the range has to outlast every project the host will ever have.
 const DEFAULT_UID_RANGE_END: u32 = 1 << 30;
 
-/// Past this a uid reads as negative to anything that holds it signed.
-const MAX_UID_RANGE_END: u32 = i32::MAX as u32;
+/// Uids per project block (finding 070 layout).
+pub const UID_BLOCK: u32 = 64;
+
+/// The block the boot self-probe uses (finding 070 S0): just under the 31-bit limit, so a uid
+/// never reads as negative to anything that holds it signed. Never a project's, whatever the config
+/// says: the range must end below it, and the allocator skips it.
+pub const PROBE_BLOCK_BASE: u32 = i32::MAX as u32 - 2 * UID_BLOCK;
+
+/// Project blocks end at or below the probe block (adversary P1).
+const MAX_UID_RANGE_END: u32 = PROBE_BLOCK_BASE;
 
 impl Config {
     pub fn from_env() -> Result<Self> {
@@ -180,21 +216,24 @@ impl Config {
             ),
         };
 
-        let scratch_dir = var_or(
-            "WHEEL_SCRATCH_ROOT",
-            crate::supervisor::DEFAULT_HOST_SCRATCH_ROOT,
-        );
-        if backend == Backend::Process && scratch_dir.len() > MAX_SCRATCH_ROOT_LEN {
+        let scratch_dir = var_or("WHEEL_SCRATCH_ROOT", SCRATCH_ROOT);
+        if backend == Backend::Process && scratch_dir != SCRATCH_ROOT {
             bail!(
-                "WHEEL_SCRATCH_ROOT is {} bytes, over the {MAX_SCRATCH_ROOT_LEN} that leave room \
-                 for a unix socket under an agent's TMPDIR",
-                scratch_dir.len()
+                "WHEEL_SCRATCH_ROOT is {scratch_dir:?}; it must be {SCRATCH_ROOT:?}, the root-owned \
+                 0711 dir every boot resets and every project's engine is told (plan Q2)"
             );
         }
 
         let uid_range_start = parse_or("UID_RANGE_START", 20_000u32)?;
         let uid_stride = parse_or("UID_STRIDE", 64u32)?;
         let uid_range_end = parse_or("UID_RANGE_END", DEFAULT_UID_RANGE_END)?;
+        if backend == Backend::Process && uid_stride != UID_BLOCK {
+            bail!(
+                "UID_STRIDE ({uid_stride}) must be {UID_BLOCK}: the engine, the agent group, the \
+                 node slots and the system uid are laid out in a block of that size, and the \
+                 seccomp filter confines the engine to it"
+            );
+        }
         if backend == Backend::Process
             && uid_range_start
                 .checked_add(uid_stride)
@@ -207,7 +246,10 @@ impl Config {
         }
 
         if backend == Backend::Process && uid_range_end > MAX_UID_RANGE_END {
-            bail!("UID_RANGE_END ({uid_range_end}) must be at most {MAX_UID_RANGE_END}");
+            bail!(
+                "UID_RANGE_END ({uid_range_end}) must be at most {MAX_UID_RANGE_END}: the block \
+                 above is the boot self-probe's and is never given to a project"
+            );
         }
 
         Ok(Config {
@@ -253,6 +295,7 @@ impl Config {
             engine_base_url: var_or("ENGINE_BASE_URL", "http://127.0.0.1:7000"),
             oauth_allowed_projects: parse_oauth_allowlist()?,
             scratch_dir,
+            engine_disk_env: engine_disk_env()?,
         })
     }
 
@@ -287,6 +330,7 @@ impl Config {
             engine_base_url: "http://127.0.0.1:7000".into(),
             oauth_allowed_projects: Vec::new(),
             scratch_dir: format!("{data_dir}/scratch"),
+            engine_disk_env: Vec::new(),
         }
     }
 

@@ -1,0 +1,1979 @@
+// Copyright Morgan Metz
+// Licensed under the PolyForm Noncommercial License 1.0.0.
+// See the LICENSE file or https://polyformproject.org/licenses/noncommercial/1.0.0
+
+//! The uid-split migration's root step (finding 070 H5, plan `engine-uid-split.md` Mechanism 11).
+//!
+//! Before the split everything under a project's data dir was one uid, so ownership cannot tell an
+//! agent's plant from engine state. The engine, run once with `--migrate-uids`, says which node owns
+//! which directory; root treats that answer as attacker-influenced, because its inputs come from a
+//! database every agent could write. Everything is checked before anything changes, links are never
+//! followed, and anything that does not fit the layout is moved to a quarantine dir rather than
+//! adopted or deleted.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::{CStr, CString};
+use std::io::Read;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::path::Path;
+
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
+use uuid::Uuid;
+
+use super::layout::{self, Ids, ENGINE_TMP, NODE_PARENTS};
+
+/// Written by the engine into its own `engine-tmp/`, which no agent can create in.
+pub const MANIFEST: &str = "uid-manifest.json";
+/// Written last, so a migration that did not finish runs again.
+pub const MARKER: &str = ".uid-split";
+const MANIFEST_MAX: u64 = 1 << 20;
+/// Any top-level entry named so is a quarantine, the engine's or the host's: neither touches it.
+pub(crate) const QUARANTINE_PREFIX: &str = ".quarantine-";
+const DB: &str = "wheel.db";
+/// A rollback journal is part of the database: kept, and the engine's like the file itself.
+const DB_JOURNAL: &str = "wheel.db-journal";
+/// Top-level entries the engine owns and the host does not create.
+const ENGINE_DIRS: [&str; 2] = ["chest", "scripts"];
+/// Top-level names that exist before the split besides the per-node parents and the sidecars.
+const PRE_SPLIT_ENTRIES: [&str; 5] = [DB, DB_JOURNAL, "chest", "scripts", ENGINE_TMP];
+const DB_SIDECARS: [&str; 2] = ["wheel.db-wal", "wheel.db-shm"];
+/// Shared caches agents built under the old `HOME=<data>`. Deleted, not quarantined: they are
+/// rebuilt per node off `/data`, and keeping them would spend the disk the migration frees.
+const OLD_CACHES: [&str; 8] = [
+    ".cargo",
+    ".rustup",
+    ".npm",
+    ".pnpm",
+    ".pip",
+    ".uv",
+    ".playwright",
+    ".puppeteer",
+];
+/// The Builder's old token and turn dirs. Not carried over: any agent could have replaced the
+/// token with its own account's (adversary).
+pub(crate) const OLD_BUILDER: &str = "builder";
+const MB: u64 = 1 << 20;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub version: u32,
+    pub base: u32,
+    pub nodes: Vec<NodeEntry>,
+    #[serde(default)]
+    pub shared_workspaces: Vec<SharedWorkspace>,
+    /// Slots of deleted nodes, not yet free. Nothing before the split ran as a slot, so a retired
+    /// uid owns nothing here; it is checked and left to the recycle step.
+    #[serde(default)]
+    pub retired: Vec<u32>,
+}
+
+impl Manifest {
+    /// For a data dir that never had a database: no node owns anything yet.
+    pub fn empty(base: u32) -> Self {
+        Manifest {
+            version: 1,
+            base,
+            nodes: Vec::new(),
+            shared_workspaces: Vec::new(),
+            retired: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeEntry {
+    pub node: Uuid,
+    /// The node's directory name under each per-node parent.
+    pub key: String,
+    /// The node's dir under the scratch root `S`: the first 12 hex of its id, short for the socket
+    /// path limit. Not derived from `key`, and never from the id here: the engine names it.
+    pub scratch_key: String,
+    pub uid: u32,
+    /// `<parent>/<name>`, two components. Outside `ws/`, `<name>` is the node's own key.
+    pub paths: Vec<String>,
+}
+
+/// A workspace configured on several nodes: the first user's uid, the share's own gid.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedWorkspace {
+    pub path: String,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+pub(crate) fn scratch_key_ok(k: &str) -> bool {
+    k.len() == 12 && k.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(crate) fn component_ok(c: &str) -> bool {
+    !c.is_empty() && c != "." && c != ".." && c.len() <= 255 && !c.contains(['/', '\0'])
+}
+
+/// `<parent>/<name>` with a known parent, or a reason.
+fn split_path(path: &str) -> Result<(&str, &str), String> {
+    let (parent, name) = path
+        .split_once('/')
+        .ok_or_else(|| format!("{path:?} is not <parent>/<name>"))?;
+    if !NODE_PARENTS.contains(&parent) {
+        return Err(format!("{path:?} is not under a per-node parent"));
+    }
+    if !component_ok(name) {
+        return Err(format!("{path:?} has a bad name"));
+    }
+    Ok((parent, name))
+}
+
+/// Every rule from the plan; the first broken one is the error. Nothing is touched until this
+/// passes for the whole manifest.
+pub fn validate(m: &Manifest, base: u32) -> Result<(), String> {
+    check_header(m.version, m.base, base)?;
+    let mut paths = HashSet::new();
+    let uids = validate_nodes(&m.nodes, base, &mut paths, Distinct::Everything)?;
+    let mut gids = HashSet::new();
+    for s in &m.shared_workspaces {
+        let (parent, _) = split_path(&s.path)?;
+        if parent != "ws" {
+            return Err(format!("shared {:?} is not a workspace", s.path));
+        }
+        if !uids.contains(&s.uid) {
+            return Err(format!("shared {:?} is owned by no node", s.path));
+        }
+        if !slots(base).contains(&s.gid) || !gids.insert(s.gid) {
+            return Err(format!("shared {:?} has a bad or repeated gid", s.path));
+        }
+        if !paths.insert(s.path.clone()) {
+            return Err(format!("{:?} is claimed twice", s.path));
+        }
+    }
+    let mut retired = HashSet::new();
+    for uid in &m.retired {
+        if !slots(base).contains(uid) || uids.contains(uid) || !retired.insert(*uid) {
+            return Err(format!(
+                "retired uid {uid} is outside the slots, a live node's or repeated"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The node slots of a block: never the engine, the agent group or a system uid.
+pub(crate) fn slots(base: u32) -> std::ops::Range<u32> {
+    base + 2..base + 61
+}
+
+pub(crate) fn check_header(version: u32, found: u32, base: u32) -> Result<(), String> {
+    if version != 1 {
+        return Err(format!("version {version} is not 1"));
+    }
+    if found != base {
+        return Err(format!("written for block {found}, not {base}"));
+    }
+    Ok(())
+}
+
+/// Each node: a slot uid, and a uid, node and key of its own; each path its own and claimed once.
+/// Returns the uids.
+/// What must differ between the entries of a node list.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Distinct {
+    /// The migration manifest: one entry per live node, so uid, node, key, scratch key and every
+    /// path are each unique.
+    Everything,
+    /// The retired list: only the uid. A node id deleted, re-created and deleted again retires
+    /// two slots under the same node, key and scratch key (sdk-runtime's review of fb6d55f7).
+    Uid,
+}
+
+pub(crate) fn validate_nodes(
+    nodes: &[NodeEntry],
+    base: u32,
+    paths: &mut HashSet<String>,
+    distinct: Distinct,
+) -> Result<HashSet<u32>, String> {
+    let (mut uids, mut ids, mut keys) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let mut scratch_keys = HashSet::new();
+    for n in nodes {
+        if !slots(base).contains(&n.uid) {
+            return Err(format!(
+                "node {} has uid {} outside the slots",
+                n.node, n.uid
+            ));
+        }
+        if !uids.insert(n.uid) {
+            return Err(format!("node {} repeats a uid", n.node));
+        }
+        let live = distinct == Distinct::Everything;
+        if live && (!ids.insert(n.node) || !keys.insert(n.key.as_str())) {
+            return Err(format!("node {} repeats a node or key", n.node));
+        }
+        if !component_ok(&n.key) || n.key == OLD_BUILDER {
+            return Err(format!("node {} has a bad key", n.node));
+        }
+        if !scratch_key_ok(&n.scratch_key) || (live && !scratch_keys.insert(n.scratch_key.as_str()))
+        {
+            return Err(format!("node {} has a bad or repeated scratch_key", n.node));
+        }
+        for p in &n.paths {
+            let (parent, name) = split_path(p)?;
+            if parent != "ws" && name != n.key {
+                return Err(format!(
+                    "node {} claims {p:?}, which is not its own",
+                    n.node
+                ));
+            }
+            if !paths.insert(p.clone()) && live {
+                return Err(format!("{p:?} is claimed twice"));
+            }
+        }
+    }
+    Ok(uids)
+}
+
+pub(crate) fn cstr(name: &str) -> Result<CString> {
+    CString::new(name).context("name contains a nul")
+}
+
+pub(crate) fn last_os(what: impl std::fmt::Display) -> anyhow::Error {
+    anyhow::Error::new(std::io::Error::last_os_error()).context(what.to_string())
+}
+
+/// `name` in `dir` as a directory fd; a symlink or non-directory fails.
+pub(crate) fn open_dir_at(dir: BorrowedFd, name: &CStr) -> std::io::Result<OwnedFd> {
+    // SAFETY: valid fd and nul-terminated name; the returned fd is owned below.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fd was just opened and is owned by nobody else.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+pub fn open_dir(path: &Path) -> Result<OwnedFd> {
+    let c = CString::new(path.as_os_str().as_encoded_bytes()).context("path contains a nul")?;
+    // SAFETY: AT_FDCWD with an absolute or relative path, as std would.
+    let cwd = unsafe { BorrowedFd::borrow_raw(libc::AT_FDCWD) };
+    open_dir_at(cwd, &c).with_context(|| format!("opening {}", path.display()))
+}
+
+pub(crate) fn lstat_at(dir: BorrowedFd, name: &CStr) -> std::io::Result<Option<libc::stat>> {
+    // SAFETY: zeroed stat is a valid out-parameter.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: valid fd, name and out-pointer.
+    let rc = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc == 0 {
+        return Ok(Some(st));
+    }
+    let e = std::io::Error::last_os_error();
+    if e.kind() == std::io::ErrorKind::NotFound {
+        Ok(None)
+    } else {
+        Err(e)
+    }
+}
+
+pub(crate) fn fstat(fd: BorrowedFd) -> std::io::Result<libc::stat> {
+    // SAFETY: as above.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(st)
+}
+
+pub(crate) fn kind(st: &libc::stat) -> u32 {
+    st.st_mode & libc::S_IFMT
+}
+
+/// The names in a directory, without `.` and `..`.
+pub(crate) fn names(dir: BorrowedFd) -> std::io::Result<Vec<CString>> {
+    // SAFETY: dup gives fdopendir its own fd, which closedir closes.
+    let dup = unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: dup is a directory fd we own; the stream takes it.
+    let stream = unsafe { libc::fdopendir(dup) };
+    if stream.is_null() {
+        let e = std::io::Error::last_os_error();
+        unsafe { libc::close(dup) };
+        return Err(e);
+    }
+    // SAFETY: the dup shares the offset with `dir`, so start from the top.
+    unsafe { libc::rewinddir(stream) };
+    let mut out = Vec::new();
+    loop {
+        // SAFETY: stream is open; the entry is copied before the next call.
+        let entry = unsafe { libc::readdir(stream) };
+        if entry.is_null() {
+            break;
+        }
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if name.to_bytes() != b"." && name.to_bytes() != b".." {
+            out.push(name.to_owned());
+        }
+    }
+    unsafe { libc::closedir(stream) };
+    Ok(out)
+}
+
+/// The only way the migration changes an owner, so a test can see every change without root.
+pub trait Chown {
+    /// `name` in `dir`, never following a link; `None` changes `dir` itself.
+    fn chown(&mut self, dir: BorrowedFd, name: Option<&CStr>, uid: u32, gid: u32) -> Result<()>;
+}
+
+pub struct Kernel;
+
+impl Chown for Kernel {
+    fn chown(&mut self, dir: BorrowedFd, name: Option<&CStr>, uid: u32, gid: u32) -> Result<()> {
+        // SAFETY: valid fd and name; AT_SYMLINK_NOFOLLOW never follows a link.
+        let rc = unsafe {
+            match name {
+                None => libc::fchown(dir.as_raw_fd(), uid, gid),
+                Some(n) => libc::fchownat(
+                    dir.as_raw_fd(),
+                    n.as_ptr(),
+                    uid,
+                    gid,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                ),
+            }
+        };
+        if rc != 0 {
+            return Err(last_os(format_args!("chown to {uid}:{gid}")));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn fchmod(fd: BorrowedFd, mode: u32) -> Result<()> {
+    // SAFETY: valid fd.
+    if unsafe { libc::fchmod(fd.as_raw_fd(), mode) } != 0 {
+        return Err(last_os(format_args!("chmod {mode:o}")));
+    }
+    Ok(())
+}
+
+/// One migration of one project's data dir.
+pub struct Migration<'a> {
+    data: OwnedFd,
+    data_dir: std::path::PathBuf,
+    ids: Ids,
+    owner: &'a mut dyn Chown,
+    quarantine: Option<OwnedFd>,
+    quarantine_name: String,
+    moved: usize,
+    /// What was moved aside or skipped, for the log.
+    pub notes: Vec<String>,
+}
+
+impl<'a> Migration<'a> {
+    pub fn new(data_dir: &Path, ids: Ids, owner: &'a mut dyn Chown) -> Result<Self> {
+        Ok(Migration {
+            data: open_dir(data_dir)?,
+            data_dir: data_dir.to_path_buf(),
+            ids,
+            owner,
+            quarantine: None,
+            // Unguessable, so nothing can be planted under the name beforehand (adversary M1).
+            quarantine_name: format!("{QUARANTINE_PREFIX}host-{}", Uuid::new_v4().simple()),
+            moved: 0,
+            notes: Vec::new(),
+        })
+    }
+
+    /// Reads and checks the engine's manifest: `engine-tmp/` and the file are opened without
+    /// following links, and the file must be a single-link regular file the engine owns, under the
+    /// size cap, that parses strictly and passes [`validate`].
+    pub fn manifest(&self) -> Result<Manifest> {
+        let text = read_engine_file(self.data.as_fd(), MANIFEST, self.ids.engine_uid)?
+            .context("the engine wrote no uid manifest")?;
+        let m: Manifest = serde_json::from_slice(&text).context("parsing the uid manifest")?;
+        validate(&m, self.ids.engine_uid).map_err(|e| anyhow::anyhow!("uid manifest: {e}"))?;
+        Ok(m)
+    }
+
+    fn quarantine_dir(&mut self) -> Result<BorrowedFd<'_>> {
+        if self.quarantine.is_none() {
+            // The engine moves the old shared `repos/` into a `.quarantine-<ts>` of its own before it
+            // writes the manifest; the host's name is random, and a taken name is never adopted.
+            let base = self.quarantine_name.clone();
+            let mut n = 0;
+            let name = loop {
+                let name = cstr(&self.quarantine_name)?;
+                // SAFETY: valid fd and name.
+                if unsafe { libc::mkdirat(self.data.as_raw_fd(), name.as_ptr(), 0o700) } == 0 {
+                    break name;
+                }
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::AlreadyExists || n == 100 {
+                    return Err(
+                        anyhow::Error::new(e).context(format!("creating {}", self.quarantine_name))
+                    );
+                }
+                n += 1;
+                self.quarantine_name = format!("{base}-{n}");
+            };
+            let fd = open_dir_at(self.data.as_fd(), &name)?;
+            self.owner
+                .chown(fd.as_fd(), None, self.ids.engine_uid, self.ids.engine_gid)?;
+            fchmod(fd.as_fd(), 0o700)?;
+            self.quarantine = Some(fd);
+        }
+        Ok(self.quarantine.as_ref().expect("set above").as_fd())
+    }
+
+    /// Moves `name` out of `dir` into the quarantine dir, under a fresh name.
+    fn quarantine(&mut self, dir: BorrowedFd, name: &CStr, why: &str) -> Result<()> {
+        self.moved += 1;
+        let shown = name.to_string_lossy().into_owned();
+        let to = cstr(&format!("{}.{}", self.moved, shown.replace('\0', "")))?;
+        let q = self.quarantine_dir()?.as_raw_fd();
+        // SAFETY: valid fds and names; rename never follows the link it moves.
+        if unsafe { libc::renameat(dir.as_raw_fd(), name.as_ptr(), q, to.as_ptr()) } != 0 {
+            return Err(last_os(format_args!("quarantining {shown}")));
+        }
+        self.notes.push(format!("quarantined {shown}: {why}"));
+        Ok(())
+    }
+
+    /// Deletes `rel` under the data dir as the engine uid, which owns every pre-split tree, never as
+    /// root (plan, adversary Q6): `rm` neither follows a link nor leaves the filesystem.
+    fn remove_as_engine(&self, rel: &str) -> Result<()> {
+        let data = open_dir(self.data_dir)?;
+        rm_at(
+            data.as_fd(),
+            &cstr(rel)?,
+            Some((self.ids.engine_uid, self.ids.engine_gid)),
+        )
+        .context("as the engine uid")
+    }
+
+    /// Every step, in the plan's order. Callers have checked the block is quiet and read `m`.
+    pub fn apply(&mut self, m: &Manifest) -> Result<()> {
+        // Every check that can refuse runs before anything changes (adversary L1).
+        self.check_db()?;
+        self.allowlist()?;
+        self.drop_sidecars_and_scripts()?;
+        let claims = claims(m, self.ids);
+        self.node_parents(&claims)?;
+        for c in claims.values() {
+            self.tree(c)?;
+        }
+        self.engine_files()?;
+        self.mark()
+    }
+
+    /// Unknown top-level entries go to quarantine (U1e). "Known" means what can legitimately exist
+    /// BEFORE the split: a name that only the split layout creates (`builder/`, `sock/`, the
+    /// system-uid dirs, the marker) was planted by an agent that was then the engine uid, so it is
+    /// quarantined and the layout step makes a fresh one (adversary B3). `engine-tmp/` held the
+    /// manifest, already read, and may hold a planted retired list: it goes too. A `.quarantine-*`
+    /// may be the engine's or a plant; it is made the engine's and 0700, so it can be neither a
+    /// drop box nor a hiding place for anything an agent could later reach (adversary M1).
+    fn allowlist(&mut self) -> Result<()> {
+        let known: HashSet<&str> = PRE_SPLIT_ENTRIES
+            .iter()
+            .copied()
+            .chain(NODE_PARENTS)
+            .chain(DB_SIDECARS)
+            .collect();
+        for name in names(self.data.as_fd())? {
+            let s = name.to_string_lossy().into_owned();
+            let data = self.data.try_clone()?;
+            if s.starts_with(QUARANTINE_PREFIX) {
+                self.seal_quarantine(data.as_fd(), &name)?;
+            } else if known.contains(s.as_str()) {
+                continue;
+            } else if OLD_CACHES.contains(&s.as_str()) {
+                self.delete_as_engine(data.as_fd(), &name, "an old shared cache")?;
+            } else {
+                self.quarantine(data.as_fd(), &name, "not in the layout before the split")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// An existing `.quarantine-*`: a directory becomes engine:engine 0700 through a no-follow fd;
+    /// anything else is moved into this migration's own quarantine.
+    fn seal_quarantine(&mut self, data: BorrowedFd, name: &CStr) -> Result<()> {
+        match open_dir_at(data, name) {
+            Ok(fd) => {
+                self.owner
+                    .chown(fd.as_fd(), None, self.ids.engine_uid, self.ids.engine_gid)?;
+                fchmod(fd.as_fd(), 0o700)
+            }
+            Err(_) => self.quarantine(data, name, "a quarantine name that is not a directory"),
+        }
+    }
+
+    /// Deletes `name` as the engine uid (never root), and if that fails, quarantines it instead:
+    /// a tree too deep or too odd to delete still leaves the layout.
+    fn delete_as_engine(&mut self, data: BorrowedFd, name: &CStr, why: &str) -> Result<()> {
+        let s = name.to_string_lossy().into_owned();
+        match self.remove_as_engine(&s) {
+            Ok(()) => {
+                self.notes.push(format!("deleted {s}: {why}"));
+                Ok(())
+            }
+            Err(e) => self.quarantine(data, name, &format!("{why}; deleting it failed: {e:#}")),
+        }
+    }
+
+    /// The database is absent, or a single-link regular file: checked before any change, and again
+    /// at the end, since the engine replaced a hard-linked one before writing the manifest.
+    fn check_db(&self) -> Result<()> {
+        for name in [DB, DB_JOURNAL] {
+            if let Some(fd) = open_nofollow(self.data.as_fd(), name)? {
+                let st = fstat(fd.as_fd())?;
+                if kind(&st) != libc::S_IFREG || st.st_nlink != 1 {
+                    bail!(
+                        "refusing to migrate: {name} has {} links or is not a regular file after \
+                         wheel-engine --migrate-uids, which replaces a hard-linked one with a fresh \
+                         copy (plan C1-C4); something linked it again while the block was quiet",
+                        st.st_nlink
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The engine checkpointed the database before writing the manifest, so the WAL is empty; it is
+    /// removed, never chowned. Scripts are rebuilt by the engine from the database.
+    fn drop_sidecars_and_scripts(&mut self) -> Result<()> {
+        for side in DB_SIDECARS {
+            let n = cstr(side)?;
+            // SAFETY: valid fd and name; unlink does not follow a link.
+            if unsafe { libc::unlinkat(self.data.as_raw_fd(), n.as_ptr(), 0) } != 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(anyhow::Error::new(e).context(format!("removing {side}")));
+                }
+            }
+        }
+        let scripts = cstr("scripts")?;
+        if lstat_at(self.data.as_fd(), &scripts)?.is_some() {
+            let data = self.data.try_clone()?;
+            self.delete_as_engine(data.as_fd(), &scripts, "rebuilt by the engine")?;
+        }
+        let tmp = cstr(ENGINE_TMP)?;
+        if lstat_at(self.data.as_fd(), &tmp)?.is_some() {
+            let data = self.data.try_clone()?;
+            self.quarantine(data.as_fd(), &tmp, "made fresh after the manifest is read")?;
+        }
+        Ok(())
+    }
+
+    /// Each per-node parent becomes engine : agent group 1730. A parent that is not a real
+    /// directory is quarantined (the layout step makes a fresh one). Its children that no node
+    /// claims are quarantined too: nothing the engine might read may stay under a parent an agent
+    /// could have written.
+    fn node_parents(&mut self, claims: &HashMap<(String, String), Claim>) -> Result<()> {
+        for parent in NODE_PARENTS {
+            let p = cstr(parent)?;
+            match lstat_at(self.data.as_fd(), &p)? {
+                None => continue,
+                Some(st) if kind(&st) != libc::S_IFDIR => {
+                    let data = self.data.try_clone()?;
+                    self.quarantine(
+                        data.as_fd(),
+                        &p,
+                        "a per-node parent that is not a directory",
+                    )?;
+                    continue;
+                }
+                Some(_) => {}
+            }
+            let fd = open_dir_at(self.data.as_fd(), &p)?;
+            self.owner
+                .chown(fd.as_fd(), None, self.ids.engine_uid, self.ids.agent_gid)?;
+            fchmod(fd.as_fd(), 0o1730)?;
+            for child in names(fd.as_fd())? {
+                let key = (parent.to_string(), child.to_string_lossy().into_owned());
+                if claims.contains_key(&key) {
+                    continue;
+                }
+                match (parent, key.1.as_str()) {
+                    ("run", OLD_BUILDER) => {
+                        self.remove_as_engine(&format!("run/{OLD_BUILDER}"))?;
+                        self.notes.push(format!("deleted run/{OLD_BUILDER}"));
+                    }
+                    ("creds", OLD_BUILDER) => self.quarantine(
+                        fd.as_fd(),
+                        &child,
+                        "the old Builder credential; re-store the Builder credential",
+                    )?,
+                    _ => self.quarantine(fd.as_fd(), &child, "claimed by no node")?,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One claimed directory and everything under it, without following a link or crossing a
+    /// device. A non-directory with more than one link may be a hardlink to engine state: it is
+    /// quarantined, not chowned (U1c).
+    fn tree(&mut self, c: &Claim) -> Result<()> {
+        let parent = match open_dir_at(self.data.as_fd(), &cstr(&c.parent)?) {
+            Ok(fd) => fd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(anyhow::Error::new(e).context(format!("opening {}", c.parent))),
+        };
+        let name = cstr(&c.name)?;
+        let Some(st) = lstat_at(parent.as_fd(), &name)? else {
+            return Ok(());
+        };
+        if kind(&st) != libc::S_IFDIR {
+            return self.quarantine(
+                parent.as_fd(),
+                &name,
+                "a claimed path that is not a directory",
+            );
+        }
+        let top = open_dir_at(parent.as_fd(), &name)?;
+        let dev = st.st_dev;
+        self.owner.chown(top.as_fd(), None, c.uid, c.gid)?;
+        fchmod(top.as_fd(), c.mode)?;
+        let what = format!("{}/{}", c.parent, c.name);
+        walk(top, &what, |dir, entry, st, _| {
+            match kind(st) {
+                libc::S_IFDIR if st.st_dev != dev => {
+                    self.notes.push(format!(
+                        "left {what}/…/{}: another filesystem",
+                        entry.to_string_lossy()
+                    ));
+                    Ok(false)
+                }
+                libc::S_IFDIR => {
+                    let sub = open_dir_at(dir, entry)?;
+                    self.owner.chown(sub.as_fd(), None, c.uid, c.gid)?;
+                    if c.shared {
+                        fchmod(sub.as_fd(), (st.st_mode & 0o7777) | 0o2070)?;
+                    }
+                    Ok(true)
+                }
+                // Any non-directory: a link, fifo or socket can be hard-linked too.
+                _ if st.st_nlink > 1 => {
+                    self.quarantine(dir, entry, "a file with more than one link")?;
+                    Ok(false)
+                }
+                _ => {
+                    self.owner.chown(dir, Some(entry), c.uid, c.gid)?;
+                    Ok(false)
+                }
+            }
+        })
+    }
+
+    /// Last (U1d): the database and its journal, each a single-link regular file, become the
+    /// engine's, 0600, through the fd that was checked.
+    fn engine_files(&mut self) -> Result<()> {
+        self.check_db()?;
+        let (e_uid, e_gid) = (self.ids.engine_uid, self.ids.engine_gid);
+        for name in [DB, DB_JOURNAL] {
+            if let Some(fd) = open_nofollow(self.data.as_fd(), name)? {
+                let st = fstat(fd.as_fd())?;
+                anyhow::ensure!(
+                    kind(&st) == libc::S_IFREG && st.st_nlink == 1,
+                    "refusing to migrate: {name} changed while the block was quiet"
+                );
+                self.owner.chown(fd.as_fd(), None, e_uid, e_gid)?;
+                fchmod(fd.as_fd(), 0o600)?;
+            }
+        }
+        self.engine_dirs()
+    }
+
+    fn engine_dirs(&mut self) -> Result<()> {
+        let (e_uid, e_gid) = (self.ids.engine_uid, self.ids.engine_gid);
+        for dir in ENGINE_DIRS {
+            let n = cstr(dir)?;
+            match lstat_at(self.data.as_fd(), &n)? {
+                None => {}
+                Some(st) if kind(&st) == libc::S_IFDIR => {
+                    let d = open_dir_at(self.data.as_fd(), &n)?;
+                    self.owner.chown(d.as_fd(), None, e_uid, e_gid)?;
+                    fchmod(d.as_fd(), 0o700)?;
+                }
+                Some(_) => {
+                    let data = self.data.try_clone()?;
+                    self.quarantine(data.as_fd(), &n, "an engine dir that is not a directory")?;
+                }
+            }
+        }
+        self.owner.chown(self.data.as_fd(), None, e_uid, e_gid)?;
+        fchmod(self.data.as_fd(), 0o711)
+    }
+
+    fn mark(&mut self) -> Result<()> {
+        write_marker(self.data.as_fd(), self.owner)
+    }
+}
+
+/// A file the engine wrote into its own `engine-tmp/`, or `None` if there is none. Neither the dir
+/// nor the file is followed through a link; the file must be a single-link regular file the engine
+/// owns, under the size cap.
+pub(crate) fn read_engine_file(
+    data: BorrowedFd,
+    name: &str,
+    engine_uid: u32,
+) -> Result<Option<Vec<u8>>> {
+    let tmp = open_dir_at(data, &cstr(ENGINE_TMP)?).context("opening engine-tmp")?;
+    let n = cstr(name)?;
+    // SAFETY: valid fd and name; the fd is owned below.
+    let fd = unsafe {
+        libc::openat(
+            tmp.as_raw_fd(),
+            n.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(anyhow::Error::new(e).context(format!("opening {name}")));
+    }
+    // SAFETY: just opened, owned by nobody else.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let st = fstat(fd.as_fd()).with_context(|| format!("inspecting {name}"))?;
+    if kind(&st) != libc::S_IFREG
+        || st.st_nlink != 1
+        || st.st_uid != engine_uid
+        || st.st_size as u64 > MANIFEST_MAX
+    {
+        bail!(
+            "{name} is not a single-link regular file of the engine's under {MANIFEST_MAX} bytes"
+        );
+    }
+    let mut text = Vec::new();
+    std::fs::File::from(fd)
+        .take(MANIFEST_MAX + 1)
+        .read_to_end(&mut text)
+        .with_context(|| format!("reading {name}"))?;
+    if text.len() as u64 > MANIFEST_MAX {
+        bail!("{name} grew past {MANIFEST_MAX} bytes");
+    }
+    Ok(Some(text))
+}
+
+/// At every start, as root, before the engine runs (adversary B2): the database and each of its
+/// sidecars, where present, is a single-link regular file the engine owns, mode 0600. A link, a
+/// second name or another owner is refused, never repaired; a looser mode is tightened.
+pub fn check_engine_files(data_dir: &Path, engine_uid: u32) -> Result<()> {
+    let data = open_dir(data_dir)?;
+    for name in [DB, DB_JOURNAL].into_iter().chain(DB_SIDECARS) {
+        let fd = open_nofollow(data.as_fd(), name)
+            .with_context(|| format!("refusing to start: {name} is not a plain file"))?;
+        let Some(fd) = fd else {
+            continue;
+        };
+        let st = fstat(fd.as_fd())?;
+        anyhow::ensure!(
+            kind(&st) == libc::S_IFREG && st.st_nlink == 1 && st.st_uid == engine_uid,
+            "refusing to start: {name} is {} links, uid {}, type {:o}; want one link of a regular \
+             file the engine ({engine_uid}) owns",
+            st.st_nlink,
+            st.st_uid,
+            kind(&st)
+        );
+        if st.st_mode & 0o7777 != 0o600 {
+            fchmod(fd.as_fd(), 0o600)?;
+        }
+    }
+    Ok(())
+}
+
+/// Records that this data dir is in the split layout, so no later start migrates it again.
+pub fn write_marker(data: BorrowedFd, owner: &mut dyn Chown) -> Result<()> {
+    let n = cstr(MARKER)?;
+    // SAFETY: valid fd and name; O_EXCL with O_NOFOLLOW never opens anything already there.
+    let fd = unsafe {
+        libc::openat(
+            data.as_raw_fd(),
+            n.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(last_os("writing the uid-split marker"));
+    }
+    // SAFETY: just opened.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let root = marker_owner();
+    owner.chown(fd.as_fd(), None, root, root)?;
+    let file = std::fs::File::from(fd);
+    std::io::Write::write_all(&mut &file, b"1\n")?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Whoever runs the migration: root in production. Before the split every agent was the engine
+/// uid and owned the data dir, so a marker anyone else owns proves nothing (adversary B2).
+fn marker_owner() -> u32 {
+    // SAFETY: no arguments, cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Whether the data dir has been brought to (or created in) the split layout: the marker is a
+/// single-link regular file the migration's owner wrote, read through a no-follow fd. Anything
+/// else at that name is a plant, and the migration runs (and quarantines it).
+pub fn is_marked(data_dir: &Path) -> bool {
+    let Ok(data) = open_dir(data_dir) else {
+        return false;
+    };
+    match open_nofollow(data.as_fd(), MARKER) {
+        Ok(Some(fd)) => fstat(fd.as_fd()).is_ok_and(|st| {
+            kind(&st) == libc::S_IFREG && st.st_nlink == 1 && st.st_uid == marker_owner()
+        }),
+        _ => false,
+    }
+}
+
+/// `name` in `dir` opened read-only without following a link or blocking on a fifo; `None` if
+/// absent.
+pub(crate) fn open_nofollow(dir: BorrowedFd, name: &str) -> Result<Option<OwnedFd>> {
+    let n = cstr(name)?;
+    // SAFETY: valid fd and name; the fd is owned below.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            n.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(anyhow::Error::new(e).context(format!("opening {name}")));
+    }
+    // SAFETY: just opened.
+    Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+/// How deep [`walk`] descends, and how many entries it visits, before it refuses. Each level holds
+/// one fd; the caps bound the fds and the time a planted tree can cost (adversary M2). Deleting is
+/// never a walk: [`rm_at`].
+pub(crate) const REMOVE_MAX_DEPTH: usize = 256;
+pub(crate) const REMOVE_MAX_ENTRIES: u64 = 4_000_000;
+
+/// Visits every entry under `top`, depth first, without following a link: `visit(dir, name,
+/// lstat, depth)` with `depth` 0 for `top`'s own entries, and returns whether to descend into that
+/// entry. A dir is opened only when its turn comes, so the fds held are bounded by the depth, not
+/// the width. Past [`REMOVE_MAX_DEPTH`] or [`REMOVE_MAX_ENTRIES`] it stops with an error naming
+/// `what`, never a panic or a stack overflow (adversary M2).
+pub(crate) fn walk(
+    top: OwnedFd,
+    what: &str,
+    mut visit: impl FnMut(BorrowedFd, &CStr, &libc::stat, usize) -> Result<bool>,
+) -> Result<()> {
+    use std::rc::Rc;
+    let mut seen = 0u64;
+    let mut stack: Vec<(Rc<OwnedFd>, Option<CString>, usize)> = vec![(Rc::new(top), None, 0)];
+    while let Some((parent, name, depth)) = stack.pop() {
+        let dir = match name {
+            None => parent,
+            Some(n) => match open_dir_at(parent.as_fd(), &n) {
+                Ok(fd) => Rc::new(fd),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(anyhow::Error::new(e)
+                        .context(format!("opening {} under {what}", n.to_string_lossy())))
+                }
+            },
+        };
+        for entry in names(dir.as_fd())? {
+            let Some(st) = lstat_at(dir.as_fd(), &entry)? else {
+                continue;
+            };
+            seen += 1;
+            anyhow::ensure!(
+                seen <= REMOVE_MAX_ENTRIES,
+                "{what} holds more than {REMOVE_MAX_ENTRIES} entries"
+            );
+            if visit(dir.as_fd(), &entry, &st, depth)? {
+                anyhow::ensure!(
+                    depth + 1 < REMOVE_MAX_DEPTH,
+                    "{what} is deeper than {REMOVE_MAX_DEPTH} levels"
+                );
+                stack.push((dir.clone(), Some(entry), depth + 1));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deletes `name` in `dir`, whatever it is, with `rm -rf --one-file-system` in a child process
+/// (adversary M2, sdk's ruling): root never walks a tree it is deleting. The child starts in `dir`
+/// through `fchdir` on the fd, so nothing above it is resolved again, and when the host is root it
+/// runs as `owner` (the tree's owner uid and a gid) before it touches anything. GNU rm walks with
+/// fts: no recursion depth, no link followed, no mount crossed. Whatever a tree does to rm, the
+/// host goes on; a failure is rm's exit and the last line it printed.
+pub(crate) fn rm_at(dir: BorrowedFd, name: &CStr, owner: Option<(u32, u32)>) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::CommandExt;
+    let shown = name.to_string_lossy();
+    let mut cmd = std::process::Command::new("/bin/rm");
+    cmd.args(["-rf", "--one-file-system", "--"])
+        .arg(std::ffi::OsStr::from_bytes(name.to_bytes()))
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    // SAFETY: no arguments, cannot fail.
+    if let (Some((uid, gid)), 0) = (owner, unsafe { libc::geteuid() }) {
+        cmd.uid(uid).gid(gid);
+    }
+    let raw = dir.as_raw_fd();
+    // SAFETY: runs in the child after fork, before exec, while `raw` (close-on-exec) is still
+    // open; fchdir is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fchdir(raw) == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        });
+    }
+    let out = cmd.output().with_context(|| format!("deleting {shown}"))?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    anyhow::ensure!(
+        out.status.success(),
+        "deleting {shown}: rm exited with {}: {}",
+        out.status,
+        stderr.lines().last().unwrap_or("")
+    );
+    Ok(())
+}
+
+/// Bytes under `path`, without following a link or leaving its filesystem; 0 if it is missing.
+fn tree_bytes(dir: BorrowedFd, name: &CStr) -> Result<u64> {
+    let Some(st) = lstat_at(dir, name)? else {
+        return Ok(0);
+    };
+    if kind(&st) != libc::S_IFDIR {
+        return Ok(st.st_size.max(0) as u64);
+    }
+    let mut total = 0;
+    walk(
+        open_dir_at(dir, name)?,
+        &name.to_string_lossy(),
+        |_, _, c, _| {
+            if kind(c) == libc::S_IFDIR {
+                return Ok(c.st_dev == st.st_dev);
+            }
+            total += c.st_size.max(0) as u64;
+            Ok(false)
+        },
+    )?;
+    Ok(total)
+}
+
+/// What the migration needs free on `/data` (plan): the mirror, about the size of today's shared
+/// `repos/`; one more copy of it for each git workspace, since each node gets a private store
+/// built from it while the old one stays in quarantine; 8 MiB for each node's own gitdir; and a
+/// 256 MiB margin. Nodes are counted by their `creds/` dirs and git workspaces by a `.git` in a
+/// `ws/` entry, since the manifest does not exist yet. What the migration deletes is not counted.
+pub fn space_needed(data_dir: &Path) -> Result<u64> {
+    let data = open_dir(data_dir)?;
+    let repos = tree_bytes(data.as_fd(), &cstr("repos")?)?;
+    let nodes = match open_dir_at(data.as_fd(), &cstr("creds")?) {
+        Ok(creds) => names(creds.as_fd())?.len() as u64,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(anyhow::Error::new(e).context("counting creds/")),
+    };
+    let git_workspaces = match open_dir_at(data.as_fd(), &cstr("ws")?) {
+        Ok(ws) => {
+            let mut n = 0u64;
+            for w in names(ws.as_fd())? {
+                if let Ok(d) = open_dir_at(ws.as_fd(), &w) {
+                    n += u64::from(lstat_at(d.as_fd(), &cstr(".git")?)?.is_some());
+                }
+            }
+            n
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(anyhow::Error::new(e).context("counting ws/")),
+    };
+    Ok(repos * (1 + git_workspaces) + nodes * 8 * MB + 256 * MB)
+}
+
+/// Makes the scratch root `root:root 0711`, once, at host boot (plan Q2). A root in any other
+/// state may have been made by a tenant before the split, so it is quarantined by
+/// [`move_aside`] (never chowned by path, never adopted, never walked) and a fresh one made with
+/// `mkdir`. Returns the quarantine's path, for the log. A name taken again between the rename and
+/// the `mkdir` refuses.
+pub fn reset_scratch_root(
+    root: &Path,
+    owner: &mut dyn Chown,
+    root_uid: u32,
+) -> Result<Option<std::path::PathBuf>> {
+    use std::os::unix::fs::MetadataExt;
+    let parent = root.parent().context("the scratch root has no parent")?;
+    let parent_fd = open_dir(parent)?;
+    let name = cstr(
+        root.file_name()
+            .context("the scratch root has no name")?
+            .to_str()
+            .context("the scratch root is not utf-8")?,
+    )?;
+    let ok = |m: &std::fs::Metadata| {
+        m.file_type().is_dir()
+            && m.uid() == root_uid
+            && m.gid() == root_uid
+            && m.mode() & 0o7777 == 0o711
+    };
+    let mut moved = None;
+    match std::fs::symlink_metadata(root) {
+        Ok(m) if ok(&m) => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("inspecting {}", root.display())),
+        Ok(_) => moved = Some(parent.join(move_aside(parent_fd.as_fd(), &name, owner, root_uid)?)),
+    }
+    // SAFETY: valid fd and name.
+    if unsafe { libc::mkdirat(parent_fd.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+        return Err(last_os(format_args!(
+            "refusing to start projects: {} was taken again while being replaced",
+            root.display()
+        )));
+    }
+    let fd = open_dir_at(parent_fd.as_fd(), &name)?;
+    owner.chown(fd.as_fd(), None, root_uid, root_uid)?;
+    fchmod(fd.as_fd(), 0o711)?;
+    Ok(moved)
+}
+
+/// At every host boot, after [`reset_scratch_root`] and before any project starts: every
+/// per-project `S` under the scratch root is moved, whatever its owner or mode, into one fresh
+/// root-only `.reset-<random>` dir under the root, so no scratch survives into a block the host may
+/// hand out again after losing `host.db` (finding 069). Each project's start makes its `S` anew.
+/// Returns the holding dir's name, `None` when there was nothing to move; the caller removes it.
+pub fn reset_project_scratches(
+    root: &Path,
+    owner: &mut dyn Chown,
+    root_uid: u32,
+) -> Result<Option<String>> {
+    let root_fd = open_dir(root)?;
+    let entries: Vec<CString> = names(root_fd.as_fd())?
+        .into_iter()
+        .filter(|n| !n.to_bytes().starts_with(b"."))
+        .collect();
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let hold = format!("{RESET_PREFIX}{}", Uuid::new_v4().simple());
+    let hold_c = cstr(&hold)?;
+    // SAFETY: valid fd and name.
+    if unsafe { libc::mkdirat(root_fd.as_raw_fd(), hold_c.as_ptr(), 0o700) } != 0 {
+        return Err(last_os("making the scratch reset dir"));
+    }
+    let hold_fd = open_dir_at(root_fd.as_fd(), &hold_c)?;
+    owner.chown(hold_fd.as_fd(), None, root_uid, root_uid)?;
+    fchmod(hold_fd.as_fd(), 0o700)?;
+    for name in entries {
+        // SAFETY: valid fds and names; the rename moves a link as itself, and never replaces.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                root_fd.as_raw_fd(),
+                name.as_ptr(),
+                hold_fd.as_raw_fd(),
+                name.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc != 0 {
+            return Err(last_os(format_args!(
+                "moving scratch {} aside",
+                name.to_string_lossy()
+            )));
+        }
+    }
+    Ok(Some(hold))
+}
+
+/// Prefix of the holding dirs [`reset_project_scratches`] makes.
+pub const RESET_PREFIX: &str = ".reset-";
+
+/// Removes a holding dir made by [`reset_project_scratches`], or one an earlier boot left, with
+/// [`rm_at`]. It runs as root: the scratches inside belong to many uids (each project's engine,
+/// and each node's 0700 dir under it), so no one owner could. The holding dir is root's 0700, so
+/// nothing a project runs can reach it by path.
+pub fn remove_reset(root: &Path, hold: &str) -> Result<()> {
+    anyhow::ensure!(
+        hold.starts_with(RESET_PREFIX) && component_ok(hold),
+        "{hold} is not a reset dir"
+    );
+    let root_fd = open_dir(root)?;
+    rm_at(root_fd.as_fd(), &cstr(hold)?, None)
+}
+
+/// Holding dirs an earlier boot did not finish removing.
+pub fn leftover_resets(root: &Path) -> Result<Vec<String>> {
+    let root_fd = open_dir(root)?;
+    Ok(names(root_fd.as_fd())?
+        .into_iter()
+        .filter_map(|n| n.into_string().ok())
+        .filter(|n| n.starts_with(RESET_PREFIX))
+        .collect())
+}
+
+/// Renames `name` in `parent` to `<name>.quarantine-<random>`, never replacing anything, then
+/// makes the renamed entry `owner_uid`'s and 0700 through a no-follow fd. Nothing under it is
+/// walked: it may hold planted links (plan Q2). A link at `name` is moved as the link itself and
+/// left as it is. Returns the new name.
+pub fn move_aside(
+    parent: BorrowedFd,
+    name: &CStr,
+    owner: &mut dyn Chown,
+    owner_uid: u32,
+) -> Result<String> {
+    let aside = format!(
+        "{}.quarantine-{}",
+        name.to_string_lossy(),
+        Uuid::new_v4().simple()
+    );
+    let to = cstr(&aside)?;
+    // SAFETY: valid fds and names; RENAME_NOREPLACE never replaces what is there.
+    let rc = unsafe {
+        libc::renameat2(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            parent.as_raw_fd(),
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if rc != 0 {
+        return Err(last_os(format_args!(
+            "moving {} aside",
+            name.to_string_lossy()
+        )));
+    }
+    if let Ok(fd) = open_dir_at(parent, &to) {
+        owner.chown(fd.as_fd(), None, owner_uid, owner_uid)?;
+        fchmod(fd.as_fd(), 0o700)?;
+    }
+    Ok(aside)
+}
+
+#[derive(Debug)]
+struct Claim {
+    parent: String,
+    name: String,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    shared: bool,
+}
+
+fn claims(m: &Manifest, ids: Ids) -> HashMap<(String, String), Claim> {
+    let mut out = HashMap::new();
+    let mut add = |path: &str, uid, gid, mode, shared| {
+        let (parent, name) = path.split_once('/').expect("validated");
+        out.insert(
+            (parent.to_string(), name.to_string()),
+            Claim {
+                parent: parent.into(),
+                name: name.into(),
+                uid,
+                gid,
+                mode,
+                shared,
+            },
+        );
+    };
+    for n in &m.nodes {
+        for p in &n.paths {
+            add(p, n.uid, ids.agent_gid, 0o700, false);
+        }
+    }
+    for s in &m.shared_workspaces {
+        add(&s.path, s.uid, s.gid, 0o2770, true);
+    }
+    out
+}
+
+/// A pid with ANY of its uids (real, effective, saved, filesystem) in `base`'s block. The manifest
+/// is read, and the tree changed, only while this finds nothing.
+pub fn block_process(proc_root: &Path, base: u32, stride: u32) -> Result<Option<i32>> {
+    let block = base..base.saturating_add(stride);
+    let entries = std::fs::read_dir(proc_root).with_context(|| {
+        format!(
+            "cannot list {} to check the uid block is quiet",
+            proc_root.display()
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("cannot list {}", proc_root.display()))?;
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        let status = match std::fs::read_to_string(entry.path().join("status")) {
+            Ok(status) => status,
+            Err(e) if gone(&e) => continue,
+            Err(e) => bail!("cannot read the status of pid {pid}: {e}"),
+        };
+        let zombie = status
+            .lines()
+            .find_map(|l| l.strip_prefix("State:"))
+            .is_some_and(|s| s.trim_start().starts_with('Z'));
+        let in_block = status
+            .lines()
+            .find_map(|l| l.strip_prefix("Uid:"))
+            .is_some_and(|ids| {
+                ids.split_whitespace()
+                    .filter_map(|v| v.parse::<u32>().ok())
+                    .any(|u| block.contains(&u))
+            });
+        if in_block && !zombie {
+            return Ok(Some(pid));
+        }
+    }
+    Ok(None)
+}
+
+/// A process that exited between the listing and the read: not an unreadable /proc.
+pub(crate) fn gone(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::PathBuf;
+
+    const BASE: u32 = 40_000;
+
+    fn node(key: &str, uid: u32, paths: &[&str]) -> NodeEntry {
+        let node = Uuid::new_v4();
+        NodeEntry {
+            node,
+            key: key.into(),
+            scratch_key: node.simple().to_string()[..12].into(),
+            uid,
+            paths: paths.iter().map(|p| p.to_string()).collect(),
+        }
+    }
+
+    fn manifest(nodes: Vec<NodeEntry>) -> Manifest {
+        Manifest {
+            version: 1,
+            base: BASE,
+            nodes,
+            shared_workspaces: vec![],
+            retired: vec![],
+        }
+    }
+
+    #[test]
+    fn a_well_formed_manifest_passes() {
+        let mut m = manifest(vec![
+            node(
+                "a",
+                BASE + 2,
+                &["creds/a", "run/a", "tmp/a", "repos/a", "ws/a-ws"],
+            ),
+            node("b", BASE + 60, &["creds/b"]),
+        ]);
+        m.shared_workspaces.push(SharedWorkspace {
+            path: "ws/team".into(),
+            uid: BASE + 2,
+            gid: BASE + 3,
+        });
+        assert_eq!(validate(&m, BASE), Ok(()));
+        m.retired = vec![BASE + 40, BASE + 41];
+        assert_eq!(validate(&m, BASE), Ok(()), "retired slots of deleted nodes");
+    }
+
+    #[test]
+    fn every_broken_rule_refuses_the_manifest() {
+        type Break = fn(&mut Manifest);
+        let cases: &[(&str, Break)] = &[
+            ("version", |m| m.version = 2),
+            ("retired engine", |m| m.retired.push(BASE)),
+            ("retired system uid", |m| m.retired.push(BASE + 61)),
+            ("retired live node", |m| m.retired.push(m.nodes[0].uid)),
+            ("retired twice", |m| {
+                m.retired.extend([BASE + 40, BASE + 40])
+            }),
+            ("block", |m| m.base += 64),
+            ("engine uid", |m| m.nodes[0].uid = BASE),
+            ("agent group as uid", |m| m.nodes[0].uid = BASE + 1),
+            ("system uid", |m| m.nodes[0].uid = BASE + 61),
+            ("builder uid", |m| m.nodes[0].uid = BASE + 63),
+            ("next block", |m| m.nodes[0].uid = BASE + 64),
+            ("root", |m| m.nodes[0].uid = 0),
+            ("shared uid", |m| m.nodes[1].uid = m.nodes[0].uid),
+            ("shared node", |m| m.nodes[1].node = m.nodes[0].node),
+            ("shared key", |m| m.nodes[1].key = "a".into()),
+            ("bad key", |m| m.nodes[0].key = "..".into()),
+            ("shared scratch key", |m| {
+                m.nodes[1].scratch_key = m.nodes[0].scratch_key.clone()
+            }),
+            ("short scratch key", |m| {
+                m.nodes[0].scratch_key = "abc".into()
+            }),
+            ("upper-case scratch key", |m| {
+                m.nodes[0].scratch_key = "ABCDEF012345".into()
+            }),
+            ("scratch key with a path", |m| {
+                m.nodes[0].scratch_key = "../abcdef012".into()
+            }),
+            ("scratch key from the key", |m| {
+                m.nodes[0].scratch_key = "a".into()
+            }),
+            ("another node's dir", |m| {
+                m.nodes[0].paths.push("creds/b".into())
+            }),
+            ("escape", |m| {
+                m.nodes[0].paths.push("creds/../wheel.db".into())
+            }),
+            ("dot", |m| m.nodes[0].paths.push("creds/.".into())),
+            ("top level", |m| m.nodes[0].paths.push("wheel.db".into())),
+            ("unknown parent", |m| {
+                m.nodes[0].paths.push("chest/a".into())
+            }),
+            ("absolute", |m| m.nodes[0].paths.push("/etc/a".into())),
+            ("too deep", |m| m.nodes[0].paths.push("ws/a/b".into())),
+            ("one path twice", |m| {
+                m.nodes[1].paths.push("ws/a-ws".into())
+            }),
+            ("share of nobody", |m| {
+                m.shared_workspaces.push(SharedWorkspace {
+                    path: "ws/x".into(),
+                    uid: BASE + 30,
+                    gid: BASE + 3,
+                })
+            }),
+            ("share gid out of range", |m| {
+                m.shared_workspaces.push(SharedWorkspace {
+                    path: "ws/x".into(),
+                    uid: BASE + 2,
+                    gid: BASE + 1,
+                })
+            }),
+            ("share outside ws", |m| {
+                m.shared_workspaces.push(SharedWorkspace {
+                    path: "creds/a".into(),
+                    uid: BASE + 2,
+                    gid: BASE + 3,
+                })
+            }),
+            ("share of a private path", |m| {
+                m.shared_workspaces.push(SharedWorkspace {
+                    path: "ws/a-ws".into(),
+                    uid: BASE + 2,
+                    gid: BASE + 3,
+                })
+            }),
+        ];
+        for (name, break_it) in cases {
+            let mut m = manifest(vec![
+                node("a", BASE + 2, &["creds/a", "ws/a-ws"]),
+                node("b", BASE + 5, &["creds/b"]),
+            ]);
+            break_it(&mut m);
+            assert!(validate(&m, BASE).is_err(), "{name} was accepted");
+        }
+    }
+
+    #[test]
+    fn unknown_fields_are_refused() {
+        let text = r#"{"version":1,"base":1,"nodes":[],"extra":true}"#;
+        assert!(serde_json::from_str::<Manifest>(text).is_err());
+        let text = r#"{"version":1,"base":1,"nodes":[{"node":"00000000-0000-0000-0000-000000000000","key":"a","scratch_key":"000000000000","uid":3,"paths":[],"gid":1}]}"#;
+        assert!(serde_json::from_str::<Manifest>(text).is_err());
+    }
+
+    /// Records every owner change by path instead of making it.
+    #[derive(Default)]
+    struct Recorder(Vec<(PathBuf, u32, u32)>);
+
+    impl Chown for Recorder {
+        fn chown(
+            &mut self,
+            dir: BorrowedFd,
+            name: Option<&CStr>,
+            uid: u32,
+            gid: u32,
+        ) -> Result<()> {
+            let at = std::fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd()))?;
+            let path = match name {
+                Some(n) => at.join(n.to_str().unwrap()),
+                None => at,
+            };
+            self.0.push((path, uid, gid));
+            Ok(())
+        }
+    }
+
+    fn me() -> u32 {
+        // SAFETY: cannot fail.
+        unsafe { libc::getuid() }
+    }
+
+    fn tempdir() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("wheel-migrate-{}", Uuid::new_v4()));
+        std::fs::create_dir(&d).unwrap();
+        d.canonicalize().unwrap()
+    }
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn write_manifest(data: &Path, text: &str) {
+        write(&data.join(ENGINE_TMP).join(MANIFEST), text);
+    }
+
+    fn ids() -> Ids {
+        Ids::for_block(me())
+    }
+
+    fn good_manifest_text(base: u32) -> String {
+        format!(
+            r#"{{"version":1,"base":{base},"nodes":[
+                {{"node":"{}","key":"a","scratch_key":"0123456789ab","uid":{},"paths":["creds/a","run/a","ws/a-ws"]}}]}}"#,
+            Uuid::new_v4(),
+            base + 2
+        )
+    }
+
+    #[test]
+    fn the_manifest_is_read_only_from_a_single_link_regular_file() {
+        let data = tempdir();
+        let mut rec = Recorder::default();
+        write_manifest(&data, &good_manifest_text(me()));
+        let m = Migration::new(&data, ids(), &mut rec).unwrap();
+        assert_eq!(m.manifest().unwrap().nodes[0].key, "a");
+
+        let path = data.join(ENGINE_TMP).join(MANIFEST);
+        std::fs::hard_link(&path, data.join("extra-link")).unwrap();
+        assert!(m.manifest().is_err(), "a hardlinked manifest was read");
+        std::fs::remove_file(data.join("extra-link")).unwrap();
+
+        std::fs::rename(&path, data.join("real.json")).unwrap();
+        std::os::unix::fs::symlink(data.join("real.json"), &path).unwrap();
+        assert!(m.manifest().is_err(), "a symlinked manifest was read");
+        std::fs::remove_file(&path).unwrap();
+
+        write_manifest(&data, &" ".repeat(MANIFEST_MAX as usize + 1));
+        assert!(m.manifest().is_err(), "an oversized manifest was read");
+
+        write_manifest(&data, &good_manifest_text(me() + 64));
+        assert!(m.manifest().is_err(), "another block's manifest was read");
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn a_manifest_the_engine_does_not_own_is_refused() {
+        let data = tempdir();
+        write_manifest(&data, &good_manifest_text(me() + 1));
+        let mut rec = Recorder::default();
+        let m = Migration::new(&data, Ids::for_block(me() + 1), &mut rec).unwrap();
+        let err = m.manifest().unwrap_err().to_string();
+        assert!(err.contains("single-link regular file"), "{err}");
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    /// A pre-split project dir with the plants the plan names.
+    fn pre_split() -> PathBuf {
+        let data = tempdir();
+        write(&data.join(DB), "db");
+        write(&data.join("wheel.db-wal"), "wal");
+        write(&data.join("du-report.txt"), "x");
+        write(&data.join(".cargo/registry/cache"), "x");
+        write(&data.join("scripts/s1/main.py"), "print()");
+        write(&data.join("chest/blob"), "x");
+        write(&data.join("creds/a/.claude.json"), "{}");
+        write(&data.join("creds/a/sub/deep"), "x");
+        std::os::unix::fs::symlink(data.join(DB), data.join("creds/a/sub/to-db")).unwrap();
+        std::os::unix::fs::symlink("/etc", data.join("creds/a/etc")).unwrap();
+        write(&data.join("creds/deleted-node/token"), "old");
+        std::fs::create_dir_all(data.join("run")).unwrap();
+        std::os::unix::fs::symlink(data.join("chest"), data.join("run/a")).unwrap();
+        write(&data.join("ws/a-ws/src/lib.rs"), "x");
+        write_manifest(&data, &good_manifest_text(me()));
+        data
+    }
+
+    fn migrated(data: &Path) -> (Result<()>, Vec<(PathBuf, u32, u32)>, Vec<String>) {
+        let mut rec = Recorder::default();
+        let mut mig = Migration::new(data, ids(), &mut rec).unwrap();
+        let m = mig.manifest().unwrap();
+        let out = mig.apply(&m);
+        let notes = std::mem::take(&mut mig.notes);
+        drop(mig);
+        (out, rec.0, notes)
+    }
+
+    #[test]
+    fn a_pre_split_dir_is_brought_to_the_layout_without_following_a_link() {
+        let data = pre_split();
+        let (out, chowns, notes) = migrated(&data);
+        out.unwrap();
+        let (node, agent, engine) = (me() + 2, me() + 1, me());
+        let owner_of = |p: &Path| {
+            chowns
+                .iter()
+                .filter(|(q, ..)| q == p)
+                .map(|(_, u, g)| (*u, *g))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(owner_of(&data.join("creds/a")), [(node, agent)]);
+        assert_eq!(owner_of(&data.join("creds/a/sub/deep")), [(node, agent)]);
+        assert_eq!(
+            owner_of(&data.join("creds/a/sub/to-db")),
+            [(node, agent)],
+            "the link itself, never its target"
+        );
+        assert_eq!(owner_of(&data.join("creds/a/etc")), [(node, agent)]);
+        assert_eq!(owner_of(&data.join(DB)), [(engine, engine)]);
+        assert_eq!(owner_of(&data.join("creds")), [(engine, agent)]);
+        assert_eq!(owner_of(&data.join("ws/a-ws/src/lib.rs")), [(node, agent)]);
+        assert!(
+            chowns.iter().all(|(p, ..)| !p.starts_with("/etc")),
+            "nothing outside the data dir: {chowns:?}"
+        );
+        assert!(chowns
+            .iter()
+            .filter(|(p, ..)| p.starts_with(data.join("chest")))
+            .all(|(_, u, _)| *u == engine));
+
+        for gone in [
+            "du-report.txt",
+            ".cargo",
+            "wheel.db-wal",
+            "scripts",
+            "creds/deleted-node",
+            "run/a",
+        ] {
+            assert!(
+                std::fs::symlink_metadata(data.join(gone)).is_err(),
+                "{gone} is still in place"
+            );
+        }
+        assert_eq!(notes.len(), 4, "{notes:?}");
+        let mode = |p: &str| std::fs::symlink_metadata(data.join(p)).unwrap().mode() & 0o7777;
+        assert_eq!(mode("creds"), 0o1730);
+        assert_eq!(mode("creds/a"), 0o700);
+        assert_eq!(mode(DB), 0o600);
+        assert_eq!(mode(""), 0o711);
+        assert_eq!(mode(MARKER), 0o600);
+        assert!(is_marked(&data));
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn a_hard_linked_symlink_in_a_claimed_dir_is_quarantined_not_chowned() {
+        let data = pre_split();
+        std::fs::hard_link(data.join("creds/a/etc"), data.join("creds/a/sub/etc-again")).unwrap();
+        let (out, chowns, notes) = migrated(&data);
+        out.unwrap();
+        for name in ["creds/a/etc", "creds/a/sub/etc-again"] {
+            assert!(
+                chowns.iter().all(|(p, ..)| !p.ends_with(name)),
+                "{name} was chowned: {chowns:?}"
+            );
+        }
+        assert!(
+            notes
+                .iter()
+                .filter(|n| n.contains("more than one link"))
+                .count()
+                >= 1,
+            "{notes:?}"
+        );
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn a_database_still_hardlinked_after_the_engine_step_refuses_the_start() {
+        let data = pre_split();
+        std::fs::hard_link(data.join(DB), data.join("creds/a/sub/db-link")).unwrap();
+        let (out, chowns, notes) = migrated(&data);
+        let err = out.unwrap_err().to_string();
+        assert!(err.contains("wheel.db has 2 links"), "{err}");
+        assert!(notes.iter().any(|n| n.contains("db-link")), "{notes:?}");
+        assert!(chowns.iter().all(|(p, ..)| !p.ends_with("db-link")));
+        assert!(!is_marked(&data), "a refused migration runs again");
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn a_shared_workspace_gets_its_group_and_setgid() {
+        let data = pre_split();
+        write(&data.join("ws/team/src/notes"), "x");
+        let (b, node, share) = (me(), me() + 2, me() + 9);
+        write_manifest(
+            &data,
+            &format!(
+                r#"{{"version":1,"base":{b},"nodes":[
+                    {{"node":"{}","key":"a","scratch_key":"0123456789ab","uid":{node},"paths":["creds/a"]}}],
+                    "shared_workspaces":[{{"path":"ws/team","uid":{node},"gid":{share}}}]}}"#,
+                Uuid::new_v4()
+            ),
+        );
+        let (out, chowns, notes) = migrated(&data);
+        out.unwrap();
+        assert!(chowns.contains(&(data.join("ws/team"), node, share)));
+        assert!(chowns.contains(&(data.join("ws/team/src/notes"), node, share)));
+        let mode = |p: &str| std::fs::symlink_metadata(data.join(p)).unwrap().mode() & 0o7777;
+        assert_eq!(mode("ws/team"), 0o2770);
+        assert_eq!(mode("ws/team/src") & 0o2070, 0o2070);
+        assert!(
+            notes.iter().any(|n| n.contains("a-ws")),
+            "a workspace no longer claimed is moved aside: {notes:?}"
+        );
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn a_dir_that_never_had_a_database_is_migrated_with_no_owners() {
+        let data = tempdir();
+        write(&data.join("creds/someone/token"), "x");
+        write(&data.join("tmp/old"), "x");
+        let mut rec = Recorder::default();
+        let mut mig = Migration::new(&data, ids(), &mut rec).unwrap();
+        mig.apply(&Manifest::empty(me())).unwrap();
+        assert_eq!(mig.notes.len(), 2, "{:?}", mig.notes);
+        drop(mig);
+        assert!(is_marked(&data));
+        assert!(!data.join("creds/someone").exists());
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn old_caches_are_deleted_and_the_object_store_and_builder_token_set_aside() {
+        let data = pre_split();
+        write(&data.join(".rustup/toolchains/x"), "x");
+        write(&data.join(".local-share/thing"), "x");
+        write(&data.join("repos/wheel.git/objects/ab"), "x");
+        write(&data.join("creds/builder/wheel-token"), "someone's token");
+        write(&data.join("run/builder/turn/system.md"), "x");
+        let (out, _, notes) = migrated(&data);
+        out.unwrap();
+        for gone in [
+            ".cargo",
+            ".rustup",
+            "repos/wheel.git",
+            "run/builder",
+            "creds/builder",
+        ] {
+            assert!(
+                std::fs::symlink_metadata(data.join(gone)).is_err(),
+                "{gone} is still in place"
+            );
+        }
+        let quarantined = |what: &str| {
+            notes
+                .iter()
+                .any(|n| n.starts_with("quarantined") && n.contains(what))
+        };
+        assert!(quarantined(".local-share"), "{notes:?}");
+        assert!(
+            quarantined("wheel.git"),
+            "the old object store is kept, never deleted: {notes:?}"
+        );
+        assert!(quarantined("re-store the Builder credential"), "{notes:?}");
+        assert!(
+            !quarantined(".rustup"),
+            "a cache is deleted, not kept: {notes:?}"
+        );
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn the_engines_quarantine_is_left_alone_and_the_hosts_never_reuses_a_name() {
+        let data = pre_split();
+        write(&data.join(".quarantine-7/repos/wheel.git/HEAD"), "x");
+        let mut rec = Recorder::default();
+        let mut mig = Migration::new(&data, ids(), &mut rec).unwrap();
+        let taken = mig.quarantine_name.clone();
+        write(&data.join(&taken).join("earlier"), "x");
+        let m = mig.manifest().unwrap();
+        mig.apply(&m).unwrap();
+        let used = mig.quarantine_name.clone();
+        drop(mig);
+        assert_eq!(used, format!("{taken}-1"));
+        assert!(std::fs::read_dir(data.join(&used))
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().ends_with(".du-report.txt")));
+        assert!(data.join(&taken).join("earlier").exists());
+        assert!(data.join(".quarantine-7/repos/wheel.git/HEAD").exists());
+        assert!(
+            !rec.0
+                .iter()
+                .any(|(p, ..)| p.starts_with(data.join(".quarantine-7"))
+                    || p.starts_with(data.join(&taken))),
+            "no quarantine is chowned: {:?}",
+            rec.0
+        );
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn a_node_cannot_claim_the_old_builder_name() {
+        let m = manifest(vec![node("builder", BASE + 2, &["creds/builder"])]);
+        assert!(validate(&m, BASE).is_err());
+    }
+
+    #[test]
+    fn the_space_needed_counts_the_object_store_each_node_and_a_margin() {
+        let data = tempdir();
+        assert_eq!(space_needed(&data).unwrap(), 256 * MB);
+        write(&data.join("repos/x.git/pack"), &"x".repeat(1000));
+        write(&data.join("creds/a/t"), "x");
+        write(&data.join("creds/b/t"), "x");
+        std::os::unix::fs::symlink("/usr", data.join("repos/x.git/out")).unwrap();
+        let link = std::fs::symlink_metadata(data.join("repos/x.git/out"))
+            .unwrap()
+            .len();
+        assert_eq!(
+            space_needed(&data).unwrap(),
+            1000 + link + 16 * MB + 256 * MB
+        );
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    #[test]
+    fn a_scratch_root_not_made_by_the_host_is_moved_aside_and_made_fresh() {
+        let parent = tempdir();
+        let root = parent.join("wheel-scratch");
+        write(&root.join("20000/planted"), "x");
+        let mut rec = Recorder::default();
+        let moved = reset_scratch_root(&root, &mut rec, me()).unwrap().unwrap();
+        assert!(moved.join("20000/planted").exists());
+        assert!(!root.join("20000").exists());
+        let mode = std::fs::symlink_metadata(&root).unwrap().mode() & 0o7777;
+        assert_eq!(mode, 0o711);
+        assert!(rec.0.contains(&(root.clone(), me(), me())));
+        assert_eq!(
+            reset_scratch_root(&root, &mut rec, me()).unwrap(),
+            None,
+            "a root the host made is kept"
+        );
+        assert!(
+            moved.join("20000/planted").exists(),
+            "a quarantine is kept, not walked"
+        );
+        std::fs::remove_dir_all(&moved).unwrap();
+
+        std::fs::remove_dir(&root).unwrap();
+        std::os::unix::fs::symlink(&parent, &root).unwrap();
+        let moved = reset_scratch_root(&root, &mut rec, me()).unwrap().unwrap();
+        assert!(std::fs::symlink_metadata(&moved)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(std::fs::symlink_metadata(&root).unwrap().is_dir());
+        std::fs::remove_dir_all(&parent).unwrap();
+    }
+
+    #[test]
+    fn an_empty_block_has_no_process_and_a_live_one_is_found() {
+        let root = tempdir();
+        let proc_entry = |pid: &str, uids: &str, state: &str| {
+            write(
+                &root.join(pid).join("status"),
+                &format!("Name:\tx\nState:\t{state}\nUid:\t{uids}\n"),
+            )
+        };
+        proc_entry("10", "1000\t1000\t1000\t1000", "S (sleeping)");
+        proc_entry(
+            "11",
+            &format!("{BASE}\t{BASE}\t{BASE}\t{BASE}"),
+            "Z (zombie)",
+        );
+        assert_eq!(block_process(&root, BASE, 64).unwrap(), None);
+        let saved = BASE + 7;
+        proc_entry("12", &format!("1000\t1000\t{saved}\t1000"), "S (sleeping)");
+        assert_eq!(
+            block_process(&root, BASE, 64).unwrap(),
+            Some(12),
+            "a saved uid counts"
+        );
+        assert_eq!(block_process(&root, BASE + 64, 64).unwrap(), None);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(
+            block_process(&root, BASE, 64).is_err(),
+            "an unreadable /proc refuses rather than reading as quiet"
+        );
+    }
+
+    #[test]
+    fn every_start_refuses_a_linked_or_foreign_database_and_tightens_its_mode() {
+        let data = tempdir();
+        assert!(check_engine_files(&data, me()).is_ok(), "nothing there yet");
+        write(&data.join(DB), "db");
+        std::fs::set_permissions(data.join(DB), std::fs::Permissions::from_mode(0o644)).unwrap();
+        check_engine_files(&data, me()).unwrap();
+        assert_eq!(
+            std::fs::metadata(data.join(DB)).unwrap().mode() & 0o7777,
+            0o600
+        );
+        assert!(
+            check_engine_files(&data, me() + 1).is_err(),
+            "another owner"
+        );
+
+        std::fs::hard_link(data.join(DB), data.join("elsewhere")).unwrap();
+        assert!(check_engine_files(&data, me()).is_err(), "a second name");
+        std::fs::remove_file(data.join("elsewhere")).unwrap();
+
+        std::os::unix::fs::symlink(data.join(DB), data.join("wheel.db-wal")).unwrap();
+        assert!(check_engine_files(&data, me()).is_err(), "a link");
+        std::fs::remove_file(data.join("wheel.db-wal")).unwrap();
+        std::fs::create_dir(data.join(DB_JOURNAL)).unwrap();
+        assert!(check_engine_files(&data, me()).is_err(), "a dir");
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn every_project_scratch_is_set_aside_at_boot_whatever_it_looks_like() {
+        let root = tempdir();
+        assert_eq!(
+            reset_project_scratches(&root, &mut Recorder::default(), me()).unwrap(),
+            None
+        );
+        let outside = tempdir();
+        write(&outside.join("keep"), "x");
+        write(&root.join("20000/0123456789ab/target/x"), "x");
+        std::fs::create_dir(root.join("20064")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("20128")).unwrap();
+        write(&root.join(".quarantine-old/x"), "x");
+
+        let hold = reset_project_scratches(&root, &mut Recorder::default(), me())
+            .unwrap()
+            .unwrap();
+        for s in ["20000", "20064", "20128"] {
+            assert!(std::fs::symlink_metadata(root.join(s)).is_err(), "{s} kept");
+        }
+        assert!(
+            root.join(".quarantine-old/x").exists(),
+            "dot entries are not scratches"
+        );
+        assert_eq!(
+            std::fs::metadata(root.join(&hold)).unwrap().mode() & 0o7777,
+            0o700
+        );
+        assert_eq!(leftover_resets(&root).unwrap(), [hold.clone()]);
+        remove_reset(&root, &hold).unwrap();
+        assert!(!root.join(&hold).exists());
+        assert!(remove_reset(&root, "../etc").is_err(), "only a reset dir");
+        assert!(
+            outside.join("keep").exists(),
+            "a link is removed, never followed"
+        );
+        for d in [root, outside] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_tree_deeper_than_the_cap_is_refused_by_name_never_a_crash() {
+        let root = tempdir();
+        let mut deep = root.join("t");
+        for _ in 0..REMOVE_MAX_DEPTH + 2 {
+            deep.push("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let fd = open_dir(&root.join("t")).unwrap();
+        let mut visited = 0;
+        let e = walk(fd, "t", |_, _, st, _| {
+            visited += 1;
+            Ok(kind(st) == libc::S_IFDIR)
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("deeper than"), "{e}");
+        assert!(visited < REMOVE_MAX_DEPTH + 2);
+        let data = open_dir(&root).unwrap();
+        assert!(tree_bytes(data.as_fd(), &cstr("t").unwrap()).is_err());
+        rm_at(data.as_fd(), &cstr("t").unwrap(), None).unwrap();
+        assert!(!root.join("t").exists(), "rm has no such cap");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A chain `depth` deep, made one level at a time through fds: no path is ever that long.
+    pub(crate) fn deep_chain(parent: &Path, name: &str, depth: usize) {
+        let mut dir = open_dir(parent).unwrap();
+        let mut next = cstr(name).unwrap();
+        for _ in 0..depth {
+            // SAFETY: valid fd and name.
+            assert_eq!(
+                unsafe { libc::mkdirat(dir.as_raw_fd(), next.as_ptr(), 0o700) },
+                0
+            );
+            dir = open_dir_at(dir.as_fd(), &next).unwrap();
+            next = cstr("d").unwrap();
+        }
+    }
+
+    /// Adversary's M2 gate, for what root deletes itself: a 100,000-deep chain in the old
+    /// `scripts/` and in a boot reset's holding dir goes, and the host process never walks it.
+    #[test]
+    fn a_hundred_thousand_deep_tree_is_deleted_by_rm_never_walked_by_the_host() {
+        let root = tempdir();
+        deep_chain(&root, "scripts", 100_000);
+        let fd = open_dir(&root).unwrap();
+        let e = walk(
+            open_dir_at(fd.as_fd(), &cstr("scripts").unwrap()).unwrap(),
+            "scripts",
+            |_, _, st, _| Ok(kind(st) == libc::S_IFDIR),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("deeper than"), "a walk refuses: {e}");
+        rm_at(fd.as_fd(), &cstr("scripts").unwrap(), None).unwrap();
+        assert!(!root.join("scripts").exists());
+
+        deep_chain(&root, ".reset-deep", 100_000);
+        remove_reset(&root, ".reset-deep").unwrap();
+        assert!(!root.join(".reset-deep").exists());
+        assert!(remove_reset(&root, "../etc").is_err(), "only a reset dir");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rm_never_follows_a_link_out() {
+        let outside = tempdir();
+        write(&outside.join("keep"), "x");
+        let data = tempdir();
+        write(&data.join("scripts/a/b"), "x");
+        std::os::unix::fs::symlink(&outside, data.join("scripts/a/out")).unwrap();
+        let fd = open_dir(&data).unwrap();
+        rm_at(fd.as_fd(), &cstr("scripts").unwrap(), None).unwrap();
+        assert!(!data.join("scripts").exists());
+        assert!(outside.join("keep").exists());
+        let _ = std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700));
+        std::fs::remove_dir_all(&outside).unwrap();
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+}
