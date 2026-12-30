@@ -284,6 +284,9 @@ script run dir.
 
 ## Gate tests (adversary 070 conditions 1–4 are acceptance)
 
+- Fail closed: the engine spawn env built by the host, in both the process and docker backends,
+  never contains `WHEEL_ISOLATION`. Only wheeld sets it. Without a uid block and without that
+  variable, the engine refuses to start.
 - Disk: node A's build cannot write `S/<B>/target`. Over the node cap, a parked node's `target/` is
   trimmed and `cargo/` is kept. Over the project cap, a spawn refuses with `scratch_full`. With
   `/data` free below the guard, a spawn refuses with `data_disk_low` and writes nothing.
