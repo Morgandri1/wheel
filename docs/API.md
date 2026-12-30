@@ -1063,10 +1063,14 @@ so a wrong guess does not confirm that the route exists.
 
   It is never "the first user", an email match, or a project owner.
 
-  **Every API token of the operator is a full operator credential.** Tokens have no scopes, so a
-  `wht_` token minted for automation can change host-wide flags and restart every engine. Mint
-  one for the operator only when that is acceptable, and revoke it (`DELETE /v1/auth/tokens/{id}`)
-  when it is no longer needed.
+  **Host-wide WRITES need the operator signed in, not an API token.** `PUT /v1/admin/flags/{name}`,
+  `POST /v1/admin/flags/resolve` and `POST /v1/admin/flags/apply` answer 404 to an operator's
+  `wht_` API token on a hosted deployment, as to anyone else. Operator tokens end up in board
+  vaults (wheel-on-wheel, bootstrap scripts), and a host-wide write reaches every tenant: kill
+  switches, experimental paths, a drained restart of every project. `GET /v1/admin/flags` stays
+  token-capable. On wheeld the token-only owner has no other way to sign in, so its own token
+  writes, and the residual is plain: whoever holds that token is the operator. Keep it out of
+  board vaults.
 - **Per-project routes: project admin** (`Tier::Admin`: the owner, or a member granted admin).
   Prompters and guests get 404.
 
