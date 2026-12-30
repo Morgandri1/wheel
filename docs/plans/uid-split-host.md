@@ -60,15 +60,15 @@ recycling keeps that slot retired, and changes nothing.
    {"version": 1, "base": B,
     "nodes": [{"node": "<uuid>", "key": "<dir name>", "scratch_key": "<12 lowercase hex>",
                "uid": U, "paths": ["creds/<key>", "run/<key>", "ws/<workspace>", ...]}],
-    "shared_workspaces": [{"path": "ws/<name>", "uid": U, "gid": G}],
-    "retired": [U, ...]}
+    "shared_workspaces": []}
    ```
-   H5 targets only node slots: every `uid` (and a share's `gid`) is in `[B+2, B+61)`. `uid`, `node`, `key` and `scratch_key` are each
+   H5 targets only node slots: every `uid` is in `[B+2, B+61)`. `uid`, `node`, `key` and `scratch_key` are each
    unique. `key` is one path component and never `builder`. Each path is `<parent>/<name>` with
    `parent` in `creds run oauth-staging tmp ws repos`, and the name is the node's own `key` outside
-   `ws/`. Every path and shared workspace is claimed once. A share is owned by a node's uid.
-   `retired` uids are slots, unique and no live node's; they are only checked here, because nothing
-   before the split ran as a slot. `shared_workspaces` and `retired` default to empty.
+   `ws/`. Every path is claimed once. Unknown fields refuse the manifest, so a `retired` key is
+   refused: retired slots exist only in `uid-retired.json`. `shared_workspaces` defaults to empty
+   and must stay empty until shares land (plan); a non-empty list refuses the manifest and nothing
+   is chowned.
 2. **Retired slots** `uid-retired.json`, written by the engine atomically (new file plus rename,
    0600) at every retire and at boot (sdk-runtime 7d1bed55):
    `{"version": 1, "base": B, "nodes": [<node entry as in the manifest>]}`. Each entry's `paths`
