@@ -103,6 +103,25 @@ script run dir.
   only, not child-from-child, so `WHEEL_SCRIPT_EXEC=1` (isolated) must still refuse until per-node
   uids exist. "trusted" requires the uid split plus the checks above.
 
+## Acceptance criteria 5–8 (PM, from adversary's run-verified 070 follow-up)
+
+5. The engine runs with umask 077. `wheel.db`, `-wal` and `-shm` are explicitly 0600 and their directory
+   0700. Script run dirs and files are given their 0755/0644 modes explicitly, never via umask. The
+   engine refuses to start, with a named reason, if the project dir, the db or `scripts_dir` is owned by
+   or writable by the agent uid. This is checked at boot and in CI. (sdk-runtime; api creates the dirs
+   with the right owners.)
+6. No symlink is followed when the engine writes into an agent-owned dir (creds dirs, token files,
+   workspaces, script-run inputs). Use `openat` with `O_NOFOLLOW` from a held directory fd, or write from
+   a child already dropped to the agent uid. (sdk-runtime; sdk-harness for harness-written files.)
+7. `fs.protected_hardlinks=1` is checked at engine start; the engine refuses to start without it.
+   (sdk-runtime)
+8. The engine stays non-dumpable, and its control socket stays 0600 and engine-owned.
+   `WHEEL_ENGINE_SECRET` and the vault key never appear in an agent's env or in any agent-readable
+   file. (sdk-runtime; api for the socket path and env handed over at spawn)
+
+QA test: as the agent uid, `INSERT` into `node_tokens` and into `wires` fails with EACCES/EPERM, and no
+forged token or wire resolves.
+
 ## What this does NOT close (needs a ruling)
 
 With one shared agent uid, agents can still read each other's:
