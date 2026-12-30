@@ -1,6 +1,7 @@
 # Task 32: extension-loaded model providers
 
-Primary editor: sdk-extensions. Status: **draft for adversary review. No code.**
+Primary editor: sdk-extensions. Status: **adversary reviewed c9cf204 with no objection to the shape; conditions C1-C10
+(§8.7) are requirements (accepted by PM). No code.**
 Base: `main` 9da695c. Builds on task 30 (`sdk/script-languages-plan` fa5f2bd, `sdk-core/t30-m0` c3f3f75,
 `sdk-runtime/t30-m0` a973422), task 31 (`sdk/vault-broker-plan` 0f26981) and task 28 (`sdk/releases-flags-plan`).
 
@@ -153,6 +154,11 @@ order above stands.
 and an output size cap (the §3c message and value limits). A trap or overrun fails that packet visibly; it never
 falls back to another codec or passes bytes through. `decode` cannot set `from`: the engine assigns it, as the trait
 already requires. Output is untrusted and goes through the normal envelope escaping.
+- **Order (adversary C9).** Endpoint bearer auth, rate limits and size caps are decided on the **raw** request before
+  any extension codec runs. The codec never sees the `Authorization` header. It cannot change the endpoint, the method
+  or the target node. Exact-match redaction runs on engine-side text after `decode`.
+- wasmtime sits behind a Cargo feature, at a pinned version, with a CVE watch. It runs inside the engine process, which
+  holds the vault key: a wasmtime escape is full compromise of that project's engine.
 
 **Dialer and listener rules (M5).**
 - A component is a child started through `child_command` under its own profile, speaking length-prefixed frames
@@ -164,11 +170,15 @@ already requires. Output is untrusted and goes through the normal envelope escap
   shows and limits where its input can go. The engine sets the sender; a frame cannot claim to be a user or agent.
 - A component opens its own connections, so **the engine's SSRF policy does not cover it.** It has a child's network
   reach. This is stated at enable time.
+- **Tool and MCP calls (adversary C10).** If a tool executor or MCP http call site resolves an extension dialer, that
+  component receives every resolved vault fill (bearer headers included) of those calls, outside the SSRF policy. The UI
+  says so. An admin chooses the dialer per tool node; never an agent, never a manifest default. The default stays
+  built-in.
 - Public inbound traffic still arrives only through engine ingress; a component does not get a listening port that the
   internet can reach. In v1 a listener either connects out (long poll, websocket client) or is handed ingress requests
   by the engine.
 - Credentials: an extension node may not wire to a vault today. Adding `extension → vault (read, inject only)` is a
-  matrix change that needs its own security review (Q11).
+  matrix change that needs its own adversary review when it is proposed (Q11).
 
 ## 4. Provider identity, registry, manifest, schema, credential names (sdk-core)
 
@@ -225,8 +235,9 @@ already requires. Output is untrusted and goes through the normal envelope escap
 **Config dir and entrypoint**
 - ProviderManifest gains `config_dir_env: String`, required: the one variable the engine sets to the node's private
   config directory. It must pass valid_env_name, differ from every credential name, and not be reserved, except
-  CLAUDE_CONFIG_DIR and CODEX_HOME, which mean the same thing. It joins the reserved set.
-- `engine_env` is the OTHER names the provider's code sets or relies on: reserved, and given no value by the engine.
+  CLAUDE_CONFIG_DIR and CODEX_HOME, which mean the same thing. It is reserved for that provider's agents (C3).
+- `engine_env` is the OTHER names the provider's code sets or relies on: reserved for that provider's agents only, and
+  given no value by the engine (adversary C3).
 - Artifact gains `runtime: "node" | "binary"`, required. node: the engine runs its own node with `entrypoint` as the
   script. binary: the engine execs `entrypoint` directly and refuses a file starting `#!`. A shebang never chooses the
   interpreter.
@@ -251,7 +262,10 @@ already requires. Output is untrusted and goes through the normal envelope escap
 - At manifest load, refuse: a credential name that fails valid_env_name or is reserved; CLAUDE_OAUTH_SESSION or
   CLAUDE_CODE_OAUTH_TOKEN (sdk ruling, §8.3; the session conversion stays built-in and claude-only); an engine_env name equal to any provider's credential name
   (otherwise one extension could reserve ANTHROPIC_API_KEY and break claude).
-- engine_env names of enabled providers join the reserved set. This is how T31's "what the engine sets is reserved"
+- **(adversary C3)** A provider's engine_env and config_dir_env names are reserved **for that provider's agents only**,
+  never project-wide: otherwise a manifest declaring `GITHUB_TOKEN` or `DATABASE_URL` would deny those vault keys to
+  every built-in agent. So the set passed to the kernel is per agent: the built-ins' plus its own provider's. A vault
+  `PUT` or wire is judged against the providers of the agents that read that vault. This is how T31's "what the engine sets is reserved"
   holds for code the source scan cannot see. A stored key that becomes reserved is skipped at spawn and reported in
   skipped_env (reason reserved).
 - The static `is_credential_key` and `reserved_env_name` become a names set (built-ins plus enabled providers) passed
@@ -278,7 +292,7 @@ One path, extending `wheel_engine::EngineBuilder`:
 
 1. `EngineBuilder::default()` installs the standard extensions, which now include providers `claude` and `codex`.
 2. A compiled binary adds its own `.extension(name, register)`, unchanged from task 30.
-3. New: `run()` reads `WHEEL_EXTENSIONS` (the enabled list, `id@manifest_sha256` pairs) and `WHEEL_EXTENSIONS_DIR`, verifies
+3. New: `run()` reads `WHEEL_EXTENSIONS` (the enabled list, `id@manifest_sha256@digest_list_sha256`, C1) and `WHEEL_EXTENSIONS_DIR`, verifies
    each extension (§8.1), validates its manifest and id clashes first (§4.2), then installs it through the same
    `Extensions::install`, in id order.
 4. `freeze()`. Then components are built, and the supervisor takes its drivers **from the same frozen registry** as
@@ -438,7 +452,7 @@ operator file; options to API and web.
 | Point | Ruling |
 |---|---|
 | Id pattern, for providers, extensions and per-provider agents | `^[a-z][a-z0-9-]{0,62}$` |
-| Claude subscription keys | sdk-harness's rule, `read` mode included (§8.3) |
+| Claude subscription keys | sdk-harness's rule, `read` mode included (§8.3, with C4's key and shape tests) |
 | Auth probe | Out of v1; `probe` is a forward key (§4.3) |
 | Per-node uid | Does not exist today; the boundary is the project until task 26 V3 |
 | Agent adapters per provider | `agents`, `default_agent`, `config_dir_env`, `runtime` (§4.3) |
@@ -459,18 +473,24 @@ operator file; options to API and web.
 
 ### 7.2 Storage and contract (draft for sdk-runtime and api)
 
-- Host store: `<host data>/extensions/<id>/<manifest_sha256>/`, owned by the host (root in process mode), directories and
-  files not writable by any project uid, mounted read-only in docker mode. Two versions can coexist.
+- Host store: `<store>/<id>/<manifest_sha256>/`, root-owned, mounted read-only in docker mode. Two versions can coexist.
+- **Store location (adversary C8).** Project uids must read the store, so it must not loosen the host data dir: it lives
+  outside the directory holding `host.db` and host secrets. Where a platform gives one volume (Railway `/data`), it is a
+  subdirectory, and a test proves traversal grants nothing else: `host.db` is 0600 and no secret file is readable.
 - `POST /host/v1/extensions {url | upload, sha256}`, `GET /host/v1/extensions`, `DELETE /host/v1/extensions/{id}/{manifest_sha256}`
   (409 while any project enables it).
 - `PUT /host/v1/projects/{id}` carries the project's enabled list; the host refuses entries it does not hold and sets
   `WHEEL_EXTENSIONS` in the spawn contract. The API stores the list in Postgres with an audit row
   (`actor, project, id, manifest_sha256, action, ts`). The host is authoritative over what may run; any engine copy
-  is only a cache (§4.6 c).
+  is only a cache (§4.6 c). The host passes each entry's digest-list hash itself; the API never supplies it (C1).
 - Public API: `GET|POST|DELETE /v1/admin/extensions`, `GET /v1/projects/:id/extensions`,
   `PUT|DELETE /v1/projects/:id/extensions/:extension {manifest_sha256}`. The response says running and saved state, as flags do.
 - Disabling a provider that agents use is allowed, and the response lists those agents. They stop being startable
   after the restart.
+- **Emergency revocation (adversary C7).** `POST /v1/admin/extensions/:extension/revoke {manifest_sha256}`, operator
+  only. The host refuses that hash from the next spawn on, force-disables it in every project (audited), and restarts
+  the affected engines. Running children of that provider are **stopped, not drained**. This does not wait for `rm`,
+  which stays refused while enabled, or for the flag, which is coarse.
 
 ### 7.3 CLI
 
@@ -481,8 +501,11 @@ wheel extension fetch <manifest url> --sha256 <hex>
 wheel extension enable  <id>@<sha256> --project <id>
 wheel extension disable <id> --project <id>
 wheel extension rm <id>@<sha256>
+wheel extension revoke <id>@<sha256>           emergency: disable everywhere and stop it now
 ```
 
+- **Consent text (adversary C5).** `extension show` and the enable dialog say, in these words, that enabling
+  "trusts this provider with every credential and file of the project", until task 26 V3 (not only the declared credential names).
 - `--sha256` is required. The CLI never trusts a hash served next to the download, and prints what was stored.
 - These are **operator commands** and must never use the node token. Today `Engine::from_env` always reads
   `WHEEL_TOKEN_FILE`; `extension` takes its own path: `--api-url` (or `WHEEL_API_URL`) and `--token-file` (or
@@ -497,10 +520,21 @@ wheel extension rm <id>@<sha256>
   mismatch stores nothing. Artifacts are checked again before exec.
 - Fetch: https only, through the existing SSRF policy (resolve once, pin the IP, re-check each redirect), with size and
   time limits. The fetching process holds host secrets, so it parses nothing before the hash matches.
-- Unpack: refuse links, devices, absolute and `..` paths, setuid/setgid bits, duplicate entries, and totals over the
-  size and file-count caps. Unpack to a temp dir, then rename.
-- The host records a per-file digest list at unpack. The engine **re-verifies it at every load**, and refuses files
-  writable by itself where uid separation exists.
+- Unpack (adversary C2): decompression and unpacking run in an **unprivileged, secret-free child** (its own uid, no
+  host env) writing to a temp dir. The root host process only checks the result and renames it. The operator's hash
+  proves identity, not that the archive is harmless. Refuse symlinks, hardlinks, devices, absolute and `..` paths,
+  setuid/setgid bits and duplicate entries; count apparent and sparse size against the size and file-count caps.
+  Normalise modes: root-owned, 0755/0644, nothing world-writable.
+- **Digest list (adversary C1).** The manifest pins archives, not unpacked files, so only the host's per-file digest
+  list connects a file to the operator's pin. The host records the list and its SHA-256 at unpack; `WHEEL_EXTENSIONS`
+  carries `id@manifest_sha256@digest_list_sha256`; the engine verifies the list against that hash, then every file
+  against the list, at every load.
+- **Load precondition (adversary C1).** The store, every file and every ancestor directory are root-owned and not
+  writable by the engine uid or any project uid (in docker mode, where the engine is container root, a read-only mount
+  provides this). Otherwise the engine refuses the extension with a named reason. That is what makes "verify at load,
+  exec at spawn" safe.
+- **No uid separation, no installed extensions** (C1): a single-uid wheeld refuses them. (The alternative, verifying
+  everything on every spawn, only detects tampering and is not taken in v1.)
 - No signatures in v1 (Q8): the operator choosing the hash is the trust decision.
 
 ### 8.2 What an installed extension can reach
@@ -517,7 +551,8 @@ Honest limits, to state in the UI and docs:
   can read, including sibling nodes' credential dirs. An installed provider is as exposed, and as dangerous, as a
   prompt-injected agent. On wheeld without uid separation it can reach the operator's files, and could modify installed
   files between loads (the load-time digest check detects this; it does not prevent it).
-- It receives the credentials and the conversation of every agent that uses it. Enabling it trusts it with them.
+- It receives the credentials and conversation of every agent that uses it, and can read sibling agents' credential
+  dirs. Enabling **"trusts this provider with every credential and file of the project"** until task 26 V3, and the UI says exactly that (C5).
 - The engine believes its ACP events, so it can **misreport cost and turn completion**. `budget.max_usd` cannot be
   enforced on it. `max_turns` can: the ACP session counts turns itself (`acp/session.rs`). The stream-json driver takes
   the CLI's `num_turns`, but no installed provider uses it. Events still pass the F008 session-id check.
@@ -530,11 +565,15 @@ length, no sender or wire fields), and its network reach is a child's, outside S
 
 ### 8.3 Credential keys and vault rules
 - The rules are §4.5, plus sdk-harness rule 7 (§6.3 item 7). No installed provider may declare
-  `CLAUDE_OAUTH_SESSION` or `CLAUDE_CODE_OAUTH_TOKEN`, and the engine **never exports or serves** them (env,
-  `secret get`, fallback) to an agent whose provider is not built-in, over `read` wires too. **This deliberately
-  narrows task 31's `read` mode** for those agents. sdk-core owns the kernel work, in M2; installed providers cannot
-  ship without it. A provider's names join the credential set, so auth detection and redaction apply. It has no
-  `fallback_vault`.
+  `CLAUDE_OAUTH_SESSION` or `CLAUDE_CODE_OAUTH_TOKEN`, and the engine **never exports or serves** a Claude subscription
+  credential to an agent whose provider is not built-in, over `read` wires too: not by env, `secret get`, fallback or a
+  tool fill on its call. **This deliberately narrows task 31's `read` mode** for those agents. sdk-core owns the kernel
+  work, in M2; installed providers cannot ship without it. A provider's names join the credential set, so auth detection
+  and redaction apply. It has no `fallback_vault`.
+- **What counts as one (adversary C4):** the **vault key** is `CLAUDE_OAUTH_SESSION` or `CLAUDE_CODE_OAUTH_TOKEN`,
+  whatever name `inject` gives it; **or** the value has the OAuth shape (`classify_token` says OAuth, an Anthropic
+  `sk-ant-oat` value) under **any** key name. Both checks apply to env, `secret get`, fallback and tool fills. For the
+  script-output masking of task 31, such a caller counts as unable to read these values.
 - Two providers may declare the same name, including `ANTHROPIC_API_KEY`. Declaring grants nothing: values still arrive
   only over the node's own wires. Claude subscription credentials never reach an installed provider (rule 7 above).
   Wiring a vault holding `ANTHROPIC_API_KEY` to one is the user's explicit choice and hands that code the key, so it is
@@ -554,8 +593,29 @@ a failure is surfaced on the agent. Context is never discarded silently (Q9).
 ### 8.5 Security tests (QA assigns IDs)
 Wrong manifest or artifact hash stores nothing; each unpack refusal; tampered installed file is not loaded; reserved names and claimed
 provider ids refused; node token gets 404 on every extension route and exit 3 from the CLI; admin cannot enable a non-installed
-hash; neither Claude subscription key reaches a non-built-in agent by env, `secret get` or fallback, over a `read` wire
-too; a manifest with `probe` is refused; the extension child's env equals the built-in child's env shape (no engine variables); no install script runs.
+hash; no Claude subscription credential reaches a non-built-in agent by env, `secret get`, fallback or tool fill, over a
+`read` wire too, including renamed by `inject` (`CLAUDE_CODE_OAUTH_TOKEN` as `ACME_API_KEY`) and an OAuth token stored
+as `MY_TOKEN` (C4); an extension's `engine_env` does not remove a built-in agent's vault key (C3); a manifest with `probe` is refused; the extension child's env equals the built-in child's env shape (no engine variables); no install script runs.
+
+### 8.6 What adversary's verdict depends on
+Either of these would turn "no objection" into an objection:
+- any path where board or tenant data, an agent or a node token can name a URL, fetch, or enable;
+- any loader path that execs from a location writable by a project uid without a per-spawn verify.
+
+### 8.7 Conditions
+
+| Id | Condition | Milestone | Section |
+|---|---|---|---|
+| C1 | Digest-list hash in `WHEEL_EXTENSIONS`; root-owned, unwritable store or refuse; no installed extensions without uid separation | M2, M3 | §5, §7.2, §8.1 |
+| C2 | Unpack in an unprivileged, secret-free child | M3 | §8.1 |
+| C3 | `engine_env` and `config_dir_env` reserved for that provider's agents only | M2 | §4.3, §4.5 |
+| C4 | Claude subscription credentials withheld by vault key and by token shape | M2 | §8.3, §8.5 |
+| C5 | Consent text: "trusts this provider with every credential and file of the project" | M3 | §7.3, §8.2 |
+| C6 | Rollback floor enforced, shared with task 31 D1 | M0 release | §9 |
+| C7 | Revoke by hash: refuse, disable everywhere, stop children | M3 | §7.2, §7.3 |
+| C8 | Store location does not loosen the host data dir | M3 | §7.2 |
+| C9 | Auth and limits on the raw request before any codec; codec never sees `Authorization` | M4 | §3.3 |
+| C10 | Extension dialer gets resolved fills: stated, admin-chosen per tool node, built-in by default | M5 | §3.3 |
 
 ## 9. Rollback and flags (task 28)
 
@@ -565,10 +625,11 @@ too; a manifest with `probe` is refused; the extension child's env equals the bu
 - M0 is a refactor and is not flagged.
 - Integrity checks, reserved names and authorization are security controls and are **not** flaggable.
 - Disable is the per-project rollback; it deletes nothing.
-- **Binary rollback:** an engine with the closed enum cannot parse an unknown `harness` value and hides that node (§4.1). So M0
-  (tolerant loading) ships in a release **before** anything can create such a value, and that release is the documented
-  rollback floor.
-  `rm` of an installed hash is refused while enabled, so a rollback target stays on disk.
+- **Binary rollback (adversary C6):** an engine with the closed enum cannot parse an unknown `harness` value and hides
+  that node (§4.1). M0 (tolerant loading) ships in a release **before** anything can create such a value, and rollback
+  below that release is **refused while any agent has a non-built-in harness**, with an explicit override. This is the
+  rollback-floor mechanism of task 31 D1: one implementation, two callers. A documented floor alone is not enough.
+- `rm` of an installed hash is refused while enabled, so a rollback target stays on disk.
 
 ## 10. Milestones
 
@@ -576,12 +637,12 @@ M0 to M2 follow sdk-harness's delivery order (§6.4).
 
 | | Content | Owners |
 |---|---|---|
-| M0 | Needs task 30 M0 merged. Snapshot tests taken first; then the provider registry and `ProviderId` (unknown ids load and refuse to run) with Claude and Codex as built-ins; `DriverRegistry` keyed by it, the ACP override explicit. Auth still matched by built-in id (§4.6 e). No argv, env or stored-value change. **Release boundary: the rollback floor.** | sdk-core, sdk-harness, sdk-runtime |
+| M0 | Needs task 30 M0 merged. Snapshot tests taken first; then the provider registry and `ProviderId` (unknown ids load and refuse to run) with Claude and Codex as built-ins; `DriverRegistry` keyed by it, the ACP override explicit. Auth still matched by built-in id (§4.6 e). No argv, env or stored-value change. **Release boundary: the rollback floor, enforced as in task 31 D1 (C6).** | sdk-core, sdk-harness, sdk-runtime |
 | M1 | Capability enforcement (§6.2); session ownership by provider id; registry-derived name sets; schema string; `providers` in engine info; web reads the list; validate route (task 30 M3). | sdk-core, sdk-harness, sdk-runtime, web, api |
-| M2 | The operator's declaration (file, then manifest), verifying loader, generic ACP provider, `WHEEL_EXTENSIONS`, behind the flag. Kernel withholding of the Claude subscription keys from non-built-in providers' agents (§8.3, sdk-core). Tested with `qa/harness/fake-acp`. Options to API and web. | sdk-core, sdk-extensions, sdk-harness, sdk-runtime |
-| M3 | Host store and fetch, API routes, CLI, web. | sdk-runtime, api, sdk-extensions, web |
-| M4 | Engine call sites resolve codecs by name; WASM codec host with the §3.3 limits. | sdk-core, sdk-runtime, sdk-extensions |
-| M5 | WASM-socket spike; call sites for dialers and listeners; component supervisor and frame protocol. | sdk-runtime, sdk-extensions, sdk-core |
+| M2 | The operator's declaration (file, then manifest), verifying loader, generic ACP provider, `WHEEL_EXTENSIONS`, behind the flag, with the digest list, load precondition and single-uid refusal (C1), per-provider reserved names (C3). Kernel withholding of Claude subscription credentials, by key and by shape (§8.3, C4, sdk-core). Tested with `qa/harness/fake-acp`. Options to API and web. | sdk-core, sdk-extensions, sdk-harness, sdk-runtime |
+| M3 | Host store and fetch, API routes, CLI, web; unprivileged unpack (C2), consent text (C5), revocation (C7), store location (C8). | sdk-runtime, api, sdk-extensions, web |
+| M4 | Engine call sites resolve codecs by name; WASM codec host with the §3.3 limits and ordering (C9). | sdk-core, sdk-runtime, sdk-extensions |
+| M5 | WASM-socket spike; call sites for dialers and listeners; component supervisor and frame protocol; per-node dialer choice (C10). | sdk-runtime, sdk-extensions, sdk-core |
 
 Every milestone: adversary and QA review, coverage at least 90 % per touched crate.
 
@@ -598,7 +659,7 @@ Every milestone: adversary and QA review, coverage at least 90 % per touched cra
 | Q7 | Per-node choice of a provider's agent? (goal 1) | Not in v1: `default_agent` runs. Add the AgentConfig field when a provider ships two (§4.3). (Morgan) |
 | Q8 | Signatures? | Not in v1; hash pinning by the operator. |
 | Q9 | Resume after the provider's version changes? | Try, and surface a failure. |
-| Q10 | Wait for task 26 V3 before shipping installed providers on a shared host? | Do not block: only the deployment operator can install, and the flag is off. State the limit. Morgan may prefer to wait. |
+| Q10 | Wait for task 26 V3 before shipping installed providers on a shared host? | Do not block: only the deployment operator can install, and the flag is off. State the limit, with C5's text (adversary's agreement depends on it). Morgan may prefer to wait. |
 | Q11 | May an extension node read a vault (`inject` only), so a listener or dialer can authenticate? | Yes, after its own security review; without it M5 connectors are of little use. (PM owns the matrix) |
 | Q12 | Accept wasmtime as an engine dependency? | Yes, behind a Cargo feature, decided with a measured build cost before M4. |
 | Q13 | Which engine paths should go through these seams first? | Endpoint payload codec, then an extension node's listener. Morgan's use case should pick; none is named yet. |
