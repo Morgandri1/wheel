@@ -238,7 +238,7 @@ fn main() -> std::process::ExitCode {
   records each commit and the final lock's sha256.
 - **What that costs.** One Cargo graph holds a single version of each semver-compatible package. A crate that locked
   `serde 1.0.2` cannot be built into a Wheel that locks `1.0.3`, and two crates that differ cannot share a project. So
-  authors start from Wheel's lock (§6 of the guide), and **a Wheel update that moves a shared dependency leaves such crates
+  authors start from Wheel's lock (§2 of the guide), and **a Wheel update that moves a shared dependency leaves such crates
   stale** until their authors push a new commit (§5.3). O9.
 - **Build key** = sha256(Wheel source commit, sorted (id, commit), set lockfile, rustc version, target). The last two are an
   addition to the ruling: without them a toolchain change silently reuses a binary. Binaries are cached by key; projects
