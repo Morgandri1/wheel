@@ -8,38 +8,46 @@
 
 use std::process::ExitCode;
 
-/// The import that reaches the board: the `wheel.call` v1 ABI.
+/// The `wheel.call` v1 ABI: one import, and the `wheel_alloc` export the runner
+/// uses to hand back the response.
 mod host {
     #[cfg(target_arch = "wasm32")]
-    #[link(wasm_import_module = "wheel")]
-    extern "C" {
-        fn call(
-            request: *const u8,
-            request_len: usize,
-            response: *mut u8,
-            response_cap: usize,
-            response_len: *mut usize,
-        ) -> i32;
-    }
+    mod abi {
+        use std::cell::RefCell;
 
-    /// Returns the HTTP status, or the negative `wheel.call` code.
-    #[cfg(target_arch = "wasm32")]
-    pub fn status_of(request: &str) -> i32 {
-        // Only the status is needed, so a truncated body does not matter.
-        let mut response = [0u8; 4096];
-        let mut response_len = 0usize;
-        // SAFETY: each pointer is valid for the length passed with it, and the
-        // host keeps none of them after returning.
-        unsafe {
-            call(
-                request.as_ptr(),
-                request.len(),
-                response.as_mut_ptr(),
-                response.len(),
-                &mut response_len,
-            )
+        #[link(wasm_import_module = "wheel")]
+        extern "C" {
+            fn call(request: *const u8, request_len: usize, response_len: *mut usize) -> i32;
+        }
+
+        thread_local! {
+            static RESPONSE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        }
+
+        /// The runner calls this during `call` and writes the response into the
+        /// returned buffer. A program that reads responses takes them from
+        /// `RESPONSE`; this one only needs the status.
+        #[no_mangle]
+        pub extern "C" fn wheel_alloc(len: usize) -> *mut u8 {
+            RESPONSE.with(|response| {
+                let mut response = response.borrow_mut();
+                response.clear();
+                response.resize(len, 0);
+                response.as_mut_ptr()
+            })
+        }
+
+        /// Returns the HTTP status, or the negative `wheel.call` code.
+        pub fn status_of(request: &str) -> i32 {
+            let mut response_len = 0usize;
+            // SAFETY: both pointers are valid for this call, and the host
+            // keeps neither after returning.
+            unsafe { call(request.as_ptr(), request.len(), &mut response_len) }
         }
     }
+
+    #[cfg(target_arch = "wasm32")]
+    pub use abi::status_of;
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn status_of(_request: &str) -> i32 {
@@ -84,6 +92,10 @@ fn send(agent: &str, text: &str) -> Result<(), Failure> {
         403 => Err(failure(3, format!("no send wire to {agent}"))),
         -1 => Err(failure(1, "the call was refused before sending")),
         -3 => Err(failure(1, "the runner could not make the call")),
+        -4 => Err(failure(
+            1,
+            "the reply was too large; the send may have happened",
+        )),
         status => Err(failure(1, format!("send to {agent}: status {status}"))),
     }
 }

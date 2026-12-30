@@ -349,32 +349,35 @@ request with the run's token; the module never sees the token. It reaches only
 `/v1/cli/*`, under the Script node's wires.
 
 ```
-module "wheel", function "call"
-  (req_ptr, req_len, resp_ptr, resp_cap, resp_len_ptr) -> i32
+import  "wheel" "call"  (req_ptr, req_len, resp_len_ptr) -> i32
+export  wheel_alloc     (len) -> ptr
 
 request: {"method": "POST", "path": "/v1/cli/msg",
           "body": {"to": "planner", "body": "hello"}}
 ```
 
-The request has only `method` (`GET` or `POST`), `path` and `body`; there are
-no headers, and the runner adds the token. Before `?`, the path must start with
-`/v1/cli/` and be ASCII with no `%`, no `.` or `..` segment, no `//`, no
-backslash and no fragment. A query string may hold percent-encoded values.
-
-A request body over 256 KiB is refused. A pointer or length outside your
-module's memory traps the module.
+**Your module must export `wheel_alloc`.** During `call`, the runner holds the
+whole response, asks `wheel_alloc` for that many bytes, writes the response body
+there and writes its length to `*resp_len_ptr`. `call` does not return the
+address, so your `wheel_alloc` must remember what it handed out.
 
 | Result | Meaning |
 |---|---|
-| 100 and above | the HTTP status; the response body is in `resp_ptr` |
-| `-1` | refused before sending: bad method or path, body too large, or call depth |
+| 100 and above | the HTTP status |
+| `-1` | refused before sending: bad method or path, request too large, or call depth |
 | `-3` | runner error |
+| `-4` | the response is over 1 MiB. The call is **not** re-sent, and may have taken effect |
 
-`*resp_len_ptr` always receives the full length of the response. A body longer
-than `resp_cap` is cut to `resp_cap`, so `*resp_len_ptr > resp_cap` means it was
-truncated. **The runner never re-sends a call, and a truncated response does not
-mean the call failed.** Do not repeat a call that changes something, such as
-sending a message, just to read more of its reply.
+A response is never truncated.
+
+**The request.** It has only `method` (`GET` or `POST`), `path` and `body`;
+there are no headers, and the runner adds the token. The path must be ASCII,
+contain no `%`, `.` or `..` segment, empty segment, backslash, query or
+fragment, and start with `/v1/cli/`. A request body over 256 KiB is refused. A
+pointer or length outside your module's memory traps the module.
+
+Because queries are refused, board reads that the `wheel` command makes with a
+query string (`read`, `ls`, `secret`) are not available from a module in v1.
 
 ## 7. What an extension can and cannot reach (M2)
 
