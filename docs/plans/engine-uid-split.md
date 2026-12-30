@@ -23,7 +23,7 @@ migration (U1e), and a test enumerates a real data dir against it.
 | `<data>` (`/data/projects/<P>`) | engine : engine | 0711 |
 | `wheel.db` | engine : engine | 0600 (`-wal`/`-shm` likewise; db dir 0700) |
 | `builder/` (replaces `creds/builder`) | engine : engine | 0700 |
-| `builder/token` | engine : engine | 0600 |
+| `builder/wheel-token` | engine : engine | 0600 |
 | `builder-run/` (replaces `run/builder`) | system uid `base + 63` : its own gid | 0700, created by the host's root step at each project start |
 | `builder-run/<uuid>` (one Builder turn: HOME, CLAUDE_CONFIG_DIR, `system.md`) | system uid `base + 63` : its own gid `base + 63` | 0700 |
 | `oauth-refresh/` | vault-credential uid `base + 62` : its own gid | 0700, created by the host's root step at each project start |
@@ -156,7 +156,7 @@ parents become agent-writable (1730) under the split, so an agent could pre-crea
 token, or swap a turn directory between creation and use. The Builder's state therefore moves to `builder/` (engine only, 0700), and its turns move to
 `builder-run/`, which only the Builder's system uid can write (the host's root step creates it, owned by
 that uid, 0700):
-- The engine reads `builder/token` itself and passes the credential to the Builder child through
+- The engine reads `builder/wheel-token` itself and passes the credential to the Builder child through
   SpawnSpec's env. It is never read back from a file under a shared parent, and that env is readable
   only by the system uid. `store_token` and `clear` write it directly with `O_NOFOLLOW|O_EXCL` to a temp file, then
   rename.
@@ -175,7 +175,7 @@ that uid, 0700):
   Builder).
 - The spawn path builds every `setgroups` list itself, since seccomp cannot inspect the list: `[]` for
   each system uid, and `[base + 1]` plus the node's own `g_ws` gids for each node (adversary B2).
-- Migration: `creds/builder` moves to `builder/token` only if it is engine-owned, a regular file, not a
+- Migration: `creds/builder` moves to `builder/wheel-token` only if it is engine-owned, a regular file, not a
   link and `nlink == 1`. Anything else goes to quarantine. `run/builder` is wiped. Both old paths are on the U1 allowlist with
   these mappings.
 - Each reserved system uid has exactly ONE purpose and is never reused for another job: the fetcher reads
