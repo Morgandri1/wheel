@@ -429,37 +429,59 @@ mod tests {
         }
     }
 
-    /// The engine's `router()` function body, comments removed.
-    fn engine_router_source() -> String {
-        let src = std::fs::read_to_string(concat!(
+    /// The engine's route table file, as text.
+    fn engine_api_source() -> String {
+        std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../wheel-engine/src/api/mod.rs"
         ))
-        .expect("the engine's route table is readable from this workspace");
-        let start = src.find("pub fn router(").expect("the engine router");
-        let end = start + src[start..].find("\n}\n").expect("the end of router()");
+        .expect("the engine's route table is readable from this workspace")
+    }
+
+    /// The body of the function that starts with `signature` in the engine's route table, comments
+    /// removed, refused if it registers routes in a shape this scan cannot read.
+    fn engine_fn_source(signature: &str, allow_nest: bool) -> String {
+        let src = engine_api_source();
+        let start = src
+            .find(signature)
+            .unwrap_or_else(|| panic!("the engine's `{signature}`"));
+        let end = start
+            + src[start..]
+                .find("\n}\n")
+                .unwrap_or_else(|| panic!("the end of `{signature}`"));
         let body = without_comments(&src[start..end]);
-        refuse_unreadable_shapes(&body, true, "engine");
+        refuse_unreadable_shapes(&body, allow_nest, signature);
         // The build may differ from the text: a gated registration is scanned here whether or not it
         // is compiled in, and an attribute on a route call is not something this scan reads.
         assert!(
             !body.contains("#[cfg") && !body.contains("cfg!("),
-            "router() uses cfg: this scan reads text, not what the build compiles -- register the \
-             route unconditionally, or teach the scan"
+            "`{signature}` uses cfg: this scan reads text, not what the build compiles -- register \
+             the route unconditionally, or teach the scan"
         );
         body
     }
 
-    /// The text of one `let <name> = Router::new()` builder chain, up to its `.route_layer(`.
-    fn chain<'a>(router: &'a str, name: &str) -> &'a str {
-        let start = router
-            .find(&format!("let {name} = Router::new()"))
-            .unwrap_or_else(|| panic!("the {name} router"));
+    /// The engine's `router()` function body.
+    fn engine_router_source() -> String {
+        engine_fn_source("pub fn router(", true)
+    }
+
+    /// The engine's `cli_router()` function body: the node-token routes, which `router()` mounts at
+    /// `/v1/cli` and the nodes' own socket shares.
+    fn engine_cli_router_source() -> String {
+        engine_fn_source("fn cli_router(", false)
+    }
+
+    /// The text of one `Router::new()` builder chain, from `from` up to its `.route_layer(`.
+    fn chain<'a>(source: &'a str, from: &str) -> &'a str {
+        let start = source
+            .find(from)
+            .unwrap_or_else(|| panic!("the router at `{from}`"));
         let end = start
-            + router[start..]
+            + source[start..]
                 .find(".route_layer(")
-                .unwrap_or_else(|| panic!("the end of the {name} router"));
-        &router[start..end]
+                .unwrap_or_else(|| panic!("the end of the router at `{from}`"));
+        &source[start..end]
     }
 
     /// Every `.route(path, handlers)` in one builder chain, under `prefix`.
@@ -523,23 +545,42 @@ mod tests {
     }
 
     fn engine_v1_routes() -> Vec<EngineRoute> {
-        scan(chain(&engine_router_source(), "v1"), "v1")
+        scan(
+            chain(&engine_router_source(), "let v1 = Router::new()"),
+            "v1",
+        )
     }
 
-    /// The scan reads only the `/v1` builder. Everything else in `router()` has to be accounted for
-    /// independently, so a route added anywhere it does not read cannot slip past by being unseen.
+    /// The scan reads only the `/v1` builder in `router()` and the `cli_router()` builder.
+    /// Everything else in the engine's route table has to be accounted for independently, so a
+    /// route added anywhere it does not read cannot slip past by being unseen.
     #[test]
     fn nothing_in_the_engine_router_is_registered_where_the_scan_cannot_see_it() {
         let router = engine_router_source();
-        let v1 = scan(chain(&router, "v1"), "v1").len();
-        let cli = scan(chain(&router, "cli"), "v1/cli").len();
-        let all = router.matches(".route(").count();
-        // The one top-level route is `/healthz`.
+        let v1 = scan(chain(&router, "let v1 = Router::new()"), "v1").len();
+        let cli = scan(
+            chain(&engine_cli_router_source(), "Router::new()"),
+            "v1/cli",
+        )
+        .len();
+        let all = without_comments(&engine_api_source())
+            .matches(".route(")
+            .count();
+        // The one other route is `/healthz`, at the top of router().
+        assert_eq!(
+            router.matches(".route(\"/healthz\"").count(),
+            1,
+            "router() no longer registers /healthz where this scan expects it"
+        );
         assert_eq!(
             all,
             v1 + cli + 1,
-            "router() registers {all} routes; the scan accounts for {v1} in /v1, {cli} in /v1/cli \
-             and /healthz -- one is somewhere it does not read"
+            "api/mod.rs registers {all} routes; the scan accounts for {v1} in /v1, {cli} in \
+             cli_router() and /healthz -- one is somewhere it does not read"
+        );
+        assert!(
+            router.contains("let cli = cli_router(") && router.contains(".nest(\"/v1/cli\", cli)"),
+            "router() no longer mounts cli_router() at /v1/cli"
         );
         assert!(
             !calls(&router, "merge"),
