@@ -258,8 +258,8 @@ sudo /usr/local/libexec/wheel/wheeld extension remove <id>@<sha256>
   `/etc/wheel/wheeld.toml` (name and keys: open). The file and its parent
   directories must be root-owned and not writable by your user. Without it, no
   installed extensions load.
-- The daemon and its own files still belong to your user, and so to your agents.
-  An agent can choose among the versions you installed, but cannot add or change
+- The daemon and its engine still belong to your user, and so to your agents,
+  which could run a modified build of them. An agent can then choose among the versions you installed, but cannot add or change
   extension code.
 
 You enable an installed extension with the command above, at every milestone;
@@ -383,10 +383,11 @@ address, so your `wheel_alloc` must remember what it handed out.
 A response is never truncated.
 
 **The request.** It has only `method` (`GET` or `POST`), `path` and `body`;
-there are no headers, and the runner adds the token. Before `?`, the path must
-start with `/v1/cli/` and be ASCII with no `%`, no `.` or `..` segment, no empty
-segment and no backslash. A fragment is refused. The query may hold
-percent-encoded values: `/v1/cli/read?addr=notes%2Frow`.
+there are no headers, and the runner adds the token. Before the first `?`, the
+path may hold only letters, digits, `/`, `_` and `-`, has no empty segment, and
+starts with `/v1/cli/`. `#` is refused anywhere. The query may hold
+percent-encoded values (`/v1/cli/read?addr=notes%2Frow`) but no control
+characters, spaces or non-ASCII, so encode those.
 
 **Size.** A request over 1 MiB is refused before sending (`-1`). Each route
 keeps its own limit: a message body 256 KiB, a ctx value or table row 1 MiB.
