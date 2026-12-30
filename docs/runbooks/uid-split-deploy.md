@@ -104,6 +104,13 @@ mirror; the old one stops updating, but nodes that borrowed it keep what it hold
    project), and run it again until every line is PASS. Without the preflight, the deploy still
    refuses each such project at its start and leaves it untouched (see "Held"), but the release
    gate is the preflight.
+   - **A `--check` on a running project is advisory only.** Run `--check` with the project stopped:
+     the engine and every agent down, and the host reporting `stopped`. On a running project,
+     `--check` is advisory only. Before the split an agent shares the engine's uid and can change the
+     database or its log between the check and the migration, so a clean `--check` proves nothing
+     about the run that follows, and a failing one may be one an agent caused. The migration itself
+     waits for the project to be quiet, then reads and judges everything again. Never skip that, or
+     treat its refusal as a false alarm, on the strength of an earlier `--check`.
    - **Re-store the Builder credential after the deploy.** The migration never carries the old
      `creds/builder` token over: it is quarantined (the host logs "the old Builder credential;
      re-store the Builder credential"), so every project that had a Builder needs its credential
