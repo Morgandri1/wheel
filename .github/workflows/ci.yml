@@ -288,6 +288,30 @@ jobs:
             | tee "$RUNNER_TEMP/uid-floor-root.log"
           grep -q 'test result: ok. 3 passed' "$RUNNER_TEMP/uid-floor-root.log"
 
+      # BACK-uid-probe-root. The uid split self-probe and the engine drop prove anything only as
+      # root; off-root they skip, and WHEEL_CI_HAS_ROOT=1 turns that skip into a panic. Named
+      # exactly (lib) and counted per target, so a rename or a lost filter fails here.
+      - name: Uid probe tests as root (BACK-uid-probe-root)
+        run: |
+          set -o pipefail
+          root_cargo() {
+            sudo env "PATH=$PATH" \
+              "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=$RUNNER_TEMP/cargo-home-root" \
+              WHEEL_CI_HAS_ROOT=1 CARGO_TARGET_DIR=target-root \
+              "$(command -v cargo)" test --locked -p wheel-engine "$@"
+          }
+          root_cargo --lib -- --exact \
+              host::engine_drop::tests::an_execd_engine_holds_its_block_uid_and_exactly_setuid_setgid \
+              host::engine_drop::tests::the_engine_reaches_node_slots_and_nothing_outside_its_block \
+              host::uid_probe::tests::as_root_a_probe_run_leaves_nothing_of_its_block \
+            | tee "$RUNNER_TEMP/uid-probe-lib-root.log"
+          grep -Eq 'test result: ok\. 3 passed; 0 failed' "$RUNNER_TEMP/uid-probe-lib-root.log" \
+            || { echo "::error::uid probe lib: expected 3 root tests to pass"; exit 1; }
+          root_cargo --test host_uid_probe -- --exact as_root_every_check_passes \
+            | tee "$RUNNER_TEMP/uid-probe-root.log"
+          grep -Eq 'test result: ok\. 1 passed; 0 failed' "$RUNNER_TEMP/uid-probe-root.log" \
+            || { echo "::error::host_uid_probe: expected as_root_every_check_passes to pass"; exit 1; }
+
   integration:
     name: integration (docker + fake harness)
     runs-on: ubuntu-latest
