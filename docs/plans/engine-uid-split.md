@@ -853,10 +853,17 @@ in parallel, but it means little until this lands.
   uninitialised page-cache read on the migration's first open until the rusqlite 0.41 bump lands. The
   `deny.toml` ignore expires 2027-01-31 and is not extended without this check. Owner: sdk-runtime.
 - **L1 scope (docker backend).** The docker backend runs a split engine with `WHEEL_LISTEN=tcp://0.0.0.0:7000`
-  inside the container (the host reaches it over the container network), so an unconditional L1 would stop
-  every docker engine booting. L1 therefore refuses a TCP listen under a block **unless** the engine was
-  started by the docker engine entry (`WHEEL_ROLE=engine`, root step done). Node children share the
-  container's network namespace and can connect to that port, but every route still needs the engine
-  bearer, which lives only in the engine's environment (`/proc/<pid>/environ` is unreadable across uids).
-  This is a named residual of the docker backend, which is the local-dev backend; the process backend
-  (production) always listens on its unix socket and L1 applies there without exception.
+  inside the container (the host reaches it over the docker network), so an unconditional L1 would stop every
+  docker engine booting. L1 therefore refuses a TCP listen under a block **unless** the engine carries
+  `WHEEL_ENGINE_ENTRY=docker`, a marker that only `wheel-host engine-entry` sets in its own exec environment
+  after its root step (never taken from the container env). `WHEEL_ROLE=engine` is not the key: the process
+  backend sets it too. The process backend's env allowlist never contains the marker (its exact-key-set test
+  says so), and the docker proxy policy refuses it in a container create. Even under the exception only
+  `tcp://0.0.0.0:7000` is accepted, and the container publishes no host port. Named residual, in this plan
+  and on healthz: node children in the same container, and other projects' containers on the same docker
+  network, can reach :7000; every route needs the engine bearer, which is only in the engine's environment
+  (`/proc/<engine>/environ` is unreadable to node uids). If the docker backend ever serves more than local
+  development, this exception goes (a unix socket in a host-mounted directory). The process backend
+  (production) is unix-socket only, with L1 and no exception. Tests: under a block a process-style env with
+  `tcp://` refuses boot; an engine-entry-marked env with `tcp://0.0.0.0:7000` boots; the marker in a container
+  create is refused.
