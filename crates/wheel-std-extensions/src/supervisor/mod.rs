@@ -5928,6 +5928,11 @@ done
         let widened = state_of(&sup, id);
         assert!(widened.env_pending);
         assert_eq!(widened.env_pending_narrows, Some(false), "only an addition");
+        assert_eq!(
+            serde_json::to_value(&widened).unwrap()["env_pending_narrows"],
+            false,
+            "a client reads a missing field as unknown"
+        );
 
         put_in(&sup, vault, "SERVICE_TOKEN", "rotated");
         sup.vault_env_changed().await;
