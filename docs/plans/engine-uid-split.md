@@ -22,6 +22,7 @@ migration (U1e), and a test enumerates a real data dir against it.
 |---|---|---|
 | `<data>` (`/data/projects/<P>`) | engine : engine | 0711 |
 | `wheel.db` | engine : engine | 0600 (`-wal`/`-shm` likewise; db dir 0700) |
+| `engine-tmp/` (the engine's own `TMPDIR`, set by the host; replaces `<data>/tmp` for the engine, since `tmp/` is now agent-group 1730 and B1 forbids the engine reading under it) | engine : engine | 0700, created by the host's root step |
 | `builder/` (replaces `creds/builder`) | engine : engine | 0700 |
 | `builder/wheel-token` | engine : engine | 0600 |
 | `builder-run/` (replaces `run/builder`) | system uid `base + 63` : its own gid | 0700, created by the host's root step at each project start |
