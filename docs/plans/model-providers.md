@@ -672,18 +672,44 @@ wheel extension rm <id>@<commit>            refused while any project enables it
 - **wheeld:** `sudo /usr/local/libexec/wheel/wheeld extension install <url> --rev <sha>`, and `remove`, `enable`,
   `disable`. The API and CLI routes answer `409 extensions_managed_by_root` naming the command.
 
-### 7.4 API and host (api's text, adapted; api to confirm)
+### 7.4 API and host (api's text, adapted; reviewed by api)
+
+| Route | Does |
+|---|---|
+| `POST /v1/admin/extensions {url, rev}` | install |
+| `DELETE /v1/admin/extensions/{id}@{commit}` | remove; `409 extension_in_use` while any project enables it |
+| `GET /v1/admin/extensions` | list (operator; project admins see the installed list) |
+| `PUT /v1/projects/:id/extensions/{id} {commit}` | enable |
+| `DELETE /v1/projects/:id/extensions/{id}` | disable |
+
+- Both per-project routes run under F4's push protocol on layer `extensions:<project>`. `{id}` and `resolve` are reserved
+  like `wheel_core::flags::RESERVED` wherever they would sit beside static segments.
+- `rev` is exactly 40 lowercase hex. Anything else (a branch, tag or short hash) is `400 invalid_rev`; `rev_not_found`
+  means well-formed but absent after the fetch.
+- A URL with userinfo or a query secret, or one that fails the §3d SSRF policy, is `400 url_refused`. `source_refused` stays
+  the refusal of crate content after the fetch.
+- Install is idempotent on `(canonical url, rev)`, since the id is known only after the clone: a second install of the pair
+  returns the existing row with 200.
+- On `wheeld` these routes answer `409 extensions_managed_by_root` (§7.3).
 
 **E1, bounded age (adversary; M3).** The Session that hosted install, remove, enable and disable accept (they fetch or
 build) must have authenticated within the last hour: if `auth_time` is older than 1 h the user logs in again, so a Session
 pasted into a vault ages out. A token refresh does not move `auth_time`. A stale Session, one older than 1 h or without the
 claim, gets **`401 {code: "reauth_required"}`**. The role check comes first, so only a caller who would otherwise be
 allowed sees that code: a non-operator on install or remove, or a non-admin on enable or disable, still gets 404 (no
-enumeration). Test: an operator's stale Session gets 401 `reauth_required` on install and remove, and a project admin's on
-enable and disable; a Session without the claim gets the same; a stale Session of anyone else gets 404.
+enumeration). Test matrix, on all four routes: non-operator (or non-admin) 404; ApiToken 404; stale Session of an operator
+(or project admin) `401 reauth_required`, a missing claim included; fresh Session 2xx.
 
-**E1, no ApiToken (api, adversary).** On hosted, `POST` and `DELETE /v1/admin/extensions` accept only an interactive operator
-Session. An operator ApiToken gets 404, the same answer as a non-operator: operator tokens end up in board vaults
+**Where `auth_time` comes from, per auth mode** (api; to go into `API.md`):
+
+| Mode | `auth_time` |
+|---|---|
+| `local` | `sessions.created_at`, the login, read server-side and never from the JWT. A refresh does not change it; a new login makes a new row |
+| `jwks` | The standard OIDC `auth_time` claim, required. A token without it is refused, so **these routes need an identity provider configured to emit `auth_time`, or they stay closed** (Clerk's session JWTs carry `iat`, not `auth_time`, by default) |
+| `external` | No login time exists: refused, with a named reason (api to name it) |
+
+**E1, no ApiToken (api, adversary).** On hosted, `POST /v1/admin/extensions` and `DELETE /v1/admin/extensions/{id}@{commit}` accept only an interactive operator
+Session. An operator ApiToken or WsTicket gets 404, the same answer as a non-operator: operator tokens end up in board vaults
 (wheel-on-wheel, bootstrap scripts), and these routes install code that runs in every tenant's engine. Per-project enable
 and disable are Session-only too: each starts a host build and a restart and adds native code to the project's engine. A
 scoped token kind for automation (`extensions:admin`) may come later; it is never the default, never minted implicitly,
@@ -701,11 +727,18 @@ Session reaches them; a project ApiToken gets 404 on enable and disable.
 Board apply never creates an extension's vault or agent `write` wire, whatever the credential and whether `allow_wire` is set: it accepts ApiTokens, so
 `allow_wire` is not a user's consent (§12.2).
 
-The API knows the credential and the engine knows the cell, so the API tells the engine the credential class on every
-proxied call, and drops any such claim a client sends (api to confirm the mechanism). Test: an ApiToken, and a Session
-older than 1 h or without the claim, are refused on each of the three, each with its own test: creating the inject wire,
-widening its keys, and the agent `write` wire. The ApiToken gets 403; the stale Session gets `401 {code:
-"reauth_required"}`; a fresh Session succeeds; a node token stays refused.
+The API owns the policy and the clock, and the engine knows the cell. The proxy strips the client's whole `x-wheel-*`
+namespace and stamps `x-wheel-actor-credential` (`session | api_token | external | ws_ticket`) and, only for a Session with
+`auth_time` within the hour, `x-wheel-actor-fresh: 1`. The engine never compares times. On a consent wire it answers:
+
+| Headers | Answer |
+|---|---|
+| `session` with `fresh` | allowed |
+| `session` without `fresh` | `401 {code: "reauth_required"}`; web signs the user in again and reopens the dialog |
+| any other credential | 403 |
+
+Board apply never carries `fresh`. Test: each row on each of the three, with its own test: creating the inject wire,
+widening its keys, and the agent `write` wire. A node token stays refused.
 
 **wheeld.** The Session-only rule for the consent wires has one exemption, and it keys on **the caller**, never on the
 deployment type: the token-only owner, as api's `is_token_only_principal` decides it (the `!token-only` account `wheeld`
@@ -714,6 +747,10 @@ them (board apply still never does). Any other ApiToken is refused, on `wheeld` 
 ApiToken with a matching `consent` object is refused; on `wheeld`, a token of any account but the token-only owner is
 refused. Residual: on wheeld, an owner token placed in a vault can
 create these wires.
+
+**Open: the headers above cannot yet express this exemption.** The owner's token arrives as `api_token`, which the engine
+refuses. Recommended (for sdk, api and sdk-runtime): the API also sends `x-wheel-actor-fresh: 1` for a caller that passes
+`is_token_only_principal`, and the engine allows any request carrying it, so the decision stays in the API.
 
 Unchanged from api's design: the `Operator` and `ProjectAdmin` extractors with 404 on refusal; E1; the dedicated
 per-project route under F4's push protocol (`extensions:<project>` layer, generation counter, echo, restore/`resolve`); the
@@ -724,12 +761,12 @@ Changed by the new format:
 
 | Was | Is |
 |---|---|
-| `POST /v1/admin/extensions {url, sha256}` (manifest) | `{url, rev}`; the host clones and vendors from the committed lock. Idempotent on `(id, rev)` |
+| `POST /v1/admin/extensions {url, sha256}` (manifest) | `{url, rev}`; the host clones and vendors from the committed lock. Idempotent on `(canonical url, rev)` |
 | `manifest_sha256`, `digest_list_sha256` | `commit`, `lock_sha256` |
 | `PUT /v1/projects/:id/extensions/{id} {manifest_sha256}` | `{commit}` |
 | `restart`: `none \| pending \| done \| failed` | adds `building` and `build_failed`, with the build key |
 | Artifact size and archive checks | Caps on checkout and vendor size (256 MiB and 50,000 files), fetch timeout 180 s |
-| Errors `hash_mismatch`, `bad_archive`, `bad_manifest`, `no_artifact_for_platform` | `rev_not_found`, `not_a_crate`, `no_lockfile`, `wheel_core_mismatch`, `lock_conflict`, `source_refused` |
+| Errors `hash_mismatch`, `bad_archive`, `bad_manifest`, `no_artifact_for_platform` | `invalid_rev`, `url_refused`, `extension_in_use`, `extensions_managed_by_root`, `rev_not_found`, `not_a_crate`, `no_lockfile`, `wheel_core_mismatch`, `lock_conflict`, `source_refused` |
 | `WHEEL_EXTENSIONS` in the spawn env | The host picks the binary for the set; no extension env is passed |
 | Audit actions | adds `build`, with the key and outcome |
 
