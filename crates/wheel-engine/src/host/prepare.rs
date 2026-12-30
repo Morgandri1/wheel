@@ -1381,13 +1381,13 @@ mod quarantine_tests {
         assert!(!e.chars().any(char::is_control), "{e:?}");
         let e = migrate_outcome(
             failed,
-            "node \u{202e}gpj.exe\u{2066}x\u{200b}y\u{feff}\u{2028}z\u{2029}\n".as_bytes(),
+            "node \u{202e}gpj.exe\u{2066}x\u{200b}y\u{feff}\u{2028}z\u{2029}w\n".as_bytes(),
             true,
         )
         .unwrap_err()
         .to_string();
         assert!(
-            e.contains("\\u{202e}gpj.exe\\u{2066}x\\u{200b}y\\u{feff}\\u{2028}z\\u{2029}"),
+            e.contains("\\u{202e}gpj.exe\\u{2066}x\\u{200b}y\\u{feff}\\u{2028}z\\u{2029}w"),
             "{e:?}"
         );
         let long = vec![b'x'; CHECK_REPORT_MAX * 2];
