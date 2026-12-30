@@ -17,7 +17,12 @@ mod host {
 
         #[link(wasm_import_module = "wheel")]
         extern "C" {
-            fn call(request: *const u8, request_len: usize, response_len: *mut usize) -> i32;
+            fn call(
+                request: *const u8,
+                request_len: usize,
+                response_out: *mut *const u8,
+                response_len_out: *mut usize,
+            ) -> i32;
         }
 
         thread_local! {
@@ -25,8 +30,8 @@ mod host {
         }
 
         /// The runner calls this during `call` and writes the response into the
-        /// returned buffer. A program that reads responses takes them from
-        /// `RESPONSE`; this one only needs the status.
+        /// returned buffer, which `RESPONSE` keeps alive. `call` reports its
+        /// address and length; this program only needs the status.
         #[no_mangle]
         pub extern "C" fn wheel_alloc(len: usize) -> *mut u8 {
             RESPONSE.with(|response| {
@@ -39,10 +44,18 @@ mod host {
 
         /// Returns the HTTP status, or the negative `wheel.call` code.
         pub fn status_of(request: &str) -> i32 {
+            let mut response = std::ptr::null();
             let mut response_len = 0usize;
-            // SAFETY: both pointers are valid for this call, and the host
-            // keeps neither after returning.
-            unsafe { call(request.as_ptr(), request.len(), &mut response_len) }
+            // SAFETY: every pointer is valid for this call, and the host keeps
+            // none of them after returning.
+            unsafe {
+                call(
+                    request.as_ptr(),
+                    request.len(),
+                    &mut response,
+                    &mut response_len,
+                )
+            }
         }
     }
 

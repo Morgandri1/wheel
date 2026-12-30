@@ -362,7 +362,7 @@ request with the run's token; the module never sees the token. It reaches only
 `/v1/cli/*`, under the Script node's wires.
 
 ```
-import  "wheel" "call"  (req_ptr, req_len, resp_len_ptr) -> i32
+import  "wheel" "call"  (req_ptr, req_len, resp_ptr_out, resp_len_out) -> i32
 export  wheel_alloc     (len) -> ptr
 
 request: {"method": "POST", "path": "/v1/cli/msg",
@@ -371,8 +371,8 @@ request: {"method": "POST", "path": "/v1/cli/msg",
 
 **Your module must export `wheel_alloc`.** During `call`, the runner holds the
 whole response, asks `wheel_alloc` for that many bytes, writes the response body
-there and writes its length to `*resp_len_ptr`. `call` does not return the
-address, so your `wheel_alloc` must remember what it handed out.
+there. It then writes that address to `*resp_ptr_out` and the length to
+`*resp_len_out`; both are zero when there is no response.
 
 | Result | Meaning |
 |---|---|
