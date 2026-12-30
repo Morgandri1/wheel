@@ -93,6 +93,9 @@ impl ProcessSandbox {
     /// project's own allocated range, which is unique to it and never recycled; and `sweep_range`
     /// refuses uid 0 outright. The real fix belongs in the engine's shutdown path — this is the
     /// backstop for when that path does not get to run.
+    /// On linux the start and destroy paths use [`Self::end_block`] instead, which signals as
+    /// each uid of the block and never by pid.
+    #[cfg(any(test, not(target_os = "linux")))]
     async fn reap_leftovers(&self, id: &Uuid, uid_base: u32) -> Result<()> {
         let range = uid_base..uid_base.saturating_add(self.cfg.uid_stride);
         let leftovers = leftover_pids(&self.proc_root, &range)?;
@@ -709,7 +712,7 @@ impl Sandbox for ProcessSandbox {
             bail!("{why}");
         }
         // Leftovers first: nothing of an earlier run may be alive while the layout is checked.
-        self.reap_leftovers(id, uid).await?;
+        self.end_block(uid).await?;
         self.migrate_if_needed(id, secrets, uid, how).await?;
         self.provision(id, secrets).await?;
         crate::host::blocking(|| self.recycle_retired(id, uid))?;

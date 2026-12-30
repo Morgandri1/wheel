@@ -187,4 +187,41 @@ mod tests {
         assert!(e.to_string().contains(&format!("pid {me}")), "{e}");
         std::fs::remove_dir_all(proc).unwrap();
     }
+
+    /// Real processes of the block: one at a slot uid, one at the engine uid that ignores
+    /// SIGTERM, as a pre-split agent could. Both end before the call returns, so nothing of the
+    /// block is alive when the migration's check runs.
+    #[test]
+    fn as_root_every_process_of_the_block_ends_before_it_returns() {
+        if crate::host::skip_unless_root() {
+            return;
+        }
+        use std::os::unix::process::CommandExt;
+        let base = 61_312;
+        let spawn = |uid: u32, script: &str| {
+            std::process::Command::new("sh")
+                .args(["-c", script])
+                .uid(uid)
+                .gid(uid)
+                .spawn()
+                .expect("spawn as a block uid")
+        };
+        let mut slot = spawn(base + 2, "exec sleep 30");
+        let mut stubborn = spawn(base, "trap '' TERM; exec sleep 30");
+        std::thread::sleep(Duration::from_millis(300));
+        let proc = Path::new("/proc");
+        assert!(super::super::migrate::block_process(proc, base, 64)
+            .unwrap()
+            .is_some());
+
+        end_block(proc, base, 64, Duration::from_millis(500)).expect("the block ends");
+
+        assert_eq!(
+            super::super::migrate::block_process(proc, base, 64).unwrap(),
+            None
+        );
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(slot.wait().unwrap().signal(), Some(libc::SIGTERM));
+        assert_eq!(stubborn.wait().unwrap().signal(), Some(libc::SIGKILL));
+    }
 }
