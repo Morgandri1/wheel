@@ -48,7 +48,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, put};
 use axum::{Json, Router};
 use config::{Backend, Config};
-use sandbox::{Sandbox, Secrets};
+use sandbox::{Sandbox, Secrets, Status};
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
@@ -745,6 +745,14 @@ pub async fn get_project(State(state): State<HostState>, Path(id): Path<Uuid>) -
         Err(e) => internal(e, "reading project record"),
         Ok(None) => (StatusCode::NOT_FOUND, Json(json!({"error": "not_found"}))).into_response(),
         Ok(Some(_)) => match state.sandbox.status(&id).await {
+            Ok(status) if status != Status::Running => match state.sandbox.held_back(&id) {
+                Some(why) => (
+                    StatusCode::OK,
+                    Json(json!({ "status": "error", "last_error": why })),
+                )
+                    .into_response(),
+                None => (StatusCode::OK, Json(json!({ "status": status }))).into_response(),
+            },
             Ok(status) => (StatusCode::OK, Json(json!({ "status": status }))).into_response(),
             Err(e) => {
                 tracing::warn!(project = %id, error = ?e, "status probe failed");

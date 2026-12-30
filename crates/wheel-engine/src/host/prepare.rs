@@ -68,13 +68,18 @@ impl Block<'_> {
             bail!("refusing to start: migration_disk_low: the uid split migration needs {needed} bytes free on the data volume and {free} are");
         }
         let has_db = std::fs::symlink_metadata(data.join("wheel.db")).is_ok();
+        let now = unix_now();
+        if let Some(gate) = backoff::active(data, now) {
+            bail!("refusing to start: {gate}");
+        }
+        let backed_off = |e: anyhow::Error| backoff::on_refusal(data, e, now);
         if has_db {
-            run_migrate_uids(true).await?;
+            run_migrate_uids(true).await.map_err(backed_off)?;
         }
         self.ensure_quiet()?;
         if has_db {
             layout::ensure_dir(&self.engine_tmp(), self.base, self.base, 0o700)?;
-            run_migrate_uids(false).await?;
+            run_migrate_uids(false).await.map_err(backed_off)?;
             self.ensure_quiet()?;
         }
         let mut owner = migrate::Kernel;
@@ -89,6 +94,7 @@ impl Block<'_> {
             tracing::warn!(project = %self.label, "uid split migration: {note}");
         }
         applied.context("refusing to start: the uid split migration failed")?;
+        backoff::clear(data);
         // The old scratch was one uid's; it is quarantined whole, and the layout step makes the
         // split one.
         if let Some(aside) = quarantine_old_scratch(self.scratch)? {
@@ -136,6 +142,152 @@ impl Block<'_> {
         }
         let freed = freed.context("refusing to start: recycling retired slots failed")?;
         tracing::info!(project = %self.label, ?freed, "recycled retired slots");
+        Ok(())
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Backing off a board the split cannot place (plan U4). Every attempt copies each node's git
+/// store again, so a project whose engine refused with `migration_workspace_failed` is not
+/// migrated again until its back-off has passed: whatever starts it meanwhile (a reconcile, a
+/// user, the API's retry, docker's restart policy) is refused at once with the recorded reason.
+/// The record is root's single-link file in the data dir; no process of the block is alive while
+/// the project is refused, and a record anyone else made is ignored.
+pub(crate) mod backoff {
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+    use std::path::Path;
+
+    use anyhow::Result;
+    use serde::{Deserialize, Serialize};
+
+    use crate::host::migrate;
+
+    pub const RECORD: &str = ".uid-split-refused";
+    /// What an engine refusal says when the boards' workspaces cannot be split.
+    pub const WORKSPACE_FAILED: &str = "migration_workspace_failed";
+    const FIRST_SECS: u64 = 300;
+    const MAX_SECS: u64 = 24 * 3600;
+    const REASON_MAX: usize = 2048;
+    const RECORD_MAX: i64 = 8192;
+
+    #[derive(Debug, Serialize, Deserialize, PartialEq)]
+    pub struct Record {
+        pub refusals: u32,
+        pub retry_at: u64,
+        pub reason: String,
+    }
+
+    impl std::fmt::Display for Record {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "{WORKSPACE_FAILED}: the uid split migration refused {} time(s); not retried before {} (unix): {}",
+                self.refusals, self.retry_at, self.reason
+            )
+        }
+    }
+
+    /// Doubling from five minutes, at most a day.
+    pub fn delay(refusals: u32) -> u64 {
+        FIRST_SECS
+            .saturating_mul(1u64 << refusals.saturating_sub(1).min(16))
+            .min(MAX_SECS)
+    }
+
+    /// The record, if root wrote it.
+    pub fn read(data: &Path) -> Option<Record> {
+        let dir = migrate::open_dir(data).ok()?;
+        let fd = migrate::open_nofollow(dir.as_fd(), RECORD).ok()??;
+        let st = migrate::fstat(fd.as_fd()).ok()?;
+        // SAFETY: no arguments, cannot fail.
+        let me = unsafe { libc::geteuid() };
+        if migrate::kind(&st) != libc::S_IFREG
+            || st.st_nlink != 1
+            || st.st_uid != me
+            || st.st_size > RECORD_MAX
+        {
+            return None;
+        }
+        serde_json::from_reader(std::fs::File::from(fd)).ok()
+    }
+
+    /// The refusal still in force at `now`, if any.
+    pub fn active(data: &Path, now: u64) -> Option<Record> {
+        read(data).filter(|r| now < r.retry_at)
+    }
+
+    /// A refusal from the engine's migration: a workspace failure is recorded and backed off;
+    /// anything else passes through as it was.
+    pub fn on_refusal(data: &Path, e: anyhow::Error, now: u64) -> anyhow::Error {
+        let text = format!("{e:#}");
+        if !text.contains(WORKSPACE_FAILED) {
+            return e;
+        }
+        let refusals = read(data).map_or(0, |r| r.refusals).saturating_add(1);
+        let record = Record {
+            refusals,
+            retry_at: now.saturating_add(delay(refusals)),
+            reason: text.chars().take(REASON_MAX).collect(),
+        };
+        match write(data, &record) {
+            Ok(()) => e.context(format!(
+                "backing off: no migration of this project before {} (unix)",
+                record.retry_at
+            )),
+            Err(w) => e.context(format!("could not record the back-off: {w:#}")),
+        }
+    }
+
+    /// A migration that went through.
+    pub fn clear(data: &Path) {
+        if let Ok(dir) = migrate::open_dir(data) {
+            if let Ok(name) = migrate::cstr(RECORD) {
+                // SAFETY: valid fd and name; unlinks the name, never follows it.
+                unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
+            }
+        }
+    }
+
+    fn write(data: &Path, record: &Record) -> Result<()> {
+        let dir = migrate::open_dir(data)?;
+        let staged = migrate::cstr(&format!("{RECORD}.{}", uuid::Uuid::new_v4().simple()))?;
+        // SAFETY: valid fd and name; O_EXCL with O_NOFOLLOW never opens anything already there.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                staged.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(migrate::last_os("writing the migration back-off"));
+        }
+        // SAFETY: just opened.
+        let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        std::io::Write::write_all(&mut &file, serde_json::to_string(record)?.as_bytes())?;
+        file.sync_all()?;
+        let name = migrate::cstr(RECORD)?;
+        // SAFETY: valid fd and names; rename replaces whatever is at the name, never follows it.
+        if unsafe {
+            libc::renameat(
+                dir.as_raw_fd(),
+                staged.as_ptr(),
+                dir.as_raw_fd(),
+                name.as_ptr(),
+            )
+        } != 0
+        {
+            let e = migrate::last_os("placing the migration back-off");
+            // SAFETY: valid fd and name.
+            unsafe { libc::unlinkat(dir.as_raw_fd(), staged.as_ptr(), 0) };
+            return Err(e);
+        }
         Ok(())
     }
 }
@@ -255,6 +407,92 @@ mod quarantine_tests {
             [true],
             "checked before the block is found busy"
         );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_board_whose_workspaces_cannot_split_is_backed_off_not_copied_again() {
+        let root = std::env::temp_dir().join(format!("wheel-prep-{}", uuid::Uuid::new_v4()));
+        let (data, scratch, proc_root) = (root.join("p"), root.join("s"), root.join("proc"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&proc_root).unwrap();
+        std::fs::write(data.join("wheel.db"), "db").unwrap();
+        let block = Block {
+            data: &data,
+            scratch: &scratch,
+            proc_root: &proc_root,
+            base: 40_000,
+            stride: 64,
+            label: "t",
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let calls = std::cell::Cell::new(0);
+        let attempt = || {
+            rt.block_on(block.migrate_if_needed(false, |_| {
+                calls.set(calls.get() + 1);
+                async { anyhow::bail!("migration_workspace_failed: node a: .git is a directory") }
+            }))
+            .unwrap_err()
+            .to_string()
+        };
+        let first = attempt();
+        assert_eq!(calls.get(), 1);
+        assert!(first.contains("backing off"), "{first}");
+        let again = attempt();
+        assert_eq!(calls.get(), 1, "backed off: nothing ran again");
+        assert!(
+            again.contains("migration_workspace_failed") && again.contains("node a"),
+            "the reason is surfaced: {again}"
+        );
+        let rec = backoff::read(&data).unwrap();
+        assert_eq!(rec.refusals, 1);
+
+        let now = unix_now();
+        assert!(backoff::active(&data, rec.retry_at).is_none(), "it expires");
+        let e = backoff::on_refusal(
+            &data,
+            anyhow::anyhow!("migration_workspace_failed: still"),
+            rec.retry_at,
+        );
+        assert!(format!("{e:#}").contains("backing off"));
+        let rec = backoff::read(&data).unwrap();
+        assert_eq!(rec.refusals, 2);
+        assert!(rec.retry_at >= now + 2 * backoff::delay(1), "it doubles");
+
+        let other = backoff::on_refusal(&data, anyhow::anyhow!("pid 9 still runs"), now);
+        assert!(
+            !format!("{other:#}").contains("backing off"),
+            "only a workspace refusal"
+        );
+        assert_eq!(backoff::read(&data).unwrap().refusals, 2);
+
+        backoff::clear(&data);
+        assert!(backoff::read(&data).is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_back_off_doubles_to_a_day_and_a_planted_record_counts_for_nothing() {
+        assert_eq!(backoff::delay(1), 300);
+        assert_eq!(backoff::delay(2), 600);
+        assert_eq!(backoff::delay(40), 24 * 3600);
+        let root = std::env::temp_dir().join(format!("wheel-prep-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("real"),
+            r#"{"refusals":1,"retry_at":99,"reason":"x"}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join(backoff::RECORD)).unwrap();
+        assert!(
+            backoff::read(&root).is_none(),
+            "a link is not root's record"
+        );
+        std::fs::remove_file(root.join(backoff::RECORD)).unwrap();
+        std::fs::hard_link(root.join("real"), root.join(backoff::RECORD)).unwrap();
+        assert!(backoff::read(&root).is_none(), "nor is a second link");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

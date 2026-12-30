@@ -50,6 +50,7 @@ struct FakeSandbox {
     engine_base: String,
     /// How long a start takes, for tests about how long a reconcile takes.
     start_delay: std::time::Duration,
+    held_back: Option<String>,
 }
 
 impl FakeSandbox {
@@ -63,6 +64,7 @@ impl FakeSandbox {
             fail_destroy: false,
             engine_base: "http://127.0.0.1:1".into(),
             start_delay: std::time::Duration::ZERO,
+            held_back: None,
         }
     }
 
@@ -120,6 +122,9 @@ impl Sandbox for FakeSandbox {
     }
     fn engine_base(&self, _: &Uuid) -> String {
         self.engine_base.clone()
+    }
+    fn held_back(&self, _: &Uuid) -> Option<String> {
+        self.held_back.clone()
     }
 }
 
@@ -507,6 +512,29 @@ async fn get_reports_status_for_a_known_project_only() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["status"], "running");
+}
+
+#[tokio::test]
+async fn a_project_held_back_from_migrating_says_why_on_its_status() {
+    let why = "migration_workspace_failed: node a: .git is a directory".to_string();
+    let held = |status| FakeSandbox {
+        status,
+        held_back: Some(why.clone()),
+        ..FakeSandbox::new()
+    };
+    for (sandbox, want, error) in [
+        (held(Status::Stopped), "error", Some(why.as_str())),
+        (held(Status::Running), "running", None),
+    ] {
+        let (app, _, _) = harness(sandbox);
+        let id = Uuid::new_v4();
+        let path = format!("/host/v1/projects/{id}");
+        call(&app, "PUT", &path, Some(SECRET), Some(secrets())).await;
+        let (status, body) = call(&app, "GET", &path, Some(SECRET), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], want);
+        assert_eq!(body["last_error"].as_str(), error);
+    }
 }
 
 #[tokio::test]

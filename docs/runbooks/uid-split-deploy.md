@@ -25,6 +25,13 @@ wheeld (`WHEEL_ISOLATION=shared_uid`) does not migrate.
    - re-owns the claimed per-node dirs (no-follow, one entry at a time);
    - deletes the old shared caches (`.cargo`, `.rustup` …) as the engine uid;
    - writes the root-owned `.uid-split` marker last.
+   - **Back-off (plan U4).** If step 2 or 4 refuses with `migration_workspace_failed`, root
+     records `<data>/.uid-split-refused` (its own single-link file) and no start re-runs the
+     copies until the back-off passes: 5 minutes, doubling per refusal, at most a day. Until then
+     every start (reconcile, user, the API's retry, docker's restart policy) is refused at once with
+     the recorded reason, and `GET /host/v1/projects/:id` reads `status: error` with the reason in
+     `last_error` (process backend). To retry sooner after fixing the data, the operator deletes
+     that file. A migration that goes through removes it.
 5. **Every start after that:**
    - the layout is checked;
    - `wheel.db`, `-wal`, `-shm` and `-journal` must be the engine's, regular files with one link,

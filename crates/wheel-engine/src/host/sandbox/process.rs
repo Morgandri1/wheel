@@ -744,6 +744,15 @@ impl Sandbox for ProcessSandbox {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn held_back(&self, id: &Uuid) -> Option<String> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        crate::host::prepare::backoff::active(&self.project_dir(id), now).map(|r| r.to_string())
+    }
+
     fn engine_base(&self, id: &Uuid) -> String {
         // Carries the socket path rather than a host:port. The proxy dials the socket directly;
         // there is no TCP endpoint to address, by design.

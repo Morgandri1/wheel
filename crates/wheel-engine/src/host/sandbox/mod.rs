@@ -54,6 +54,11 @@ pub trait Sandbox: Send + Sync {
     async fn status(&self, id: &Uuid) -> Result<Status>;
     /// Base URL of this project's engine control plane, for the host's proxy.
     fn engine_base(&self, id: &Uuid) -> String;
+    /// Why the project is being kept from starting, if something is (plan U4's migration
+    /// back-off), for its status.
+    fn held_back(&self, _id: &Uuid) -> Option<String> {
+        None
+    }
 }
 
 #[cfg(test)]
