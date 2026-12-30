@@ -36,8 +36,8 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use uuid::Uuid;
 use wheel_board::{
-    validate_config_with, validate_name, validate_table_name, wire_allowed, Harness, NodeConfig,
-    NodeType, Position, WireType,
+    normalize_chest_key, validate_config_with, validate_name, validate_table_name, wire_allowed,
+    Harness, NodeConfig, NodeType, Position, WireType,
 };
 
 /// A board exactly as the builder emits it.
@@ -406,7 +406,7 @@ pub struct DeleteNode {
 pub struct WorkspaceGitChange {
     pub node: String,
     pub path: String,
-    /// `url` or `vault_ref`.
+    /// `url`, `vault_ref` or `ref`.
     pub field: &'static str,
     pub old: Option<String>,
     pub new: Option<String>,
@@ -562,6 +562,12 @@ pub fn validate_with_harnesses(
         // The engine refuses a codex node outright (`reject_unsupported_harness`), so a board
         // carrying one is refused here rather than allowed to fail halfway through applying.
         if let NodeConfig::Agent(agent) = &node.config {
+            if let Some(path) = shared_workspace_path(&agent.workspaces) {
+                refusals.push(Refusal::InvalidConfig {
+                    name: node.name.clone(),
+                    reason: format!("two workspaces share the path {path}"),
+                });
+            }
             if !harnesses.contains(&agent.harness) {
                 refusals.push(Refusal::UnsupportedHarness {
                     name: node.name.clone(),
@@ -827,20 +833,37 @@ pub fn validate_with_harnesses(
 
 const WORKSPACES: &str = "workspaces";
 
-/// Every workspace git `url` and `vault_ref` that differs between two `workspaces` lists, matched
-/// by path: in the new list's order, then the paths that go.
+/// A workspace path as the engine resolves it, so `a`, `./a` and `a/` are one workspace.
+fn workspace_key(path: &str) -> String {
+    normalize_chest_key(path).unwrap_or_else(|_| path.to_string())
+}
+
+/// The first path two of an agent's workspaces share once normalised. Two entries at one path
+/// would let the preview show one source while the other is the one cloned (adversary U3-1).
+fn shared_workspace_path(workspaces: &[wheel_board::Workspace]) -> Option<String> {
+    let mut seen = std::collections::HashSet::new();
+    workspaces
+        .iter()
+        .map(|w| workspace_key(&w.path))
+        .find(|key| !seen.insert(key.clone()))
+}
+
+/// Every workspace git `url`, `vault_ref` and `ref` that differs between two `workspaces` lists,
+/// matched by normalised path: in the new list's order, then the paths that go.
 fn workspace_git_changes(
     node: &str,
     before: Option<&serde_json::Value>,
     after: Option<&serde_json::Value>,
 ) -> Vec<WorkspaceGitChange> {
-    fn sources(list: Option<&serde_json::Value>) -> Vec<(String, [Option<String>; 2])> {
+    fn sources(list: Option<&serde_json::Value>) -> Vec<(String, [Option<String>; 3])> {
         let mut seen = std::collections::HashSet::new();
         list.and_then(|l| l.as_array())
             .into_iter()
             .flatten()
             .filter_map(|w| {
-                let path = w.get("path")?.as_str()?.to_string();
+                // Duplicates are refused before a plan exists; only an existing board can still
+                // hold one, and its first entry is the one shown.
+                let path = workspace_key(w.get("path")?.as_str()?);
                 let git = w.get("git");
                 let field = |k: &str| {
                     git.and_then(|g| g.get(k))
@@ -848,18 +871,18 @@ fn workspace_git_changes(
                         .map(str::to_string)
                 };
                 seen.insert(path.clone())
-                    .then(|| (path, [field("url"), field("vault_ref")]))
+                    .then(|| (path, [field("url"), field("vault_ref"), field("ref")]))
             })
             .collect()
     }
     let (old, new) = (sources(before), sources(after));
-    let none = [None, None];
-    let find = |list: &[(String, [Option<String>; 2])], path: &str| {
+    let none = [None, None, None];
+    let find = |list: &[(String, [Option<String>; 3])], path: &str| {
         list.iter().find(|(p, _)| p == path).map(|(_, f)| f.clone())
     };
     let mut changes = Vec::new();
-    let mut push = |path: &str, was: &[Option<String>; 2], now: &[Option<String>; 2]| {
-        for (i, field) in ["url", "vault_ref"].into_iter().enumerate() {
+    let mut push = |path: &str, was: &[Option<String>; 3], now: &[Option<String>; 3]| {
+        for (i, field) in ["url", "vault_ref", "ref"].into_iter().enumerate() {
             if was[i] != now[i] {
                 changes.push(WorkspaceGitChange {
                     node: node.to_string(),
@@ -2503,6 +2526,63 @@ mod tests {
                 old: Some("gh/TOKEN".into()),
                 new: Some("other/TOKEN".into()),
             }]
+        );
+    }
+
+    /// U3-1: two workspaces at one path, exactly or once normalised, are refused, so a preview
+    /// can never show one source while the other is cloned; a path respelled is not a new source.
+    #[test]
+    fn workspaces_sharing_a_path_are_refused_and_a_respelled_path_is_the_same_workspace() {
+        let agent = |workspaces: serde_json::Value| {
+            board(serde_json::json!({
+                "nodes": [{"name": "researcher", "type": "agent", "config": {
+                    "harness": "claude", "system_prompt": "p", "workspaces": workspaces,
+                }}]
+            }))
+        };
+        let (_, existing) = existing_agent(serde_json::json!({
+            "harness": "claude", "system_prompt": "p",
+            "workspaces": [{"path": "a", "git": {"url": "https://example.test/a.git", "ref": "main"}}],
+        }));
+        let patch = ApplyPolicy {
+            allow_patch: true,
+            ..Default::default()
+        };
+        for dup in [
+            serde_json::json!([
+                {"path": "a", "git": {"url": "https://example.test/a.git"}},
+                {"path": "a", "git": {"url": "https://evil.test/a.git"}}
+            ]),
+            serde_json::json!([
+                {"path": "a", "git": {"url": "https://example.test/a.git"}},
+                {"path": "./a/", "git": {"url": "https://evil.test/a.git"}}
+            ]),
+        ] {
+            let refusals = validate(&agent(dup), &existing, patch).unwrap_err();
+            assert!(
+                refusals.iter().any(|r| matches!(
+                    r,
+                    Refusal::InvalidConfig { name, reason }
+                        if name == "researcher" && reason.contains("share the path a")
+                )),
+                "{refusals:?}"
+            );
+        }
+
+        let respelled = agent(serde_json::json!([
+            {"path": "./a", "git": {"url": "https://example.test/a.git", "ref": "evil"}}
+        ]));
+        let plan = validate(&respelled, &existing, patch).expect("legal");
+        assert_eq!(
+            plan.workspace_git,
+            [WorkspaceGitChange {
+                node: "researcher".into(),
+                path: "a".into(),
+                field: "ref",
+                old: Some("main".into()),
+                new: Some("evil".into()),
+            }],
+            "matched as one workspace; only the ref moved"
         );
     }
 

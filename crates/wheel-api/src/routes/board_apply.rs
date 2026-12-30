@@ -437,6 +437,23 @@ impl BoardClient for HttpBoardClient {
     }
 }
 
+/// Apply runs at Admin (`AdminScope` on [`apply_board`]), where the engine never redacts. A
+/// redacted node here means that no longer holds, and diffing against it would show a hidden
+/// `vault_ref` as the old value and patch against a projection: refuse instead (adversary U3-2).
+fn refuse_redacted(body: &serde_json::Value) -> ApiResult<()> {
+    let redacted = body["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|n| n["redacted"] == serde_json::Value::Bool(true));
+    if redacted {
+        return Err(ApiError::Internal(anyhow::anyhow!(
+            "the engine described the board redacted; apply needs the admin view"
+        )));
+    }
+    Ok(())
+}
+
 /// Read the current board into the shape the apply step validates against.
 async fn read_board(client: &HttpBoardClient) -> ApiResult<ExistingBoard> {
     let resp = client
@@ -460,6 +477,7 @@ async fn read_board(client: &HttpBoardClient) -> ApiResult<ExistingBoard> {
         .json()
         .await
         .map_err(|e| ApiError::Internal(anyhow::anyhow!("the board was not json: {e}")))?;
+    refuse_redacted(&body)?;
 
     let mut existing = ExistingBoard::default();
     let mut by_id: std::collections::HashMap<Uuid, String> = std::collections::HashMap::new();
@@ -637,6 +655,14 @@ mod tests {
     use crate::auth::{AuthUser, Tier};
     use axum::routing::post;
     use axum::Router;
+
+    #[test]
+    fn a_board_read_redacted_is_never_diffed() {
+        let open = serde_json::json!({"nodes": [{"name": "v", "redacted": false}, {"name": "a"}]});
+        assert!(refuse_redacted(&open).is_ok());
+        let hidden = serde_json::json!({"nodes": [{"name": "a"}, {"name": "v", "redacted": true}]});
+        assert!(refuse_redacted(&hidden).is_err());
+    }
 
     /// A one-route fake engine that answers every `POST /v1/wires` with the given body, so
     /// `HttpBoardClient::add_wire` is exercised against real HTTP bytes rather than asserted by
