@@ -452,15 +452,17 @@ unsafe fn drop_capabilities() -> io::Result<()> {
 /// `env_clear` first, then the platform allowlist. Every spawn site goes
 /// through here, so no caller can accidentally inherit the engine's own
 /// environment — which holds the engine secret and the vault key.
+///
+/// Under a uid block the caller must set `TMPDIR` to a directory private to
+/// `run_as`. Until it does, `TMPDIR` is [`TMPDIR_REQUIRED`], where nothing can
+/// be created. That is not a sandbox: some programs then fall back to `/tmp`.
 pub fn child_command(program: impl AsRef<std::ffi::OsStr>, run_as: NodeUid, cwd: &Path) -> Command {
     let mut cmd = Command::new(program);
     cmd.env_clear();
     inherit_platform_env(&mut cmd);
     let block = BLOCK.get().copied();
     if block.is_some() {
-        // The engine's own, which no other uid can write. A caller that needs
-        // one sets it to a directory of the child's.
-        cmd.env_remove("TMPDIR");
+        cmd.env("TMPDIR", TMPDIR_REQUIRED);
     }
     // Made here: nothing may allocate after the fork.
     let cwd = CString::new(cwd.as_os_str().as_bytes()).ok();
@@ -481,6 +483,10 @@ pub fn child_command(program: impl AsRef<std::ffi::OsStr>, run_as: NodeUid, cwd:
     }
     cmd
 }
+
+/// The `TMPDIR` of a split child whose caller set none. It is under a device
+/// file, so making a temporary file there fails, naming what is missing.
+pub const TMPDIR_REQUIRED: &str = "/dev/null/tmpdir_required";
 
 fn inherit_platform_env(cmd: &mut Command) {
     for key in INHERITED_ENV {

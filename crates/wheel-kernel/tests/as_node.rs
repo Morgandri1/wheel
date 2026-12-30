@@ -171,7 +171,24 @@ async fn files(how: &str) {
         .await
         .expect(how)
         .is_empty());
-    for (name, depth) in [("s.jsonl", 0), ("s.jsonl", 3), ("p/s.jsonl", 2)] {
+    // Eight levels down is reachable, nine is not and cannot be asked for.
+    let mut deep = projects.clone();
+    for level in 1..=8 {
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("config"), level.to_string()).unwrap();
+        deep.push("d");
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("config"), "9").unwrap();
+    let mut levels: Vec<usize> = as_node::find(node, &projects, "config", 8)
+        .await
+        .expect(how)
+        .iter()
+        .map(|f| f.path.strip_prefix(&projects).unwrap().components().count())
+        .collect();
+    levels.sort_unstable();
+    assert_eq!(levels, [1, 2, 3, 4, 5, 6, 7, 8], "{how}");
+    for (name, depth) in [("s.jsonl", 0), ("s.jsonl", 9), ("p/s.jsonl", 2)] {
         assert!(as_node::find(node, &projects, name, depth).await.is_err());
     }
 

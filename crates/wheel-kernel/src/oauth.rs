@@ -31,6 +31,10 @@ use tokio::{
 };
 use uuid::Uuid;
 
+/// A login child's `TMPDIR`: inside its own directory, apart from the
+/// credential files beside it.
+const CLI_TMP: &str = ".tmp";
+
 /// How long a login may sit unfinished. The user has to visit a URL, sign in
 /// and copy a code; generous, but not unbounded — the child is a real process.
 pub const SESSION_TTL: Duration = Duration::from_secs(15 * 60);
@@ -164,13 +168,17 @@ impl LoginSessions {
         crate::as_node::mkdir(run_as, config_dir, 0o700)
             .await
             .map_err(unmade)?;
+        let tmp = config_dir.join(CLI_TMP);
+        crate::as_node::mkdir(run_as, &tmp, 0o700)
+            .await
+            .map_err(unmade)?;
         let mut cmd = crate::spawn::child_command(program, run_as, config_dir);
         cmd.args(["auth", "login", "--claudeai"])
             // The node's own config dir, so this login belongs to this agent
             // and not to every agent in the sandbox.
             .env("CLAUDE_CONFIG_DIR", config_dir)
             .env("HOME", config_dir)
-            .env("TMPDIR", config_dir)
+            .env("TMPDIR", &tmp)
             .env("IS_SANDBOX", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -426,14 +434,19 @@ pub async fn refresh_via_cli(
         permanent: false,
         ambiguous: true,
     };
+    let unmade = |e| transient(format!("could not make a directory to renew in: {e}"));
     crate::as_node::mkdir(run_as, dir, 0o700)
         .await
-        .map_err(|e| transient(format!("could not make a directory to renew in: {e}")))?;
+        .map_err(unmade)?;
+    let tmp = dir.join(CLI_TMP);
+    crate::as_node::mkdir(run_as, &tmp, 0o700)
+        .await
+        .map_err(unmade)?;
     let mut cmd = crate::spawn::child_command(program, run_as, dir);
     cmd.args(["auth", "login"])
         .env("CLAUDE_CONFIG_DIR", dir)
         .env("HOME", dir)
-        .env("TMPDIR", dir)
+        .env("TMPDIR", &tmp)
         .env("CLAUDE_CODE_OAUTH_REFRESH_TOKEN", refresh_token)
         .env("CLAUDE_CODE_OAUTH_SCOPES", scopes.join(" "))
         .stdin(Stdio::null())
@@ -851,7 +864,7 @@ mod tests {
         write_stub(
             &program,
             "#!/bin/sh\n\
-             [ \"$TMPDIR\" = \"$CLAUDE_CONFIG_DIR\" ] || exit 1\n\
+             [ \"$TMPDIR\" = \"$CLAUDE_CONFIG_DIR/.tmp\" ] && [ -d \"$TMPDIR\" ] || exit 1\n\
              [ -n \"$CLAUDE_CODE_OAUTH_REFRESH_TOKEN\" ] && exit 0\n\
              echo 'visit: https://claude.com/cai/oauth/authorize?state=tmp'\n\
              read code\n",
@@ -872,6 +885,14 @@ mod tests {
         )
         .await
         .expect("the renewal child's TMPDIR");
+        for made in ["creds/.tmp", "renew/.tmp"] {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join(made))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "{made}");
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 

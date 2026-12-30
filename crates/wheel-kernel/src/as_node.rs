@@ -60,6 +60,14 @@ const USAGE_BOUNDS: Bounds = Bounds {
     time: Duration::from_secs(30),
     depth: 512,
 };
+/// The deepest [`find`] goes.
+pub const MAX_FIND_DEPTH: u32 = 8;
+/// What [`find`] is bounded by, besides [`MAX_ENTRIES`] matches.
+const FIND_BOUNDS: Bounds = Bounds {
+    entries: USAGE_BOUNDS.entries,
+    time: USAGE_BOUNDS.time,
+    depth: MAX_FIND_DEPTH,
+};
 /// Starts every answer, so a binary that never wired [`serve`] is not mistaken
 /// for a helper that succeeded or failed.
 const OK: &[u8] = b"as-node ok\n";
@@ -126,18 +134,19 @@ pub struct Found {
     pub size: u64,
 }
 
-/// Regular files named exactly `name`, at most `max_depth` (1 or 2) levels
-/// below `dir`. No symlink is followed and no device crossed.
+/// Regular files named exactly `name`, at most `max_depth` (1 to
+/// [`MAX_FIND_DEPTH`]) levels below `dir`. No symlink is followed and no device
+/// crossed. A walk that runs past its bounds is an error, not a partial answer.
 pub async fn find(
     run_as: NodeUid,
     dir: &Path,
     name: &str,
     max_depth: u32,
 ) -> io::Result<Vec<Found>> {
-    if !(1..=2).contains(&max_depth) || name.is_empty() || name.contains('/') {
+    if !(1..=MAX_FIND_DEPTH).contains(&max_depth) || name.is_empty() || name.contains('/') {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "find takes a file name and a depth of 1 or 2",
+            "find takes a file name and a depth of 1 to 8",
         ));
     }
     let answer = call(run_as, "find", dir, max_depth.into(), name.as_bytes()).await?;
@@ -296,6 +305,7 @@ async fn call(
         "remove" => TREE_TIMEOUT,
         // Longer than the walk's own bound, so that it is the one to answer.
         "usage" => USAGE_BOUNDS.time + Duration::from_secs(10),
+        "find" => FIND_BOUNDS.time + Duration::from_secs(10),
         _ => TIMEOUT,
     };
     if spawn::uid_block().is_none() && !ALWAYS_HELPER.load(Ordering::SeqCst) {
@@ -804,47 +814,88 @@ fn still_there(dir: &OwnedFd, name: &CStr) -> io::Result<Option<Stat>> {
 
 /// Each match as `secs nanos size NUL relative-path NUL`.
 fn find_at(dir: &OwnedFd, name: &CStr, wanted: &[u8], depth: u64) -> io::Result<Vec<u8>> {
+    find_within(dir, name, wanted, depth, FIND_BOUNDS)
+}
+
+fn find_within(
+    dir: &OwnedFd,
+    name: &CStr,
+    wanted: &[u8],
+    depth: u64,
+    bounds: Bounds,
+) -> io::Result<Vec<u8>> {
     let top = open_at(dir, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
     same_device(dir, File::from(top.try_clone()?).metadata()?.dev())?;
-    let mut out = Vec::new();
-    let mut matches = 0;
-    let mut pending = vec![(top, Vec::new(), 1)];
-    while let Some((at, prefix, level)) = pending.pop() {
-        for entry in entries(&at)? {
-            let Some(stat) = still_there(&at, &entry)? else {
+    let mut walk = Walk {
+        wanted,
+        depth: depth.min(bounds.depth.into()),
+        left: bounds.entries,
+        deadline: Instant::now() + bounds.time,
+        path: Vec::new(),
+        matches: 0,
+        out: Vec::new(),
+    };
+    walk.directory(&top, 1)?;
+    Ok(walk.out)
+}
+
+/// Recursive, so that only one descriptor per level is open at a time.
+struct Walk<'a> {
+    wanted: &'a [u8],
+    depth: u64,
+    left: u64,
+    deadline: Instant,
+    /// Of the directory being read, relative to the top, each name with its `/`.
+    path: Vec<u8>,
+    matches: usize,
+    out: Vec<u8>,
+}
+
+impl Walk<'_> {
+    fn directory(&mut self, at: &OwnedFd, level: u64) -> io::Result<()> {
+        let gave_up = |why| Err(io::Error::new(io::ErrorKind::InvalidData, why));
+        for entry in entries(at)? {
+            if self.left == 0 || Instant::now() >= self.deadline {
+                return gave_up("too large a tree to search");
+            }
+            self.left -= 1;
+            let Some(stat) = still_there(at, &entry)? else {
                 continue;
             };
-            let mut relative: Vec<u8> = prefix.clone();
-            relative.extend_from_slice(entry.to_bytes());
-            if stat.kind == Kind::File && entry.to_bytes() == wanted {
-                matches += 1;
-                if matches > MAX_ENTRIES {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "more matches than as-node will return",
-                    ));
+            if stat.kind == Kind::File && entry.to_bytes() == self.wanted {
+                self.matches += 1;
+                if self.matches > MAX_ENTRIES {
+                    return gave_up("more matches than as-node will return");
                 }
                 let time = stat.modified.duration_since(UNIX_EPOCH).unwrap_or_default();
                 write!(
-                    out,
+                    self.out,
                     "{} {} {}\0",
                     time.as_secs(),
                     time.subsec_nanos(),
                     stat.len
                 )?;
-                out.extend_from_slice(&relative);
-                out.push(0);
-            } else if stat.kind == Kind::Dir && level < depth {
+                self.out.extend_from_slice(&self.path);
+                self.out.extend_from_slice(entry.to_bytes());
+                self.out.push(0);
+            } else if stat.kind == Kind::Dir && level < self.depth {
                 // Another node's subdirectory cannot be here; one this node
                 // cannot open is an error, not an empty result.
-                if let Some(inner) = open_below(&at, &entry)? {
-                    relative.push(b'/');
-                    pending.push((inner, relative, level + 1));
+                let inner = match open_below(at, &entry) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                    other => other?,
+                };
+                if let Some(inner) = inner {
+                    let above = self.path.len();
+                    self.path.extend_from_slice(entry.to_bytes());
+                    self.path.push(b'/');
+                    self.directory(&inner, level + 1)?;
+                    self.path.truncate(above);
                 }
             }
         }
+        Ok(())
     }
-    Ok(out)
 }
 
 fn decode_found(dir: &Path, bytes: &[u8]) -> io::Result<Vec<Found>> {
@@ -973,6 +1024,32 @@ fn entries(dir: &OwnedFd) -> io::Result<Vec<CString>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_search_past_its_bounds_is_an_error_not_a_shorter_answer() {
+        let root = std::env::temp_dir().join(format!("as-node-find-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/b/f"), "x").unwrap();
+        let root = root.canonicalize().unwrap();
+        let (parents, name) = split(&root).unwrap();
+        let dir = open_dirs(&parents, None).unwrap();
+        let search = |entries, time| {
+            let bounds = Bounds {
+                entries,
+                time,
+                depth: MAX_FIND_DEPTH,
+            };
+            find_within(&dir, &name, b"f", 8, bounds)
+        };
+        assert!(!search(3, Duration::from_secs(30)).unwrap().is_empty());
+        for gave_up in [
+            search(2, Duration::from_secs(30)),
+            search(3, Duration::ZERO),
+        ] {
+            assert_eq!(gave_up.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
 
     #[test]
     fn usage_past_any_bound_is_not_a_byte_count() {
