@@ -67,6 +67,7 @@ fn as_root_every_check_passes() {
         "PASS clone3",
         "PASS i386 setuid32",
         "PASS setresuid(slot)",
+        "INFO userns block map (G1 option 1): ",
     ] {
         assert!(out.contains(check), "missing {check:?} in\n{out}");
     }
