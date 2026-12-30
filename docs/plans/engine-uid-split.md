@@ -24,9 +24,9 @@ migration (U1e), and a test enumerates a real data dir against it.
 | `wheel.db` | engine : engine | 0600 (`-wal`/`-shm` likewise; db dir 0700) |
 | `builder/` (replaces `creds/builder`) | engine : engine | 0700 |
 | `builder/token` | engine : engine | 0600 |
-| `builder-run/` (replaces `run/builder`) | engine : engine | 0711 (only so the system uid can reach its own turn dirs) |
+| `builder-run/` (replaces `run/builder`) | system uid `base + 63` : its own gid | 0700, created by the host's root step at each project start |
 | `builder-run/<uuid>` (one Builder turn: HOME, CLAUDE_CONFIG_DIR, `system.md`) | system uid `base + 63` : its own gid `base + 63` | 0700 |
-| `oauth-refresh/` | engine : engine | 0711 |
+| `oauth-refresh/` | vault-credential uid `base + 62` : its own gid | 0700, created by the host's root step at each project start |
 | `oauth-refresh/<uuid>` (one vault OAuth renewal: the CLI's config dir) | vault-credential uid `base + 62` : its own gid `base + 62` | 0700 |
 | `chest/`, `scripts/` (and run dirs) | engine : engine | 0700, except `scripts/`: run dirs 0755, files 0644, set explicitly |
 | `creds/`, `run/`, `oauth-staging/`, `tmp/` (per-node scratch) | engine : agent group | 1730 (sticky, group may create, nobody lists) |
@@ -34,10 +34,11 @@ migration (U1e), and a test enumerates a real data dir against it.
 | `ws/`, `repos/` | engine : agent group | 1730 (sticky) |
 | `ws/<workspace>` used by ONE node (the default), `repos/<node>` (that node's own git object store and common git dir: config, hooks)| node uid : agent group | 0700 (V1: private) |
 | `sock/` | engine : agent group | 0750 (`cli.sock` 0660 inside) |
-| `mirror/` (the git mirror, borrowed read-only through git alternates; `hooks/` empty) | fetch uid `base + 61` : its own gid `base + 61` | 0755 dirs, 0644 files (read-only to nodes) |
-| scratch root `S = /tmp/wheel-scratch/<P>` (off `/data`, on the container's large ephemeral disk) | engine : agent group | 1730 (sticky) |
+| `mirror/` (the git mirror, borrowed read-only through git alternates; `hooks/` empty) | fetch uid `base + 61` : its own gid `base + 61` | 0755 dirs, 0644 files (read-only to nodes); the dir itself created by the host's root step |
+| `/tmp/wheel-scratch` (the root of every project's scratch) | root : root | 0711, created by the host as root at boot |
+| scratch root `S = /tmp/wheel-scratch/<P>` (off `/data`, on the container's large ephemeral disk) | engine : agent group | 1730 (sticky), created by the host as root at each project start |
 | `S/<node>/` holding `cargo/` (`CARGO_HOME`: small mutable state only, under 1 MiB: `config.toml`, cargo's lock files), `target/` (`CARGO_TARGET_DIR`) and `tmp/` (`TMPDIR`) | node uid : agent group | 0700 (V1: private) |
-| `S/crates/` (the shared crate store: one copy of every crate source the project's lockfiles name) | fetch uid `base + 61` : its own gid `base + 61` | 0755 dirs, 0644 files (read-only to nodes) |
+| `S/crates/` (the shared crate store: one copy of every crate source the project's lockfiles name) | fetch uid `base + 61` : its own gid `base + 61` | 0755 dirs, 0644 files (read-only to nodes); the dir itself created by the host's root step |
 | `ws/<workspace>` the operator configured on SEVERAL nodes | first user's uid : that workspace's gid `g_ws` | 2770 (setgid; only the sharing nodes hold `g_ws`) |
 
 Toolchains: `RUSTUP_HOME` and the cargo/rustc proxies stay in the image's root-owned, read-only
@@ -105,8 +106,11 @@ checkout is 12–14 MiB; `creds/` (harness transcripts) is 2.2 GiB. No workspace
 
 Caps. The defaults are per node 8 GiB of `S/<node>` and per project 48 GiB of `S`, both set by env. At
 each park, and before each spawn, the engine measures `S/<node>` through as_node (a new `usage(run_as,
-path)` op: a non-following byte total, capped at 10M entries). Over the node cap, it removes
-`S/<node>/target` (reproducible) and logs `scratch_trimmed`. Over the project cap, it trims the
+path)` op: a non-following byte total, capped at 10M entries and 30 s). Reaching either bound counts
+as over the cap (Q3), so many small files cannot hide usage. Over the node cap, it removes
+`S/<node>/target` (reproducible) and logs `scratch_trimmed`. Trimming `target/` and emptying `tmp/` at
+park always go through as_node `remove_tree` as the node's own uid (unlinkat, no symlink following),
+never as the engine or root (Q4). Over the project cap, it trims the
 largest parked nodes' targets first, then refuses the spawn with `scratch_full`, naming both
 numbers. It never deletes `cargo/` caches of a running node.
 
@@ -121,6 +125,22 @@ from `/data` once each copy is verified (file count and byte total). If either d
 with `migration_disk_low`, naming the disk and the bytes needed and free, and changes nothing. The
 quarantine is deleted after 7 days or on operator command. Gate test: on a data dir with less free space than needed, migration refuses with that
 reason and leaves the tree untouched.
+
+**The scratch root is shared across projects (adversary Q2).** `/tmp` is the container's 1777 `/tmp`,
+shared by every project's engine in the process backend. Today `/tmp/wheel-scratch` belongs to whichever
+project uid created it first (live: owned by this project's engine uid, mode 0755). One project's agent
+could pre-create another project's `S/<P>`, or the root itself, and plant build output there. So:
+- The host, as root at boot, creates `/tmp/wheel-scratch` as root:root 0711. At each project start it
+  creates `S = /tmp/wheel-scratch/<P>` as that project's engine : agent group 1730, and `S/crates/` as
+  the fetch uid.
+- Before every use, the engine `lstat`-verifies owner, mode and not-a-symlink at both levels (the root
+  and `S`) and at `S/<node>`. Anything wrong refuses with `scratch_root_untrusted`, naming the path; it
+  is never adopted.
+- Migration moves today's `/tmp/wheel-scratch` aside to `/tmp/wheel-scratch.quarantine-<ts>`
+  (root:root 0700), then recreates it.
+- Gate test: a root or an `S/<P>` pre-created by another uid is refused, and nothing is built in it.
+- If the platform allows a per-project private mount or a per-project directory outside `/tmp`, S2
+  uses that instead; S0 reports which.
 
 **`S` is ephemeral (PM).** `S` is the container overlay, so every engine or host redeploy wipes every
 node's targets and the shared crate store. The first build after a deploy is cold: about 20–40 minutes
@@ -138,7 +158,8 @@ growth is reported in the UI as disk use per node, and its retention is a separa
 Adversary B1, found by sdk-extensions. Today the Builder's token sits in `creds/builder` and its per-turn scratch in `run/builder/<uuid>`. Both
 parents become agent-writable (1730) under the split, so an agent could pre-create `builder`, plant a
 token, or swap a turn directory between creation and use. The Builder's state therefore moves to `builder/` (engine only, 0700), and its turns move to
-`builder-run/`, which only the engine can write:
+`builder-run/`, which only the Builder's system uid can write (the host's root step creates it, owned by
+that uid, 0700):
 - The engine reads `builder/token` itself and passes the credential to the Builder child through
   SpawnSpec's env. It is never read back from a file under a shared parent, and that env is readable
   only by the system uid. `store_token` and `clear` write it directly with `O_NOFOLLOW|O_EXCL` to a temp file, then
@@ -146,7 +167,7 @@ token, or swap a turn directory between creation and use. The Builder's state th
 - The Builder CLI runs as the dedicated system uid `base + 63`: never allocated to a node, and inside
   the seccomp `set*uid` range. It never runs as the engine uid (which can read
   `wheel.db`) and never as a node uid.
-- The engine creates `builder-run/<uuid>` with as_node `mkdir` as the system uid, writes `system.md`
+- The engine creates `builder-run/<uuid>` inside it with as_node `mkdir` as the system uid, writes `system.md`
   with as_node `write` as the same uid, and removes the directory with as_node `remove_tree`. The path is
   visible in the child's argv, but only the system uid can open it.
 - Borrowing an agent's credential (`from_agent`: `read_token`, `oauth_token_from_store`) reads
@@ -183,9 +204,11 @@ token, or swap a turn directory between creation and use. The Builder's state th
   nor writes them, and migration quarantines them. A Builder child reports uid `base + 63` and cannot open `wheel.db`.
 
 **Boot order (sdk-core's S1 review).** The engine canonicalises `WHEEL_DATA_DIR` at boot (as_node
-refuses any symlinked component), then creates every parent in the layout table (`creds/`, `run/`,
-`oauth-staging/`, `tmp/`, `ws/`, `repos/`, `sock/`, `builder/`, `builder-run/`, `oauth-refresh/`, and
-the scratch root `S`) with the modes above, BEFORE spawning any child. A parent that exists with the wrong
+refuses any symlinked component), then creates every engine-owned parent in the layout table (`creds/`, `run/`,
+`oauth-staging/`, `tmp/`, `ws/`, `repos/`, `sock/`, `builder/`) with the modes above, BEFORE spawning
+any child. The parents owned by a system uid or by root (`builder-run/`, `oauth-refresh/`, `mirror/`,
+`/tmp/wheel-scratch`, `S`, `S/crates/`) are created by the host's root step at each project start, because
+the engine cannot create a directory owned by another uid. The engine verifies them with `lstat`. A parent that exists with the wrong
 owner or mode refuses boot. Without this order, the first child to need a parent would own it.
 
 **General rule (adversary B1).** No path the engine consumes may sit under a 1730 parent unless the
@@ -296,7 +319,8 @@ script run dir.
    - `signal_all(sig)` = `kill(-1, sig)` as the node uid. It catches processes that left the group with
      `setsid`, and is used on delete, slot retire and before recycle (AN3);
    - `list(dir) -> [{name, kind, mtime}]`, non-recursive, capped at 10k entries;
-   - `usage(path) -> bytes`, a non-following total (no device crossing), capped at 10M entries;
+   - `usage(path) -> bytes`, a non-following total (no device crossing), capped at 10M entries and 30 s;
+     hitting a bound returns `OverBound`, which callers treat as over any cap;
    - `find(dir, name, max_depth <= 2) -> [{path, mtime, size}]`: regular files named exactly `name`,
      not following symlinks or crossing devices, capped at 10k entries. sdk-harness uses it to locate
      `creds/<X>/projects/*/<session>.jsonl`;
