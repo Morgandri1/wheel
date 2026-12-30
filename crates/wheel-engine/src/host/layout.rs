@@ -176,6 +176,25 @@ fn create(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// The host creates exactly what the kernel's table says the engine and nodes may trust:
+    /// one table each side, and this keeps them the same (finding 070 B1/AN6).
+    #[test]
+    fn the_host_layout_is_the_kernels_table() {
+        let block = wheel_kernel::spawn::UidBlock::new(20_000, 64).unwrap();
+        let kernel: Vec<_> = wheel_kernel::layout::HOST_DIRS
+            .iter()
+            .map(|d| {
+                let (uid, gid) = d.owner.ids(block);
+                (d.name, uid, gid, d.mode)
+            })
+            .collect();
+        let host: Vec<_> = entries(Ids::for_block(20_000))
+            .into_iter()
+            .map(|e| (e.rel, e.uid, e.gid, e.mode))
+            .collect();
+        assert_eq!(host, kernel);
+    }
+
     fn tempdir() -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("wheel-layout-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&d).unwrap();
