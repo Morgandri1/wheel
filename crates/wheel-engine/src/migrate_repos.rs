@@ -36,19 +36,52 @@ struct Worktree {
 
 /// Longest pointer file worth reading.
 const POINTER_MAX: u64 = 8192;
+/// No git store nests this deep; a tree that does is not walked to the end of the stack.
+const DEPTH_MAX: usize = 64;
 
-/// Either every agent's worktrees are copied and then repointed, or nothing is repointed.
-pub fn privatise(data_dir: &Path, agents: &[Agent]) -> Result<()> {
-    let found = worktrees(data_dir, agents)?;
+/// Every rule [`privatise`] applies, writing nothing.
+pub fn check(data_dir: &Path, agents: &[Agent]) -> Result<()> {
+    let (found, mut failed) = worktrees(data_dir, agents)?;
     for wt in &found {
-        copy_store(wt).with_context(|| {
-            format!(
-                "migration_workspace_failed: copying the store behind {}",
-                wt.pointer.display()
-            )
-        })?;
+        if let Err(e) = copy_store(wt, None) {
+            failed.push(failure(wt, &e));
+        }
     }
+    refuse(&failed)
+}
+
+/// Either every agent's worktrees are copied and then repointed, or nothing is written: copies are
+/// staged in `engine-tmp/` and renamed into place only once all of them have passed.
+pub fn privatise(data_dir: &Path, agents: &[Agent]) -> Result<()> {
+    let (found, mut failed) = worktrees(data_dir, agents)?;
+    let repos = data_dir.join("repos");
+    let staging = data_dir.join("engine-tmp").join("repos-staging");
+    // Whatever an interrupted run left is not trusted.
+    remove_tree_if_there(&staging)?;
+    let mut staged = Vec::new();
     for wt in &found {
+        let at = staging.join(wt.private.strip_prefix(&repos)?);
+        if let Err(e) = copy_store(wt, Some(&at)) {
+            failed.push(failure(wt, &e));
+        }
+        staged.push(at);
+    }
+    if !failed.is_empty() {
+        remove_tree_if_there(&staging)?;
+        return refuse(&failed);
+    }
+    for (wt, at) in found.iter().zip(&staged) {
+        // Two worktrees of one store share a copy, so the second finds it already moved.
+        if at.exists() {
+            if wt.private.exists() {
+                copy(at, Some(&wt.private), 0)?;
+                remove_tree_if_there(at)?;
+            } else {
+                std::fs::create_dir_all(wt.private.parent().context("a store has a parent")?)?;
+                std::fs::rename(at, &wt.private)
+                    .with_context(|| format!("moving into {}", wt.private.display()))?;
+            }
+        }
         let gitdir = wt.private.join("worktrees").join(&wt.entry);
         let next = wt.pointer.with_extension("uid-split");
         remove_if_there(&next)?;
@@ -56,13 +89,28 @@ pub fn privatise(data_dir: &Path, agents: &[Agent]) -> Result<()> {
         std::fs::rename(&next, &wt.pointer)
             .with_context(|| format!("repointing {}", wt.pointer.display()))?;
     }
-    Ok(())
+    remove_tree_if_there(&staging)
 }
 
-/// Every worktree of a shared store that an agent's workspace still points at.
-fn worktrees(data_dir: &Path, agents: &[Agent]) -> Result<Vec<Worktree>> {
+fn failure(wt: &Worktree, why: &anyhow::Error) -> String {
+    let pointer = wt.pointer.display();
+    format!("copying the store behind {pointer}: {why:#}")
+}
+
+/// One refusal naming everything that failed, so an operator fixes it in one pass.
+fn refuse(failed: &[String]) -> Result<()> {
+    if failed.is_empty() {
+        return Ok(());
+    }
+    bail!("migration_workspace_failed: {}", failed.join("; "))
+}
+
+/// Every worktree of a shared store that an agent's workspace still points at, and why any could
+/// not be taken on.
+fn worktrees(data_dir: &Path, agents: &[Agent]) -> Result<(Vec<Worktree>, Vec<String>)> {
     let repos = data_dir.join("repos");
     let mut found = Vec::new();
+    let mut failed = Vec::new();
     for store in dirs_in(&repos)? {
         let Some(store_name) = store.file_name().and_then(OsStr::to_str) else {
             continue;
@@ -91,19 +139,19 @@ fn worktrees(data_dir: &Path, agents: &[Agent]) -> Result<Vec<Worktree>> {
             if !points_here {
                 continue;
             }
-            let url = agent
+            let Some(url) = agent
                 .urls
                 .iter()
                 .find(|url| store_dir(&repos, url) == store)
-                .with_context(|| {
-                    format!(
-                        "migration_workspace_failed: {} is a worktree of {}, which no workspace \
-                         of {} names",
-                        pointer.display(),
-                        store.display(),
-                        agent.name
-                    )
-                })?;
+            else {
+                failed.push(format!(
+                    "{} is a worktree of {}, which no workspace of {} names",
+                    pointer.display(),
+                    store.display(),
+                    agent.name
+                ));
+                continue;
+            };
             found.push(Worktree {
                 private: repos.join(agent.node.to_string()).join(store_name),
                 entry: entry.file_name().unwrap_or_default().to_os_string(),
@@ -113,7 +161,7 @@ fn worktrees(data_dir: &Path, agents: &[Agent]) -> Result<Vec<Worktree>> {
             });
         }
     }
-    Ok(found)
+    Ok((found, failed))
 }
 
 /// Whether `path` is below `root` with no `..` and no link on the way down.
@@ -181,10 +229,13 @@ fn config(url: &str) -> Result<String> {
     ))
 }
 
-fn copy_store(wt: &Worktree) -> Result<()> {
+/// Copy what the node's store needs into `to`; with no `to`, only check that it could be.
+fn copy_store(wt: &Worktree, to: Option<&Path>) -> Result<()> {
     let config = config(&wt.url)?;
     let entry = Path::new("worktrees").join(&wt.entry);
-    std::fs::create_dir_all(wt.private.join(&entry))?;
+    if let Some(to) = to {
+        std::fs::create_dir_all(to.join(&entry))?;
+    }
     for part in [
         PathBuf::from("HEAD"),
         "packed-refs".into(),
@@ -195,44 +246,65 @@ fn copy_store(wt: &Worktree) -> Result<()> {
         entry.join("index"),
         entry.join("logs"),
     ] {
-        copy(&wt.store.join(&part), &wt.private.join(&part))?;
+        let into = to.map(|to| to.join(&part));
+        copy(&wt.store.join(&part), into.as_deref(), 0)?;
     }
+    let Some(to) = to else {
+        return Ok(());
+    };
     // A store borrowing from elsewhere must not bring that along.
     for borrowed in ["objects/info/alternates", "objects/info/http-alternates"] {
-        remove_if_there(&wt.private.join(borrowed))?;
+        remove_if_there(&to.join(borrowed))?;
     }
-    remove_if_there(&wt.private.join("config"))?;
-    std::fs::write(wt.private.join("config"), config)?;
+    remove_if_there(&to.join("config"))?;
+    std::fs::write(to.join("config"), config)?;
     std::fs::write(
-        wt.private.join(&entry).join("gitdir"),
+        to.join(&entry).join("gitdir"),
         format!("{}\n", wt.pointer.display()),
     )?;
-    std::fs::write(wt.private.join(&entry).join("commondir"), "../..\n")?;
+    std::fs::write(to.join(&entry).join("commondir"), "../..\n")?;
     Ok(())
 }
 
 /// Copy a plain file or a tree of them. Absent is fine; a link, a second name for a file or a
 /// special file is not, because following or dropping one would copy the wrong thing or lose work.
-fn copy(from: &Path, to: &Path) -> Result<()> {
+fn copy(from: &Path, to: Option<&Path>, depth: usize) -> Result<()> {
     let found = match std::fs::symlink_metadata(from) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         other => other.with_context(|| format!("inspecting {}", from.display()))?,
     };
     if found.is_dir() {
-        std::fs::create_dir_all(to)?;
+        if depth >= DEPTH_MAX {
+            bail!("{} is nested too deeply", from.display());
+        }
+        if let Some(to) = to {
+            std::fs::create_dir_all(to)?;
+        }
         for entry in std::fs::read_dir(from)? {
             let name = entry?.file_name();
-            copy(&from.join(&name), &to.join(&name))?;
+            let into = to.map(|to| to.join(&name));
+            copy(&from.join(&name), into.as_deref(), depth + 1)?;
         }
         return Ok(());
     }
     if !found.is_file() || found.nlink() != 1 {
         bail!("{} is not a plain single-link file", from.display());
     }
-    // Objects are read-only, so a copy from an earlier run cannot be written over.
-    remove_if_there(to)?;
-    std::fs::copy(from, to).with_context(|| format!("copying {}", from.display()))?;
+    if let Some(to) = to {
+        // Objects are read-only, so a copy from an earlier run cannot be written over.
+        remove_if_there(to)?;
+        std::fs::copy(from, to).with_context(|| format!("copying {}", from.display()))?;
+    }
     Ok(())
+}
+
+fn remove_tree_if_there(path: &Path) -> Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("removing {}", path.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn remove_if_there(path: &Path) -> Result<()> {

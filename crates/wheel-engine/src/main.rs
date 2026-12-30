@@ -62,6 +62,24 @@ fn main() -> ExitCode {
 }
 
 fn migrate(cfg: &Config) -> ExitCode {
+    // Read-only, so it runs against a project that has no block yet.
+    if std::env::args_os().nth(2).is_some_and(|a| a == "--check") {
+        let Some(block) = wheel_kernel::spawn::uid_block()
+            .or_else(|| wheel_kernel::spawn::UidBlock::new(20000, 64))
+        else {
+            return ExitCode::from(2);
+        };
+        return match wheel_engine::check_uids(&cfg.data_dir, block) {
+            Ok(()) => {
+                println!("wheel-engine: the migration would not be refused");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("wheel-engine: migration would be refused: {e:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let Some(block) = wheel_kernel::spawn::uid_block() else {
         eprintln!("wheel-engine: --migrate-uids needs a uid block");
         return ExitCode::from(2);

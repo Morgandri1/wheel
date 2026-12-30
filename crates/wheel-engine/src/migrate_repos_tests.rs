@@ -124,12 +124,26 @@ fn a_store_that_cannot_be_copied_whole_repoints_nothing() {
     std::os::unix::fs::symlink("/etc/passwd", f.store.join("refs/planted")).unwrap();
     let pointer = std::fs::read_to_string(f.ws.join(".git")).unwrap();
 
-    let why = format!(
-        "{:#}",
-        privatise(&f.data, std::slice::from_ref(&f.agent)).unwrap_err()
-    );
-    assert!(why.contains("migration_workspace_failed"), "{why}");
+    let agents = std::slice::from_ref(&f.agent);
+    for refused in [check(&f.data, agents), privatise(&f.data, agents)] {
+        let why = format!("{:#}", refused.unwrap_err());
+        assert!(why.contains("migration_workspace_failed"), "{why}");
+        assert!(why.contains("refs/planted"), "{why}");
+    }
     assert_eq!(std::fs::read_to_string(f.ws.join(".git")).unwrap(), pointer);
+    let node = f.data.join("repos").join(f.agent.node.to_string());
+    assert!(!node.exists(), "a refused migration left a copy behind");
+    assert!(!f.data.join("engine-tmp/repos-staging").exists());
+}
+
+#[test]
+fn a_check_passes_a_sound_store_and_writes_nothing() {
+    let f = fixture();
+    let pointer = std::fs::read_to_string(f.ws.join(".git")).unwrap();
+    check(&f.data, std::slice::from_ref(&f.agent)).unwrap();
+    assert_eq!(std::fs::read_to_string(f.ws.join(".git")).unwrap(), pointer);
+    assert!(!f.data.join("repos").join(f.agent.node.to_string()).exists());
+    assert!(!f.data.join("engine-tmp").exists());
 }
 
 #[test]
