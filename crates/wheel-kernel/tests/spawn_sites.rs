@@ -1,7 +1,11 @@
 //! Under a uid split a child that sets no `TMPDIR` gets an unusable one, and
 //! some programs then fall back to the shared `/tmp` without a word. So every
 //! function that calls `child_command` is listed here with the test showing what
-//! its child is given. A new caller fails until it is listed.
+//! its child is given. A new caller fails until it is listed with that test, and
+//! an entry with no caller left fails too.
+//!
+//! It matches calls by name: `child_command` taken as a function pointer and
+//! called under another name goes unseen.
 
 mod sources;
 
@@ -181,13 +185,15 @@ fn every_child_command_caller_is_listed_with_its_tmpdir_test() {
     let skipped: BTreeSet<PathBuf> = texts.iter().flat_map(|(f, t)| test_only(f, t)).collect();
 
     let mut wrong = BTreeSet::new();
+    let mut matched = BTreeSet::new();
     for (file, text) in texts.iter().filter(|(f, _)| !skipped.contains(f)) {
         let shown = file.strip_prefix(crates).unwrap().display().to_string();
         for function in callers(text) {
-            match ALLOWED
+            let entry = ALLOWED
                 .iter()
-                .find(|(f, name, _)| *f == shown && *name == function)
-            {
+                .position(|(f, name, _)| *f == shown && *name == function);
+            matched.extend(entry);
+            match entry.map(|i| &ALLOWED[i]) {
                 None => wrong.insert(format!("{shown}:{function}: not listed")),
                 Some((_, _, Test(test))) => {
                     let (file, name) = test.split_once("::").unwrap();
@@ -195,11 +201,21 @@ fn every_child_command_caller_is_listed_with_its_tmpdir_test() {
                         .is_ok_and(|t| t.lines().any(|l| declared_fn(l) == Some(name)));
                     !declared && wrong.insert(format!("{shown}:{function}: no test `{test}`"))
                 }
-                Some((_, _, NoTempFiles(why) | Todo(why))) => {
+                Some((_, _, Todo(owner))) => wrong.insert(format!(
+                    "{shown}:{function}: no TMPDIR test yet, {owner} to write it"
+                )),
+                Some((_, _, NoTempFiles(why))) => {
                     assert!(!why.is_empty());
                     false
                 }
             };
+        }
+    }
+    for (i, (file, function, _)) in ALLOWED.iter().enumerate() {
+        if !matched.contains(&i) {
+            wrong.insert(format!(
+                "{file}:{function}: listed, but nothing there calls it"
+            ));
         }
     }
     assert!(
