@@ -177,7 +177,9 @@ never sees a call that is not; the engine tells you who called and over which wi
 
 Wires from your node to a vault, or that manage an agent, are made only by a user or the operator, with confirmation (board
 apply needs `allow_wire`, and refuses them with `wire_needs_user` without it). `grant` never makes them. An agent can place
-your node only if you declare it placeable and it has no such cell. A node with a
+your node only if you declare it placeable and it has no such cell. On a hosted deployment, making such a wire (including
+by apply), and giving the consent below, take a `wheel login` or UI session signed in within the last hour: an API token is
+refused. A node with a
 vault wire is closed to agents: nothing it sends or writes may reach one, directly or through other nodes, and no agent may
 wire into it or into what feeds it, unless a user consents on that wire, naming the vault. Design your node so it is
 useful that way. A node an agent created takes no vault wire, and the engine redacts your node's vault values from what it
