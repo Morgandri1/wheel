@@ -284,7 +284,8 @@ In containers, the store must be a read-only mount, and the engine must not hold
 > when scripts would share the engine's user id. A coming change lets the
 > operator turn script runs on with `WHEEL_SCRIPT_EXEC=trusted`, and lets only
 > agents the operator has given `may_write_scripts` (off by default) create or
-> edit script source.
+> edit script source. The engine will refuse that mode unless agents cannot
+> write its database or script directories.
 
 The command is:
 
@@ -388,6 +389,8 @@ path may hold only letters, digits, `/`, `_` and `-`, has no empty segment, and
 starts with `/v1/cli/`. `#` is refused anywhere. The query may hold
 percent-encoded values (`/v1/cli/read?addr=notes%2Frow`) but no control
 characters, spaces or non-ASCII, so encode those.
+
+Do not call `wheel.call` from inside `wheel_alloc`; it is refused (`-1`).
 
 **Size.** A request over 1 MiB is refused before sending (`-1`). Each route
 keeps its own limit: a message body 256 KiB, a ctx value or table row 1 MiB.
