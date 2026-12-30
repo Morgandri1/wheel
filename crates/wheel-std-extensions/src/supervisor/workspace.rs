@@ -31,6 +31,8 @@ use std::time::Duration;
 use wheel_board::{GitSource, Workspace};
 
 use super::git_creds;
+use wheel_kernel::as_node::{self, KillGuard};
+use wheel_kernel::spawn::NodeUid;
 
 /// Where the shared object store for a repository lives.
 ///
@@ -38,7 +40,7 @@ use super::git_creds;
 /// workspaces naming the same repository must land on the SAME store or the
 /// sharing does not happen, and a name is something two configs can disagree
 /// about while meaning one repo.
-fn store_dir(data_dir: &Path, url: &str) -> PathBuf {
+fn store_dir(stores: &Path, url: &str) -> PathBuf {
     // `wheel_core`'s own sha256, not a new dependency: this is a directory
     // name, and A10 makes a crate a thing somebody has to argue for.
     let hex: String = wheel_board::sha256_hex(url.as_bytes())
@@ -54,7 +56,7 @@ fn store_dir(data_dir: &Path, url: &str) -> PathBuf {
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .take(32)
         .collect();
-    data_dir.join("repos").join(format!("{readable}-{hex}"))
+    stores.join(format!("{readable}-{hex}"))
 }
 
 /// A clone of a large repository over a slow link is legitimately slow, so this
@@ -73,17 +75,23 @@ const GIT_QUICK_TIMEOUT: Duration = Duration::from_secs(60);
 /// than like a stuck clone.
 async fn run_capped(
     mut cmd: tokio::process::Command,
+    run_as: NodeUid,
     limit: Duration,
     what: &str,
 ) -> Result<std::process::Output> {
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        // Dropping the future on timeout must actually kill the child; without
-        // this the process outlives us and keeps holding the repository lock.
-        .kill_on_drop(true);
+        .process_group(0);
     let child = cmd.spawn().with_context(|| format!("spawning {what}"))?;
+    // Dropping the future on timeout must actually kill the child, or it
+    // outlives us holding the repository lock. Not `kill_on_drop`: the engine
+    // cannot signal another uid's process.
+    let mut guard = KillGuard::group(&child, run_as);
     match tokio::time::timeout(limit, child.wait_with_output()).await {
-        Ok(out) => out.with_context(|| format!("running {what}")),
+        Ok(out) => {
+            guard.disarm();
+            out.with_context(|| format!("running {what}"))
+        }
         Err(_) => bail!("{what} exceeded {}s and was killed", limit.as_secs()),
     }
 }
@@ -94,23 +102,20 @@ async fn run_capped(
 /// URL, where it lands in `.git/config` and survives the process, and never in
 /// argv, which `/proc` publishes to every process of the same uid — which, until
 /// per-node uids land (§3e), is every other agent in the project.
-async fn git(run_dir: &Path, token: Option<&str>, args: &[&str], cwd: Option<&Path>) -> Result<()> {
+async fn git(run_as: NodeUid, run_dir: &Path, token: Option<&str>, args: &[&str]) -> Result<()> {
     // `child_command`, not a Command of our own: it clears the environment and
     // re-inherits only the allowlist, and a second env policy for git is
     // exactly the drift that gate exists to prevent.
-    let mut cmd = super::child_command("git");
+    let mut cmd = super::child_command("git", run_as, run_dir);
     cmd.args(args);
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     if let Some(token) = token {
-        let askpass = git_creds::write_askpass(run_dir)?;
+        let askpass = git_creds::write_askpass(run_as, run_dir).await?;
         cmd.env("GIT_ASKPASS", &askpass);
         cmd.env("GITHUB_TOKEN", token);
     }
     let what = format!("git {}", args.join(" "));
-    let out = run_capped(cmd, GIT_TIMEOUT, &what).await?;
+    let out = run_capped(cmd, run_as, GIT_TIMEOUT, &what).await?;
     if !out.status.success() {
         // The token is never in argv or the URL, so this is safe to surface —
         // but the message is the agent's to read, so it gets the reason and not
@@ -121,20 +126,37 @@ async fn git(run_dir: &Path, token: Option<&str>, args: &[&str], cwd: Option<&Pa
     Ok(())
 }
 
+/// Whether something is at `path`. Only "nothing there" is a no: an unreadable
+/// path must not be mistaken for an absent one and cloned over.
+async fn exists(run_as: NodeUid, path: &Path) -> Result<bool> {
+    match as_node::stat(run_as, path).await {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("inspecting {}", path.display())),
+    }
+}
+
+async fn make_dir(run_as: NodeUid, path: &Path) -> Result<()> {
+    as_node::mkdir(run_as, path, 0o700)
+        .await
+        .with_context(|| format!("creating {}", path.display()))
+}
+
 /// Ensure the shared object store for `src` exists and is current.
 async fn ensure_store(
-    data_dir: &Path,
+    run_as: NodeUid,
+    stores: &Path,
     run_dir: &Path,
     src: &GitSource,
     token: Option<&str>,
 ) -> Result<PathBuf> {
-    let store = store_dir(data_dir, &src.url);
-    if store.join("HEAD").exists() {
+    let store = store_dir(stores, &src.url);
+    if exists(run_as, &store.join("HEAD")).await? {
         // The directory is named from a hash of the URL, so this should always
         // hold — but if it ever did not, the agent would silently get somebody
         // else's repository, which is worse than a failed clone. Cheap to check
         // and the failure it prevents is unreadable.
-        let mut probe = super::child_command("git");
+        let mut probe = super::child_command("git", run_as, run_dir);
         probe.args([
             "-C",
             &store.to_string_lossy(),
@@ -142,7 +164,14 @@ async fn ensure_store(
             "get-url",
             "origin",
         ]);
-        if let Ok(out) = run_capped(probe, GIT_QUICK_TIMEOUT, "git remote get-url origin").await {
+        if let Ok(out) = run_capped(
+            probe,
+            run_as,
+            GIT_QUICK_TIMEOUT,
+            "git remote get-url origin",
+        )
+        .await
+        {
             let found = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !found.is_empty() && found != src.url {
                 bail!(
@@ -158,10 +187,10 @@ async fn ensure_store(
         // because a remote was briefly unreachable is a worse failure than a
         // slightly stale checkout.
         if let Err(e) = git(
+            run_as,
             run_dir,
             token,
             &["-C", &store.to_string_lossy(), "fetch", "--prune", "origin"],
-            None,
         )
         .await
         {
@@ -169,17 +198,15 @@ async fn ensure_store(
         }
         return Ok(store);
     }
-    if let Some(parent) = store.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
+    make_dir(run_as, stores).await?;
     // `--bare`: the store is an object database, never a checkout. Nothing
     // works in it, so it cannot accumulate a build tree — which is what filled
     // the volume when every agent had its own full clone.
     git(
+        run_as,
         run_dir,
         token,
         &["clone", "--bare", &src.url, &store.to_string_lossy()],
-        None,
     )
     .await?;
     Ok(store)
@@ -187,7 +214,8 @@ async fn ensure_store(
 
 /// Materialise one workspace and return the directory the agent will see.
 async fn materialise_one(
-    data_dir: &Path,
+    run_as: NodeUid,
+    stores: &Path,
     ws_root: &Path,
     run_dir: &Path,
     ws: &Workspace,
@@ -198,33 +226,34 @@ async fn materialise_one(
     let dest = ws_root.join(&rel);
 
     let Some(src) = &ws.git else {
-        std::fs::create_dir_all(&dest)?;
+        make_dir(run_as, &dest).await?;
         return Ok(dest);
     };
 
     // Already a checkout: leave it alone. The agent has work in there, and
     // re-materialising over it would discard uncommitted changes — the thing
     // this engine must never do to somebody else's tree.
-    if dest.join(".git").exists() {
+    if exists(run_as, &dest.join(".git")).await? {
         return Ok(dest);
     }
 
-    let store = ensure_store(data_dir, run_dir, src, token).await?;
+    let store = ensure_store(run_as, stores, run_dir, src, token).await?;
     if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)?;
+        make_dir(run_as, parent).await?;
     }
     // Stale administrative entries from a worktree whose directory was removed
     // out from under git would make `add` refuse.
     let _ = git(
+        run_as,
         run_dir,
         token,
         &["-C", &store.to_string_lossy(), "worktree", "prune"],
-        None,
     )
     .await;
 
     let git_ref = src.git_ref.clone().unwrap_or_else(|| "HEAD".to_string());
     git(
+        run_as,
         run_dir,
         token,
         &[
@@ -236,7 +265,6 @@ async fn materialise_one(
             &dest.to_string_lossy(),
             &git_ref,
         ],
-        None,
     )
     .await?;
     Ok(dest)
@@ -257,7 +285,8 @@ pub struct Materialised {
 /// Materialise every workspace an agent declares. Returns the child's cwd —
 /// the first workspace, per §3e.
 pub async fn materialise(
-    data_dir: &Path,
+    run_as: NodeUid,
+    stores: &Path,
     ws_root: &Path,
     run_dir: &Path,
     workspaces: &[Workspace],
@@ -266,7 +295,7 @@ pub async fn materialise(
     let mut cwd = None;
     let mut failures = Vec::new();
     for ws in workspaces {
-        match materialise_one(data_dir, ws_root, run_dir, ws, token).await {
+        match materialise_one(run_as, stores, ws_root, run_dir, ws, token).await {
             Ok(dir) => {
                 if cwd.is_none() {
                     cwd = Some(dir);
@@ -291,6 +320,10 @@ pub async fn materialise(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn me() -> NodeUid {
+        NodeUid::for_slot(0).unwrap()
+    }
 
     fn seed_repo(at: &Path) {
         let run = |args: &[&str]| {
@@ -360,16 +393,30 @@ mod tests {
         let run_b = run.join("bob");
         std::fs::create_dir_all(&run_a).unwrap();
         std::fs::create_dir_all(&run_b).unwrap();
-        let a = materialise(&data, &data.join("ws/alice"), &run_a, &ws, None)
-            .await
-            .unwrap()
-            .cwd
-            .unwrap();
-        let b = materialise(&data, &data.join("ws/bob"), &run_b, &ws, None)
-            .await
-            .unwrap()
-            .cwd
-            .unwrap();
+        let a = materialise(
+            me(),
+            &data.join("repos"),
+            &data.join("ws/alice"),
+            &run_a,
+            &ws,
+            None,
+        )
+        .await
+        .unwrap()
+        .cwd
+        .unwrap();
+        let b = materialise(
+            me(),
+            &data.join("repos"),
+            &data.join("ws/bob"),
+            &run_b,
+            &ws,
+            None,
+        )
+        .await
+        .unwrap()
+        .cwd
+        .unwrap();
 
         assert!(a.join("README").exists(), "alice got a real checkout");
         assert!(b.join("README").exists(), "bob got a real checkout");
@@ -410,9 +457,16 @@ mod tests {
         }];
 
         let token = "ghp_thisisaplantedcredential000000000000";
-        materialise(&data, &data.join("ws/a"), &run, &ws, Some(token))
-            .await
-            .unwrap();
+        materialise(
+            me(),
+            &data.join("repos"),
+            &data.join("ws/a"),
+            &run,
+            &ws,
+            Some(token),
+        )
+        .await
+        .unwrap();
 
         // Planted in the production shape, so a detector that finds nothing is
         // failing to look rather than finding nothing to find.
@@ -460,12 +514,26 @@ mod tests {
             }),
         }];
 
-        materialise(&data, &data.join("ws/one"), &run, &ws, None)
-            .await
-            .unwrap();
-        let second = materialise(&data, &data.join("ws/two"), &run, &ws, None)
-            .await
-            .unwrap();
+        materialise(
+            me(),
+            &data.join("repos"),
+            &data.join("ws/one"),
+            &run,
+            &ws,
+            None,
+        )
+        .await
+        .unwrap();
+        let second = materialise(
+            me(),
+            &data.join("repos"),
+            &data.join("ws/two"),
+            &run,
+            &ws,
+            None,
+        )
+        .await
+        .unwrap();
         assert!(
             second
                 .cwd
@@ -497,14 +565,16 @@ mod tests {
         }];
         let ws_root = data.join("ws/a");
 
-        let dir = materialise(&data, &ws_root, &run, &ws, None)
+        let dir = materialise(me(), &data.join("repos"), &ws_root, &run, &ws, None)
             .await
             .unwrap()
             .cwd
             .unwrap();
         std::fs::write(dir.join("WIP"), "half-finished work").unwrap();
 
-        materialise(&data, &ws_root, &run, &ws, None).await.unwrap();
+        materialise(me(), &data.join("repos"), &ws_root, &run, &ws, None)
+            .await
+            .unwrap();
         assert!(
             dir.join("WIP").exists(),
             "re-materialising must not discard an agent's uncommitted work"
@@ -514,10 +584,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_child_that_outlives_its_limit_is_killed_and_reported() {
-        let mut cmd = super::super::child_command("sleep");
+        let mut cmd = super::super::child_command("sleep", me(), Path::new("/"));
         cmd.arg("30");
         let started = std::time::Instant::now();
-        let err = run_capped(cmd, Duration::from_millis(300), "sleep 30")
+        let err = run_capped(cmd, me(), Duration::from_millis(300), "sleep 30")
             .await
             .expect_err("a child past its limit must fail, not block");
 
@@ -535,9 +605,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_child_inside_its_limit_returns_its_output() {
-        let mut cmd = super::super::child_command("echo");
+        let mut cmd = super::super::child_command("echo", me(), Path::new("/"));
         cmd.arg("hello");
-        let out = run_capped(cmd, Duration::from_secs(30), "echo")
+        let out = run_capped(cmd, me(), Duration::from_secs(30), "echo")
             .await
             .expect("a fast child must succeed");
         assert!(out.status.success());
@@ -553,10 +623,10 @@ mod tests {
         let marker = std::env::temp_dir().join(format!("wheel-capped-{}", std::process::id()));
         std::fs::remove_file(&marker).ok();
 
-        let mut cmd = super::super::child_command("sh");
+        let mut cmd = super::super::child_command("sh", me(), Path::new("/"));
         cmd.arg("-c")
             .arg(format!("sleep 2; touch {}", marker.display()));
-        let _ = run_capped(cmd, Duration::from_millis(200), "sh").await;
+        let _ = run_capped(cmd, me(), Duration::from_millis(200), "sh").await;
 
         tokio::time::sleep(Duration::from_secs(4)).await;
         assert!(
@@ -583,9 +653,16 @@ mod tests {
             }),
         }];
 
-        let out = materialise(&data, &data.join("ws/a"), &run, &ws, None)
-            .await
-            .expect("a failed workspace is a reported outcome, not an error");
+        let out = materialise(
+            me(),
+            &data.join("repos"),
+            &data.join("ws/a"),
+            &run,
+            &ws,
+            None,
+        )
+        .await
+        .expect("a failed workspace is a reported outcome, not an error");
 
         assert!(
             out.cwd.is_none(),
