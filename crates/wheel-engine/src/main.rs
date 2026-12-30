@@ -69,7 +69,12 @@ fn migrate(cfg: &Config) -> ExitCode {
         else {
             return ExitCode::from(2);
         };
-        return match wheel_engine::check_uids(&cfg.data_dir, block) {
+        let mut info = Vec::new();
+        let checked = wheel_engine::check_uids(&cfg.data_dir, block, &mut info);
+        for line in info {
+            println!("wheel-engine: INFO: {line}");
+        }
+        return match checked {
             Ok(()) => {
                 println!("wheel-engine: the migration would not be refused");
                 ExitCode::SUCCESS

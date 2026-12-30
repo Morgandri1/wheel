@@ -95,14 +95,17 @@ fn distinct_scratch_keys(nodes: &[Node]) -> Result<()> {
 }
 
 /// `--migrate-uids --check`: everything the migration would refuse for, found without writing, so
-/// a release can run it against a live project before stopping it.
-pub fn check_uids(data_dir: &Path, block: UidBlock) -> Result<()> {
+/// a release can run it against a live project before stopping it. `info` collects what will
+/// change without refusing anything.
+pub fn check_uids(data_dir: &Path, block: UidBlock, info: &mut Vec<String>) -> Result<()> {
     let data_dir = &std::fs::canonicalize(data_dir)?;
+    database_names(data_dir)?;
     let conn = Connection::open_with_flags(
         data_dir.join("wheel.db"),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     let nodes = board::list(&conn)?;
+    info.extend(anonymous_workspaces(&nodes));
     distinct_scratch_keys(&nodes)?;
     let needed = nodes
         .iter()
@@ -114,6 +117,20 @@ pub fn check_uids(data_dir: &Path, block: UidBlock) -> Result<()> {
         block.slots()
     );
     migrate_repos::check(data_dir, &agents(&nodes))
+}
+
+/// After the split a mirror is fetched with a workspace's `vault_ref` or with nothing.
+fn anonymous_workspaces(nodes: &[Node]) -> impl Iterator<Item = String> + '_ {
+    nodes
+        .iter()
+        .filter_map(|node| Some((&node.name, node.config.as_agent()?)))
+        .flat_map(|(name, agent)| {
+            agent
+                .workspaces
+                .iter()
+                .filter(|ws| ws.git.as_ref().is_some_and(|git| git.vault_ref.is_none()))
+                .map(move |ws| format!("{name}: workspace {} is fetched anonymously", ws.path))
+        })
 }
 
 /// Gives every node that runs children a slot, ends every node token, and
@@ -179,13 +196,13 @@ pub fn migrate_uids(data_dir: &Path, block: UidBlock) -> Result<Vec<NodeEntry>> 
     Ok(manifest.nodes)
 }
 
-/// An agent could give `wheel.db` a second name before the split, and keep reading and writing
-/// the board through it. SQLite writes a fresh file, which takes the database's name; the old
-/// one is left to whoever holds the other name.
-fn unlink_database_copies(data_dir: &Path) -> Result<()> {
-    let db = data_dir.join("wheel.db");
+fn effective_uid() -> u32 {
     // SAFETY: takes no arguments and cannot fail.
-    let engine = unsafe { libc::geteuid() };
+    unsafe { libc::geteuid() }
+}
+
+/// The most names any database file has, refusing one that is not the engine's plain file.
+fn database_names(data_dir: &Path) -> Result<u64> {
     let mut names = 1;
     for name in DATABASE_FILES {
         let found = match std::fs::symlink_metadata(data_dir.join(name)) {
@@ -193,11 +210,21 @@ fn unlink_database_copies(data_dir: &Path) -> Result<()> {
             other => other.with_context(|| format!("inspecting {name}"))?,
         };
         anyhow::ensure!(
-            found.is_file() && found.uid() == engine,
+            found.is_file() && found.uid() == effective_uid(),
             "database_untrusted: {name} is not a regular file of the engine's own"
         );
         names = names.max(found.nlink());
     }
+    Ok(names)
+}
+
+/// An agent could give `wheel.db` a second name before the split, and keep reading and writing
+/// the board through it. SQLite writes a fresh file, which takes the database's name; the old
+/// one is left to whoever holds the other name.
+fn unlink_database_copies(data_dir: &Path) -> Result<()> {
+    let db = data_dir.join("wheel.db");
+    let engine = effective_uid();
+    let names = database_names(data_dir)?;
     if names == 1 {
         return Ok(());
     }

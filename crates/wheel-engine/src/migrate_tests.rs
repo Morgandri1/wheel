@@ -149,3 +149,38 @@ fn a_board_with_more_nodes_than_uids_writes_no_manifest() {
     assert!(why.contains("uid_slots_exhausted"), "{why}");
     assert!(!written(&data).exists());
 }
+
+#[test]
+fn a_check_refuses_what_the_run_would_and_writes_nothing() {
+    let data = data();
+    {
+        let conn = db::open(&data.0.join("wheel.db")).unwrap();
+        let config: AgentConfig = serde_json::from_value(serde_json::json!({
+            "workspaces": [{ "path": "src", "git": { "url": "https://example.invalid/r" } }]
+        }))
+        .unwrap();
+        let node = Node::new(
+            Uuid::new_v4(),
+            "one".parse().unwrap(),
+            Position::default(),
+            NodeConfig::Agent(config),
+        );
+        board::create(&conn, &node).unwrap();
+        db::tokens::mint(&conn, node.id).unwrap();
+    }
+
+    let mut info = Vec::new();
+    check_uids(&data.0, block(), &mut info).unwrap();
+    assert_eq!(info, ["one: workspace src is fetched anonymously"]);
+    assert!(!written(&data).exists());
+    let conn = db::open(&data.0.join("wheel.db")).unwrap();
+    let tokens: i64 = conn
+        .query_row("SELECT count(*) FROM node_tokens", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(tokens, 1);
+    drop(conn);
+
+    std::fs::create_dir(data.0.join("wheel.db-journal")).unwrap();
+    let why = check_uids(&data.0, block(), &mut Vec::new()).unwrap_err();
+    assert!(why.to_string().contains("database_untrusted"), "{why:#}");
+}

@@ -1179,7 +1179,7 @@ impl Supervisor {
         let mirrors;
         let source = if run_as.uid().is_some() {
             mirrors = self
-                .mirror_workspaces(&workspace, &agent_cfg.workspaces, git_token.as_deref())
+                .mirror_workspaces(agent, &workspace, &agent_cfg.workspaces)
                 .await;
             workspace::Source::Mirrored(&mirrors)
         } else {
@@ -4474,6 +4474,29 @@ done
         board::add_wire(&conn, agent, v.id, wheel_board::WireType::Read, None).unwrap();
         wheel_kernel::vault::put(&conn, sup.vault_key().unwrap(), v.id, key, value).unwrap();
         v.id
+    }
+
+    #[tokio::test]
+    async fn a_mirror_credential_needs_a_read_wire_to_its_vault() {
+        let (sup, id, _dir) = fake_supervisor("mirror-cred", serde_json::Value::Null, |_| {});
+        let vault = wired_vault(&sup, id, "forge", "TOKEN", "s3cret-fixture");
+        let (name, token) = sup.mirror_credential(id, Some("forge/TOKEN")).unwrap();
+        assert_eq!(name, format!("vault:{vault}/TOKEN"));
+        assert_eq!(token.as_deref(), Some("s3cret-fixture"));
+        assert_eq!(
+            sup.mirror_credential(id, None).unwrap(),
+            ("anon".to_string(), None)
+        );
+
+        {
+            let conn = sup.db.lock().unwrap();
+            board::remove_wire(&conn, id, vault, wheel_board::WireType::Read).unwrap();
+        }
+        let why = sup.mirror_credential(id, Some("forge/TOKEN")).unwrap_err();
+        assert!(
+            why.to_string().starts_with("workspace_vault_unwired"),
+            "{why:#}"
+        );
     }
 
     fn choose_fallback(sup: &Supervisor, agent: Uuid, vault: Uuid) {

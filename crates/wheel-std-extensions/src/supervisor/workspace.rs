@@ -213,8 +213,8 @@ async fn ensure_store(
     Ok(store)
 }
 
-/// Where each workspace URL is mirrored, or why it could not be.
-pub type Mirrors = HashMap<String, std::result::Result<PathBuf, String>>;
+/// Keyed by a workspace's remote and `vault_ref`: the mirror fetched for it, or why none was.
+pub type Mirrors = HashMap<(String, Option<String>), std::result::Result<PathBuf, String>>;
 
 /// Where a checkout's objects and refs come from.
 #[derive(Clone, Copy)]
@@ -259,15 +259,21 @@ async fn ensure_borrowing_store(
     // A store the migration copied has its own objects and no alternates yet.
     let info = store.join("objects").join("info");
     make_dir(run_as, &info).await?;
-    let alternates = format!("{}\n", mirror.join("objects").display());
-    as_node::write(
-        run_as,
-        &info.join("alternates"),
-        0o600,
-        alternates.as_bytes(),
-    )
-    .await
-    .with_context(|| format!("borrowing from the mirror in {}", store.display()))?;
+    let file = info.join("alternates");
+    // Added to, never replaced: what an earlier mirror lent this store it still needs.
+    let mut alternates = match as_node::read(run_as, &file, 64 * 1024).await {
+        Ok(found) => String::from_utf8_lossy(&found).into_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).context("reading a store's alternates"),
+    };
+    let lender = mirror.join("objects").display().to_string();
+    if !alternates.lines().any(|line| line == lender) {
+        alternates.push_str(&lender);
+        alternates.push('\n');
+    }
+    as_node::write(run_as, &file, 0o600, alternates.as_bytes())
+        .await
+        .with_context(|| format!("borrowing from the mirror in {}", store.display()))?;
     let refs = "+refs/heads/*:refs/remotes/origin/*";
     if let Err(e) = git(
         run_as,
@@ -313,7 +319,7 @@ async fn materialise_one(
             token,
         ),
         Source::Mirrored(mirrors) => {
-            let mirror = match mirrors.get(&src.url) {
+            let mirror = match mirrors.get(&(src.url.clone(), src.vault_ref.clone())) {
                 Some(Ok(mirror)) => mirror,
                 Some(Err(why)) => bail!("{why}"),
                 None => bail!("no mirror was fetched for {}", src.url),

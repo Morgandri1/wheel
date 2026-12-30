@@ -2,12 +2,17 @@
 //! objects read-only, so nothing a node can write may decide what it runs or where it fetches from.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::net::IpAddr;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{bail, Context, Result};
+use hmac::{Hmac, Mac};
+use rand::RngCore;
+use sha2::Sha256;
 use uuid::Uuid;
 use wheel_kernel::as_node::{self, KillGuard};
 use wheel_kernel::spawn::{NodeUid, SystemUid};
@@ -194,9 +199,47 @@ fn lock_of(repo: &Path) -> Arc<tokio::sync::Mutex<()>> {
     locks.entry(repo.to_path_buf()).or_default().clone()
 }
 
+/// Which mirror of a remote this is. Nodes can list no mirror, so without the salt a node learns
+/// only the names of those it was given, and none is shared between two credentials.
+#[derive(Debug, Clone, Copy)]
+pub struct Key<'a> {
+    pub salt: &'a [u8; 32],
+    /// Names the credential the fetch uses, never its value.
+    pub credential: &'a str,
+}
+
+/// The project's mirror salt, made on first use in the engine's own `dir`.
+pub fn salt(dir: &Path) -> Result<[u8; 32]> {
+    static ONE_WRITER: Mutex<()> = Mutex::new(());
+    let _writer = ONE_WRITER.lock().unwrap();
+    let path = dir.join("mirror-salt");
+    match std::fs::read(&path) {
+        Ok(found) => return found.try_into().ok().context("the mirror salt is damaged"),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).context("reading the mirror salt")
+        }
+        Err(_) => {}
+    }
+    let mut salt = [0; 32];
+    rand::rngs::OsRng.fill_bytes(&mut salt);
+    let temp = dir.join(format!("mirror-salt.{}", Uuid::new_v4().simple()));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)
+        .and_then(|mut file| {
+            file.write_all(&salt)?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temp, &path))
+        .context("writing the mirror salt")?;
+    Ok(salt)
+}
+
 /// The mirror of `url` left by an earlier fetch, for when this one fails.
-pub fn existing(mirror: &Path, url: &str) -> Option<PathBuf> {
-    let repo = mirror_of(mirror, &canonical(url).ok()?);
+pub fn existing(mirror: &Path, url: &str, key: Key<'_>) -> Option<PathBuf> {
+    let repo = mirror_of(mirror, &canonical(url).ok()?, key);
     repo.join("HEAD").is_file().then_some(repo)
 }
 
@@ -207,28 +250,37 @@ pub async fn fetch(
     mirror: &Path,
     fetch_run: &Path,
     url: &str,
+    key: Key<'_>,
     token: Option<&str>,
 ) -> Result<PathBuf> {
     let remote = canonical(url).context("workspace_url_refused")?;
     let address = approve(&remote.host).await?;
-    fetch_from(mirror, fetch_run, &remote, address, token).await
+    let repo = mirror_of(mirror, &remote, key);
+    fetch_from(repo, fetch_run, &remote, address, token).await
 }
 
-/// Where `remote` is mirrored: the first 16 hex of its canonical URL's sha256.
-fn mirror_of(mirror: &Path, remote: &Remote) -> PathBuf {
-    mirror.join(&wheel_board::sha256_hex(remote.url.as_bytes())[..16])
+/// Where `remote` is mirrored for one credential: 32 hex of HMAC-SHA256.
+fn mirror_of(mirror: &Path, remote: &Remote, key: Key<'_>) -> PathBuf {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.salt).expect("any key length is accepted");
+    mac.update(format!("{}\n{}", remote.url, key.credential).as_bytes());
+    let digest = mac.finalize().into_bytes();
+    mirror.join(
+        digest[..16]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+    )
 }
 
 /// [`fetch`] once the address has been approved.
 async fn fetch_from(
-    mirror: &Path,
+    repo: PathBuf,
     fetch_run: &Path,
     remote: &Remote,
     address: IpAddr,
     token: Option<&str>,
 ) -> Result<PathBuf> {
     let run_as = NodeUid::system(SystemUid::Fetch);
-    let repo = mirror_of(mirror, remote);
     let run = fetch_run.join(Uuid::new_v4().simple().to_string());
     let lock = lock_of(&repo);
     let _one_at_a_time = lock.lock().await;
@@ -318,6 +370,32 @@ mod tests {
         canonical("https://example.invalid/o/r.git").unwrap()
     }
 
+    const KEY: Key<'static> = Key {
+        salt: &[7; 32],
+        credential: "anon",
+    };
+
+    #[test]
+    fn a_mirror_is_named_by_its_credential_and_the_projects_salt() {
+        let root = std::env::temp_dir().join(format!("wheel-salt-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let first = salt(&root).unwrap();
+        assert_eq!(salt(&root).unwrap(), first);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        let held = Key {
+            credential: "vault:1/TOKEN",
+            ..KEY
+        };
+        let other_salt = Key {
+            salt: &first,
+            ..KEY
+        };
+        let at = |key| mirror_of(Path::new("/m"), &remote(), key);
+        assert_ne!(at(KEY), at(held));
+        assert_ne!(at(KEY), at(other_salt));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn every_spelling_of_a_remote_has_one_key_and_the_ambiguous_ones_are_refused() {
         for spelling in [
@@ -330,8 +408,8 @@ mod tests {
             assert_eq!(same, remote(), "{spelling}");
         }
         assert_eq!(
-            mirror_of(Path::new("/m"), &remote()).as_os_str().len(),
-            "/m/".len() + 16
+            mirror_of(Path::new("/m"), &remote(), KEY).as_os_str().len(),
+            "/m/".len() + 32
         );
         for refused in [
             "http://example.invalid/r",
@@ -414,7 +492,7 @@ mod tests {
         }
         // The name does not resolve, so only the pin can get git as far as connecting.
         let why = fetch_from(
-            &mirror,
+            mirror_of(&mirror, &remote(), KEY),
             &runs,
             &remote(),
             "127.0.0.1".parse().unwrap(),
