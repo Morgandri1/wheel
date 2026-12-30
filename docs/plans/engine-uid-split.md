@@ -136,6 +136,10 @@ could pre-create another project's `S/<P>`, or the root itself, and plant build 
   (root:root 0700), then recreates it. The host renames it first, then sets owner and mode with
   `fchown`/`fchmod` on an `O_NOFOLLOW | O_DIRECTORY` fd of the renamed dir, never by path.
 - Gate test: a root or an `S/<P>` pre-created by another uid is refused, and nothing is built in it.
+- `S/<P>` stays engine : agent group 1730, like `creds/` and `tmp/`; the host never creates `S/<node>`
+  (PM). Gate tests: an `S/<node>` pre-created by a sibling node's uid (or a symlink there) refuses
+  that node's spawn with `scratch_root_untrusted` and is never adopted; as node A, `rename` and
+  `unlink` of node B's entry in `S/<P>` (and in `creds/`, `run/`, `tmp/`) fail with EPERM.
 - If the platform allows a per-project private mount or a per-project directory outside `/tmp`, S2
   uses that instead; S0 reports which.
 
