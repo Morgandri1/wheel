@@ -491,6 +491,17 @@ build) must have authenticated within the last hour: if `auth_time` is older tha
 pasted into a vault ages out. A token refresh does not move `auth_time`, and a Session without the claim is refused. Test: a
 Session older than 1 h gets 404 or 401 on each of those routes.
 
+**E1 also covers the consent wires (adversary).** Wherever §12 says a user consents, "a user, through the UI or API" means an
+**interactive Session**, never an ApiToken (`wht_`) or a node token, with the same one hour `auth_time` bound:
+
+- creating an extension-to-vault or extension-to-agent `write` wire through the wire routes;
+- board apply with `allow_wire` carrying such a wire (apply otherwise accepts ApiTokens);
+- creating the T1 per-wire taint-consent wire.
+
+The API knows the credential and the engine knows the cell, so the API tells the engine the credential class on every
+proxied call, and drops any such claim a client sends (api to confirm the mechanism). Test: an ApiToken, and a Session
+older than 1 h, get 403 on each of the three; a fresh Session succeeds; a node token stays refused.
+
 Unchanged from api's design: the `Operator` and `ProjectAdmin` extractors with 404 on refusal; E1; the dedicated
 per-project route under F4's push protocol (`extensions:<project>` layer, generation counter, echo, restore/`resolve`); the
 host restarts, the API never calls `/restart`; one `extension_audit` table written in the same transaction as the change; no
@@ -593,7 +604,7 @@ by any path; an API token cannot install or remove on hosted.
 | C6 | Rollback floor, including stale extension binaries | M0, M2 |
 | C8 | Store location does not loosen the host data dir | M3 |
 | W1, A1, X2 | wheeld: root-owned config, toolchain and command copy | M2 |
-| E1 | Hosted install, remove, enable and disable take an interactive Session only, authenticated within the last hour | M3 |
+| E1 | Hosted install, remove, enable, disable and the consent wires take an interactive Session only, authenticated within the last hour | M3 |
 | B2 | Build uid isolation: cleared env, no network by kernel rule, no survivors, nothing shared that a build can poison | M2 |
 | R1 | No Cargo or toolchain config in the crate's own repo, none honoured from dependencies; Cargo run from a fresh work directory with root-owned config and a pinned toolchain | M2 |
 | R2 | Warm base root-owned and copied per build, never a build-writable shared target | M2 |
@@ -708,8 +719,8 @@ Checked at registration; a violation fails the build:
 an agent what neither shows. Engine-enforced:
 
 - A wire **from** an extension type **to** a vault (read or inject) or to an agent (`write`, manage) is created only by a
-  user or the operator, through the UI or API, at the wire-create consent tier, which names what it grants. Never by `place`
-  auto-wiring or `grant`, and by board apply only with `allow_wire`.
+  user or the operator, through the UI or API with an interactive Session (E1, §7.4), at the wire-create consent tier, which
+  names what it grants. Never by `place` auto-wiring or `grant`, and by board apply only with `allow_wire`.
 - An agent may place an extension node only if the type declares itself `placeable` **and** has no such outgoing cell.
   `may_place` alone is not enough.
 - C4 applies to these vault wires: no Claude subscription credential passes through one.
@@ -720,8 +731,8 @@ everything its data can flow to, through built-in and extension nodes alike.
 
 - **No tainted flow reaches an agent**: not by the built-in `extension → agent (send)` cell, not through a `ctx`, `table` or
   `chest` an agent reads, not through another extension node. And no agent holds a wire into the node or into anything
-  whose data feeds it. The only exception is a **per-wire consent by a user, naming the vault**, on the wire that would
-  complete the path; it is never a default.
+  whose data feeds it. The only exception is a **per-wire consent by a user in an interactive Session (E1), naming the
+  vault**, on the wire that would complete the path; it is never a default.
 - **T2:** the closure is rechecked on **every** wire create, `grant`, apply, version enable (new cells) and restore, including
   wires that do not touch the extension node. A `grant` into a tainted component is refused with `vault_taint`.
 - **T3:** a node with `owner_node` set takes no vault wire, so its owner cannot redirect a secret by changing settings.
@@ -815,7 +826,8 @@ templates refuse extension nodes until the engine has a validate-only route.
   `<AgentPrompt id="…" from="jobs" type="extension" node_type="acme.queue">`. The engine generates every attribute; an
   extension node's message is never `user`, `system` or `agent`. Escaping stays in the engine.
 - **Wire consent:** extension-to-vault and extension-to-agent `write` wires need a user or operator (`allow_wire` on apply).
-  Never by `place` or `grant`. Adds the error `wire_needs_user`.
+  Never by `place` or `grant`. On hosted the user is an interactive Session, not an ApiToken (E1, §7.4). Adds the error
+  `wire_needs_user`.
 
 ### 12.7 Tests (QA assigns IDs)
 
@@ -826,7 +838,7 @@ through a table and through a send cell, including via a second extension node; 
 refused; an owned node takes no vault wire; a type chaining to a vault cell is not placeable; no node token places a type that is not
 placeable or has a vault or manage cell, or creates such a wire; an apply carrying an extension-to-vault or
 extension-to-agent `write` wire is refused with `wire_needs_user` without `allow_wire`, and creates the wire with it; a disabled
-type's wires grant nothing; disable, restart and re-enable returns the same node, wires, settings and data; a schema change
+type's wires grant nothing; an ApiToken gets 403 on each consent wire of §7.4 (E1) and a Session succeeds; disable, restart and re-enable returns the same node, wires, settings and data; a schema change
 gives `config_invalid`; rollback below the floor is refused while such a node exists.
 
 Milestone **M1c**, after M1a: sdk-core (types, matrix, floor), sdk-runtime (verbs, store, events), sdk-extensions (decl,
