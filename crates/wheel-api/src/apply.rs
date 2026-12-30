@@ -2569,21 +2569,23 @@ mod tests {
             );
         }
 
-        let respelled = agent(serde_json::json!([
-            {"path": "./a", "git": {"url": "https://example.test/a.git", "ref": "evil"}}
-        ]));
-        let plan = validate(&respelled, &existing, patch).expect("legal");
-        assert_eq!(
-            plan.workspace_git,
-            [WorkspaceGitChange {
-                node: "researcher".into(),
-                path: "a".into(),
-                field: "ref",
-                old: Some("main".into()),
-                new: Some("evil".into()),
-            }],
-            "matched as one workspace; only the ref moved"
-        );
+        for spelling in ["a", "./a", "a/"] {
+            let respelled = agent(serde_json::json!([
+                {"path": spelling, "git": {"url": "https://example.test/a.git", "ref": "evil"}}
+            ]));
+            let plan = validate(&respelled, &existing, patch).expect("legal");
+            assert_eq!(
+                plan.workspace_git,
+                [WorkspaceGitChange {
+                    node: "researcher".into(),
+                    path: "a".into(),
+                    field: "ref",
+                    old: Some("main".into()),
+                    new: Some("evil".into()),
+                }],
+                "{spelling:?} is the stored \"a\": one row, only the ref moved"
+            );
+        }
     }
 
     // --- capability truth ---------------------------------------------------
