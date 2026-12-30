@@ -430,7 +430,8 @@ fn main() -> std::process::ExitCode {
   than the cap refuses the build (`build_capped:store_bytes`) and the old binary stays. A binary shared by several projects
   counts against each and is removed only when none keeps it.
 - **Build caps (K2)** are host config. Over any cap the build is killed, the old binary stays, and the audit records
-  `build_capped:<which>`.
+  `build_capped:<which>`, one of `build_capped:timeout_secs`, `build_capped:memory_bytes`, `build_capped:disk_bytes` or
+  `build_capped:store_bytes` (the store cap above). `jobs` limits the build and never kills it, so it has no value.
 
   | Key | Default |
   |---|---|
@@ -444,7 +445,7 @@ fn main() -> std::process::ExitCode {
 - **Wheel self-update** rebuilds every active set before swapping. A set that fails stays on its previous binary, flagged
   `extension_engine_stale`.
 - **Rollback floor:** a previous binary is an older engine. If its Wheel version is below the new release's floor (a data or
-  host-contract migration it cannot handle), it is **not** run: the project is stopped with a named error until its set
+  host-contract migration it cannot handle), it is **not** run: the project is stopped with `extension_below_floor` until its set
   builds or the set is changed. Staying stale never crosses a floor.
 
 ### 5.4 Loading
@@ -493,7 +494,8 @@ hash:** the operator installs it at a pinned version, the engine resolves it to 
 refuses one whose file or any ancestor an agent uid can write. It resolves with the engine's own fixed `PATH`, never one the
 node or an agent can influence, and "can write" counts the agent group, any shared-workspace group, world write and a
 symlink in an ancestor, not only the owner. Test: a program in a shared-workspace-writable directory, and one reached
-through a symlink in an agent-writable directory, are refused. A missing program is a named start error. On single-uid
+through a symlink in an agent-writable directory, are refused (`program_path_refused`). A missing program is a named start
+error. On single-uid
 wheeld this is the X3 residual.
 
 **Sandbox profile**, the same as a built-in harness: cleared environment plus the platform allowlist, per-node 0700 config
@@ -849,7 +851,7 @@ The two properties kept are about agents:
 ### 8.2 (a)
 
 - **Precondition (K6):** the 070 split and per-node uids. Until both hold, the engine gives **no agent credential** to an
-  extension's provider and refuses to start its agents with a named reason.
+  extension's provider and refuses to start its agents with `uid_split_required`.
 - Children an extension spawns are started through the engine handle (§3.4): cleared environment, the node's uid, only that
   node's wires and vault values. **For an extension node, or a Script node run by an in-process extension `Program`, those
   values are the `inject`-selected keys only**: the extension chooses what the child runs, so the child is extension code.
@@ -901,7 +903,7 @@ by any path; an API token cannot install or remove on hosted.
 | K5 | Nothing an agent or board does triggers or steers a build; fetch and build behind an interactive Session | M2, M3 |
 | K6 | 070 split and per-node uids before agent credentials reach an extension provider | M1b |
 | C1 | Binary and source store root-owned, weakest item decides | M2 |
-| C4 | Claude subscription credentials withheld from crate-origin agents | M2 |
+| C4 | Claude subscription credentials withheld from crate-origin agents | M1b |
 | C6 | Rollback floor, including stale extension binaries | M0, M2 |
 | C8 | Store location does not loosen the host data dir | M3 |
 | W1, A1, X2 | wheeld: root-owned config, toolchain and command copy | M2 |
@@ -943,6 +945,13 @@ engine conditions (W2 to W4 move to Appendix A), L3.
 | M5 | Dialer and listener call sites | sdk-runtime, sdk-extensions, sdk-core |
 
 Every milestone: adversary and QA review, coverage at least 90 % per touched crate. Code waits for the uid split.
+
+The two M1a limits on script runs that call back into the board:
+
+- **L1, callback depth:** at most 3 nested runs (a script runs a script that runs a script). A deeper run is refused,
+  `script_depth_exceeded`.
+- **L2, concurrency:** concurrent script runs per project, default 4, nested ones included. A run over it is refused,
+  `script_concurrency_exceeded`, not queued, so a nested run cannot deadlock waiting for its parent's slot.
 
 **Per-milestone review list** (items code review must check, beyond the tests above):
 
