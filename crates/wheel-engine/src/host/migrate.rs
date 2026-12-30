@@ -1125,14 +1125,29 @@ pub(crate) fn rm_at(dir: BorrowedFd, name: &CStr, owner: Option<(u32, u32)>) -> 
         .unwrap_or("")
         .chars()
         .take(512)
-        .flat_map(char::escape_default)
         .collect();
+    let last = inert(&last);
     anyhow::ensure!(
         out.status.success(),
         "deleting {shown}: rm exited with {}: {last}",
         out.status
     );
     Ok(())
+}
+
+/// One line that names paths agents chose (the engine's report, a refusal, rm's error), made safe
+/// for a log line, the API status and a terminal: every control character (escapes, CR, NUL, …)
+/// is shown escaped, never passed through. The one sanitiser for d5b3fcd0, U4-L2 and RM-L2.
+pub(crate) fn inert(line: &str) -> String {
+    line.chars()
+        .flat_map(|c| -> Box<dyn Iterator<Item = char>> {
+            if c.is_control() {
+                Box::new(c.escape_default())
+            } else {
+                Box::new(std::iter::once(c))
+            }
+        })
+        .collect()
 }
 
 /// How long one [`rm_at`] may run before its process group is killed (adversary L14).

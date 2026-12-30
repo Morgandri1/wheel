@@ -379,7 +379,7 @@ pub(crate) mod backoff {
     /// is held; anything else (`None`) passes through as it was.
     pub fn refusal(prior: Option<&Record>, e: &anyhow::Error, now: u64) -> Option<Record> {
         let code = e.chain().find_map(|c| c.downcast_ref::<Holdable>())?.code;
-        let reason: Vec<String> = format!("{e:#}").lines().map(super::inert).collect();
+        let reason: Vec<String> = format!("{e:#}").lines().map(migrate::inert).collect();
         Some(Record {
             refusals: prior.map_or(0, |r| r.refusals).saturating_add(1),
             at: now,
@@ -506,29 +506,14 @@ fn outcome_message(status: std::process::ExitStatus, stderr: &str, check: bool) 
         let report: Vec<String> = report
             .trim_end()
             .lines()
-            .map(|l| format!("  | {}", inert(l)))
+            .map(|l| format!("  | {}", migrate::inert(l)))
             .collect();
         return format!("refusing to start: the uid split cannot place this board (wheel-engine --migrate-uids --check exited with {status}):\n{}", report.join("\n"));
     }
     format!(
         "refusing to start: wheel-engine --migrate-uids exited with {status}: {}",
-        inert(stderr.lines().last().unwrap_or(""))
+        migrate::inert(stderr.lines().last().unwrap_or(""))
     )
-}
-
-/// One line of the engine's report, which names paths agents chose, made safe for a log line, the
-/// API status and a terminal: every control character (escapes, CR, NUL, …) is shown escaped,
-/// never passed through, and the caller marks each line as quoted (adversary on d5b3fcd0).
-fn inert(line: &str) -> String {
-    line.chars()
-        .flat_map(|c| -> Box<dyn Iterator<Item = char>> {
-            if c.is_control() {
-                Box::new(c.escape_default())
-            } else {
-                Box::new(std::iter::once(c))
-            }
-        })
-        .collect()
 }
 
 enum OldScratch {
