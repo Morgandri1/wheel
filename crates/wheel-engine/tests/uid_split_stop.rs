@@ -10,7 +10,7 @@
 //! running this same binary.
 
 use std::ffi::OsString;
-use std::os::unix::fs::{chown, PermissionsExt};
+use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -31,6 +31,7 @@ const NAME: &str = "a_setsid_child_dies_with_its_session_and_the_next_session_li
 /// Leaves a child outside its process group, records both, and reads until killed.
 const STUB: &str = r#"#!/bin/sh
 setsid sleep 300 </dev/null >/dev/null 2>&1 &
+echo "$TMPDIR" > "$CLAUDE_CONFIG_DIR/tmpdir"
 echo "$$ $!" >> "$CLAUDE_CONFIG_DIR/pids"
 exec cat >/dev/null
 "#;
@@ -143,6 +144,24 @@ async fn run(root: PathBuf) {
     until("the first session", || sessions(&pids).len() == 1).await;
     let first = sessions(&pids)[0];
     assert!(first.iter().all(|&p| alive(p)), "{first:?}");
+
+    // The agent and its MCP server keep temporary files where only this node can.
+    let tmp = own.join(&node.id.simple().to_string()[..12]).join("tmp");
+    let said = std::fs::read_to_string(cfg.creds_dir().join(node.id.to_string()).join("tmpdir"));
+    assert_eq!(said.unwrap().trim_end(), tmp.display().to_string());
+    let mcp = std::fs::read_to_string(cfg.node_run_dir(node.id).join("mcp.json")).unwrap();
+    let mcp: serde_json::Value = serde_json::from_str(&mcp).unwrap();
+    assert_eq!(
+        mcp["mcpServers"]["wheel"]["env"]["TMPDIR"],
+        tmp.display().to_string()
+    );
+    let held = std::fs::metadata(&tmp).unwrap();
+    assert_eq!(held.mode() & 0o777, 0o700);
+    assert!(
+        held.uid() > BASE + 1 && held.uid() < BASE + 61,
+        "{}",
+        held.uid()
+    );
 
     sup.clear_context(node.id, ClearReason::User).await.unwrap();
     sup.start(node.id).await.unwrap();

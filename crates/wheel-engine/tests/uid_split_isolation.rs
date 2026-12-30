@@ -113,7 +113,7 @@ async fn two_nodes_cannot_reach_each_other_or_the_engine() {
 
 #[tokio::test]
 #[ignore = "needs root; QA's process-backend job runs it"]
-async fn a_script_program_child_is_told_the_node_socket() {
+async fn a_script_program_child_is_told_the_node_socket_and_keeps_its_own_tmpdir() {
     // SAFETY: takes no arguments and cannot fail.
     assert_eq!(unsafe { libc::geteuid() }, 0, "run as root");
     run_children_in(UidBlock::new(BASE, 64).unwrap()).unwrap();
@@ -143,18 +143,23 @@ async fn a_script_program_child_is_told_the_node_socket() {
     };
     let config = ScriptConfig {
         language: ScriptLanguage::Python,
-        source: "import os\nprint(os.environ['WHEEL_ENGINE_URL'])".into(),
+        source: "import os\nprint(os.environ['WHEEL_ENGINE_URL'])\nprint(os.environ['TMPDIR'])"
+            .into(),
         timeout_secs: Some(30),
     };
-    let script = ScriptProgram::from_config("s", &config, work, node, &engine).unwrap();
+    let script = ScriptProgram::from_config("s", &config, work.clone(), node, &engine).unwrap();
 
     let outcome = script.run(vec![]).await.unwrap();
     let socket = data.join("sock").join("cli.sock");
+    let mut said = outcome.stdout.lines();
     assert_eq!(
-        outcome.stdout.trim(),
-        format!("unix://{}", socket.display()),
+        said.next(),
+        Some(format!("unix://{}", socket.display()).as_str()),
         "{}",
         outcome.stderr
     );
+    // Its run directory, under a work root that is the node's alone.
+    let tmp = Path::new(said.next().unwrap());
+    assert_eq!(tmp.parent(), Some(work.as_path()));
     std::fs::remove_dir_all(&data).unwrap();
 }
