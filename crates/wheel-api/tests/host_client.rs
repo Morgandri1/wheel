@@ -430,3 +430,27 @@ async fn a_host_status_body_over_the_ceiling_is_an_error_naming_it() {
         "{err:#}"
     );
 }
+
+/// A host error body is read for the log only, and only up to the small-reply ceiling: past it the
+/// status is kept and none of the body is, since an engine error can be relayed through the host.
+#[tokio::test]
+async fn a_host_error_body_over_the_ceiling_keeps_the_status_and_drops_the_body() {
+    let app = Router::new().route(
+        "/host/v1/projects/{id}/start",
+        any(|| async {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "y".repeat(wheel_api::http::bounded::SMALL_REPLY + 1),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let client = HostClient::new(reqwest::Client::new(), base, Secret::new("host-secret"));
+    let err = client.start(&Uuid::new_v4()).await.unwrap_err();
+    let text = format!("{err:#}");
+    assert!(text.contains("500"), "{text}");
+    assert!(!text.contains('y'.to_string().repeat(8).as_str()), "{text}");
+}

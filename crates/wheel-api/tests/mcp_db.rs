@@ -841,7 +841,13 @@ async fn a_full_pool_waits_a_bounded_time_then_frees_with_the_call() {
     wait_for_calls(&b, 1).await;
 
     let started = std::time::Instant::now();
-    let refused = b.call(&token, "board", json!({"project": other})).await;
+    // Bounded above as well as below: a wait with no ceiling must fail here, not pass late.
+    let refused = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        b.call(&token, "board", json!({"project": other})),
+    )
+    .await
+    .expect("a full pool's wait is bounded (300 ms configured)");
     assert_eq!(refused["isError"], true, "{refused}");
     assert!(
         text(&refused).contains("Try again shortly"),

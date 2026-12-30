@@ -181,6 +181,33 @@ mod tests {
         assert!(matches!(err, ReadError::TooLarge { cap: 100 }));
     }
 
+    /// A server that declares 10 MiB and then sends nothing: only the declared length can refuse
+    /// it, so a refusal that waited for the body would hang here instead.
+    #[tokio::test]
+    async fn a_declared_length_is_refused_without_waiting_for_the_body() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 1024];
+            let _ = tokio::io::AsyncReadExt::read(&mut conn, &mut req).await;
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10485760\r\n\r\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        });
+        let resp = reqwest::get(format!("http://{addr}/")).await.unwrap();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_capped(resp, 100, "test"),
+        )
+        .await
+        .expect("refused at once, not after the body")
+        .unwrap_err();
+        assert!(matches!(err, ReadError::TooLarge { cap: 100 }));
+    }
+
     #[tokio::test]
     async fn an_undeclared_body_is_refused_once_it_passes_the_cap() {
         let err = read_capped(fetch("/chunked").await, 100, "test")
