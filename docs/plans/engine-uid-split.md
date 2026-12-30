@@ -67,6 +67,13 @@ copied per node. Each node's new objects go into its own `repos/<node>`. The mir
   URL at `mirror/<first 16 hex of sha256(canonical url)>/`. The `vault_ref` token is offered by askpass only
   for that URL's host. Nothing a node can write (its repo's `remote.*`, its files, its env) is ever read to
   pick a URL.
+  Conditions (adversary U1–U3): U1 the fetch pins DNS, `-c http.curloptResolve=<host>:443:<the IP the
+  policy approved>` and `-c http.followRedirects=false`, so neither git's resolver nor a redirect picks
+  the connected address (gate: a host answering a public IP then 127.0.0.1 still connects to the public
+  IP). U2 one canonical string, computed once, is used for the policy check, the mirror key, the askpass
+  host match and the git argv; case, trailing dot, IDN/punycode, default `:443` and trailing slash all map
+  to one key (test), and askpass refuses a host different from that URL's. U3 board apply previews show a
+  `git.url` (and `vault_ref`) change explicitly, not only "workspaces replaced" (api `apply.rs`, web renders).
 - Its `hooks/` is empty and its config is fetcher-owned. It fetches only from a fixed remote URL (below),
   never from a URL a node supplies, with `env_clear`, no global or system git config
   (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`), `HOME` set to an empty fetcher-owned dir,
@@ -142,6 +149,11 @@ that store. Deleting it destroys them and leaves `ws/<…>/.git` dangling. Migra
    per-node refusal is not offered in this range.) To find this before a deploy restarts the board,
    `wheel-engine --migrate-uids --check` runs every copy rule read-only, writes nothing, and prints the
    same report; the release runs it against the live data dir before quiescing and aborts on a failure.
+   U4 (adversary): "refuses whole" writes nothing. Copies go to a staging dir on the same filesystem that
+   is removed on refusal, and nothing is renamed into place until every node has passed. The host backs off
+   a project whose engine exits `migration_workspace_failed` (no restart loop redoing copies). `--check`
+   uses the same fd-based, no-follow, depth-capped walk as the real run, and the real run re-checks
+   everything instead of trusting a `--check` result.
 Accepted residual: refs and objects that other nodes created before the split are copied into each node's
 private store, exactly as pre-split `ws/` contents carry over unchanged. The split separates nodes from now
 on; it does not retroactively separate what was shared before it.
