@@ -356,7 +356,7 @@ async fn write_mcp_config(
     run_as: NodeUid,
     run_dir: &std::path::Path,
     token_file: &std::path::Path,
-) -> Result<std::path::PathBuf> {
+) -> Result<(std::path::PathBuf, serde_json::Value)> {
     let path = run_dir.join("mcp.json");
     let config = serde_json::json!({
         "mcpServers": {
@@ -371,7 +371,7 @@ async fn write_mcp_config(
         }
     });
     write_node_file(run_as, &path, &serde_json::to_vec_pretty(&config)?).await?;
-    Ok(path)
+    Ok((path, config))
 }
 
 /// Said when a project has no vault key at all — a provisioning gap in
@@ -887,6 +887,29 @@ impl Supervisor {
         }
     }
 
+    /// Remove a deleted node's credentials, runtime files and scratch, as the
+    /// node. Its workspace and git stores stay: they may hold the only copy of
+    /// somebody's work.
+    pub async fn remove_node_state(&self, node: Uuid, run_as: NodeUid) {
+        let id = node.to_string();
+        let data = &self.cfg.data_dir;
+        let scratch = self.scratch_root().join(&node.simple().to_string()[..12]);
+        for dir in [
+            self.cfg.creds_dir().join(&id),
+            self.cfg.node_run_dir(node),
+            data.join("oauth-staging").join(&id),
+            data.join("tmp").join(&id),
+            scratch,
+        ] {
+            match wheel_kernel::as_node::remove_tree(run_as, &dir).await {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    tracing::warn!(dir = %dir.display(), error = %e, "could not remove a deleted node's directory");
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub fn supports_harness(&self, harness: wheel_board::Harness) -> bool {
         self.drivers.has(harness)
     }
@@ -1156,7 +1179,7 @@ impl Supervisor {
         // The board as MCP tools (§3c#1). Written per start, next to the
         // prompt, so a harness that reads it once at launch gets the current
         // shape -- and so the token file it points at is this run's.
-        let mcp_config = write_mcp_config(run_as, &run_dir, &token_file).await?;
+        let (mcp_config, mcp) = write_mcp_config(run_as, &run_dir, &token_file).await?;
 
         let spec = SpawnSpec {
             node_id: agent,
@@ -1167,6 +1190,9 @@ impl Supervisor {
             resume,
             config_dir,
             cwd,
+            run_as,
+            prompt,
+            mcp: Some(mcp),
         };
 
         self.set_status(agent, AgentStatus::Starting, None);

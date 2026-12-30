@@ -391,6 +391,9 @@ mod tests {
         let prompt_file = dir.join("prompt.txt");
         std::fs::write(&prompt_file, "test").unwrap();
         SpawnSpec {
+            run_as: wheel_kernel::spawn::NodeUid::for_slot(0).unwrap(),
+            prompt: String::new(),
+            mcp: None,
             node_id: uuid::Uuid::nil(),
             node_name: "worker".into(),
             model: None,

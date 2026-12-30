@@ -395,7 +395,9 @@ pub async fn delete_node(State(s): State<AppState>, Path(id): Path<Uuid>) -> Api
     };
     if existed {
         if let Some(run_as) = run_as {
+            // Dead first: nothing may be writing what is about to go.
             s.supervisor.kill_all_of(run_as).await;
+            s.supervisor.remove_node_state(id, run_as).await;
         }
         s.events.publish(Event::BoardChanged {
             at: Timestamp::now(),
