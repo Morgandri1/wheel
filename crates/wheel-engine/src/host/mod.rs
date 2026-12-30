@@ -559,7 +559,9 @@ fn reset_scratch_root(root: &std::path::Path, bases: Vec<u32>, stride: u32) {
         }
         Err(e) => {
             migrate::record_scratch_reset(Err(()));
-            tracing::error!(error = ?e, "could not set project scratch aside; every start is refused this boot")
+            tracing::error!(error = ?e, "could not set project scratch aside; every start is refused this boot");
+            // Earlier boots' holding dirs are still removed (adversary nit on d7032d38).
+            remove_in_background(root, unfinished);
         }
     }
 }
