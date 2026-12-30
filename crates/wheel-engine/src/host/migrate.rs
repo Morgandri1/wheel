@@ -3025,6 +3025,18 @@ pub(crate) mod tests {
         assert!(outside.join("keep").exists(), "a link is never followed");
         remove_held(&parent.join("20000"), &quiet, &[(20_000, 64)]).unwrap();
 
+        std::os::unix::fs::symlink(&outside, parent.join("20000")).unwrap();
+        remove_held(&parent.join("20000"), &quiet, &[(20_000, 64)]).unwrap();
+        assert!(
+            std::fs::symlink_metadata(parent.join("20000")).is_err(),
+            "the link itself went"
+        );
+        assert!(
+            outside.join("keep").exists(),
+            "a target swapped for a link is moved as the link, never followed"
+        );
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
+
         write(&parent.join("20000/x"), "x");
         let busy = proc_with(20_063);
         let e = remove_held(&parent.join("20000"), &busy, &[(20_000, 64)]).unwrap_err();
