@@ -895,6 +895,7 @@ impl Supervisor {
             self.cfg.data_dir.join("tmp").join(&id),
         ];
         if node.node_type() == NodeType::Agent {
+            self.claim_workspace(node.name.as_str(), run_as)?;
             dirs.push(self.cfg.workspace_dir(node.name.as_str()));
         }
         for dir in dirs {
@@ -1120,6 +1121,8 @@ impl Supervisor {
         make_node_dir(run_as, &run_dir).await?;
         // The agent's own working copy (§3e), not the data root. See
         // `Config::workspace_dir` for what this does and does not fix.
+        self.claim_workspace(node.name.as_str(), run_as)
+            .context("setting aside a workspace this agent does not own")?;
         let workspace = self.cfg.workspace_dir(node.name.as_str());
 
         // Finding 036: a live GitHub PAT was found in `.git/config` on the

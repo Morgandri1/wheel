@@ -27,19 +27,18 @@ async fn measure(run_as: NodeUid, dir: &Path) -> u64 {
 }
 
 /// Move aside anything at `own` that is not a directory of `uid`'s, so that the node's own child
-/// makes a fresh one. Returns who owned what was moved. `own`'s parent is the engine's and sticky,
-/// so only the engine and the entry's owner can move it.
-fn set_aside(own: &Path, uid: u32) -> Result<Option<u32>, String> {
-    let refused = |e: std::io::Error| format!("scratch_root_untrusted: {}: {e}", own.display());
+/// makes a fresh one. Returns who owned what was moved; nothing is deleted. `own`'s parent is the
+/// engine's and sticky, so only the engine and the entry's owner can move it.
+fn set_aside(own: &Path, uid: u32) -> std::io::Result<Option<u32>> {
     let found = match std::fs::symlink_metadata(own) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        other => other.map_err(refused)?,
+        other => other?,
     };
     if found.is_dir() && found.uid() == uid {
         return Ok(None);
     }
     let aside = own.with_file_name(format!(".quarantine-{}", Uuid::new_v4().simple()));
-    std::fs::rename(own, aside).map_err(refused)?;
+    std::fs::rename(own, aside)?;
     Ok(Some(found.uid()))
 }
 
@@ -64,6 +63,23 @@ impl Supervisor {
         .map_err(|e| format!("scratch_root_untrusted: {e}"))
     }
 
+    /// `ws/<name>` is keyed by a name, so what is there may be a deleted node's, or planted by
+    /// any agent before this one existed. Without a split there is one uid and nothing to tell.
+    pub fn claim_workspace(&self, name: &str, run_as: NodeUid) -> std::io::Result<()> {
+        let Some(uid) = run_as.uid() else {
+            return Ok(());
+        };
+        if let Some(owner) = set_aside(&self.cfg.workspace_dir(name), uid)? {
+            tracing::warn!(
+                event = "workspace_set_aside",
+                workspace = name,
+                owner,
+                "moved aside a workspace this node does not own"
+            );
+        }
+        Ok(())
+    }
+
     /// `Err` with the reason when this agent may not start for want of disk.
     pub(super) async fn make_room(&self, run_as: NodeUid, agent: Uuid) -> Result<(), String> {
         self.disk.check_data_free(&self.cfg.data_dir)?;
@@ -72,7 +88,10 @@ impl Supervisor {
             return Ok(());
         };
         self.check_scratch_roots()?;
-        if let Some(squatter) = set_aside(&self.node_scratch(agent), uid)? {
+        let own = self.node_scratch(agent);
+        let squatter = set_aside(&own, uid)
+            .map_err(|e| format!("scratch_root_untrusted: {}: {e}", own.display()))?;
+        if let Some(squatter) = squatter {
             tracing::warn!(
                 event = "scratch_quarantined",
                 %agent,
@@ -185,17 +204,18 @@ mod tests {
         std::fs::create_dir_all(&own).unwrap();
         let me = std::fs::symlink_metadata(&own).unwrap().uid();
 
-        assert_eq!(set_aside(&own, me), Ok(None));
+        let set_aside = |own: &Path, uid| set_aside(own, uid).unwrap();
+        assert_eq!(set_aside(&own, me), None);
         assert!(own.is_dir());
-        assert_eq!(set_aside(&own, me.wrapping_add(1)), Ok(Some(me)));
+        assert_eq!(set_aside(&own, me.wrapping_add(1)), Some(me));
         assert!(!own.exists());
-        assert_eq!(set_aside(&own, me), Ok(None));
+        assert_eq!(set_aside(&own, me), None);
 
         let target = root.join("target");
         std::fs::create_dir(&target).unwrap();
         std::fs::write(target.join("kept"), "x").unwrap();
         std::os::unix::fs::symlink(&target, &own).unwrap();
-        assert_eq!(set_aside(&own, me), Ok(Some(me)));
+        assert_eq!(set_aside(&own, me), Some(me));
         assert!(std::fs::symlink_metadata(&own).is_err());
         assert!(target.join("kept").exists());
 

@@ -301,7 +301,15 @@ pub async fn patch_node(
     // uncommitted work in it, is simply somewhere the engine no longer looks.
     // Disk grows and the agent's files "vanish", which is a bad thing to
     // discover months later.
+    drop(conn);
     if let Some(was) = renamed_from {
+        // Or a directory left under the new name would keep the agent's own from moving there.
+        let held = s.supervisor.held_uid(id);
+        if let Some(run_as) = held.map_err(|e| ApiError::internal(e.to_string()))? {
+            if let Err(e) = s.supervisor.claim_workspace(node.name.as_str(), run_as) {
+                tracing::error!(error = %e, "could not clear the renamed node's new workspace path");
+            }
+        }
         move_workspace(
             &s.cfg.workspace_dir(was.as_str()),
             &s.cfg.workspace_dir(node.name.as_str()),
