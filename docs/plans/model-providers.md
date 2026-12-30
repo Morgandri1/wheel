@@ -753,18 +753,26 @@ Board apply never creates an extension's vault or agent `write` wire, whatever t
 
 Whoever fronts the engine (api on hosted, `wheeld`'s own front on `wheeld`) owns the policy and the clock; the engine knows
 the cell. The front strips the client's whole `x-wheel-*` namespace and stamps `x-wheel-actor-credential`
-(`session | api_token | external | ws_ticket`) and `x-wheel-actor-may-consent: 1`. It stamps the second **only** for an
-interactive Session with `auth_time` at most 1 h old, or for a caller that passes `is_token_only_principal`. The engine
-never compares times or principals. On a consent wire it answers:
+(`session | api_token | external | ws_ticket`) and `x-wheel-actor-may-consent`, whose value is:
+
+- `1`, **only** for an interactive Session with `auth_time` at most 1 h old, or for a caller that passes
+  `is_token_only_principal`;
+- `unavailable`, for a `jwks` Session without `auth_time` and for `external` auth mode, where logging in again cannot help.
+
+The engine never compares times or principals. On a consent wire it answers:
 
 | Headers | Answer |
 |---|---|
-| `may-consent` present | allowed |
+| `may-consent: 1` | allowed |
+| `may-consent: unavailable` | `403 {code: "auth_time_unavailable"}` |
 | no `may-consent`, credential `session` | `401 {code: "reauth_required"}`; web signs the user in again and reopens the dialog |
 | anything else | 403 |
 
+Any other `may-consent` value is treated as absent.
+
 Test: each row on each of the three, with its own test: creating the inject wire, widening its keys, and the agent `write`
-wire; a client-sent `may-consent` is stripped. A node token stays refused.
+wire; a client-sent `may-consent` is stripped, and a value other than `1` or `unavailable` acts as absent. A node token
+stays refused.
 
 **Where the headers count (adversary F1).** The engine believes `x-wheel-actor-*` **only on a request authenticated with the
 engine secret** (the path from the host and the API). On node-token requests (`/v1/cli`, `cli.sock`, MCP) and on ingress it
@@ -775,10 +783,6 @@ strips it from public `/p/` ingress. Test: an agent's CLI request creating a con
 **Board apply, both sides (adversary F2).** The API never stamps `may-consent` on the apply route, **and** the engine's apply
 path ignores it even when present. Engine test: an apply sent with the engine secret and `may-consent: 1` that carries a
 consent wire is refused whole.
-
-**Open (for sdk and api):** a `jwks` Session without `auth_time` reaches a consent wire as `session` without `may-consent`,
-so it gets `401 reauth_required`, which logging in again cannot fix. The engine cannot tell it from a stale one. Recommended:
-the front marks it (`x-wheel-actor-may-consent: unavailable`) and the engine answers `403 auth_time_unavailable`.
 
 **wheeld.** The Session-only rule for the consent wires has one exemption, and it keys on **the caller**, never on the
 deployment type: the token-only owner, as api's `is_token_only_principal` decides it (the `!token-only` account `wheeld`
