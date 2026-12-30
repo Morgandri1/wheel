@@ -305,6 +305,16 @@ type AgentSlots = Arc<AsyncMutex<HashMap<Uuid, AgentSlot>>>;
 /// call sites and tests name it as `supervisor::child_command`.
 pub use wheel_kernel::spawn::child_command;
 
+/// Who `node`'s children run as, giving it a uid slot on first use. Without a
+/// split every node is the engine's own uid and no slot is taken.
+pub fn node_uid(conn: &rusqlite::Connection, node: Uuid) -> Result<NodeUid> {
+    let slot = match wheel_kernel::spawn::uid_block() {
+        Some(block) => wheel_kernel::db::slots::slot_for(conn, node, block.slots())?,
+        None => 0,
+    };
+    Ok(NodeUid::for_slot(slot)?)
+}
+
 /// A spawn's "No such file or directory" is about the program or the working directory, and the
 /// OS error says neither.
 fn name_what_is_missing(

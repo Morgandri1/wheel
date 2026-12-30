@@ -12,6 +12,10 @@
 //! that route. It answers the owner directly — no wire to check, the same as
 //! `POST /v1/tables/:id/query` needing none for the project's own owner.
 
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -20,6 +24,8 @@ use axum::{
 use serde::Deserialize;
 use uuid::Uuid;
 use wheel_board::{NodeConfig, NodeType, ScriptConfig, ScriptLanguage};
+use wheel_kernel::as_node::KillGuard;
+use wheel_kernel::spawn::NodeUid;
 
 use super::{ApiError, ApiResult, AppState};
 use crate::db::board;
@@ -148,29 +154,13 @@ async fn execute(
     args: &[String],
     enforce_isolation: bool,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let dir = s
-        .cfg
-        .scripts_dir()
-        .join(id.to_string())
-        .join(Uuid::new_v4().to_string());
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| ApiError::internal(format!("creating the script's run directory: {e}")))?;
-    // 0700: the script's own source and its captured output sit here briefly, and this
-    // directory is one setuid drop away from being readable by an equally-isolated sibling
-    // that happens to share a supplementary group -- the same reasoning as the OAuth renewal
-    // scratch dir (`supervisor/refresh.rs`) right next to this code. Inert today (nothing else
-    // can reach `/data/scripts` under the single uid this runs as either), cheap now, and the
-    // exact thing F007's completion checklist would otherwise have to rediscover.
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
-            let _ = std::fs::remove_dir_all(&dir);
-            ApiError::internal(format!("locking down the script's run directory: {e}"))
-        })?;
-    }
+    let run_as = {
+        let conn = s.db.lock().map_err(|_| ApiError::internal("db poisoned"))?;
+        crate::supervisor::node_uid(&conn, id).map_err(|e| ApiError::internal(e.to_string()))?
+    };
+    let RunDirs { dir, home, tmp } = run_dirs(s, id, run_as).await?;
     let file = dir.join(cfg.language.main_file());
-    let write_result = std::fs::write(&file, &cfg.source);
-    if let Err(e) = write_result {
+    if let Err(e) = write_source(&file, &cfg.source, run_as) {
         let _ = std::fs::remove_dir_all(&dir);
         return Err(ApiError::internal(format!(
             "writing the script source: {e}"
@@ -178,7 +168,8 @@ async fn execute(
     }
 
     let (program, mut argv): (&str, Vec<std::ffi::OsString>) = match cfg.language {
-        ScriptLanguage::Python => ("python3", vec![file.clone().into()]),
+        // `-I`: no user site directory, no `PYTHON*`, nothing from the cwd.
+        ScriptLanguage::Python => ("python3", vec!["-I".into(), file.clone().into()]),
         ScriptLanguage::Js => ("node", vec![file.clone().into()]),
         // Node 22 strips TypeScript types natively behind this flag rather
         // than needing a second interpreter (`ts-node`/`tsx`) in the image.
@@ -193,13 +184,13 @@ async fn execute(
     };
     argv.extend(args.iter().map(std::ffi::OsString::from));
 
-    let mut cmd = crate::supervisor::child_command(program);
+    let mut cmd = crate::supervisor::child_command(program, run_as, &dir);
     cmd.args(&argv)
-        .current_dir(&dir)
+        .env("HOME", &home)
+        .env("TMPDIR", &tmp)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
         // Its own process group, so a timeout reaches whatever the script itself started.
         .process_group(0);
 
@@ -216,6 +207,8 @@ async fn execute(
     };
     let pid = child.id();
     let pgid = pid.and_then(|pid| libc::pid_t::try_from(pid).ok());
+    // Not `kill_on_drop`: the engine cannot signal another uid's process.
+    let mut guard = KillGuard::group(&child, run_as);
 
     // ADVERSARY review of this PR: `WHEEL_SCRIPT_EXEC` is discipline, not enforcement. This is
     // the enforcement -- checked against the just-spawned child's ACTUAL uid, as early as
@@ -226,11 +219,9 @@ async fn execute(
         let own = own_real_uid();
         let child_uid = pid.and_then(real_uid_of);
         if !uids_prove_isolation(own, child_uid) {
-            if let Some(pgid) = pgid {
-                // SAFETY: killpg only delivers a signal, to our own child's process group.
-                unsafe { libc::killpg(pgid, libc::SIGKILL) };
-            }
+            kill_group(run_as, pgid).await;
             let _ = child.wait().await;
+            guard.disarm();
             let _ = std::fs::remove_dir_all(&dir);
             return Err(ApiError::config(
                 "script execution refused: this engine cannot prove the spawned child would run \
@@ -249,15 +240,12 @@ async fn execute(
     let waited = tokio::time::timeout(timeout, child.wait()).await;
     let timed_out = waited.is_err();
     if timed_out {
-        // The leader alone: `kill_on_drop` only reaches the process we spawned, not whatever
-        // it forked. The whole group is what §3's "engine kills a script at `timeout_secs`"
+        // The whole group is what §3's "engine kills a script at `timeout_secs`"
         // promise has to mean.
-        if let Some(pgid) = pgid {
-            // SAFETY: killpg only delivers a signal, to our own child's process group.
-            unsafe { libc::killpg(pgid, libc::SIGKILL) };
-        }
+        kill_group(run_as, pgid).await;
         let _ = child.wait().await;
     }
+    guard.disarm();
     let exit_code = match waited {
         Ok(Ok(status)) => status.code(),
         _ => None,
@@ -275,6 +263,63 @@ async fn execute(
         "stdout_truncated": stdout_truncated,
         "stderr_truncated": stderr_truncated,
     })))
+}
+
+struct RunDirs {
+    /// The source and the cwd: the engine's, and only readable by the run.
+    dir: PathBuf,
+    /// Empty and read-only, so nothing can be planted for an interpreter to load.
+    home: PathBuf,
+    /// The node's own, for whatever the script has to write.
+    tmp: PathBuf,
+}
+
+/// Modes are set explicitly, since the engine's umask would close them. Under a
+/// split another uid has to read the source; otherwise only this one does.
+fn modes(run_as: NodeUid) -> (u32, u32) {
+    match run_as.uid() {
+        Some(_) => (0o755, 0o644),
+        None => (0o700, 0o600),
+    }
+}
+
+async fn run_dirs(s: &AppState, id: Uuid, run_as: NodeUid) -> ApiResult<RunDirs> {
+    let made =
+        |e: std::io::Error| ApiError::internal(format!("creating the script's run directory: {e}"));
+    let tmp = s.cfg.data_dir.join("tmp").join(id.to_string());
+    wheel_kernel::as_node::mkdir(run_as, &tmp, 0o700)
+        .await
+        .map_err(made)?;
+
+    let node_dir = s.cfg.scripts_dir().join(id.to_string());
+    let dir = node_dir.join(Uuid::new_v4().to_string());
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).map_err(made)?;
+    let (dir_mode, _) = modes(run_as);
+    let set =
+        |path: &std::path::Path, mode| std::fs::set_permissions(path, Permissions::from_mode(mode));
+    set(&node_dir, dir_mode)
+        .and_then(|()| set(&dir, dir_mode))
+        .and_then(|()| set(&home, 0o555))
+        .map_err(|e| {
+            let _ = std::fs::remove_dir_all(&dir);
+            made(e)
+        })?;
+    Ok(RunDirs { dir, home, tmp })
+}
+
+fn write_source(file: &std::path::Path, source: &str, run_as: NodeUid) -> std::io::Result<()> {
+    std::fs::write(file, source)?;
+    std::fs::set_permissions(file, Permissions::from_mode(modes(run_as).1))
+}
+
+async fn kill_group(run_as: NodeUid, pgid: Option<libc::pid_t>) {
+    let Some(pgid) = pgid else { return };
+    if let Err(e) = wheel_kernel::as_node::signal_group(run_as, pgid, libc::SIGKILL).await {
+        if e.raw_os_error() != Some(libc::ESRCH) {
+            tracing::error!(pgid, error = %e, "could not kill a script's processes");
+        }
+    }
 }
 
 /// Drain a child's pipe to a capped buffer without deadlocking the child on a
