@@ -18,10 +18,12 @@ use wheel_engine::host::config::Config;
 fn main() -> Result<std::process::ExitCode> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        use wheel_engine::host::uid_probe;
+        use wheel_engine::host::{engine_entry, uid_probe};
         let args: Vec<String> = std::env::args().skip(1).collect();
-        if args.first().map(String::as_str) == Some(uid_probe::SUBCOMMAND) {
-            return Ok(uid_probe::main(&args[1..]));
+        match args.first().map(String::as_str) {
+            Some(uid_probe::SUBCOMMAND) => return Ok(uid_probe::main(&args[1..])),
+            Some(engine_entry::SUBCOMMAND) => return Ok(engine_entry::main(&args[1..])),
+            _ => {}
         }
     }
     // First, before the runtime's threads exist and before anything can be created.

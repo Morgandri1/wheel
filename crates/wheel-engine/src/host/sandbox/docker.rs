@@ -26,9 +26,19 @@ use uuid::Uuid;
 /// raised (review round 2, finding 2).
 const ENGINE_STOP_GRACE_SECS: i32 = 30;
 
-/// The image's unprivileged `agent` user. Set on the container rather than left to the entrypoint:
-/// with every capability dropped, a root entrypoint has no CAP_SETUID to drop privilege with.
-pub(crate) const ENGINE_USER: &str = "10001:10001";
+/// The container starts as root so `wheel-host engine-entry` can lay out and migrate the volume,
+/// then drops to the block's engine uid before the engine runs (finding 070 H7). Root here holds
+/// only [`CAP_ADD`], and the drop trims the bounding set to SETUID/SETGID.
+pub(crate) const CONTAINER_USER: &str = "0:0";
+
+/// The capabilities the root entry step needs: SETUID/SETGID for the engine and its children,
+/// CHOWN/DAC_OVERRIDE/FOWNER to create and migrate node-owned dirs on the volume. The engine keeps
+/// only the first two.
+pub(crate) const CAP_ADD: [&str; 5] = ["SETUID", "SETGID", "CHOWN", "DAC_OVERRIDE", "FOWNER"];
+
+/// Every docker project's block. Each container has its own mount and pid namespaces, and the
+/// pre-split engine ran as 10001, so an existing volume keeps its engine owner.
+pub(crate) const DOCKER_BLOCK_BASE: u32 = 10001;
 
 /// Label carrying a hash of everything a container was created from.
 pub const SPEC_LABEL: &str = "wheel.spec";
@@ -246,6 +256,12 @@ impl DockerSandbox {
             "WHEEL_LOG=json".to_string(),
             // Selects the engine entrypoint from the shared host image.
             "WHEEL_ROLE=engine".to_string(),
+            format!("{}={DOCKER_BLOCK_BASE}", wheel_kernel::config::ENV_UID_BASE),
+            format!(
+                "{}={}",
+                wheel_kernel::config::ENV_UID_STRIDE,
+                crate::host::config::UID_BLOCK
+            ),
         ]
     }
 
@@ -256,7 +272,7 @@ impl DockerSandbox {
     /// existed — so a rotated secret, a changed harness policy or a new image never reached a
     /// surviving engine. A container whose label differs from this is recreated, on its volume.
     fn spec_hash(&self, id: &Uuid, secrets: &Secrets) -> String {
-        self.spec_hash_as(ENGINE_USER, id, secrets)
+        self.spec_hash_as(CONTAINER_USER, id, secrets)
     }
 
     /// The user is a parameter so a test can show that changing it changes the hash.
@@ -309,20 +325,13 @@ impl DockerSandbox {
         let host_config = bollard::models::HostConfig {
             // Least privilege. A tenant's agents run arbitrary code by design, so the container is
             // treated as hostile: hard resource caps so one project cannot starve the machine every
-            // other tenant shares, and every capability dropped, NONE added back.
-            //
-            // F007 (per-node uid isolation, docs/proposals/script-execution-scope.md) is NOT YET
-            // IMPLEMENTED: `child_command` (wheel-engine/src/supervisor/mod.rs) clears a child's
-            // environment but never calls setuid/setgid or `pre_exec` anywhere in the engine, so
-            // every child on a project still runs as the container's own uid. An earlier version of
-            // this comment claimed the engine "drops each child to its own per-node uid" and granted
-            // CAP_SETUID/CAP_SETGID on that basis — false, and the grant was accordingly unused
-            // capability surface on a container that treats its own tenant as hostile. Tracked M2:
-            // add the grant back IN THE SAME COMMIT that lands the setuid/setgid calls, not before.
+            // other tenant shares, every capability dropped and only CAP_ADD given back, for the
+            // root entry step. Docker's default seccomp profile stays on; the engine's block filter
+            // stacks under it (finding 070 H7, plan U6).
             cap_drop: Some(vec!["ALL".into()]),
-            // Compatible with the (currently empty) capability set above: no_new_privs blocks
-            // privilege *gain* through execve (setuid bits, file capabilities) regardless of what,
-            // if anything, is granted.
+            cap_add: Some(CAP_ADD.iter().map(|c| c.to_string()).collect()),
+            // no_new_privs blocks privilege gain through execve (setuid bits, file capabilities);
+            // ambient capabilities are not a gain, so the engine keeps SETUID/SETGID through it.
             security_opt: Some(vec!["no-new-privileges".into()]),
             memory: Some(self.cfg.memory_bytes),
             memory_swap: Some(self.cfg.memory_bytes),
@@ -341,7 +350,7 @@ impl DockerSandbox {
 
         let config = bollard::models::ContainerCreateBody {
             image: Some(self.cfg.engine_image.clone()),
-            user: Some(ENGINE_USER.into()),
+            user: Some(CONTAINER_USER.into()),
             env: Some(self.env_for(id, secrets)),
             labels: Some(HashMap::from([
                 ("wheel.project".into(), id.to_string()),
@@ -528,7 +537,7 @@ mod tests {
     // the daemon on the wire, which a bare unit test in this module cannot: `stop()` talks to a
     // real (or faked) docker daemon over HTTP, not to anything this file can call directly.
 
-    /// A container made before the user was set must be recreated, and only the hash does that.
+    /// A container made as the pre-split engine user must be recreated, and only the hash does that.
     #[test]
     fn a_different_engine_user_changes_the_spec_hash() {
         // Never dialled: hashing talks to no daemon.
@@ -544,12 +553,30 @@ mod tests {
 
         assert_eq!(
             sb.spec_hash(&id, &secrets),
-            sb.spec_hash_as(ENGINE_USER, &id, &secrets)
+            sb.spec_hash_as(CONTAINER_USER, &id, &secrets)
         );
         assert_ne!(
             sb.spec_hash(&id, &secrets),
-            sb.spec_hash_as("0:0", &id, &secrets)
+            sb.spec_hash_as("10001:10001", &id, &secrets)
         );
+    }
+
+    /// Fail closed (finding 070 gate): the engine learns its block and is never told it may run
+    /// every node under one uid. Only wheeld sets `WHEEL_ISOLATION`.
+    #[test]
+    fn the_engine_is_told_its_uid_block_and_never_that_it_may_share_a_uid() {
+        let docker =
+            Docker::connect_with_http("http://127.0.0.1:1", 1, bollard::API_DEFAULT_VERSION)
+                .expect("client");
+        let sb = DockerSandbox::with_client(docker, Config::for_tests("/tmp/wheel-docker-test"));
+        let secrets = Secrets {
+            engine_secret: "engine-secret-at-least-16-chars".into(),
+            vault_key: "dmF1bHQta2V5".into(),
+        };
+        let env = sb.env_for(&Uuid::new_v4(), &secrets);
+        assert!(env.contains(&format!("{}=10001", wheel_kernel::config::ENV_UID_BASE)));
+        assert!(env.contains(&format!("{}=64", wheel_kernel::config::ENV_UID_STRIDE)));
+        assert!(env.iter().all(|e| !e.starts_with("WHEEL_ISOLATION=")));
     }
 
     fn docker_404() -> bollard::errors::Error {

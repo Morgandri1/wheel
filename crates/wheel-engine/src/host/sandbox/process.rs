@@ -217,85 +217,38 @@ impl ProcessSandbox {
         Ok(cmd)
     }
 
-    /// Brings a project dir from before the uid split to its layout, once (finding 070 H5, plan
-    /// Mechanism 11). The engine says which node owns what; root checks that answer, and the
-    /// tree, while nothing of the block is alive. A dir that never had a database has no owners
-    /// to find. A new dir is marked by `provision` and never comes here.
     #[cfg(target_os = "linux")]
-    async fn migrate_if_needed(&self, id: &Uuid, secrets: &Secrets, uid: u32) -> Result<()> {
-        use crate::host::{layout, migrate};
-        let data = self.project_dir(id);
-        if std::fs::symlink_metadata(&data).is_err() || migrate::is_marked(&data) {
-            return Ok(());
+    fn block<'a>(
+        &'a self,
+        data: &'a Path,
+        scratch: &'a Path,
+        label: &'a str,
+        uid: u32,
+    ) -> crate::host::prepare::Block<'a> {
+        crate::host::prepare::Block {
+            data,
+            scratch,
+            proc_root: &self.proc_root,
+            base: uid,
+            stride: self.cfg.uid_stride,
+            label,
         }
-        let ids = layout::Ids::for_block(uid);
-        let needed = migrate::space_needed(&data)?;
-        let free = crate::host::disk::space(&data)?.free_bytes;
-        if free < needed {
-            bail!("refusing to start: migration_disk_low: the uid split migration needs {needed} bytes free on the data volume and {free} are");
-        }
-        self.ensure_quiet(uid)?;
-        let has_db = std::fs::symlink_metadata(data.join("wheel.db")).is_ok();
-        if has_db {
-            layout::ensure_dir(&self.tmp_dir(id), uid, uid, 0o700)?;
-            self.run_migrate_uids(id, secrets, uid).await?;
-            self.ensure_quiet(uid)?;
-        }
-        let mut owner = migrate::Kernel;
-        let mut mig = migrate::Migration::new(&data, ids, &mut owner)?;
-        let manifest = if has_db {
-            mig.manifest()?
-        } else {
-            migrate::Manifest::empty(uid)
-        };
-        let applied = mig.apply(&manifest);
-        for note in &mig.notes {
-            tracing::warn!(project = %id, "uid split migration: {note}");
-        }
-        applied.context("refusing to start: the uid split migration failed")?;
-        // The old scratch was one uid's; the next provision makes the split one.
-        crate::host::uid_floor::remove(&self.scratch_dir(uid))
-            .with_context(|| format!("clearing {}", self.scratch_dir(uid).display()))?;
-        tracing::warn!(
-            project = %id,
-            "migrated to the uid split: every agent could read every other agent's credentials \
-             before it, so re-issue the OAuth and API credentials in creds/ and rotate vault values"
-        );
-        Ok(())
     }
 
-    /// Frees the slots of deleted nodes once nothing of theirs is left (finding 070 H6). Runs
-    /// after the layout is in place and before the engine, which reads the freed list at boot.
+    /// The one-time uid split migration ([`crate::host::prepare::Block::migrate_if_needed`]).
+    #[cfg(target_os = "linux")]
+    async fn migrate_if_needed(&self, id: &Uuid, secrets: &Secrets, uid: u32) -> Result<()> {
+        let (data, scratch, label) = (self.project_dir(id), self.scratch_dir(uid), id.to_string());
+        self.block(&data, &scratch, &label, uid)
+            .migrate_if_needed(|| self.run_migrate_uids(id, secrets, uid))
+            .await
+    }
+
+    /// Frees the slots of deleted nodes ([`crate::host::prepare::Block::recycle_retired`]).
     #[cfg(target_os = "linux")]
     fn recycle_retired(&self, id: &Uuid, uid: u32) -> Result<()> {
-        use crate::host::{layout, recycle};
-        let data = self.project_dir(id);
-        let ids = layout::Ids::for_block(uid);
-        let Some(retired) = recycle::read(&data, ids)? else {
-            return Ok(());
-        };
-        let scratch = self.scratch_dir(uid);
-        let places = recycle::Places {
-            data_dir: &data,
-            scratch: &scratch,
-            proc_root: &self.proc_root,
-            temp: recycle::SHARED_TEMP.map(PathBuf::from).to_vec(),
-            sysvipc: self.proc_root.join("sysvipc"),
-        };
-        let mut notes = Vec::new();
-        let freed = recycle::recycle(
-            &places,
-            &retired,
-            ids,
-            &mut crate::host::migrate::Kernel,
-            &mut notes,
-        );
-        for note in &notes {
-            tracing::warn!(project = %id, "slot recycle: {note}");
-        }
-        let freed = freed.context("refusing to start: recycling retired slots failed")?;
-        tracing::info!(project = %id, ?freed, "recycled retired slots");
-        Ok(())
+        let (data, scratch, label) = (self.project_dir(id), self.scratch_dir(uid), id.to_string());
+        self.block(&data, &scratch, &label, uid).recycle_retired()
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -306,18 +259,6 @@ impl ProcessSandbox {
     #[cfg(not(target_os = "linux"))]
     async fn migrate_if_needed(&self, _: &Uuid, _: &Secrets, _: u32) -> Result<()> {
         Ok(())
-    }
-
-    /// Nothing of the block is alive, by any of its uids (plan U1a). `reap_leftovers` has already
-    /// stopped what it could; anything left refuses the migration.
-    #[cfg(target_os = "linux")]
-    fn ensure_quiet(&self, base: u32) -> Result<()> {
-        match crate::host::migrate::block_process(&self.proc_root, base, self.cfg.uid_stride) {
-            None => Ok(()),
-            Some(pid) => {
-                bail!("refusing to migrate: pid {pid} still runs in the project's uid block")
-            }
-        }
     }
 
     /// The engine, once, with `--migrate-uids`: it checkpoints its database, writes the manifest

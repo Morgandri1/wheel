@@ -17,12 +17,16 @@ pub mod config;
 pub mod disk;
 pub mod docker_proxy;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod engine_entry;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod engine_drop;
 pub mod kernel;
 #[cfg(unix)]
 pub mod layout;
 #[cfg(target_os = "linux")]
 pub mod migrate;
+#[cfg(target_os = "linux")]
+pub mod prepare;
 pub mod proxy;
 #[cfg(target_os = "linux")]
 pub mod recycle;
