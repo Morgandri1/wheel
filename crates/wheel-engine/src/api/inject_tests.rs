@@ -251,3 +251,21 @@ async fn a_put_that_a_reader_could_not_receive_is_refused_by_name() {
     let (status, body) = operator(&state, "PUT", &uri, value).await;
     assert!(status.is_success(), "{status}: {body}");
 }
+
+#[tokio::test]
+async fn a_refused_selection_is_a_denied_wire_that_names_the_reason() {
+    let state = crate::api::test_state();
+    let (from, to) = (agent(&state), vault(&state, "creds", &["A"]));
+    let wire = json!({
+        "from": from, "to": to, "type": "read",
+        "inject": [{ "key": "A", "env": "LD_PRELOAD" }],
+    });
+    let (status, body) = operator(&state, "POST", "/v1/wires", wire).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"]["code"], "wire_denied", "{body}");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("LD_PRELOAD"), "{message}");
+    assert!(board::wires_from(&state.db.lock().unwrap(), from)
+        .unwrap()
+        .is_empty());
+}
