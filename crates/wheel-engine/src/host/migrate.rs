@@ -382,6 +382,8 @@ pub struct Migration<'a> {
     moved: usize,
     /// What was moved aside or skipped, for the log.
     pub notes: Vec<String>,
+    /// `repos/` children that existed before the engine's migration run, by (dev, ino).
+    repos_before: HashSet<(u64, u64)>,
 }
 
 impl<'a> Migration<'a> {
@@ -396,7 +398,17 @@ impl<'a> Migration<'a> {
             quarantine_name: format!("{QUARANTINE_PREFIX}host-{}", Uuid::new_v4().simple()),
             moved: 0,
             notes: Vec::new(),
+            repos_before: HashSet::new(),
         })
+    }
+
+    /// The `repos/` children that existed before the engine's migration run ([`repos_snapshot`]).
+    /// No `repos/<key>` can be a node's private store before the split, so one the manifest claims
+    /// that was already there is a plant with someone's hooks and config: it is quarantined whole,
+    /// never handed to the node (adversary E1).
+    pub fn with_repos_before(mut self, before: HashSet<(u64, u64)>) -> Self {
+        self.repos_before = before;
+        self
     }
 
     /// Reads and checks the engine's manifest: `engine-tmp/` and the file are opened without
@@ -609,6 +621,13 @@ impl<'a> Migration<'a> {
             for child in names(fd.as_fd())? {
                 let key = (parent.to_string(), child.to_string_lossy().into_owned());
                 if claims.contains_key(&key) {
+                    if *parent == "repos" && self.existed_before(fd.as_fd(), &child)? {
+                        self.quarantine(
+                            fd.as_fd(),
+                            &child,
+                            "claimed, but there before this migration run made any node's store",
+                        )?;
+                    }
                     continue;
                 }
                 match (parent, key.1.as_str()) {
@@ -626,6 +645,13 @@ impl<'a> Migration<'a> {
             }
         }
         Ok(())
+    }
+
+    fn existed_before(&self, dir: BorrowedFd, name: &CStr) -> Result<bool> {
+        Ok(lstat_at(dir, name)?.is_some_and(|st| {
+            self.repos_before
+                .contains(&(st.st_dev as u64, st.st_ino as u64))
+        }))
     }
 
     /// One claimed directory and everything under it, without following a link or crossing a
@@ -801,6 +827,25 @@ pub fn check_engine_files(data_dir: &Path, engine_uid: u32) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Every child of `<data>/repos`, by (dev, ino), taken by root before the engine's migration run
+/// so the host can tell a store that run made from one that was already there. Empty if there is
+/// no `repos/`.
+pub fn repos_snapshot(data_dir: &Path) -> Result<HashSet<(u64, u64)>> {
+    let data = open_dir(data_dir)?;
+    let repos = match open_dir_at(data.as_fd(), &cstr("repos")?) {
+        Ok(fd) => fd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(e) => return Err(anyhow::Error::new(e).context("opening repos")),
+    };
+    let mut out = HashSet::new();
+    for child in names(repos.as_fd())? {
+        if let Some(st) = lstat_at(repos.as_fd(), &child)? {
+            out.insert((st.st_dev as u64, st.st_ino as u64));
+        }
+    }
+    Ok(out)
 }
 
 /// Records that this data dir is in the split layout, so no later start migrates it again.
@@ -1737,6 +1782,54 @@ mod tests {
             rec.0
         );
         std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    /// E1: a repos/<key> that was there before the engine's run is a plant, even when the
+    /// manifest claims it; one the run made is the node's.
+    #[test]
+    fn a_claimed_store_that_predates_the_run_is_quarantined_not_handed_over() {
+        let text = |base: u32| {
+            format!(
+                r#"{{"version":1,"base":{base},"nodes":[
+                {{"node":"{}","key":"a","scratch_key":"0123456789ab","uid":{},"paths":["creds/a","repos/a"]}}]}}"#,
+                Uuid::new_v4(),
+                base + 2
+            )
+        };
+        for planted in [true, false] {
+            let data = pre_split();
+            write_manifest(&data, &text(me()));
+            if planted {
+                write(&data.join("repos/a/hooks/post-checkout"), "evil");
+            }
+            let before = repos_snapshot(&data).unwrap();
+            if !planted {
+                write(&data.join("repos/a/HEAD"), "ref: refs/heads/main");
+            }
+            let mut rec = Recorder::default();
+            let mut mig = Migration::new(&data, ids(), &mut rec)
+                .unwrap()
+                .with_repos_before(before);
+            let m = mig.manifest().unwrap();
+            mig.apply(&m).unwrap();
+            let notes = std::mem::take(&mut mig.notes);
+            drop(mig);
+            let handed = rec.0.iter().any(|(p, ..)| p == &data.join("repos/a"));
+            if planted {
+                assert!(!data.join("repos/a").exists(), "moved aside: {notes:?}");
+                assert!(!handed, "never chowned to the node: {:?}", rec.0);
+                assert!(
+                    notes
+                        .iter()
+                        .any(|n| n.contains("before this migration run")),
+                    "{notes:?}"
+                );
+            } else {
+                assert!(data.join("repos/a/HEAD").exists());
+                assert!(handed, "the run's own store is the node's: {:?}", rec.0);
+            }
+            std::fs::remove_dir_all(&data).unwrap();
+        }
     }
 
     #[test]
