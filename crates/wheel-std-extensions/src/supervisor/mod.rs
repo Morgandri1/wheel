@@ -125,10 +125,12 @@ impl StartupTail {
 }
 
 pub mod awaits;
+pub mod disk;
 pub mod git_creds;
 mod prompt;
 mod quota;
 mod refresh;
+mod room;
 pub mod workspace;
 pub use prompt::compose_prompt;
 
@@ -468,6 +470,9 @@ pub struct Supervisor {
     cfg: Arc<Config>,
     /// [`ENV_HOST_SCRATCH`], when a host set it.
     host_scratch: Option<std::path::PathBuf>,
+    disk: disk::Limits,
+    /// What each node's scratch held when last measured.
+    scratch_used: Mutex<std::collections::HashMap<Uuid, u64>>,
     /// Parsed once at construction: a project with an unusable vault key
     /// should fail loudly at boot, not on the first secret read.
     vault_key: Option<wheel_kernel::vault::VaultKey>,
@@ -576,6 +581,8 @@ impl Supervisor {
             broker: refresh::Broker::default(),
             stops: Mutex::new(HashMap::new()),
             awaits: Arc::default(),
+            disk: disk::Limits::from_env(),
+            scratch_used: Mutex::default(),
             limit_jitter: quota::JITTER_SECS,
         }
     }
@@ -1092,6 +1099,11 @@ impl Supervisor {
         if self.stop_epoch(agent) != stops_before {
             tracing::info!(%agent, "a stop landed while this start was renewing its login; not spawning");
             return Ok(AgentStatus::Stopped);
+        }
+
+        if let Err(reason) = self.make_room(run_as, agent).await {
+            self.set_status(agent, AgentStatus::Error, Some(reason.clone()));
+            anyhow::bail!(reason);
         }
 
         let run_dir = self.cfg.node_run_dir(agent);
@@ -1642,6 +1654,7 @@ impl Supervisor {
                     "killing a parked agent's process failed; kill_on_drop is the backstop"
                 );
             }
+            self.tidy_parked(r.run_as, agent).await;
         }
         {
             // Same reasoning as `stop`: a token outliving its process is a
