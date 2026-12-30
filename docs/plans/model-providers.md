@@ -663,17 +663,20 @@ wheel extension revoke <id>@<sha256>           emergency: disable everywhere and
   mount, and the engine **checks it** at load: `statvfs` of the store reports `ST_RDONLY`, and neither its effective nor
   its bounding capability set holds `CAP_SYS_ADMIN` (with it, root could remount the store or mount over it). Otherwise the engine refuses the extension with a named reason. That is what makes "verify at load,
   exec at spawn" safe.
-- **The loader picks the mode (C1, Q15).** At load it checks the owner and mode of the store and of every ancestor, and
-  whether the engine uid or a project uid can write them:
+- **The loader picks the mode (C1, Q15), per extension, at load,** from the owner and mode of the store, of **every
+  file** and of every ancestor, and from whether the engine uid or a project uid can write any of them. Ownership alone
+  never chooses detect-only:
 
-  | What it finds | Opt-in set | Result |
+  | What it finds | Operator opt-in | Result |
   |---|---|---|
-  | Root-owned and not writable (the precondition above) | either | **Full protection** |
-  | Owned by the user wheeld runs as, on a single-uid host | yes | **Detect-only**, with a warning naming the reason |
-  | The same | no | Refused, with a named reason |
+  | All of it root-owned and not writable (the precondition above) | either | **Full protection** |
+  | A user-owned store (the user wheeld runs as, single-uid host) | set | **Detect-only**, with a warning naming the reason |
+  | A user-owned store | not set | Refused, with a named reason: otherwise whoever can replace the store would silently downgrade protection |
+  | A **mixed** tree: a root-owned store with any user-writable file or ancestor | either | Refused; never treated as detect-only |
   | Anything else: another owner, group- or other-writable, or a user-owned store where uids are separated | either | Refused, with a named reason |
 
-  Tests: one for each of the first three rows, and one for the last.
+  Tests: root-owned gives full; user-owned with opt-in gives detect with the warning; user-owned without it is refused;
+  a mixed tree is refused, opt-in set or not.
 - **Recommended for wheeld: a root-owned store, installed with sudo like a system package.** It meets the precondition,
   so a single-uid wheeld gets full protection for extension files. wheeld, running as the user, cannot write that store,
   so fetch and `rm` are `sudo wheeld extension install <manifest url> --sha256 <hex>` and `… remove`; the API and CLI
@@ -681,8 +684,14 @@ wheel extension revoke <id>@<sha256>           emergency: disable everywhere and
   unpacks in the unprivileged child (C2), and must be run from a root-owned `wheeld` binary: sudo on a binary that an
   agent can write would run the agent's code as root. A wheeld that itself runs as root needs the read-only mount, as
   docker does.
-- **What "full" does not mean.** It protects the installed files. On a single-uid host an agent can still reach whatever
-  the daemon's user can, including the daemon's own data and settings; it is not isolation between agents and wheeld.
+- **Residual on single-uid, even with a root-owned store.** The daemon's own state, which records which installed
+  `id@hash` pairs are enabled, stays user-writable. So an agent can switch between or disable **installed** root-owned
+  hashes, but cannot introduce code into that store. It is not isolation between agents and wheeld: an agent can reach
+  whatever the daemon's user can.
+- **What "cannot introduce code" depends on.** The store path and the opt-in variable must come from root-owned
+  configuration (the system service unit and `/etc/wheel`), as the recommended setup installs them. If the daemon's
+  environment is user-writable, an agent can set the opt-in and point at its own store for the next restart; the
+  detect-only warning is then the only sign.
 - **Detect-only, the explicit fallback for a user-owned store.** The host operator sets
   `WHEEL_EXTENSIONS_UNSEPARATED=detect` in the daemon's environment. It is not settable by UI, API, project or flag (no
   flag weakens a security control). The engine verifies the entrypoint and **every file on every spawn**. The startup
