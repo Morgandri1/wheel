@@ -49,6 +49,11 @@ fn unprivileged_the_probe_fails_and_says_why() {
 #[test]
 fn as_root_every_check_passes() {
     if !is_root() {
+        assert_ne!(
+            std::env::var("WHEEL_CI_HAS_ROOT").as_deref(),
+            Ok("1"),
+            "WHEEL_CI_HAS_ROOT=1 but this test is not running as root"
+        );
         eprintln!("skipped: needs root");
         return;
     }
