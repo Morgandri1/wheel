@@ -254,6 +254,10 @@
           "format": "uint32",
           "minimum": 0.0
         },
+        "may_write_scripts": {
+          "description": "Whether this agent may create and edit `script` nodes. Warning: a script can read the project's secrets, and so can any agent allowed to write scripts",
+          "type": "boolean"
+        },
         "model": {
           "description": "Harness-specific model id. `None` = the CLI's own default.",
           "type": [
