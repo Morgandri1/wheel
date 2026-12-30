@@ -1,6 +1,6 @@
 # Engine uid split (finding 070)
 
-Status: plan rev 3, approved by PM including per-node uids in the same batch. Adversary's 54f1999e review (U1–U6) is folded in. Owner: sdk (integration). Top priority for sdk-runtime and api.
+Status: plan rev 3 (code starts only after adversary clears it; PM), approved by PM including per-node uids in the same batch. Adversary's 54f1999e review (U1–U6) is folded in. Owner: sdk (integration). Top priority for sdk-runtime and api.
 
 ## Problem
 
@@ -79,7 +79,7 @@ script run dir.
         `CAP_SETPCAP`; with `no_new_privs` that is harmless;
      5. umask 007.
    - Gate (U3): a child's `/proc/self/status` shows CapPrm, CapEff, CapInh and CapAmb all 0, and
-     `setuid(base)` from the child fails.
+     `setuid(base)`, `setuid(<a sibling node's uid>)` and `setuid(<a uid outside the block>)` from the child all fail. From the engine, a sibling slot succeeds (that's the design) and an out-of-block uid fails under the filter.
    - Without a uid block, which is valid only for single-uid wheeld, the drop is a no-op, and the engine
      reports `isolation: shared_uid` on `/v1/engine`.
 4. **Creation without chown.**
