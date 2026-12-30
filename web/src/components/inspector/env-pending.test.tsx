@@ -50,7 +50,7 @@ describe("Stop now", () => {
     expect(stopOutcomeMessage("parked")).toBeNull();
   });
 
-  it("reads a 409 as nothing to end: the agent is already parked", async () => {
+  it("defensively reads a 409 as already parked (the engine answers 200 with nothing in flight)", async () => {
     const interrupt = vi.fn().mockRejectedValue(new ApiError(409, "no_turn", "no turn in flight"));
     expect(await stopCurrentTurn({ interrupt })).toBe("already_parked");
     expect(stopOutcomeMessage("already_parked")).toBe("Already parked; it will use the new environment.");

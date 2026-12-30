@@ -248,7 +248,11 @@ async function engine(
     if (method === "POST") {
       if (action === "start") startAgent(record, node);
       else if (action === "stop") stopAgent(record, node);
-      else if (action === "interrupt") interruptTurn(record, node);
+      else if (action === "interrupt") {
+        interruptTurn(record, node);
+        json(res, 200, { status: node.state?.status ?? "stopped", session_id: node.state?.session_id ?? null });
+        return true;
+      }
       else if (action === "restart") {
         stopAgent(record, node);
         setTimeout(() => startAgent(record, node), 250);
@@ -561,12 +565,10 @@ function parkAfterTurn(record: ProjectRecord, node: WheelNode, narrows = false) 
 /**
  * The engine's interrupt: cancel the turn, kill the child, keep the session, park. The mock's
  * pending window stands in for the turn, so an agent waiting on env_pending is "in a turn" here.
- * With nothing in flight there is nothing to end: 409, which the UI reads as "already parked".
+ * With nothing in flight it is a no-op that answers the current status, as on the engine.
  */
 function interruptTurn(record: ProjectRecord, node: AgentNode) {
-  if (node.state?.status !== "running" && !node.state?.env_pending) {
-    throw new EngineRefusal(409, "no turn in flight", "no_turn");
-  }
+  if (node.state?.status !== "running" && !node.state?.env_pending) return;
   setAgentState(record, node, { status: "parked", env_pending: false, env_pending_narrows: false } as Partial<NodeState>);
   boardChanged(record);
 }

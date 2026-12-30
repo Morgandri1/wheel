@@ -11,8 +11,8 @@ import { ApiError } from "@/lib/auth";
 
 /**
  * End the in-flight turn with one `POST /interrupt`: the engine parks the agent keeping its session,
- * and the next spawn recomputes the env. Never `/stop`, which would drop the session. A 409 means
- * there was no turn to end: an idle agent with a pending env is already parked.
+ * and the next spawn recomputes the env. Never `/stop`, which would drop the session. With nothing
+ * in flight the engine answers 200 and changes nothing; a 409 is read the same way, defensively.
  */
 export async function stopCurrentTurn(agent: { interrupt: () => Promise<void> }): Promise<"parked" | "already_parked"> {
   try {
