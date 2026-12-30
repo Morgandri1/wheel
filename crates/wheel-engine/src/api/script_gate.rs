@@ -42,21 +42,18 @@ fn engine_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// Whether a child can change a file or directory with this owner and mode:
-/// every uid of the block but the engine's is some child's. An owner counts
-/// whatever the mode, since it can change the mode back. Any group or world
-/// write bit counts, sticky or not.
-fn writable(owner: u32, mode: u32, engine: u32, block: UidBlock) -> bool {
-    // Two uids below the first node's, and three system uids above the last.
-    let end = block.base() + 2 + block.slots() + 3;
-    (owner != engine && (block.base()..end).contains(&owner)) || mode & 0o022 != 0
+/// Whether a child can change a file or directory with this owner and mode. Only root and the
+/// engine are known not to be an agent: any other owner counts, whatever the mode, since it can
+/// change the mode back. Any group or world write bit counts, sticky or not.
+fn writable(owner: u32, mode: u32, engine: u32) -> bool {
+    (owner != 0 && owner != engine) || mode & 0o022 != 0
 }
 
 /// The first of `path` and its ancestors that a child can change, following links
 /// and also looking along the path as written. What does not exist yet is judged
 /// by the directories that would hold it.
-fn first_writable(path: &Path, engine: u32, block: UidBlock) -> Result<Option<PathBuf>, String> {
-    first_writable_by(path, engine, block, |step| {
+fn first_writable(path: &Path, engine: u32) -> Result<Option<PathBuf>, String> {
+    first_writable_by(path, engine, |step| {
         std::fs::metadata(step).map(|m| (m.uid(), m.mode()))
     })
 }
@@ -65,14 +62,13 @@ fn first_writable(path: &Path, engine: u32, block: UidBlock) -> Result<Option<Pa
 fn first_writable_by(
     path: &Path,
     engine: u32,
-    block: UidBlock,
     stat: impl Fn(&Path) -> std::io::Result<(u32, u32)>,
 ) -> Result<Option<PathBuf>, String> {
     let resolved = path.canonicalize().ok();
     for chain in std::iter::once(path).chain(resolved.as_deref()) {
         for step in chain.ancestors().filter(|p| !p.as_os_str().is_empty()) {
             match stat(step) {
-                Ok((owner, mode)) if writable(owner, mode, engine, block) => {
+                Ok((owner, mode)) if writable(owner, mode, engine) => {
                     return Ok(Some(step.to_path_buf()))
                 }
                 Ok(_) => {}
@@ -195,7 +191,7 @@ fn loadable_above(scripts: &Path) -> Option<String> {
 /// than the engine, the scripts are not the engine's to change alone, or
 /// something above them would be loaded.
 pub(crate) fn trusted_refusal(cfg: &Config, block: Option<UidBlock>) -> Option<String> {
-    let Some(block) = block else {
+    if block.is_none() {
         return Some(
             "agents run as the engine's own uid (isolation: shared_uid), so they can change \
              whatever it can"
@@ -208,7 +204,6 @@ pub(crate) fn trusted_refusal(cfg: &Config, block: Option<UidBlock>) -> Option<S
         &private(cfg),
         &cfg.scripts_dir(),
         engine_uid(),
-        block,
     )
 }
 
@@ -218,9 +213,8 @@ fn refusal_of(
     private: &[(PathBuf, u32)],
     scripts: &Path,
     engine: u32,
-    block: UidBlock,
 ) -> Option<String> {
-    refusal_over(read, engine, block)
+    refusal_over(read, engine)
         .or_else(|| {
             private
                 .iter()
@@ -230,9 +224,9 @@ fn refusal_of(
         .or_else(|| loadable_above(scripts))
 }
 
-fn refusal_over(paths: &[PathBuf], engine: u32, block: UidBlock) -> Option<String> {
+fn refusal_over(paths: &[PathBuf], engine: u32) -> Option<String> {
     paths.iter().find_map(|path| {
-        let why = match first_writable(path, engine, block) {
+        let why = match first_writable(path, engine) {
             Ok(None) => return None,
             Ok(Some(step)) => format!(
                 "{} is writable by a child's uid, so an agent can change {}",
@@ -282,19 +276,14 @@ mod tests {
         }
     }
 
-    /// A block none of this machine's real uids are in.
-    fn block() -> UidBlock {
-        UidBlock::new(3_000_000, 64).unwrap()
-    }
-
     #[test]
     fn a_childs_ownership_or_a_shared_write_bit_makes_a_path_writable() {
-        let block = UidBlock::new(1000, 64).unwrap();
         for (owner, mode, can) in [
             (1000, 0o700, false),
             (0, 0o755, false),
-            (999, 0o700, false),
-            (1064, 0o700, false),
+            (999, 0o700, true),
+            (1064, 0o700, true),
+            (5000, 0o755, true),
             (1001, 0o500, true),
             (1002, 0o500, true),
             (1063, 0o500, true),
@@ -302,7 +291,7 @@ mod tests {
             (0, 0o1777, true),
             (1000, 0o720, true),
         ] {
-            assert_eq!(writable(owner, mode, 1000, block), can, "{owner} {mode:o}");
+            assert_eq!(writable(owner, mode, 1000), can, "{owner} {mode:o}");
         }
     }
 
@@ -313,7 +302,7 @@ mod tests {
         std::fs::create_dir_all(&open).unwrap();
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
 
-        let why = refusal_over(&[open.join("not-yet/scripts")], engine_uid(), block()).unwrap();
+        let why = refusal_over(&[open.join("not-yet/scripts")], engine_uid()).unwrap();
 
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(
@@ -325,7 +314,7 @@ mod tests {
     #[test]
     fn a_path_only_root_can_change_passes() {
         assert_eq!(
-            refusal_over(&[PathBuf::from("/usr/bin")], engine_uid(), block()),
+            refusal_over(&[PathBuf::from("/usr/bin")], engine_uid()),
             None
         );
     }
@@ -419,10 +408,7 @@ mod tests {
     #[test]
     fn a_runs_home_is_nowhere_an_agent_can_write() {
         assert!(!Path::new(RUN_HOME).exists());
-        assert_eq!(
-            refusal_over(&[PathBuf::from(RUN_HOME)], engine_uid(), block()),
-            None
-        );
+        assert_eq!(refusal_over(&[PathBuf::from(RUN_HOME)], engine_uid()), None);
     }
 
     #[test]
@@ -438,10 +424,6 @@ mod tests {
         ] {
             assert!(paths.contains(&want), "{want:?} in {paths:?}");
         }
-    }
-
-    fn a_block() -> UidBlock {
-        UidBlock::new(20000, 64).unwrap()
     }
 
     fn fresh(name: &str) -> PathBuf {
@@ -460,7 +442,7 @@ mod tests {
         // A path is only resolved when it exists.
         std::fs::write(target.join("python3"), "").unwrap();
 
-        let found = first_writable_by(&link.join("python3"), 1, a_block(), |step| {
+        let found = first_writable_by(&link.join("python3"), 1, |step| {
             Ok((0, if step == target { 0o777 } else { 0o755 }))
         });
 
@@ -470,7 +452,7 @@ mod tests {
 
     #[test]
     fn an_ancestor_that_cannot_be_read_refuses() {
-        let why = first_writable_by(Path::new("/shut/python3"), 1, a_block(), |step| {
+        let why = first_writable_by(Path::new("/shut/python3"), 1, |step| {
             if step == Path::new("/shut") {
                 return Err(std::io::ErrorKind::PermissionDenied.into());
             }
@@ -490,15 +472,7 @@ mod tests {
         let mode = |path: &Path, mode| {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
         };
-        let why = || {
-            refusal_of(
-                &[],
-                &[(db.clone(), 0o600)],
-                &scripts,
-                engine_uid(),
-                a_block(),
-            )
-        };
+        let why = || refusal_of(&[], &[(db.clone(), 0o600)], &scripts, engine_uid());
 
         mode(&db, 0o644);
         mode(&scripts, 0o700);

@@ -235,21 +235,7 @@ async fn execute(
         )));
     }
 
-    let (program, mut argv): (&str, Vec<std::ffi::OsString>) = match cfg.language {
-        // `-I`: no user site directory, no `PYTHON*`, nothing from the cwd.
-        ScriptLanguage::Python => ("python3", vec!["-I".into(), file.clone().into()]),
-        ScriptLanguage::Js => ("node", vec![file.clone().into()]),
-        // Node 22 strips TypeScript types natively behind this flag rather
-        // than needing a second interpreter (`ts-node`/`tsx`) in the image.
-        ScriptLanguage::Ts => (
-            "node",
-            vec![
-                "--no-warnings".into(),
-                "--experimental-strip-types".into(),
-                file.clone().into(),
-            ],
-        ),
-    };
+    let (program, mut argv) = interpreter(cfg.language);
     argv.extend(args.iter().map(std::ffi::OsString::from));
 
     let mut cmd = crate::supervisor::child_command(program, run_as, &dir);
@@ -358,6 +344,28 @@ struct RunDirs {
 
 /// Modes are set explicitly, since the engine's umask would close them. Under a
 /// split another uid has to read the source; otherwise only this one does.
+/// The command that runs the source in the run directory, its working directory. The file is
+/// named relatively: any uid can read a command line, and the path is what keeps the source from
+/// the uids that may traverse to it.
+fn interpreter(language: ScriptLanguage) -> (&'static str, Vec<std::ffi::OsString>) {
+    let file = language.main_file().into();
+    match language {
+        // `-I`: no user site directory, no `PYTHON*`, nothing from the cwd.
+        ScriptLanguage::Python => ("python3", vec!["-I".into(), file]),
+        ScriptLanguage::Js => ("node", vec![file]),
+        // Node 22 strips TypeScript types natively behind this flag rather
+        // than needing a second interpreter (`ts-node`/`tsx`) in the image.
+        ScriptLanguage::Ts => (
+            "node",
+            vec![
+                "--no-warnings".into(),
+                "--experimental-strip-types".into(),
+                file,
+            ],
+        ),
+    }
+}
+
 fn modes(run_as: NodeUid) -> (u32, u32) {
     match run_as.uid() {
         // Passed through, not listed: a sibling that learns a run's path still finds nothing.
@@ -720,6 +728,19 @@ mod tests {
         .0;
         assert_eq!(out["timed_out"], true);
         assert!(out["exit_code"].is_null());
+    }
+
+    #[test]
+    fn no_command_line_names_where_the_source_is() {
+        for language in [
+            ScriptLanguage::Python,
+            ScriptLanguage::Js,
+            ScriptLanguage::Ts,
+        ] {
+            let (_, argv) = interpreter(language);
+            assert_eq!(argv.last().unwrap(), language.main_file());
+            assert!(argv.iter().all(|a| !a.to_string_lossy().contains('/')));
+        }
     }
 
     /// ADVERSARY review of this PR: the run directory holds the script's source and its
