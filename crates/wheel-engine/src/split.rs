@@ -35,6 +35,8 @@ pub enum BootRefusal {
         found: String,
         want: String,
     },
+    #[error("process_dumpable: a child of the same user could read the engine's memory")]
+    Dumpable,
     #[error("boot_unreadable: {path}: {source}")]
     Io { path: PathBuf, source: io::Error },
 }
@@ -233,9 +235,30 @@ pub fn check_hardlinks(value: &str) -> Result<(), BootRefusal> {
     }
 }
 
+/// `flag` is what `PR_GET_DUMPABLE` answers.
+pub fn check_dumpable(flag: libc::c_int) -> Result<(), BootRefusal> {
+    match flag {
+        0 => Ok(()),
+        _ => Err(BootRefusal::Dumpable),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn dumpable() -> libc::c_int {
+    // SAFETY: takes integers only.
+    unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) }
+}
+
+/// A split is a Linux thing, and refused elsewhere.
+#[cfg(not(target_os = "linux"))]
+fn dumpable() -> libc::c_int {
+    1
+}
+
 /// Everything, in the order it must happen, for an engine that has a uid block.
 pub fn prepare(block: UidBlock, data_dir: &Path, scratch: &Path) -> Result<(), BootRefusal> {
     let read = |path: &str| std::fs::read_to_string(path).map_err(unreadable(Path::new(path)));
+    check_dumpable(dumpable())?;
     check_capabilities(&read("/proc/self/status")?)?;
     check_hardlinks(&read("/proc/sys/fs/protected_hardlinks")?)?;
     // SAFETY: takes no arguments and cannot fail.

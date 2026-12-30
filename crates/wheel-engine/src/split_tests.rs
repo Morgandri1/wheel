@@ -200,3 +200,27 @@ fn hardlink_protection_must_be_on() {
         assert!(check_hardlinks(off).is_err(), "{off:?}");
     }
 }
+
+#[test]
+fn a_dumpable_engine_is_refused() {
+    check_dumpable(0).unwrap();
+    for flag in [1, 2, -1] {
+        assert!(check_dumpable(flag).is_err(), "{flag}");
+    }
+}
+
+/// Criterion 8: the control-plane bearer and the vault key never follow a child.
+#[test]
+fn a_child_is_given_neither_engine_secret() {
+    for name in ["WHEEL_ENGINE_SECRET", "WHEEL_VAULT_KEY"] {
+        std::env::set_var(name, "must-not-travel");
+    }
+    let me = NodeUid::for_slot(0).unwrap();
+    let cmd = wheel_kernel::spawn::child_command("true", me, Path::new("/"));
+    let leaked: Vec<_> = cmd
+        .as_std()
+        .get_envs()
+        .filter(|(_, value)| value.is_some_and(|v| v == "must-not-travel"))
+        .collect();
+    assert!(leaked.is_empty(), "{leaked:?}");
+}
