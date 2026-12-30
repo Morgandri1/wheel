@@ -240,8 +240,9 @@ resolves it only over your node's own `inject` wire.
 **Schema keywords are an allowlist**, from JSON Schema 2020-12: `type`, `properties`, `required`, `items`, `prefixItems`,
 `enum`, `const`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `minLength`, `maxLength`, `pattern`,
 `minItems`, `maxItems`, `uniqueItems`, `additionalProperties`, `format` (not enforced), `title`, `description`, `default`,
-`examples`, `oneOf`, `anyOf`, `allOf`, `not`, a `$ref` to a local `#/...` pointer, and `x-wheel-vault-ref`. A schema with
-anything else is refused at registration; check what a schema generator emits (`$schema`, `$defs`).
+`examples`, `oneOf`, `anyOf`, `allOf`, `not`, `$defs`, `definitions`, `$schema` (a string, never fetched), `$ref` and
+`x-wheel-vault-ref`. A `$ref` must be local (`#`, `#/$defs/…` or `#/definitions/…`). A schema with anything else is refused
+at registration.
 
 A message your node
 sends reaches the agent as `type="extension"` with your node type; you cannot set either.
