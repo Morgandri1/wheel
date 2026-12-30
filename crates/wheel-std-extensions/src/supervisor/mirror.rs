@@ -1,9 +1,11 @@
 //! The git mirror's fetch, run as the fetch uid (finding 070, D1 and D4). Nodes borrow its
 //! objects read-only, so nothing a node can write may decide what it runs or where it fetches from.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{bail, Context, Result};
 use uuid::Uuid;
@@ -103,7 +105,7 @@ async fn approve(host: &str) -> Result<IpAddr> {
 }
 
 /// git resolves nothing itself: the name is pinned to the approved address.
-fn fetch_args(repo: &Path, remote: &Remote, address: IpAddr) -> Vec<String> {
+fn pinned(remote: &Remote, address: IpAddr) -> Vec<String> {
     let mut args: Vec<String> = POLICY.iter().map(|s| s.to_string()).collect();
     let address = match address {
         IpAddr::V4(ip) => ip.to_string(),
@@ -111,6 +113,11 @@ fn fetch_args(repo: &Path, remote: &Remote, address: IpAddr) -> Vec<String> {
     };
     args.push("-c".into());
     args.push(format!("http.curloptResolve={}:443:{address}", remote.host));
+    args
+}
+
+fn fetch_args(repo: &Path, remote: &Remote, address: IpAddr) -> Vec<String> {
+    let mut args = pinned(remote, address);
     args.push("-C".into());
     args.push(repo.display().to_string());
     args.extend(
@@ -143,12 +150,17 @@ fn fetch_env(home: &Path, token: Option<(&Path, &str)>) -> Vec<(&'static str, St
     env
 }
 
-async fn git(run_as: NodeUid, cwd: &Path, args: &[String], env: &[(&str, String)]) -> Result<()> {
+async fn git(
+    run_as: NodeUid,
+    cwd: &Path,
+    args: &[String],
+    env: &[(&str, String)],
+) -> Result<String> {
     let mut cmd = child_command("git", run_as, cwd);
     cmd.args(args)
         .envs(env.iter().map(|(k, v)| (*k, v)))
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
     let child = cmd.spawn().context("spawning git")?;
@@ -164,7 +176,28 @@ async fn git(run_as: NodeUid, cwd: &Path, args: &[String], env: &[(&str, String)
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    Ok(())
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The remote's default branch, from `ls-remote --symref`.
+fn head_of(listing: &str) -> Option<&str> {
+    listing
+        .lines()
+        .find_map(|line| line.strip_prefix("ref: ")?.strip_suffix("\tHEAD"))
+        .filter(|branch| branch.starts_with("refs/heads/"))
+}
+
+/// Two agents starting at once must not fetch into one mirror together.
+fn lock_of(repo: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap();
+    locks.entry(repo.to_path_buf()).or_default().clone()
+}
+
+/// The mirror of `url` left by an earlier fetch, for when this one fails.
+pub fn existing(mirror: &Path, url: &str) -> Option<PathBuf> {
+    let repo = mirror_of(mirror, &canonical(url).ok()?);
+    repo.join("HEAD").is_file().then_some(repo)
 }
 
 /// Bring the mirror of `url` up to date and return where it is. `url` comes from engine
@@ -176,7 +209,7 @@ pub async fn fetch(
     url: &str,
     token: Option<&str>,
 ) -> Result<PathBuf> {
-    let remote = canonical(url)?;
+    let remote = canonical(url).context("workspace_url_refused")?;
     let address = approve(&remote.host).await?;
     fetch_from(mirror, fetch_run, &remote, address, token).await
 }
@@ -197,8 +230,9 @@ async fn fetch_from(
     let run_as = NodeUid::system(SystemUid::Fetch);
     let repo = mirror_of(mirror, remote);
     let run = fetch_run.join(Uuid::new_v4().simple().to_string());
-    let args = fetch_args(&repo, remote, address);
-    let fetched = fetch_in(run_as, &repo, &run, &remote.host, &args, token).await;
+    let lock = lock_of(&repo);
+    let _one_at_a_time = lock.lock().await;
+    let fetched = fetch_in(run_as, &repo, &run, remote, address, token).await;
     if let Err(e) = as_node::remove_tree(run_as, &run).await {
         tracing::error!(run = %run.display(), error = %e, "could not remove a fetch's run directory");
     }
@@ -236,11 +270,11 @@ async fn fetch_in(
     run_as: NodeUid,
     repo: &Path,
     run: &Path,
-    host: &str,
-    args: &[String],
+    remote: &Remote,
+    address: IpAddr,
     token: Option<&str>,
 ) -> Result<()> {
-    let env = stage(run_as, run, host, token).await?;
+    let env = stage(run_as, run, &remote.host, token).await?;
     // Readable by every node whatever the engine's umask, writable by the fetch uid alone. The
     // empty template leaves no hooks. Safe to repeat.
     let init = ["init", "--quiet", "--bare", "--shared=0644", "--template="]
@@ -249,7 +283,31 @@ async fn fetch_in(
         .chain([repo.display().to_string()])
         .collect::<Vec<_>>();
     git(run_as, run, &init, &env).await?;
-    git(run_as, run, args, &env).await
+    git(run_as, run, &fetch_args(repo, remote, address), &env).await?;
+    let mut ask = pinned(remote, address);
+    ask.extend(
+        [
+            "ls-remote",
+            "--symref",
+            "--end-of-options",
+            &remote.url,
+            "HEAD",
+        ]
+        .map(String::from),
+    );
+    let listing = git(run_as, run, &ask, &env).await?;
+    if let Some(branch) = head_of(&listing) {
+        let set = [
+            "-C",
+            &repo.to_string_lossy(),
+            "symbolic-ref",
+            "HEAD",
+            branch,
+        ]
+        .map(String::from);
+        git(run_as, run, &set, &env).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -294,6 +352,14 @@ mod tests {
         ] {
             assert!(canonical(refused).is_err(), "{refused}");
         }
+    }
+
+    #[test]
+    fn only_a_branch_is_taken_as_the_remotes_head() {
+        let listing = "ref: refs/heads/trunk\tHEAD\n0000\tHEAD\n";
+        assert_eq!(head_of(listing), Some("refs/heads/trunk"));
+        assert_eq!(head_of("ref: --upload-pack=x\tHEAD\n"), None);
+        assert_eq!(head_of("0000\tHEAD\n"), None);
     }
 
     #[tokio::test]

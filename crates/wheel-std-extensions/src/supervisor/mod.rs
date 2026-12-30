@@ -1170,13 +1170,22 @@ impl Supervisor {
         if run_as.uid().is_some() {
             stores.push(agent.to_string());
         }
+        let mirrors;
+        let source = if run_as.uid().is_some() {
+            mirrors = self
+                .mirror_workspaces(&workspace, &agent_cfg.workspaces, git_token.as_deref())
+                .await;
+            workspace::Source::Mirrored(&mirrors)
+        } else {
+            workspace::Source::Remote(git_token.as_deref())
+        };
         let materialised = workspace::materialise(
             run_as,
             &stores,
             &workspace,
             &run_dir,
             &agent_cfg.workspaces,
-            git_token.as_deref(),
+            source,
         )
         .await
         .unwrap_or(workspace::Materialised {

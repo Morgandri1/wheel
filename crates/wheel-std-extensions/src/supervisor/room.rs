@@ -4,14 +4,18 @@ use std::path::{Path, PathBuf};
 
 use std::os::unix::fs::MetadataExt;
 
+use anyhow::Context;
 use uuid::Uuid;
+use wheel_board::{NodeType, Workspace};
 use wheel_kernel::{
     as_node::{self, Usage},
-    db, layout,
+    db::{self, board},
+    layout,
     spawn::{self, NodeUid},
 };
 
-use super::Supervisor;
+use super::workspace::Mirrors;
+use super::{mirror, Supervisor};
 
 /// What the node's scratch occupies. Anything that cannot be counted is over every cap.
 async fn measure(run_as: NodeUid, dir: &Path) -> u64 {
@@ -78,6 +82,67 @@ impl Supervisor {
             );
         }
         Ok(())
+    }
+
+    /// Fetch, as the fetch uid, a mirror for each workspace still to be checked out. The
+    /// workspace's own `vault_ref` wins over `agent_token`, and never reaches the node.
+    pub(super) async fn mirror_workspaces(
+        &self,
+        ws_root: &Path,
+        workspaces: &[Workspace],
+        agent_token: Option<&str>,
+    ) -> Mirrors {
+        let mirror_root = self.cfg.data_dir.join(layout::MIRROR.name);
+        let fetch_run = self.cfg.data_dir.join(layout::FETCH_RUN.name);
+        let mut mirrors = Mirrors::new();
+        for ws in workspaces {
+            let Some(src) = &ws.git else { continue };
+            // A checkout that is there is left alone, so nothing needs fetching for it.
+            let checked_out = wheel_board::normalize_chest_key(&ws.path)
+                .is_ok_and(|rel| ws_root.join(rel).join(".git").exists());
+            if checked_out || mirrors.contains_key(&src.url) {
+                continue;
+            }
+            let fetched = match self.workspace_token(src.vault_ref.as_deref(), agent_token) {
+                Ok(token) => {
+                    mirror::fetch(&mirror_root, &fetch_run, &src.url, token.as_deref()).await
+                }
+                Err(e) => Err(e),
+            };
+            let result = match fetched {
+                Ok(repo) => Ok(repo),
+                Err(e) => match mirror::existing(&mirror_root, &src.url) {
+                    Some(repo) => {
+                        tracing::warn!(error = %format!("{e:#}"), "using a mirror that could not be refreshed");
+                        Ok(repo)
+                    }
+                    None => Err(format!("{e:#}")),
+                },
+            };
+            mirrors.insert(src.url.clone(), result);
+        }
+        mirrors
+    }
+
+    fn workspace_token(
+        &self,
+        vault_ref: Option<&str>,
+        agent_token: Option<&str>,
+    ) -> anyhow::Result<Option<String>> {
+        let Some(reference) = vault_ref else {
+            return Ok(agent_token.map(str::to_string));
+        };
+        let (vault, key) = wheel_board::Fill::parse_vault_ref(reference).with_context(|| {
+            format!("the workspace's vault_ref {reference:?} is not <vault>/<key>")
+        })?;
+        let vk = self.vault_key().context("this engine has no vault key")?;
+        let conn = self.db.lock().unwrap();
+        let node = board::get_by_name(&conn, vault)?
+            .filter(|node| node.node_type() == NodeType::Vault)
+            .with_context(|| format!("there is no vault {vault}"))?;
+        let token = wheel_kernel::vault::get(&conn, vk, node.id, key)?
+            .with_context(|| format!("vault {vault} has no {key}"))?;
+        Ok(Some(token))
     }
 
     /// `Err` with the reason when this agent may not start for want of disk.

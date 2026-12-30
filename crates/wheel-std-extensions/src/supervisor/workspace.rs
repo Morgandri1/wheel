@@ -24,6 +24,7 @@
 //! make their own branch when they want one — which is what they already do,
 //! since every PR they open comes from one.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -212,6 +213,75 @@ async fn ensure_store(
     Ok(store)
 }
 
+/// Where each workspace URL is mirrored, or why it could not be.
+pub type Mirrors = HashMap<String, std::result::Result<PathBuf, String>>;
+
+/// Where a checkout's objects and refs come from.
+#[derive(Clone, Copy)]
+pub enum Source<'a> {
+    /// The node fetches the remote itself, with the credential. Shared-uid only:
+    /// under a split the workspace's credential must not reach a node's uid.
+    Remote(Option<&'a str>),
+    /// The node borrows from the fetch uid's mirrors and needs no credential.
+    Mirrored(&'a Mirrors),
+}
+
+/// The node's own store over a mirror: its refs and config, the mirror's objects.
+async fn ensure_borrowing_store(
+    run_as: NodeUid,
+    stores: &Path,
+    run_dir: &Path,
+    url: &str,
+    mirror: &Path,
+) -> Result<PathBuf> {
+    let store = store_dir(stores, url);
+    let (at, from) = (store.to_string_lossy(), mirror.to_string_lossy());
+    // The mirror belongs to the fetch uid, which git otherwise refuses to read.
+    let safe = format!("safe.directory={from}");
+    if !exists(run_as, &store.join("HEAD")).await? {
+        make_dir(run_as, stores).await?;
+        git(
+            run_as,
+            run_dir,
+            None,
+            &["-c", &safe, "clone", "--bare", "--shared", &from, &at],
+        )
+        .await?;
+        git(
+            run_as,
+            run_dir,
+            None,
+            &["-C", &at, "remote", "set-url", "origin", url],
+        )
+        .await?;
+        return Ok(store);
+    }
+    // A store the migration copied has its own objects and no alternates yet.
+    let info = store.join("objects").join("info");
+    make_dir(run_as, &info).await?;
+    let alternates = format!("{}\n", mirror.join("objects").display());
+    as_node::write(
+        run_as,
+        &info.join("alternates"),
+        0o600,
+        alternates.as_bytes(),
+    )
+    .await
+    .with_context(|| format!("borrowing from the mirror in {}", store.display()))?;
+    let refs = "+refs/heads/*:refs/remotes/origin/*";
+    if let Err(e) = git(
+        run_as,
+        run_dir,
+        None,
+        &["-c", &safe, "-C", &at, "fetch", &from, refs],
+    )
+    .await
+    {
+        tracing::warn!(error = %e, store = %at, "could not update a store from its mirror");
+    }
+    Ok(store)
+}
+
 /// Materialise one workspace and return the directory the agent will see.
 async fn materialise_one(
     run_as: NodeUid,
@@ -219,7 +289,7 @@ async fn materialise_one(
     ws_root: &Path,
     run_dir: &Path,
     ws: &Workspace,
-    token: Option<&str>,
+    source: Source<'_>,
 ) -> Result<PathBuf> {
     let rel = wheel_board::normalize_chest_key(&ws.path)
         .map_err(|_| anyhow::anyhow!("workspace path {:?} is not a safe relative path", ws.path))?;
@@ -237,7 +307,21 @@ async fn materialise_one(
         return Ok(dest);
     }
 
-    let store = ensure_store(run_as, stores, run_dir, src, token).await?;
+    let (store, token) = match source {
+        Source::Remote(token) => (
+            ensure_store(run_as, stores, run_dir, src, token).await?,
+            token,
+        ),
+        Source::Mirrored(mirrors) => {
+            let mirror = match mirrors.get(&src.url) {
+                Some(Ok(mirror)) => mirror,
+                Some(Err(why)) => bail!("{why}"),
+                None => bail!("no mirror was fetched for {}", src.url),
+            };
+            let store = ensure_borrowing_store(run_as, stores, run_dir, &src.url, mirror).await?;
+            (store, None)
+        }
+    };
     if let Some(parent) = dest.parent() {
         make_dir(run_as, parent).await?;
     }
@@ -290,12 +374,12 @@ pub async fn materialise(
     ws_root: &Path,
     run_dir: &Path,
     workspaces: &[Workspace],
-    token: Option<&str>,
+    source: Source<'_>,
 ) -> Result<Materialised> {
     let mut cwd = None;
     let mut failures = Vec::new();
     for ws in workspaces {
-        match materialise_one(run_as, stores, ws_root, run_dir, ws, token).await {
+        match materialise_one(run_as, stores, ws_root, run_dir, ws, source).await {
             Ok(dir) => {
                 if cwd.is_none() {
                     cwd = Some(dir);
@@ -399,7 +483,7 @@ mod tests {
             &data.join("ws/alice"),
             &run_a,
             &ws,
-            None,
+            Source::Remote(None),
         )
         .await
         .unwrap()
@@ -411,7 +495,7 @@ mod tests {
             &data.join("ws/bob"),
             &run_b,
             &ws,
-            None,
+            Source::Remote(None),
         )
         .await
         .unwrap()
@@ -463,7 +547,7 @@ mod tests {
             &data.join("ws/a"),
             &run,
             &ws,
-            Some(token),
+            Source::Remote(Some(token)),
         )
         .await
         .unwrap();
@@ -520,7 +604,7 @@ mod tests {
             &data.join("ws/one"),
             &run,
             &ws,
-            None,
+            Source::Remote(None),
         )
         .await
         .unwrap();
@@ -530,7 +614,7 @@ mod tests {
             &data.join("ws/two"),
             &run,
             &ws,
-            None,
+            Source::Remote(None),
         )
         .await
         .unwrap();
@@ -565,16 +649,30 @@ mod tests {
         }];
         let ws_root = data.join("ws/a");
 
-        let dir = materialise(me(), &data.join("repos"), &ws_root, &run, &ws, None)
-            .await
-            .unwrap()
-            .cwd
-            .unwrap();
+        let dir = materialise(
+            me(),
+            &data.join("repos"),
+            &ws_root,
+            &run,
+            &ws,
+            Source::Remote(None),
+        )
+        .await
+        .unwrap()
+        .cwd
+        .unwrap();
         std::fs::write(dir.join("WIP"), "half-finished work").unwrap();
 
-        materialise(me(), &data.join("repos"), &ws_root, &run, &ws, None)
-            .await
-            .unwrap();
+        materialise(
+            me(),
+            &data.join("repos"),
+            &ws_root,
+            &run,
+            &ws,
+            Source::Remote(None),
+        )
+        .await
+        .unwrap();
         assert!(
             dir.join("WIP").exists(),
             "re-materialising must not discard an agent's uncommitted work"
@@ -659,7 +757,7 @@ mod tests {
             &data.join("ws/a"),
             &run,
             &ws,
-            None,
+            Source::Remote(None),
         )
         .await
         .expect("a failed workspace is a reported outcome, not an error");
