@@ -18,6 +18,8 @@ pub mod disk;
 pub mod docker_proxy;
 pub mod proxy;
 pub mod sandbox;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod seccomp;
 pub mod store;
 mod uid_floor;
 pub mod vault_key;
